@@ -53,6 +53,15 @@ export function signAccountSnapshot({source,target,capturedAt,expiresAt,rows,pri
   return {...s,signature:sign(null,body,privateKey).toString("base64url")};
 }
 
+export function verifyAccountSnapshot(s,{source,target,publicKey,now,maxAgeMs=60_000}) {
+  const body=snapshotBytes(s),captured=Date.parse(s.capturedAt),expiry=Date.parse(s.expiresAt);
+  if(!Number.isSafeInteger(now)||s.source!==source||s.target!==target||captured>now||now>=expiry||
+    now-captured>maxAgeMs||expiry<=captured||expiry-captured>maxAgeMs||
+    typeof s.signature!=="string"||!/^[A-Za-z0-9_-]{86}$/.test(s.signature)||
+    !verify(null,body,publicKey,Buffer.from(s.signature,"base64url")))throw Error("account_snapshot_unverified");
+  return {captured,digest:createHash("sha256").update(body).digest("hex")};
+}
+
 function parseQuery(q){
   if(!q||Object.keys(q).some(k=>!["limit","status","cursor"].includes(k))) return null;
   const limit=q.limit===undefined?20:Number(q.limit);
@@ -103,11 +112,7 @@ export function makeAccountListCandidate({enabled=false,source,target,publicKey,
       const s=await Promise.race([pending,new Promise((_,reject)=>{
         timer=setTimeout(()=>{late=true;control.abort();reject(Error("account_target_timeout"));},timeoutMs);
       })]);
-      const body=snapshotBytes(s), t=now(), captured=Date.parse(s.capturedAt), expiry=Date.parse(s.expiresAt);
-      if(s.source!==source||s.target!==target||captured>t||t>=expiry||t-captured>maxAgeMs||expiry-captured>maxAgeMs||
-        typeof s.signature!=="string"||!/^[A-Za-z0-9_-]{86}$/.test(s.signature)||
-        !verify(null,body,publicKey,Buffer.from(s.signature,"base64url"))) throw Error("account_snapshot_unverified");
-      const digest=createHash("sha256").update(body).digest("hex");
+      const t=now(), {captured,digest}=verifyAccountSnapshot(s,{source,target,publicKey,now:t,maxAgeMs});
       if(captured<watermark||(captured===watermark&&digest!==watermarkDigest))throw Error("account_snapshot_replayed");
       result=page(s.rows,q,t);
       watermark=captured;watermarkDigest=digest;
@@ -116,3 +121,4 @@ export function makeAccountListCandidate({enabled=false,source,target,publicKey,
     return result??readBwh(query);
   };
 }
+
