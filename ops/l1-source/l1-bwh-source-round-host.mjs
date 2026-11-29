@@ -15,6 +15,7 @@ import {callD1SourceOpsLocal} from '../../server/services/platform/d1-source-ops
 import {runD1SourceCli} from '../d1-source-cli.mjs';
 import {normalizeNativeT1} from './l1-normalize-native-t1.mjs';
 import {assertCredentialVersionTrackingInstalled,buildCredentialVersionManifest} from '../../server/services/platform/d1-stage2-credential-reconciliation.mjs';
+import {planAppRecovery,planWatchdogLaunch,systemctlWasNotSpawned} from './l1-bwh-service-resume.mjs';
 import tables from './v03-source-tables.json' with {type:'json'};
 
 const invoke=promisify(execFile);
@@ -32,6 +33,10 @@ export function acceptsSealExecutor(bytes,approved){
       /^[a-f0-9]{64}$/.test(approved?.verificationReceiptSha256??''));
 }
 const props=(unit,name)=>execFileSync(ctl,['show',unit,'-p',name,'--value'],{encoding:'utf8',timeout:3000}).trim();
+const unitFacts=unit=>{
+  const rows=execFileSync(ctl,['show',unit,'-p','MainPID,ActiveState,SubState,InvocationID,Job'],{encoding:'utf8',timeout:3000}).trimEnd().split('\n');
+  return Object.fromEntries(rows.map(line=>{const i=line.indexOf('=');return [line.slice(0,i),line.slice(i+1)];}));
+};
 function directory(path,owner,privateMode=false){
   const s=lstatSync(path);
   check(realpathSync(path)===path&&s.isDirectory()&&s.uid===owner&&(s.mode&(privateMode?0o077:0o022))===0,'untrusted_execution_directory');
@@ -178,10 +183,24 @@ export function createHost(exactBwhWitness){
             const again=witness(b);
             check(exactBwhWitness(r,again,'T1')&&again.freezeDigest===w.freezeDigest&&
               !openRun(p.runDir,r.snapshotId).attempted('t5')&&Date.now()<r.verifyBy,'takeover_state_changed');
-            // This marker protects against blind service relaunches. The watchdog still
-            // separately acquires the existing durable T5 attempt before writing.
-            writeOnce(p.runDir,r.snapshotId+'.watchdog-takeover',{utc:new Date().toISOString()});
-            try{await invoke(ctl,['start',recoveryUnit],{timeout:Math.min(8000,Math.max(1,r.verifyBy-Date.now()))});}catch{}
+            const getMark=suffix=>{
+              try{return JSON.parse(readEvidence(r,suffix,0,4096));}
+              catch(e){if(e.code==='ENOENT')return null;throw e;}
+            };
+            const mark={policySha:b.policySha,freezeDigest:again.freezeDigest};
+            const launch=planWatchdogLaunch({...mark,first:getMark('watchdog-takeover'),
+              nonDispatch:getMark('watchdog-not-dispatched'),retried:getMark('watchdog-takeover-retry')});
+            if(launch==='stop')return {state:'OUTCOME_UNKNOWN',reason:'watchdog_launch_outcome_unverified',retry:false};
+            writeOnce(p.runDir,r.snapshotId+(launch==='first'?'.watchdog-takeover':'.watchdog-takeover-retry'),
+              {...mark,utc:new Date().toISOString()});
+            try{
+              await invoke(ctl,['--job-mode=fail','start',recoveryUnit],{timeout:Math.min(8000,Math.max(1,r.verifyBy-Date.now()))});
+            }catch(e){
+              if(launch==='first'&&systemctlWasNotSpawned(e,ctl)){
+                writeOnce(p.runDir,r.snapshotId+'.watchdog-not-dispatched',{...mark,kind:'systemctl_not_spawned',utc:new Date().toISOString()});
+                return {state:'STOP',reason:'watchdog_not_dispatched_fix_then_resume',retry:false};
+              }
+            }
             const after=witness(b);
             if(!exactBwhWitness(r,after,'T5'))
               check(readRecovery(p,b.policySha).pid!==before.pid,'independent_recovery_takeover_unverified');
@@ -243,10 +262,24 @@ export function createHost(exactBwhWitness){
       const p=b.p,g=rootGuard(),s=g.read();
       check(s.dbIdentity===p.dbIdentity&&(s.mode==='idle'||(s.mode==='armed'&&s.round?.freezeDigest===w.freezeDigest&&s.round?.snapshotId===r.snapshotId)),'restart_hold_unverified');
       const health=createBwhHealthProbe({releaseRoot:p.releaseRoot,startSha:sha(readFileSync(join(p.releaseRoot,'server/start.mjs'))),before});
-      const current=readBwhInstance();
-      const sameActive=()=>{const x=readBwhInstance();return x.active&&x.pid===before.pid&&x.invocation===before.invocation;};
-      const receipt=s.mode==='armed'&&current.active&&current.pid===before.pid&&current.invocation===before.invocation ? await restartOnce({journal:openRun(p.runDir,r.snapshotId),...r,deadline:r.verifyBy,observe:()=>witness(b),health,
-        requestRestart:({unit})=>{if(sameActive())return invoke(ctl,['restart',unit],{timeout:Math.max(1,r.verifyBy-Date.now())});}})
+      const action=()=>planAppRecovery({guardMode:s.mode,before,observed:unitFacts(appUnit)});
+      const first=action();
+      const exact=()=>{
+        const live=witness(b), guard=g.read();
+        check(exactBwhWitness(r,live,'T5')&&live.freezeDigest===w.freezeDigest&&digest(guard)===digest(s)&&
+          unitDigest(appUnit)===p.expectedUnitSha,'application_recovery_binding_changed');
+        return live;
+      };
+      exact();
+      const receipt=first!=='observe' ? await restartOnce({journal:openRun(p.runDir,r.snapshotId),...r,deadline:r.verifyBy,observe:exact,health,
+        requestRestart:({unit})=>{
+          // A replacement or queued systemd job is observed, never restarted.
+          if(action()===first){
+            exact();
+            if(Date.now()<r.verifyBy&&action()===first)
+              return invoke(ctl,['--job-mode=fail',first,unit],{timeout:Math.max(1,r.verifyBy-Date.now())});
+          }
+        }})
         : {restored:(await health({deadline:r.verifyBy})).newInstance===true};
       const fresh=witness(b);
       if(s.mode==='armed')g.apply({expectedDigest:digest(s),inputs:{action:'finish-after-recovery',dbIdentity:p.dbIdentity,round:r,
