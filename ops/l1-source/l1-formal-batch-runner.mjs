@@ -39,6 +39,13 @@ export function buildFormalCandidate({input,target,formalManifestSha,sourceSnaps
  authentic.add(c);return c;
 }
 
+export function formalBatchObservation(c,b){
+ must(authentic.has(c)&&c.batches.includes(b),'uncompiled_observation');
+ return [
+  q('SELECT identity FROM l1_load_binding'),q('SELECT '+authSql+' AS ok'),
+  q('SELECT checked FROM l1_load_guard WHERE batch_id=?',[b.id]),
+  q('SELECT identity,digest,n FROM l1_load_receipt WHERE batch_id=?',[b.id]),...b.reads];
+}
 export async function applyCandidateBatchLocally(c,index,{adapter,journal}){
  must(authentic.has(c)&&adapter?.kind==='LOCAL_FIXTURE_ONLY'&&Number.isInteger(index)&&c.batches[index],'local_candidate_only');
  const b=c.batches[index];
@@ -46,10 +53,7 @@ export async function applyCandidateBatchLocally(c,index,{adapter,journal}){
   try{
    const w=await adapter.witness();
    if(!w||!['account','name','uuid'].every(k=>w[k]===c.target[k])) return 'STOP_UNKNOWN';
-   const [identity,auth,guard,receipt,...rows]=await adapter.read([
-    q('SELECT identity FROM l1_load_binding'),q('SELECT '+authSql+' AS ok'),
-    q('SELECT checked FROM l1_load_guard WHERE batch_id=?',[b.id]),
-    q('SELECT identity,digest,n FROM l1_load_receipt WHERE batch_id=?',[b.id]),...b.reads]);
+   const [identity,auth,guard,receipt,...rows]=await adapter.read(formalBatchObservation(c,b));
    if(identity.length!==1||identity[0].identity!==c.identity||auth.length!==1||auth[0].ok!==1||
      rows.length!==b.n)return 'STOP_UNKNOWN';
    if(!guard.length&&!receipt.length&&rows.every(r=>r.length===0))return 'ABSENT';

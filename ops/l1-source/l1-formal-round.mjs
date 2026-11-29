@@ -28,6 +28,6 @@ export async function prepareFormalRound({manifestBytes,trustedManifestSha,input
  must(plan?.kind==='l1-verified-batch-plan-v1'&&plan.snapshotId===pin.snapshotId&&plan.cutoff===pin.cutoff&&
   plan.artifactDigest===candidate.artifactDigest&&plan.sourceRows===candidate.inputRows&&
   plan.writeRows===candidate.writeRows&&plan.batches===candidate.batches.length,'recomputed_batch_plan_mismatch');
- return {status:'FORMAL_CANDIDATE_ASSEMBLED_OFFLINE',writeAuthorized:false,pin,candidate,
+ return {status:'FORMAL_CANDIDATE_ASSEMBLED_OFFLINE',writeAuthorized:false,pin:Object.freeze({...pin,freezeDigest:JSON.parse(inputs.seal).freezeDigest,frozenEpoch:m.source.epoch}),candidate,
   projectionSummary:{snapshotSha:snapshotSha,rows:s.receipt.rows,tables:s.receipt.tables}};
 }

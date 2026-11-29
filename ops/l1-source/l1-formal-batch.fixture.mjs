@@ -150,3 +150,48 @@ test('sealed SQLite and real native-shape T1/HWM feed the recomputed candidate r
  await assert.rejects(prepareFormalRound(options(c.batches.length+1)),/recomputed_batch_plan_mismatch/);
  await assert.rejects(prepareFormalRound({...options(),trustedDecisionSha:'0'.repeat(64)}),/field_decision_not_bound/);
 });
+
+import {generateKeyPairSync,sign} from 'node:crypto';
+import {validateFormalApproval,createFormalD1Transport} from './l1-formal-d1-transport.mjs';
+test('formal transport needs an independently pinned signed round, exact T5, and durable one-attempt claim',async t=>{
+ const f=localCandidate();t.after(()=>f.db.close());
+ const {publicKey,privateKey}=generateKeyPairSync('ed25519');
+ const trustedKeyBytes=publicKey.export({type:'spki',format:'pem'});
+ const key=Buffer.from(trustedKeyBytes);
+ const pin={status:'INPUTS_MATCH_ONLY',target,manifestSha:'e'.repeat(64),runId:'l1-test-fixture',snapshotId:original.cutoff_evidence.snapshot_id,
+  cutoff:original.cutoff,freezeDigest:'a'.repeat(64),frozenEpoch:2};
+ const stamp='2026-11-29T10:00:00.000Z';let now=Date.parse(stamp);
+ const payload={kind:'L1_FORMAL_WRITE_V1',operation:'LOAD_ONLY_NO_CUTOVER',runId:pin.runId,target,manifestSha:pin.manifestSha,
+  snapshotId:pin.snapshotId,cutoff:pin.cutoff,freezeDigest:pin.freezeDigest,frozenEpoch:pin.frozenEpoch,
+  artifactDigest:f.c.artifactDigest,identity:f.c.identity,validFrom:stamp,validUntil:'2026-11-29T10:02:00.000Z'};
+ const approvalBytes=bb(payload),signature=sign(null,approvalBytes,privateKey);
+ const args={pin,candidate:f.c,approvalBytes,signature,trustedKeyBytes:key,trustedKeySha:s256(key),clock:()=>now};
+ assert.throws(()=>validateFormalApproval({...args,trustedKeySha:'0'.repeat(64)}),/operator_key_not_pinned/);
+ const other=bb({...payload,target:{...target,name:'wrong'}});
+ assert.throws(()=>validateFormalApproval({...args,approvalBytes:other}),/operator_signature_invalid/);
+ assert.throws(()=>validateFormalApproval({...args,approvalBytes:other,signature:sign(null,other,privateKey)}),/operator_scope_mismatch/);
+ const approved=validateFormalApproval(args), requests=[], attempts=new Set();
+ let thaw=false, drift=false;
+ const proof=()=>({authority:'BWH',phase:'BWH_ACTIVE',transitionId:'T5',exactT1Link:true,identityPinned:true,
+  chainValid:true,snapshotId:pin.snapshotId,freezeDigest:pin.freezeDigest,epoch:thaw?3:2});
+ const fake=async (url,opts)=>{
+  requests.push([new URL(url).pathname,opts.method,opts.redirect]);
+  const r=opts.method==='GET'?{name:target.name,uuid:drift?'wrong':target.uuid}:JSON.parse(opts.body).batch.map(()=>({success:true,results:[]}));
+  if(opts.method==='POST')assert.ok(attempts.size>0);
+  return {ok:true,json:async()=>({success:true,result:r})};
+ };
+ const options={approved,candidate:f.c,token:'fake-fixture-only',verifyBwhRestored:proof,clock:()=>now,fetchFn:fake,
+  journal:{has:x=>attempts.has(x),claim:x=>{assert.ok(!attempts.has(x));attempts.add(x);}}};
+ const remote=createFormalD1Transport(options),first=f.c.batches[0].write;
+ await assert.rejects(remote.atomic(first),/formal_source_not_restored/);assert.equal(requests.length,0);
+ thaw=true;drift=true;
+ await assert.rejects(remote.atomic(first),/formal_provider_witness_mismatch/);assert.equal(attempts.size,0);
+ drift=false;
+ await assert.rejects(remote.atomic(structuredClone(first)),/formal_invalid_or_repeat_submission/);
+ await remote.atomic(first);assert.equal(attempts.size,1);
+ await assert.rejects(createFormalD1Transport(options).atomic(first),/formal_invalid_or_repeat_submission/);
+ await assert.rejects(remote.read([{sql:'UPDATE fake SET a=3'}]),/formal_non_read_query/);
+ now+=120000;await assert.rejects(remote.atomic(f.c.batches[1].write),/formal_invalid_or_repeat_submission/);
+ assert.equal(requests.filter(x=>x[1]==='POST').length,1);
+ assert.ok(requests.every(x=>x[0].includes(target.uuid)&&x[2]==='error'));
+});
