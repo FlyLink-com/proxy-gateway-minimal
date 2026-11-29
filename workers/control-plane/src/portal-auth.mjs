@@ -189,7 +189,7 @@ export async function createPortalSession(request, env, {
 
 // Internal business-side resolver. Do not expose this as a public route;
 // the production caller must be the separately approved private service-binding path.
-export async function resolvePortalSession(request, env, { now = Date.now() } = {}) {
+export async function resolvePortalSession(request, env, { now = Date.now(), includeBindingId = false } = {}) {
   const sessionToken = sessionTokenFromRequest(request);
   if (!sessionToken || !env?.CONTROL_DB || !Number.isSafeInteger(now) || now < 0) return null;
   const sessionHash = await sha256Hex(sessionToken);
@@ -235,7 +235,7 @@ export async function resolvePortalSession(request, env, { now = Date.now() } = 
     try { await stateCall(env, sessionHash, "/session/revoke", {}); } catch { /* fail closed */ }
     return null;
   }
-  return { actor, account: safeAccount(account) };
+  return { actor, account: safeAccount(account), ...(includeBindingId ? {bindingId:binding.bindingId} : {}) };
 }
 
 export async function logoutPortalSession(request, env) {
