@@ -18,6 +18,7 @@ export async function runBwhRoundCommand(args, host, {clock=Date.now,sleep=delay
   const pre=resuming?await host.resumePreflight():await host.preflight();
   if(pre.ready!==true||args[0]==='preflight') return pre;
   const r=pre.round;
+  if(resuming&&pre.lateEvidenceOnly===true)return host.completeLateEvidence(r);
   if(!r||!Number.isSafeInteger(r.fromEpoch)||!(clock()<r.verifyBy&&r.restoreBy<r.verifyBy&&(resuming||clock()<r.restoreBy)))
     return {state:'STOP',reason:'window_not_live'};
   const result={snapshotId:r.snapshotId,retry:false,loadAuthorized:false};

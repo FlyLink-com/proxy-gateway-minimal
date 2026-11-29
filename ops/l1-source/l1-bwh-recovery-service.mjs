@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { readWindow, requireDatabaseAndRelease, readActive, unitDigest, recoveryUnit } from './l1-bwh-systemd-binding.mjs';
 import { loadPinnedRelease } from './l1-bwh-t5-bound-adapter.mjs';
@@ -19,6 +19,15 @@ try {
     verifyInstance() {
       if (readWindow().policySha !== policySha || readActive(p).systemdSha !== p.expectedUnitSha)
         throw Error('l1_recovery_start_binding_mismatch');
+    },
+    verifyTakeover(w) {
+      const f='/etc/flylink/l1-restart/state.json', s=lstatSync(f);
+      if (readWindow().policySha!==policySha || realpathSync(f)!==f || !s.isFile() || s.uid!==0 || (s.mode&0o022)!==0)
+        throw Error('l1_recovery_takeover_untrusted');
+      const g=JSON.parse(readFileSync(f,'utf8'));
+      if(g.kind!=='l1-restart-control-v1'||g.dbIdentity!==p.dbIdentity||g.round?.snapshotId!==p.round.snapshotId||
+        g.round?.fromEpoch!==p.round.fromEpoch||!['arming','armed'].includes(g.mode)||(g.mode==='armed'&&g.round.freezeDigest!==w.freezeDigest))
+        throw Error('l1_recovery_takeover_wrong_window');
     },
     verifyRecoveryBinding() { requireDatabaseAndRelease(p); },
     verifySealed(round,witness) {

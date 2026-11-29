@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {transitionL1RestartState} from './l1-restart-state-control.mjs';
+import {classifyRecoveryBoot} from './l1-bwh-host-recovery.mjs';
 import {runBwhRoundCommand} from './bwh-source-round.mjs';
 
 function fixture(overrides={}){
@@ -94,4 +95,29 @@ test('arming hold can be confirmed from a durable exact T5, but not a foreign or
   assert.equal(transitionL1RestartState(x).mode,'armed');
   assert.throws(()=>transitionL1RestartState({...x,witness:{...w,exactT1Link:false}}),/exact_recovery_chain_required/);
   assert.throws(()=>transitionL1RestartState({...x,witness:{...w,snapshotId:id+'x'}}),/exact_recovery_chain_required/);
+});
+
+test('a new watchdog can take over exact T1 after its capture deadline without replaying T1',()=>{
+  const {first}=fixture();
+  const r={snapshotId:first.snapshotId,fromEpoch:first.fromEpoch,restoreBy:100};
+  const x={round:r,witness:first,attemptedT1:true,attemptedT5:false,now:101};
+  assert.equal(classifyRecoveryBoot(x),'takeover');
+  assert.equal(classifyRecoveryBoot({...x,witness:{...first,snapshotId:'other'}}),'unknown_t1');
+  assert.equal(classifyRecoveryBoot({...x,attemptedT5:true}),'unknown_t5');
+});
+test('watchdog finds same-round durable T5 after disconnect without another write',()=>{
+  const {after}=fixture();
+  const r={snapshotId:after.snapshotId,fromEpoch:after.fromEpoch,restoreBy:100};
+  const x={round:r,witness:after,attemptedT1:true,attemptedT5:true,now:101};
+  assert.equal(classifyRecoveryBoot(x),'restored');
+  assert.equal(classifyRecoveryBoot({...x,witness:{...after,exactT1Link:false}}),'unknown_t5');
+});
+test('expired exact T5 resume calls only late evidence, never freeze, capture, thaw or restart',async()=>{
+  let audit=0;
+  const bad=()=>assert.fail('expired resume must not perform a stage mutation');
+  const f=fixture({resumePreflight:()=>({ready:true,round:{restoreBy:1,verifyBy:2},lateEvidenceOnly:true}),
+    completeLateEvidence(){audit++;return {state:'SOURCE_COMPLETE',lateEvidenceOnly:true};},
+    claim:bad,submit:bad,confirmT1:bad,confirmRecoveredT1:bad,restoreApplication:bad,capture:bad,resumeCapture:bad});
+  const out=await f.run('resume');
+  assert.equal(out.lateEvidenceOnly,true);assert.equal(audit,1);
 });

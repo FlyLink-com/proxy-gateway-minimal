@@ -84,7 +84,7 @@ export function createHost(exactBwhWitness){
     check(realpathSync(p)===p&&s.uid===uid&&s.isFile()&&(s.mode&0o077)===0&&s.size<=size,'untrusted_round_evidence');
     return readFileSync(p);
   };
-  const existingSeal=async(r,w)=>{
+  const existingSeal=async(r,w,deadline=r.verifyBy)=>{
     const flags=statusFlags(b.p.runDir,r.snapshotId);
     if(!flags['seal.json'])return {status:'not_captured'};
     const nativeBytes=readEvidence(r,'t1.raw.json',b.uid), sealBytes=readEvidence(r,'seal.json',b.uid);
@@ -95,7 +95,7 @@ export function createHost(exactBwhWitness){
     check(realpathSync(f)===f&&s.uid===b.uid&&s.isFile()&&(s.mode&0o077)===0,'untrusted_sealed_copy');
     const hash=createHash('sha256');
     for await(const c of createReadStream(f)){
-      check(Date.now()<r.verifyBy,'seal_verification_deadline');
+      check(Date.now()<deadline,'seal_verification_deadline');
       hash.update(c);
     }
     const a=lstatSync(f);
@@ -162,12 +162,54 @@ export function createHost(exactBwhWitness){
           check(receipt.snapshotId===r.snapshotId&&receipt.epoch===w.epoch&&receipt.applicationRestored===true,'receipt_round_mismatch');
           return {...receipt,receiptPersisted:true,resumed:true};
         }
+        if(Date.now()>=r.verifyBy) {
+          if(exactBwhWitness(r,w,'T5'))return {ready:true,round:r,lateEvidenceOnly:true};
+          return {state:'STOP',reason:'window_elapsed_t5_not_proved',retry:false};
+        }
         if(exactBwhWitness(r,w,'T1')){
-          const watchdog=readRecovery(p,b.policySha);
-          check(watchdog.pid!==before.pid,'independent_recovery_not_verified');
+          let alive=false;
+          try{alive=readRecovery(p,b.policySha).pid!==before.pid;}catch{}
+          if(!alive){
+            if(flags['t5.attempt'])return {state:'OUTCOME_UNKNOWN',reason:'t5_attempt_exists_read_status',retry:false};
+            const active=props(recoveryUnit,'ActiveState');
+            check(['inactive','failed'].includes(active)&&props(recoveryUnit,'MainPID')==='0'&&
+              ['','0','0 /'].includes(props(recoveryUnit,'Job'))&&unitDigest(recoveryUnit)===p.expectedRecoveryUnitSha,'watchdog_not_safe_to_replace');
+            validatePolicy();
+            const again=witness(b);
+            check(exactBwhWitness(r,again,'T1')&&again.freezeDigest===w.freezeDigest&&
+              !openRun(p.runDir,r.snapshotId).attempted('t5')&&Date.now()<r.verifyBy,'takeover_state_changed');
+            // This marker protects against blind service relaunches. The watchdog still
+            // separately acquires the existing durable T5 attempt before writing.
+            writeOnce(p.runDir,r.snapshotId+'.watchdog-takeover',{utc:new Date().toISOString()});
+            try{await invoke(ctl,['start',recoveryUnit],{timeout:Math.min(8000,Math.max(1,r.verifyBy-Date.now()))});}catch{}
+            const after=witness(b);
+            if(!exactBwhWitness(r,after,'T5'))
+              check(readRecovery(p,b.policySha).pid!==before.pid,'independent_recovery_takeover_unverified');
+          }
         }
         return {ready:true,round:r};
       }catch{return {state:'STOP',reason:'resume_window_evidence_or_recovery_not_ready',retry:false};}
+    },
+    async completeLateEvidence(r){
+      scoped(r);
+      const p=b.p, w=witness(b);
+      const result={snapshotId:r.snapshotId,retry:false,loadAuthorized:false,lateEvidenceOnly:true,restartHoldUnchanged:true};
+      if(!exactBwhWitness(r,w,'T5'))return {...result,state:'STOP',reason:'late_evidence_t5_unverified'};
+      const health=createBwhHealthProbe({releaseRoot:p.releaseRoot,startSha:sha(readFileSync(join(p.releaseRoot,'server/start.mjs'))),before});
+      let c={status:'not_captured'};
+      try{c=await existingSeal(r,w,Date.now()+20_000);}catch{
+        return {...result,state:'T5_VERIFIED_SEAL_UNVERIFIED',epoch:w.epoch};
+      }
+      try{await health({deadline:Date.now()+6_000});}
+      catch{return {...result,state:'T5_VERIFIED_APP_RESTORE_UNVERIFIED',epoch:w.epoch};}
+      const after=witness(b);
+      if(!exactBwhWitness(r,after,'T5')||after.freezeDigest!==w.freezeDigest)
+        return {...result,state:'STOP',reason:'late_evidence_t5_changed'};
+      const out={...result,state:c.status==='source_sealed'?'SOURCE_COMPLETE':'RESTORED_WITHOUT_SNAPSHOT',
+        epoch:w.epoch,applicationRestored:true,sourceSealed:c.status==='source_sealed'};
+      if(out.sourceSealed)out.snapshotSha=c.seal.snapshotSha;
+      try{writeOnce(p.runDir,r.snapshotId+'.cli-result.json',out);}catch{return {...out,receiptPersisted:false};}
+      return {...out,receiptPersisted:true};
     },
     async status(){
       try{
