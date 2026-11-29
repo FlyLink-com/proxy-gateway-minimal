@@ -9,7 +9,7 @@ const parseUTC=x=>typeof x==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$
 const equal=(a,b)=>!!a&&!!b&&['account','name','uuid'].every(k=>a[k]===b[k]);
 
 // The trusted key digest is provided by a separately administered host trust policy,
-// not by the signed plan or its caller-supplied environment. There is no live CLI.
+// not by the signed plan or its caller-supplied environment. The host entry supplies that policy.
 export function validateFormalApproval({pin,candidate,approvalBytes,signature,trustedKeyBytes,trustedKeySha,clock=Date.now}){
  ok(pin?.status==='INPUTS_MATCH_ONLY'&&candidate?.writeAuthorized===false&&equal(pin.target,candidate.target)&&
     textOk(candidate.identity)&&textOk(candidate.artifactDigest)&&textOk(pin.manifestSha)&&textOk(pin.freezeDigest)&&Number.isSafeInteger(pin.frozenEpoch)&&pin.frozenEpoch>=2,'unbound_formal_candidate');

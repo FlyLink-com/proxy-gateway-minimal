@@ -46,10 +46,8 @@ export function formalBatchObservation(c,b){
   q('SELECT checked FROM l1_load_guard WHERE batch_id=?',[b.id]),
   q('SELECT identity,digest,n FROM l1_load_receipt WHERE batch_id=?',[b.id]),...b.reads];
 }
-export async function applyCandidateBatchLocally(c,index,{adapter,journal}){
- must(authentic.has(c)&&adapter?.kind==='LOCAL_FIXTURE_ONLY'&&Number.isInteger(index)&&c.batches[index],'local_candidate_only');
- const b=c.batches[index];
- async function observe(){
+export async function observeFormalBatch(c,b,adapter){
+ must(authentic.has(c)&&c.batches.includes(b),'uncompiled_observation');
   try{
    const w=await adapter.witness();
    if(!w||!['account','name','uuid'].every(k=>w[k]===c.target[k])) return 'STOP_UNKNOWN';
@@ -62,6 +60,10 @@ export async function applyCandidateBatchLocally(c,index,{adapter,journal}){
     'COMMITTED_DO_NOT_RETRY':'STOP_UNKNOWN';
   }catch{return 'STOP_UNKNOWN';}
  }
+export async function applyCandidateBatchLocally(c,index,{adapter,journal}){
+ must(authentic.has(c)&&adapter?.kind==='LOCAL_FIXTURE_ONLY'&&Number.isInteger(index)&&c.batches[index],'local_candidate_only');
+ const b=c.batches[index];
+ const observe=()=>observeFormalBatch(c,b,adapter);
  const before=await observe();
  if(before!=='ABSENT')return before;
  if(await journal.has(b.id))return 'ABSENT_REQUIRES_EXPLICIT_DECISION';
