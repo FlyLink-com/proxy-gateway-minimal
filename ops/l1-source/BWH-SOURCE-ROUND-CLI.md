@@ -1,5 +1,15 @@
 # BWH source-round CLI
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: l1_bwh_source_round_cli
+  superseded_by: null
+  last_verified_at: 2026-11-29
+  production_authority: false
+```
+
 Risk A for a real run; this change is source only. No D1 commands, secrets, routes, or cutover are part of it.
 
 From the pinned release, run as the local BWH host operator:

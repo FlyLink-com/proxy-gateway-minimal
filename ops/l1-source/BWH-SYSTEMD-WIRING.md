@@ -1,5 +1,15 @@
 # BWH L1 source: startup and recovery wiring
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: l1_bwh_systemd_wiring
+  superseded_by: null
+  last_verified_at: 2026-11-29
+  production_authority: false
+```
+
 Risk A, source-only, one eventual PR. No BWH production or D1 mutation.
 This is an additive change, not an authorization to start a source round.
 

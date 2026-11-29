@@ -1,5 +1,15 @@
 # L1 change bundle: native source gate, restart state and target receipts
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: l1_formal_activation_change
+  superseded_by: null
+  last_verified_at: 2026-11-29
+  production_authority: false
+```
+
 Risk A. Candidate source and local tests only. No mutation of BWH, Cloudflare D1, service settings or traffic is performed by this bundle. No source data or private key is included.
 
 ## Exact order for a later approved window

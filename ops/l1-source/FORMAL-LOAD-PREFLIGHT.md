@@ -1,5 +1,15 @@
 # L1 formal loader preflight (offline only)
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: l1_formal_load_preflight
+  superseded_by: null
+  last_verified_at: 2026-11-29
+  production_authority: false
+```
+
 Risk A source-only work. Expected: one follow-up implementation branch after source recovery. Validation: synthetic evidence and CLI tests. Production or AWS impact: none.
 
 This gate is not a loader and cannot approve or issue a write. Inputs are opened read-only; there is no HTTP client, SQL execution, secret lookup or real batch replay. It reuses the existing native T1/HWM normalizer and requires the independently pinned snapshot seal. The proposed final target name is disallowed for actual use until separately selected and provisioned; the historical L1, E4 and A–C UUIDs are rejected. Name matching, a caller-supplied pinned manifest and an archived witness do not prove provider freshness or authorization.

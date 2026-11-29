@@ -1,5 +1,15 @@
 # Formal L1 candidate and source restart fence
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: l1_formal_candidate
+  superseded_by: null
+  last_verified_at: 2026-11-29
+  production_authority: false
+```
+
 Risk: A. Process: one source-only candidate; local SQLite acceptance and one disposable isolated systemd fixture; production activation and real-data write path remain off. Expected PR count: one. Production/AWS impact: none for this candidate.
 
 ## What was exercised

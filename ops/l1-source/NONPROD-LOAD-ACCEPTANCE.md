@@ -1,5 +1,15 @@
 # L1 Cloudflare nonproduction acceptance sheet
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: l1_nonprod_load_acceptance
+  superseded_by: null
+  last_verified_at: 2026-11-29
+  production_authority: false
+```
+
 Risk A. One candidate changeset. Exact execution scope: one dedicated empty synthetic D1 only. No production, E4, existing L1, Staging, BWH, traffic, or writer transfer. Status: awaiting operator approval; not yet run against Cloudflare. Candidate target name: flylink-l1-all30-synthetic-20261129-loader-v2. A same-name collision stops; do not reuse or delete. Never reuse the existing populated rehearsal databases. Use the existing FlyLink Cloudflare account, not credentials copied between environments.
 
 1. On approval, create the named empty test database and independently read back name and UUID. Freeze the manifest and operator-approved exact target. Do not issue any SQL until the UUID, name and account agree. No Worker binding is needed.

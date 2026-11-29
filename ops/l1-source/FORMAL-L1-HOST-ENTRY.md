@@ -1,5 +1,15 @@
 # L1 host entry acceptance
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: l1_formal_host_entry
+  superseded_by: null
+  last_verified_at: 2026-11-29
+  production_authority: false
+```
+
 Risk A. One source-only change on the L1 candidate branch. Local 30-table validation uses synthetic data and a simulated D1 API. No production configuration, signing trust, access token or run authorization is installed by this change.
 
 - The formal load entry reads a pinned native T1, HWM, sealed snapshot, target witness and signed batch plan from the root-owned BWH run directory. It independently reads the same-round durable T5 before a mutation, fixes the provider URL/account/database identity, and persists an exclusive one-attempt marker before sending. Reports contain only batch IDs, row counts and status. An empty read after a timeout never submits another batch. It does not perform V-03, switch writer authority, modify Worker bindings, or accept credentials from a user supplied bundle.
