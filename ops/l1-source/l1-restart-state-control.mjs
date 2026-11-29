@@ -22,6 +22,11 @@ export function transitionL1RestartState({state,dbIdentity,action,round,witness,
   must(state.mode==='arming'&&attempted===true&&bound(witness,r,'FROZEN',r.fromEpoch+1,'T1'),'exact_frozen_t1_missing');
   return next('armed',{...r,freezeDigest:witness.freezeDigest});
  }
+ if(action==='confirm-recovered-t1'){
+  must(state.mode==='arming'&&attempted===true&&bound(witness,r,'BWH_ACTIVE',r.fromEpoch+2,'T5')&&
+    witness.fromEpoch===r.fromEpoch&&witness.exactT1Link===true,'exact_recovery_chain_required');
+  return next('armed',{...r,freezeDigest:witness.freezeDigest});
+ }
  if(action==='cancel-never-submitted'){
   must(state.mode==='arming'&&attempted===false&&bound(witness,r,'BWH_ACTIVE',r.fromEpoch),'attempt_or_authority_uncertain');
   return next('idle');
