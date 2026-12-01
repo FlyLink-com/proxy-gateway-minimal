@@ -30,6 +30,19 @@ import {
 export const FREEZE_RECEIPT_TYPE = "bwh_freeze_receipt";
 export const FREEZE_RECEIPT_VERSION = 1;
 
+// High-water-mark definition version (T07 HWM alignment, 2026-12-01).
+// The mark excludes both writer-authority tables: the global table
+// (platform_writer_authority) and the Agent table
+// (platform_agent_writer_authority). The master and c1 receipt builders
+// must carry the same definition, or the coordinator T1 byte-level HWM
+// comparison refuses the freeze with freeze_t1_hwm_moved even when no
+// write landed. The value is recorded on every receipt so a preparation
+// bundle and a fresh receipt can be checked for definition agreement;
+// verifyFreezeReceipt tolerates a missing marker (pre-fix receipts are
+// historical evidence) but refuses a present marker that does not match.
+export const HWM_DEFINITION =
+  "hwm-v1:exclude=platform_writer_authority,platform_agent_writer_authority";
+
 function canonicalJson(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -68,8 +81,10 @@ function assertOutstandingJobs(jobs) {
 
 // Durable high-water mark: per-table row count plus the newest
 // updated_at where the table carries one. Tables are sorted by name so
-// the mark is deterministic. The authority table itself is excluded:
-// the authority row is recorded in the receipt's own phase/epoch fields.
+// the mark is deterministic. Both authority tables are excluded: the
+// authority rows are recorded in the receipt's own phase/epoch fields,
+// and the master receipt builder excludes the same two tables, so the
+// two builders agree on one database (T07 HWM alignment).
 //
 // Exported for the freeze executor (D1 Stage 2, D6 harness): the A2
 // drain proof reads this twice, 60 s apart, and requires the two
@@ -141,6 +156,7 @@ export function buildFreezeReceipt(
     const unsigned = {
       type: FREEZE_RECEIPT_TYPE,
       version: FREEZE_RECEIPT_VERSION,
+      hwmDefinition: HWM_DEFINITION,
       authority: current.authority,
       phase: current.phase,
       epoch: current.epoch,
@@ -171,6 +187,16 @@ export function verifyFreezeReceipt(receipt) {
   }
   if (receipt.version !== FREEZE_RECEIPT_VERSION) {
     throw freezeReceiptError(`freeze receipt version must be ${FREEZE_RECEIPT_VERSION}`);
+  }
+  // The definition marker is recorded on every receipt built after the
+  // T07 alignment. A missing marker is tolerated: pre-fix receipts are
+  // historical evidence and still verify. A present marker that does not
+  // match this module's definition is refused here, so a definition
+  // mismatch is reported as a definition mismatch, not as a moved HWM.
+  if (receipt.hwmDefinition !== undefined && receipt.hwmDefinition !== HWM_DEFINITION) {
+    throw freezeReceiptError(
+      `freeze receipt hwm definition mismatch: expected ${HWM_DEFINITION}, got ${receipt.hwmDefinition}`,
+    );
   }
   if (receipt.authority !== "BWH") {
     throw freezeReceiptError("freeze receipt authority must be BWH");
