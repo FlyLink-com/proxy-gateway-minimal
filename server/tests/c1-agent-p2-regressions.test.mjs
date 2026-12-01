@@ -218,3 +218,179 @@ test("agent publication candidate builds through the real read-only snapshot API
     rmSync(tempDir, {recursive: true, force: true, maxRetries: 3, retryDelay: 50});
   }
 });
+
+function seedPublicationCandidateFixture(store, {requestId, validUntil = VALID_UNTIL, edgeCredentials}) {
+  const accountId = `${requestId}_account`;
+  const entitlementId = `${requestId}_entitlement`;
+  store.upsertEdgeRegisteredNode({
+    nodeRef: "node-bwh-a",
+    providerRef: "provider-bwh",
+    regionRef: "region-bwh",
+    roleRef: "data-plane",
+    channelRefs: ["channel-bwh-a"],
+    imageManifestRef: "node-image-manifest-test",
+    releaseRef: "release-node-image-test",
+    lifecycle: "registered",
+    status: "active",
+    firstBootPacketRef: "first-boot-bwh-test",
+    registeredAt: NOW,
+    updatedAt: NOW,
+    metadata: {
+      source: "node-image-first-boot-packet",
+      receiptGateRequired: true,
+      imageSafeConfirmed: true,
+      artifactHashRecorded: true,
+      wireguardPlanRef: "wg-plan-synthetic"
+    }
+  });
+  store.createAccount({
+    id: accountId,
+    ownerRef: `${requestId}_owner`,
+    status: "active",
+    createdAt: NOW,
+    updatedAt: NOW,
+    metadata: {source: "test"}
+  });
+  store.createEntitlement({
+    id: entitlementId,
+    accountId,
+    plan: "monthly",
+    status: "active",
+    validFrom: NOW,
+    validUntil: VALID_UNTIL,
+    trafficLimitBytes: 1024,
+    createdAt: NOW,
+    updatedAt: NOW
+  });
+  store.upsertPortalAccessRequest({
+    id: requestId,
+    portalUserRef: `${requestId}_owner`,
+    plan: "monthly",
+    clientTarget: "clash",
+    durationDays: 30,
+    quantity: 1,
+    status: "delivered",
+    nextAction: "user_can_use_access",
+    noteProvided: false,
+    priorTrialState: "not_applicable",
+    submittedAt: NOW,
+    updatedAt: NOW,
+    reviewedAt: NOW,
+    reviewedByRef: "portal_auto_issuer",
+    expiresAt: validUntil,
+    validUntil,
+    entitlementRef: entitlementId,
+    accessGrantRef: `${requestId}_grant`,
+    tenantId: `${requestId}_tenant`,
+    artifactId: `${requestId}_artifact`,
+    edgeCredentials
+  });
+}
+
+function publicationCandidateInput(dbPath, findVerifiedMaterial = (input) => ({...input, g4Digest: G4_DIGEST})) {
+  const pair = generateKeyPairSync("ed25519");
+  return {
+    mode: "local-rehearsal",
+    dbPath,
+    scope: {
+      nodeRef: "node-bwh-a",
+      providerRef: "provider-bwh",
+      channelRefs: ["channel-bwh-a"]
+    },
+    basis: {
+      snapshotId: "snapshot_c1_publication_test",
+      snapshotDigest: "b".repeat(64),
+      releaseDigest: "d".repeat(64),
+      targetRef: "target_c1_publication_test",
+      epoch: 1,
+      phase: "FROZEN",
+      cutoff: NOW
+    },
+    key: pair.privateKey,
+    findVerifiedMaterial
+  };
+}
+
+test("publication projection uses the frozen cutoff instead of wall-clock time", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "c1-agent-publication-cutoff-"));
+  const dbPath = join(tempDir, "control.sqlite");
+  let store;
+  try {
+    store = createSqliteSubscriptionControlStore({dbPath});
+    const cutoffValidUntil = "2026-07-13T12:00:00.000Z";
+    seedPublicationCandidateFixture(store, {
+      requestId: "pareq_c1_cutoff_test",
+      validUntil: cutoffValidUntil,
+      edgeCredentials: [{
+        edgeChannelRef: "channel-bwh-a",
+        edgeCredentialRef: "edgecred_c1_cutoff_test",
+        edgeMaterialDigest: SOURCE_DIGEST
+      }]
+    });
+    store.close();
+    store = null;
+
+    const candidate = buildAgentPublicationCandidate(publicationCandidateInput(dbPath));
+    assert.deepEqual(
+      candidate.payload.rows.agent_desired_state_materials.map((row) => row.edge_credential_ref),
+      ["edgecred_c1_cutoff_test"]
+    );
+    assert.equal(candidate.payload.rows.agent_desired_states[0].expires_at, cutoffValidUntil);
+  } finally {
+    store?.close();
+    rmSync(tempDir, {recursive: true, force: true, maxRetries: 3, retryDelay: 50});
+  }
+});
+
+test("publication refuses an active portal credential with a missing material digest", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "c1-agent-publication-incomplete-"));
+  const dbPath = join(tempDir, "control.sqlite");
+  let store;
+  let corruptor;
+  try {
+    store = createSqliteSubscriptionControlStore({dbPath});
+    seedPublicationCandidateFixture(store, {
+      requestId: "pareq_c1_incomplete_test",
+      edgeCredentials: [
+        {
+          edgeChannelRef: "channel-bwh-a",
+          edgeCredentialRef: "edgecred_c1_complete_test",
+          edgeMaterialDigest: SOURCE_DIGEST
+        },
+        {
+          edgeChannelRef: "channel-bwh-a",
+          edgeCredentialRef: "edgecred_c1_missing_digest_test",
+          edgeMaterialDigest: SOURCE_DIGEST
+        }
+      ]
+    });
+    store.close();
+    store = null;
+
+    // The persisted column is NOT NULL, but an empty digest is still an
+    // incomplete material attestation and must not be silently filtered out.
+    corruptor = new Database(dbPath);
+    corruptor.prepare(`
+      update platform_portal_edge_credentials
+         set edge_material_digest = ''
+       where request_id = ? and edge_credential_ref = ?
+    `).run("pareq_c1_incomplete_test", "edgecred_c1_missing_digest_test");
+    corruptor.close();
+    corruptor = null;
+
+    let attestationCalls = 0;
+    assert.throws(
+      () => buildAgentPublicationCandidate(publicationCandidateInput(dbPath, (input) => {
+        attestationCalls += 1;
+        return {...input, g4Digest: G4_DIGEST};
+      })),
+      (error) => error?.code === "publication_source_incomplete"
+    );
+    assert.equal(attestationCalls, 0);
+  } finally {
+    corruptor?.close();
+    store?.close();
+    rmSync(tempDir, {recursive: true, force: true, maxRetries: 3, retryDelay: 50});
+  }
+});
+
