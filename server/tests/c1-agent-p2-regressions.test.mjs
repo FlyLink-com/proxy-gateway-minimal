@@ -350,19 +350,20 @@ test("publication refuses an active portal credential with a missing material di
   try {
     store = createSqliteSubscriptionControlStore({dbPath});
     seedPublicationCandidateFixture(store, {
+      requestId: "pareq_c1_complete_test",
+      edgeCredentials: [{
+        edgeChannelRef: "channel-bwh-a",
+        edgeCredentialRef: "edgecred_c1_complete_test",
+        edgeMaterialDigest: SOURCE_DIGEST
+      }]
+    });
+    seedPublicationCandidateFixture(store, {
       requestId: "pareq_c1_incomplete_test",
-      edgeCredentials: [
-        {
-          edgeChannelRef: "channel-bwh-a",
-          edgeCredentialRef: "edgecred_c1_complete_test",
-          edgeMaterialDigest: SOURCE_DIGEST
-        },
-        {
-          edgeChannelRef: "channel-bwh-a",
-          edgeCredentialRef: "edgecred_c1_missing_digest_test",
-          edgeMaterialDigest: SOURCE_DIGEST
-        }
-      ]
+      edgeCredentials: [{
+        edgeChannelRef: "channel-bwh-a",
+        edgeCredentialRef: "edgecred_c1_missing_digest_test",
+        edgeMaterialDigest: SOURCE_DIGEST
+      }]
     });
     store.close();
     store = null;
