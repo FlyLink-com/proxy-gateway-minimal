@@ -393,4 +393,3 @@ test("publication refuses an active portal credential with a missing material di
     rmSync(tempDir, {recursive: true, force: true, maxRetries: 3, retryDelay: 50});
   }
 });
-
