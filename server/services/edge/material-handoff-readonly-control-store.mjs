@@ -169,12 +169,16 @@ export function createReadOnlyMaterialHandoffControlStore({ dbPath } = {}) {
       ));
       if (filters.requireComplete === true) {
         for (const row of eligiblePortalRows) {
+          const validUntilMs = row.valid_until ? Date.parse(row.valid_until) : Number.NaN;
+          if (!Number.isFinite(validUntilMs)) {
+            throw new Error("edge desired state active credential validity is incomplete");
+          }
+          if (validUntilMs <= asOfMs) {
+            continue;
+          }
           if (!row.edge_credential_ref
             || !/^sha256:[0-9a-f]{64}$/.test(row.edge_material_digest ?? "")) {
             throw new Error("edge desired state active credential material is incomplete");
-          }
-          if (!row.valid_until || !Number.isFinite(Date.parse(row.valid_until))) {
-            throw new Error("edge desired state active credential validity is incomplete");
           }
         }
       }
