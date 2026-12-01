@@ -1,17 +1,20 @@
-// Self-test for c1-pre-deploy-check.mjs — fixture-only, no live token, no
-// live Cloudflare calls. Fixtures are the T03 raw API captures
-// (t03-02-settings, t03-14-version-e5aa6718, t03-03-deployments) plus the
-// approved bundle worker-build-only.js. The negative fixture is derived in
-// this test (authority swapped back to the superseded 01a225e2 value).
+// Self-test for check.mjs — fixture-only, no live token, no live
+// Cloudflare calls. Fixtures are the T03 raw API captures
+// (t03-02-settings, t03-14-version-e5aa6718, t03-03-deployments,
+// t03-11-version-7bec79b6) plus the approved bundle worker-build-only.js,
+// shipped in ./fixtures/ (desensitized: author_email redacted; see
+// fixtures/README.md). The negative fixture is derived in this test
+// (authority swapped back to the superseded 01a225e2 value).
 //
-// Run: node --test check.test.mjs   (from the draft directory, or anywhere;
-// paths below are absolute to the evidence files)
+// Run: node --test check.test.mjs   (from this directory, or anywhere;
+// fixture paths below are relative to this file, overridable by
+// C1_CHECK_FIXTURES / C1_CHECK_BUNDLE for an external evidence tree)
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,12 +30,12 @@ import {
   verifyReadbackRecord,
   verifyReadbackPayload,
   verifyReadbackEnvelope,
-} from "./c1-pre-deploy-check.mjs";
+} from "./check.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
-const T03_RAW = "/home/hatch/workspace/d1-load-2026-11-22/decisions/FL-ENGINEERING-CLOSURE-001/t03-raw";
-const BUNDLE = "/home/hatch/workspace/c1-check-20261130/c1-l1-final-target-pin-20261130/worker-build-only.js";
-const TARGET_PATH = join(HERE, "approved-target.c1-l1-final-20261201.json");
+const T03_RAW = process.env.C1_CHECK_FIXTURES ?? join(HERE, "fixtures");
+const BUNDLE = process.env.C1_CHECK_BUNDLE ?? join(HERE, "fixtures", "worker-build-only.js");
+const TARGET_PATH = join(HERE, "approved-target.json");
 
 const target = loadTarget(TARGET_PATH);
 const versionDetail = JSON.parse(readFileSync(join(T03_RAW, "t03-14-version-e5aa6718.json"), "utf8"));
@@ -41,6 +44,17 @@ const settings = JSON.parse(readFileSync(join(T03_RAW, "t03-02-settings.json"), 
 
 const hex64 = (n) => createHash("sha256").update(String(n)).digest("hex");
 const statuses = (checks) => checks.map((c) => `${c.id}:${c.status}`).join(" | ");
+
+// A version-detail record identical to the live e5aa6718 capture except for
+// one added workers/message annotation carrying the approved source SHA.
+// This is what a re-upload with attestation would look like; the live
+// e5aa6718 record itself carries no such annotation (see the unattested
+// cases below).
+function attestedVersionDetail() {
+  const copy = JSON.parse(JSON.stringify(versionDetail));
+  copy.result.annotations["workers/message"] = `source ${target.sourceSha}; c1-l1-final-zero-traffic-20261130`;
+  return copy;
+}
 
 function validRecord(overrides = {}) {
   const now = Date.now();
@@ -80,6 +94,7 @@ test("approved-target file loads and carries the ruled values", () => {
   assert.equal(target.currentProductionVersionId, "7bec79b6-300e-4b19-a484-debacfcd50d6");
   assert.equal(target.workerName, "flylink-control-plane");
   assert.equal(target.accountId, "17d66c001f9d851fa0d5a88cd311c2c0");
+  assert.equal(target.sourceShaAttestation.mode, "required");
 });
 
 test("positive fixture: version detail e5aa6718 matches the approved target on every hard check", () => {
@@ -113,15 +128,25 @@ test("positive fixture: bundle SHA reproduces bee71702...", async () => {
   assert.equal(checks[0].status, "pass");
 });
 
-test("source traceability: etag passes; missing source-SHA annotation is a recorded warning, not a silent pass", () => {
+test("source traceability: attested annotation passes; missing annotation fails closed under required mode", () => {
   const messages = deployments.result.deployments.map((d) => (d.annotations ?? {})["workers/message"]).filter(Boolean);
+  // Attested: the same version record with a workers/message annotation
+  // carrying the approved source SHA passes the hard gate.
+  const attestedChecks = compareSourceTraceability(attestedVersionDetail(), target, messages);
+  assert.ok(attestedChecks.some((c) => c.id === "source-sha-annotation" && c.status === "pass"), statuses(attestedChecks));
+  assert.equal(attestedChecks.filter((c) => c.status === "fail").length, 0, statuses(attestedChecks));
+  // Unattested: the live e5aa6718 record carries no source-SHA annotation,
+  // so under mode "required" (Yi 2026-12-01 ruling, option (a); T03 SS4.1
+  // step 5) it fails closed instead of passing with a warning. Until it is
+  // re-uploaded with an attestation, e5aa6718 is not a formal release
+  // candidate.
   const checks = compareSourceTraceability(versionDetail, target, messages);
   assert.ok(checks.some((c) => c.id === "etag" && c.status === "pass"), statuses(checks));
-  const warnCheck = checks.find((c) => c.id === "source-sha-not-attested");
-  assert.ok(warnCheck, statuses(checks));
-  assert.equal(warnCheck.status, "warn");
-  assert.match(warnCheck.detail, /NOT provenance proof/);
-  assert.equal(checks.filter((c) => c.status === "fail").length, 0, statuses(checks));
+  const failCheck = checks.find((c) => c.id === "source-sha-not-attested");
+  assert.ok(failCheck, statuses(checks));
+  assert.equal(failCheck.status, "fail");
+  assert.match(failCheck.detail, /NO annotation containing source SHA/);
+  assert.equal(checks.filter((c) => c.status === "warn" && c.id === "source-sha-not-attested").length, 0, statuses(checks));
 });
 
 test("negative fixture: authority swapped back to superseded 01a225e2 fails the version check", () => {
@@ -225,16 +250,19 @@ test("readback envelope: Ed25519 signature verifies; tampered signature fails", 
 
 function runCli(argv) {
   return new Promise((resolve) => {
-    execFile(process.execPath, [join(HERE, "c1-pre-deploy-check.mjs"), ...argv], { timeout: 30000 }, (err, stdout, stderr) => {
+    execFile(process.execPath, [join(HERE, "check.mjs"), ...argv], { timeout: 30000 }, (err, stdout, stderr) => {
       resolve({ code: err ? err.code : 0, stdout, stderr });
     });
   });
 }
 
-test("CLI end-to-end (fixtures): positive pre-deploy exits 0 with a receipt; negative authority fixture exits non-zero", async () => {
+test("CLI end-to-end (fixtures): attested pre-deploy exits 0 with a receipt; unattested e5aa6718 and wrong authority exit non-zero with no receipt", async () => {
   const dir = mkdtempSync(join(tmpdir(), "c1-check-test-"));
   const outReceipt = join(dir, "receipt.json");
-  const pos = await runCli(["pre-deploy", "--target", TARGET_PATH, "--version-id", "e5aa6718-c594-4bb3-9041-195ce1534f0e", "--bundle", BUNDLE, "--version-detail", join(T03_RAW, "t03-14-version-e5aa6718.json"), "--deployments", join(T03_RAW, "t03-03-deployments.json"), "--settings", join(T03_RAW, "t03-02-settings.json"), "--out", outReceipt]);
+  // Positive: the same version record with an attesting annotation.
+  const attestedPath = join(dir, "t03-14-version-e5aa6718-attested.json");
+  writeFileSync(attestedPath, JSON.stringify(attestedVersionDetail(), null, 2));
+  const pos = await runCli(["pre-deploy", "--target", TARGET_PATH, "--version-id", "e5aa6718-c594-4bb3-9041-195ce1534f0e", "--bundle", BUNDLE, "--version-detail", attestedPath, "--deployments", join(T03_RAW, "t03-03-deployments.json"), "--settings", join(T03_RAW, "t03-02-settings.json"), "--out", outReceipt]);
   assert.equal(pos.code, 0, pos.stderr);
   assert.match(pos.stdout, /PASS: all \d+ hard checks passed/);
   const receipt = JSON.parse(readFileSync(outReceipt, "utf8"));
@@ -242,8 +270,18 @@ test("CLI end-to-end (fixtures): positive pre-deploy exits 0 with a receipt; neg
   assert.equal(receipt.mode, "pre-deploy");
   assert.equal(receipt.versionId, "e5aa6718-c594-4bb3-9041-195ce1534f0e");
   assert.equal(receipt.failures.length, 0);
-  assert.ok(receipt.warnings.some((w) => w.startsWith("source-sha-not-attested")));
+  assert.equal(receipt.warnings.filter((w) => w.startsWith("source-sha-not-attested")).length, 0);
 
+  // Unattested live record: fails closed on source-sha-not-attested, no
+  // receipt written. This is the live e5aa6718 fixture as captured.
+  const unattestedOut = join(dir, "receipt-unattested.json");
+  const unattested = await runCli(["pre-deploy", "--target", TARGET_PATH, "--version-id", "e5aa6718-c594-4bb3-9041-195ce1534f0e", "--bundle", BUNDLE, "--version-detail", join(T03_RAW, "t03-14-version-e5aa6718.json"), "--deployments", join(T03_RAW, "t03-03-deployments.json"), "--settings", join(T03_RAW, "t03-02-settings.json"), "--out", unattestedOut]);
+  assert.notEqual(unattested.code, 0, unattested.stdout);
+  assert.match(unattested.stderr + unattested.stdout, /source-sha-not-attested/);
+  assert.match(unattested.stderr + unattested.stdout, /No receipt written/);
+  assert.equal(existsSync(unattestedOut), false);
+
+  // Wrong authority: fails on the authority check, no receipt written.
   const negDetail = JSON.parse(JSON.stringify(versionDetail));
   negDetail.result.resources.bindings.find((b) => b.name === "C1_SOURCE_AUTHORITY").service_id = "01a225e2-d79f-7072-b82b-296441724241";
   const negPath = join(dir, "t03-14-authority-01a225e2.json");
