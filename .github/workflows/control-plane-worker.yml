@@ -7,8 +7,34 @@ on:
   pull_request:
     paths:
       - "workers/control-plane/**"
+      - "server/services/platform/rehearsal/**"
+      - "tools/run-plan50-tls-isolated.sh"
+      - "agent/g4/**"
+      - "scripts/d1-uf16-reconcile-local.mjs"
+      - "package.json"
+      - "package-lock.json"
       - ".github/workflows/control-plane-worker.yml"
       - "tools/c2-worker-config-policy/**"
+      # G-3 (S4A precheck): the Worker slice tests import these server
+      # modules directly, so a server-only change to any of them must
+      # trigger this workflow. #940 changed seven server files and
+      # never triggered it, because no server/** path was listed.
+      # Only the actually-imported dependencies are listed here, not
+      # the whole server/ tree. The Worker-side handoff fixture is
+      # already covered by workers/control-plane/** above.
+      - "server/services/platform/single-writer-authority.mjs"
+      - "server/services/platform/d1-stage2-freeze-drain.mjs"
+      - "server/services/platform/d1-card9-freeze-drain-coordinator.mjs"
+      - "server/services/platform/d1-freeze-executor.mjs"
+      - "server/services/platform/d1-stage2-credential-reconciliation.mjs"
+      - "server/services/platform/d1-stage2-source-manifest.mjs"
+      - "server/services/platform/writer-freeze-receipt.mjs"
+      - "server/tests/agent-g4-contract.test.mjs"
+      # G-3 follow-up: two more direct Worker-test dependencies, found
+      # after #944 (source-export was the known one-line item; the
+      # offline rehearsal module is imported by three Worker tests).
+      - "server/services/platform/d1-stage2-source-export.mjs"
+      - "tools/d1-stage2/offline-rehearsal.mjs"
   workflow_dispatch:
 
 permissions:
@@ -23,22 +49,33 @@ concurrency:
 jobs:
   test:
     name: Worker slice tests (local Miniflare D1)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
       run:
         working-directory: workers/control-plane
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: workers/control-plane/package-lock.json
-      - name: Install dependencies
+          cache-dependency-path: |
+            package-lock.json
+            workers/control-plane/package-lock.json
+      # The synthetic Coordinator → Worker → Agent fixture imports the
+      # repository's SQLite implementation. Use its existing locked dependency;
+      # do not add a native Node module to the deployable Worker package.
+      - name: Install repository test prerequisites
+        working-directory: .
+        run: npm ci --omit=dev
+      - name: Install Worker test dependencies
         run: npm ci
-      - name: Run tests
-        run: npm test
+      - name: Run tests with isolated Plan50 TLS fixtures
+        working-directory: .
+        run: bash tools/run-plan50-tls-isolated.sh --worker
       - name: Run C2 Worker configuration policy tests
         working-directory: .
         run: |

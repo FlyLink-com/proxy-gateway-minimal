@@ -1,5 +1,11 @@
 import { recordReferralRegistration } from './portal-referral-contract.mjs';
 import { createPortalSubscriptionLinkResetStore, verifyPortalSubscriptionLinkResetLineage } from "./portal-subscription-link-reset-store.mjs";
+import {
+  assertWritable,
+  ensureWriterAuthority,
+  guardedTransaction,
+} from "./single-writer-authority.mjs";
+import { assertAgentScopeAvailable, guardLegacyAgentOperation } from "./c1-agent-startup.mjs";
 import { isMaskedEmailDisplay } from "./email-masking.mjs";
 import { IdentityBindingRepository } from "./d1-identity-binding-repository.mjs";
 import Database from "better-sqlite3";
@@ -113,6 +119,15 @@ function platformError(code, message) {
   const error = new Error(message);
   error.code = code;
   return error;
+}
+
+// V-04 narrow diagnostics (2026-11-27): count-only log line. Never include
+// an identifier: the strict dangling-tolerance tests assert warning lines
+// carry no refs, and the diagnostic rows themselves carry the markers.
+function logV04Diagnostic(kind, count) {
+  if (count > 0) {
+    console.warn(`v04 unmigrated diagnostic: kind=${kind} count=${count}`);
+  }
 }
 
 function ensureParentDirectory(dbPath) {
@@ -1266,13 +1281,29 @@ function mapPortalSession(row) {
 export function createSqliteSubscriptionControlStore({
   dbPath,
   database,
-  initializeSchema = true
+  initializeSchema = true,
+  // D1 read client (see d1-read-client.mjs). Null by default: the local
+  // SQLite path stays in effect and no D1 call is made. Pass a client
+  // only when the D1 read path is explicitly configured; this never
+  // activates D1_ACTIVE and never changes the write path.
+  d1ReadClient = null
 } = {}) {
   if (!database && !dbPath) {
     throw new Error("dbPath or database is required");
   }
   if (typeof initializeSchema !== "boolean") {
     throw new Error("initializeSchema must be boolean");
+  }
+  if (
+    d1ReadClient !== null
+    && (
+      typeof d1ReadClient !== "object"
+      || typeof d1ReadClient.query !== "function"
+      || typeof d1ReadClient.queryOne !== "function"
+      || typeof d1ReadClient.queryAllKeyset !== "function"
+    )
+  ) {
+    throw new Error("d1ReadClient must be a D1 read client or null");
   }
 
   if (initializeSchema) ensureParentDirectory(dbPath);
@@ -1905,7 +1936,14 @@ export function createSqliteSubscriptionControlStore({
     { name: "event_json", definition: "event_json text not null default '{}'" }
   ]);
 
+  // Install the BWH authority fence on normal startup without changing
+  // existing state. Opening without schema initialization does not install
+  // authority until the first guarded write on an uninstalled legacy database.
+  if (initializeSchema) ensureWriterAuthority(db);
+
   function upsertLead(input, { expiresAt } = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = {
       id: requiredText(input.id, "id"),
       status: requiredText(input.status || "new", "status"),
@@ -1961,11 +1999,15 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function purgeExpiredLeads({ now } = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     return db.prepare("delete from platform_leads where expires_at <= ?")
       .run(isoText(now, "now")).changes;
   }
 
   function createAccount(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       id: requiredText(input.id, "id"),
@@ -1975,14 +2017,29 @@ export function createSqliteSubscriptionControlStore({
       updatedAt: isoText(input.updatedAt, "updatedAt"),
       metadataJson: accountMetadataJson(input.metadata)
     };
-    sqliteRun(db.prepare(`
-      insert into platform_accounts (
-        id, owner_ref, status, created_at, updated_at, metadata_json
-      ) values (
-        @id, @ownerRef, @status, @createdAt, @updatedAt, @metadataJson
-      )
-    `), record);
-    return getAccount(record.id);
+    // U-F13: the insert runs in its own IMMEDIATE transaction whose
+    // FIRST statement re-checks the fence. The outer check above is
+    // defense-in-depth only: a freeze landing between it and the insert
+    // would bypass it. IMMEDIATE (not deferred) matters because the
+    // store runs in WAL mode, where a deferred transaction's reads do
+    // not block a concurrent freeze; the immediate write lock is held
+    // from BEGIN, so no other connection can freeze between the fence
+    // and the insert. Nested callers (runInTransaction) already hold
+    // the outer immediate lock, and the inner transaction then runs as
+    // a savepoint under it.
+    const transaction = db.transaction(() => {
+      // U-F13: phase fence, first statement inside the transaction.
+      assertWritable(db);
+      sqliteRun(db.prepare(`
+        insert into platform_accounts (
+          id, owner_ref, status, created_at, updated_at, metadata_json
+        ) values (
+          @id, @ownerRef, @status, @createdAt, @updatedAt, @metadataJson
+        )
+      `), record);
+      return getAccount(record.id);
+    });
+    return transaction.immediate();
   }
 
   function getAccount(id) {
@@ -2305,6 +2362,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function expireDuePortalRegistrationWelcomeCoinGrants(input) {
+    // U-F8 (W-112): phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["now"],
       name: "welcomeCoinGrantExpiry"
@@ -2315,6 +2374,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function claimNextPortalRegistrationWelcomeCoinGrant(input) {
+    // U-F8 (W-112): phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["now", "leaseMs"],
       name: "welcomeCoinGrantClaim"
@@ -2419,6 +2480,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function completePortalRegistrationWelcomeCoinGrant(input) {
+    // U-F8 (W-112): phase fence, first statement.
+    assertWritable(db);
     const lease = normalizePortalRegistrationWelcomeCoinGrantLease(
       input,
       "welcomeCoinGrantCompletion",
@@ -2445,6 +2508,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function deferPortalRegistrationWelcomeCoinGrant(input) {
+    // U-F8 (W-112): phase fence, first statement.
+    assertWritable(db);
     const lease = normalizePortalRegistrationWelcomeCoinGrantLease(
       input,
       "welcomeCoinGrantDeferral",
@@ -2476,6 +2541,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markPortalRegistrationWelcomeCoinGrantReconciliationRequired(input) {
+    // U-F8 (W-112): phase fence, first statement.
+    assertWritable(db);
     const lease = normalizePortalRegistrationWelcomeCoinGrantLease(
       input,
       "welcomeCoinGrantReconciliation",
@@ -3946,6 +4013,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function claimWalletFirstRuntimeEffectForDeferredTransition(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const requested = walletFirstResourceEffectClaimInput(input);
     return db.transaction(() => {
       walletFirstResourceEffectRequireRuntimeClaimSchema();
@@ -4072,6 +4141,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markWalletFirstRuntimeEffectReconciliationRequiredForDeferredTransition(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: [
         "transitionRef", "flowKind", "successor", "nodeId", "now", "leaseGeneration",
@@ -4086,6 +4157,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordWalletFirstRuntimeReceiptForDeferredTransition(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: [
         "transitionRef", "flowKind", "successor", "tenantId", "artifactId", "nodeId", "now",
@@ -4183,6 +4256,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function walletFirstResourceEffectInsertInitialChain(prepared, runtimeReceipt, now) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const requestMetadata = Object.freeze({
       commercialModel: WALLET_FIRST_RESOURCE_EFFECT_COMMERCIAL_MODEL,
       resourceModel: WALLET_FIRST_RESOURCE_CHAIN_MODEL,
@@ -4277,6 +4352,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function walletFirstResourceEffectSwitchCurrentChain(prepared, runtimeReceipt, now) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const current = walletFirstResourceEffectExactChain(prepared.accountId);
     if (
       !current
@@ -4911,6 +4988,8 @@ export function createSqliteSubscriptionControlStore({
   // normal runtime path invokes the same helper from effect completion's
   // immediate transaction, so it cannot create a post-settlement gap.
   function createWalletFirstSetupDeliveryHandoff(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["accountId", "handoffRef", "now"],
       name: "walletFirstSetupDeliveryCreate"
@@ -4948,6 +5027,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function claimWalletFirstSetupDeliveryHandoff(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const requested = walletFirstSetupDeliveryClaimInput(input);
     return db.transaction(() => {
       walletFirstSetupDeliveryRequireSchema();
@@ -5111,6 +5192,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function acknowledgeWalletFirstSetupDeliveryHandoff(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["accountId", "handoffRef", "sessionBindingHash", "now"],
       name: "walletFirstSetupDeliveryAcknowledge"
@@ -5169,6 +5252,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markWalletFirstSetupDeliveryHandoffReconciliationRequired(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["accountId", "handoffRef", "sessionBindingHash", "safeCode", "now"],
       name: "walletFirstSetupDeliveryReconciliation"
@@ -5217,6 +5302,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createEntitlement(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       id: requiredText(input.id, "id"),
@@ -5641,6 +5728,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function updateEntitlementTrafficLimit(id, { trafficLimitBytes, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields({ trafficLimitBytes, updatedAt });
     const result = db.prepare(`
       update platform_entitlements
@@ -5710,6 +5799,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function deliverPlanSwitchDowngrade(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const row = {
       switchRef: safeControlRef(input.switchRef, "switchRef"),
@@ -5742,6 +5833,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function completeScheduledPlanSwitch(input = {}) {
+    // U-F8 (W-111): phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     return markScheduledPlanSwitchApplied(db, {
       switchRef: safeControlRef(input.switchRef, "switchRef"),
@@ -5751,6 +5844,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function applyCoinCommerceSubscriptionFulfillment(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     let authority = null;
     if (input.authority !== undefined) {
@@ -6261,6 +6356,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createIssuanceRequest(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       id: requiredText(input.id, "id"),
@@ -6293,6 +6390,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function setIssuanceRequestStatus(id, { status, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields({ status, updatedAt });
     const result = db.prepare(`
       update platform_issuance_requests
@@ -6306,6 +6405,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function linkIssuedSubscription(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       id: requiredText(input.id, "id"),
@@ -6331,16 +6432,20 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function setIssuedLinkStatus(id, { status, updatedAt }) {
-    assertNoUnsafeFields({ status, updatedAt });
-    const result = db.prepare(`
-      update platform_issued_subscription_links
-      set status = ?, updated_at = ?
-      where id = ?
-    `).run(requiredText(status, "status"), isoText(updatedAt, "updatedAt"), requiredText(id, "id"));
-    if (result.changes !== 1) {
-      throw platformError("not_found", "issued link not found");
-    }
-    return getIssuedLink(id);
+    return db.transaction(() => {
+      // U-F13 (W-073, ex-LATENT): phase fence, first statement.
+      assertWritable(db);
+      assertNoUnsafeFields({ status, updatedAt });
+      const result = db.prepare(`
+        update platform_issued_subscription_links
+        set status = ?, updated_at = ?
+        where id = ?
+      `).run(requiredText(status, "status"), isoText(updatedAt, "updatedAt"), requiredText(id, "id"));
+      if (result.changes !== 1) {
+        throw platformError("not_found", "issued link not found");
+      }
+      return getIssuedLink(id);
+    }).immediate();
   }
 
   function listIssuedSubscriptionBindings(filters = {}) {
@@ -6391,6 +6496,56 @@ export function createSqliteSubscriptionControlStore({
       where ${clauses.join(" and ")}
       order by l.created_at asc, l.id asc
     `).all(...params).map(mapIssuedSubscriptionBinding);
+  }
+
+  // V-04 narrow diagnostic (2026-11-27): read/audit visibility only. Lists
+  // issued links missing their issuance request or entitlement. Keep the
+  // actual request status (including issued) and report the missing edge
+  // separately. listIssuedSubscriptionBindings
+  // and the wallet-first / deferred exact chains keep refusing these rows.
+  function diagnoseDanglingIssuedSubscriptionBindings(filters = {}) {
+    assertNoUnsafeFields(filters);
+    const clauses = ["l.status = 'active'", "(r.id is null or e.id is null)"];
+    const params = [];
+    const tenantRef = optionalText(filters.tenantRef);
+    if (tenantRef) {
+      clauses.push("l.tenant_ref = ?");
+      params.push(tenantRef);
+    }
+    const unmigratedRows = db.prepare(`
+      select
+        l.id as link_id,
+        l.request_id,
+        l.tenant_ref,
+        l.artifact_ref,
+        l.status as link_status,
+        l.created_at as link_created_at,
+        l.updated_at as link_updated_at,
+        r.account_id,
+        r.entitlement_id,
+        r.status as request_status,
+        r.node_id,
+        e.plan,
+        e.status as entitlement_status,
+        e.valid_from,
+        e.valid_until,
+        e.traffic_limit_bytes,
+        case when r.id is null then 'missing_request' else 'missing_entitlement' end
+          as diagnostic_reason
+      from platform_issued_subscription_links l
+      left join platform_issuance_requests r on r.id = l.request_id
+      left join platform_entitlements e on e.id = r.entitlement_id
+      where ${clauses.join(" and ")}
+      order by l.created_at asc, l.id asc
+    `).all(...params).map((row) => ({
+      ...mapIssuedSubscriptionBinding(row),
+      diagnosticReason: row.diagnostic_reason
+    }));
+    logV04Diagnostic("issued-subscription-bindings", unmigratedRows.length);
+    return {
+      unmigratedCount: unmigratedRows.length,
+      unmigratedRows
+    };
   }
 
   function findIssuedSubscriptionBindingByTenantRef(tenantRef) {
@@ -6767,6 +6922,8 @@ export function createSqliteSubscriptionControlStore({
   // references only; runtime identity and handoff material are not created.
   // The order determines both IDs, so replay cannot allocate another quota.
   function reserveCoinCommerceDataPackIssuance(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["commandRef", "orderRef", "accountId", "offerVersionRef",
         "quotaBytes", "nodeId", "now"],
@@ -6845,6 +7002,8 @@ export function createSqliteSubscriptionControlStore({
   // material bindings have been independently verified by the issuer. A
   // partial control write rolls back; replay cannot swap runtime identity.
   function completeCoinCommerceDataPackIssuance(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["commandRef", "orderRef", "accountId", "requestRef",
         "entitlementRef", "nodeId", "tenantRef", "artifactRef", "now"],
@@ -6936,6 +7095,8 @@ export function createSqliteSubscriptionControlStore({
   // effects occur outside SQLite. An interrupted worker may be taken over only
   // after expiry, using the same replayable intent and deterministic artifact.
   function claimCoinCommerceDataPackArtifactRotation(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "leaseRef", "now"],
       required: ["rotationRef", "orderRef", "accountId", "leaseRef", "now"],
       name: "dataPackArtifactRotationClaim" });
@@ -6962,6 +7123,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function releaseCoinCommerceDataPackArtifactRotation(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "leaseRef"],
       required: ["rotationRef", "orderRef", "accountId", "leaseRef"],
       name: "dataPackArtifactRotationRelease" });
@@ -7000,6 +7163,8 @@ export function createSqliteSubscriptionControlStore({
   // protected material capture occur outside this transaction; each stage is
   // replayable and no stage touches usage or the purchased quota.
   function beginCoinCommerceDataPackArtifactRotation(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "now"],
       name: "dataPackArtifactRotation" });
     const rotationRef = safeControlRef(input.rotationRef, "rotationRef");
@@ -7054,6 +7219,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function advanceCoinCommerceDataPackArtifactRotation(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "leaseRef", "stage",
       "replacementArtifactRef", "attempt", "now"], required: ["rotationRef", "orderRef", "accountId",
       "leaseRef", "stage", "now"], name: "dataPackArtifactRotationAdvance" });
@@ -7368,6 +7535,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordCoinCommerceDataPackMeteringResetReceipt(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     meteringResetObject(input, ["proof", "continuation", "now"]);
     const now = meteringResetTime(input.now), { proof, continuation } = input;
     validateMeteringResetProof(proof);
@@ -7397,6 +7566,8 @@ export function createSqliteSubscriptionControlStore({
   // One order-owned intent spans protected staging, the control digest CAS,
   // edge apply and artifact rotation. It never stores material or usage rows.
   function beginCoinCommerceDataPackCredentialReset(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "now"],
       required: ["rotationRef", "orderRef", "accountId", "now"],
       name: "dataPackCredentialReset" });
@@ -7456,6 +7627,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function claimCoinCommerceDataPackCredentialReset(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "leaseRef", "now"],
       required: ["rotationRef", "orderRef", "accountId", "leaseRef", "now"],
       name: "dataPackCredentialResetClaim" });
@@ -7480,6 +7653,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function releaseCoinCommerceDataPackCredentialReset(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "leaseRef"],
       required: ["rotationRef", "orderRef", "accountId", "leaseRef"],
       name: "dataPackCredentialResetRelease" });
@@ -7515,6 +7690,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function advanceCoinCommerceDataPackCredentialReset(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "leaseRef",
       "stage", "newEdgeMaterialDigest", "now"],
       required: ["rotationRef", "orderRef", "accountId", "leaseRef", "stage", "now"],
@@ -7614,6 +7791,8 @@ export function createSqliteSubscriptionControlStore({
   // may become a metering identity. This is source-only registration; it does
   // not apply a desired runtime state or assert collector convergence.
   function registerCoinCommerceDataPackEdgeCredential(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["requestRef", "entitlementRef", "edgeChannelRef",
         "edgeCredentialRef", "edgeMaterialDigest", "now"],
@@ -7687,6 +7866,8 @@ export function createSqliteSubscriptionControlStore({
   // caller must prepare replacement protected material and later verify an
   // applied edge receipt; this database operation alone revokes no client.
   function rotateCoinCommerceDataPackEdgeCredential(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["requestRef", "entitlementRef", "edgeChannelRef",
         "edgeCredentialRef", "oldEdgeMaterialDigest", "newEdgeMaterialDigest", "now"],
@@ -7761,6 +7942,8 @@ export function createSqliteSubscriptionControlStore({
   // endpoint. The exact captured Order must be checked by the Commerce store
   // before a caller uses this binding for a customer handoff.
   function createDataPackResource(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["orderRef", "commandRef", "accountId", "requestRef", "entitlementRef",
         "offerVersionRef", "quotaBytes", "technicalValidUntil",
@@ -7828,6 +8011,8 @@ export function createSqliteSubscriptionControlStore({
   // separately verified runtime handoff are still required before the Order
   // may be marked delivered or any subscription material may be exposed.
   function applyCoinCommerceDataPackFulfillment(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["orderRef", "commandRef", "accountId", "requestRef",
         "entitlementRef", "issuedLinkRef", "offerVersionRef", "quotaBytes",
@@ -8064,7 +8249,11 @@ export function createSqliteSubscriptionControlStore({
 
   function recordUsageSample(input) {
     const record = usageSampleRecord(input);
-    const inserted = db.transaction(() => insertUsageSampleRecord(record))();
+    const inserted = db.transaction(() => {
+      // U-F8/U-F13: phase fence, first statement.
+      assertWritable(db);
+      return insertUsageSampleRecord(record);
+    }).immediate();
     return {
       inserted,
       sample: getUsageSampleByDigest(record.sampleDigest),
@@ -8092,6 +8281,9 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordCumulativeUsageSample(input) {
+    // U-F8/U-F13: phase fence, first statement.
+    // Early rejection only; recheck under the write lock before touching the cursor.
+    assertWritable(db);
     const current = {
       sourceRef: requiredText(input.sourceRef, "sourceRef"),
       channelRef: requiredText(input.channelRef, "channelRef"),
@@ -8107,6 +8299,8 @@ export function createSqliteSubscriptionControlStore({
     };
 
     return db.transaction(() => {
+      // U-F8/U-F13: phase fence, first statement.
+      assertWritable(db);
       const cursor = getUsageCounterCursor(current);
       if (!cursor) {
         upsertUsageCounterCursor({
@@ -8190,10 +8384,12 @@ export function createSqliteSubscriptionControlStore({
         sample: getUsageSampleByDigest(sampleDigest),
         rollup: getUsageRollupByEdgeCredentialRef(current.edgeCredentialRef)
       };
-    })();
+    }).immediate();
   }
 
   function upsertQuotaCounter(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       accountId: requiredText(input.accountId, "accountId"),
@@ -8221,24 +8417,28 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function bindDevice(input) {
-    assertNoUnsafeFields(input);
-    const record = {
-      id: requiredText(input.id, "id"),
-      accountId: requiredText(input.accountId, "accountId"),
-      artifactRef: requiredText(input.artifactRef, "artifactRef"),
-      deviceRef: requiredText(input.deviceRef, "deviceRef"),
-      status: requiredText(input.status || "active", "status"),
-      firstSeenAt: isoText(input.firstSeenAt, "firstSeenAt"),
-      lastSeenAt: isoText(input.lastSeenAt, "lastSeenAt")
-    };
-    sqliteRun(db.prepare(`
-      insert into platform_device_bindings (
-        id, account_id, artifact_ref, device_ref, status, first_seen_at, last_seen_at
-      ) values (
-        @id, @accountId, @artifactRef, @deviceRef, @status, @firstSeenAt, @lastSeenAt
-      )
-    `), record);
-    return getDeviceBinding(record.id);
+    return db.transaction(() => {
+      // U-F13 (W-076, ex-LATENT): phase fence, first statement.
+      assertWritable(db);
+      assertNoUnsafeFields(input);
+      const record = {
+        id: requiredText(input.id, "id"),
+        accountId: requiredText(input.accountId, "accountId"),
+        artifactRef: requiredText(input.artifactRef, "artifactRef"),
+        deviceRef: requiredText(input.deviceRef, "deviceRef"),
+        status: requiredText(input.status || "active", "status"),
+        firstSeenAt: isoText(input.firstSeenAt, "firstSeenAt"),
+        lastSeenAt: isoText(input.lastSeenAt, "lastSeenAt")
+      };
+      sqliteRun(db.prepare(`
+        insert into platform_device_bindings (
+          id, account_id, artifact_ref, device_ref, status, first_seen_at, last_seen_at
+        ) values (
+          @id, @accountId, @artifactRef, @deviceRef, @status, @firstSeenAt, @lastSeenAt
+        )
+      `), record);
+      return getDeviceBinding(record.id);
+    }).immediate();
   }
 
   function getDeviceBinding(id) {
@@ -8246,6 +8446,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordRevocation(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       id: requiredText(input.id, "id"),
@@ -8664,6 +8866,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordAuditEvent(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const snapshot = snapshotControlJsonObject(input, "audit event");
     const metadataJson = auditMetadataJson(snapshot);
     assertNoUnsafeFields({
@@ -8726,31 +8930,35 @@ export function createSqliteSubscriptionControlStore({
   // non-registration callers and test fixtures and must never be used to
   // overwrite an established registration identity binding.
   function upsertEdgeRegisteredNode(input) {
-    const record = edgeRegisteredNodeRecord(input);
-    sqliteRun(db.prepare(`
-      insert into platform_edge_registered_nodes (
-        node_ref, provider_ref, region_ref, role_ref, channel_refs_json,
-        image_manifest_ref, release_ref, lifecycle, status, first_boot_packet_ref,
-        registered_at, updated_at, metadata_json
-      ) values (
-        @nodeRef, @providerRef, @regionRef, @roleRef, @channelRefsJson,
-        @imageManifestRef, @releaseRef, @lifecycle, @status, @firstBootPacketRef,
-        @registeredAt, @updatedAt, @metadataJson
-      )
-      on conflict(node_ref) do update set
-        provider_ref = excluded.provider_ref,
-        region_ref = excluded.region_ref,
-        role_ref = excluded.role_ref,
-        channel_refs_json = excluded.channel_refs_json,
-        image_manifest_ref = excluded.image_manifest_ref,
-        release_ref = excluded.release_ref,
-        lifecycle = excluded.lifecycle,
-        status = excluded.status,
-        first_boot_packet_ref = excluded.first_boot_packet_ref,
-        updated_at = excluded.updated_at,
-        metadata_json = excluded.metadata_json
-    `), record);
-    return getEdgeRegisteredNode(record.nodeRef);
+    return db.transaction(() => {
+      // U-F13 (W-095, ex-LATENT): phase fence, first statement.
+      assertWritable(db);
+      const record = edgeRegisteredNodeRecord(input);
+      sqliteRun(db.prepare(`
+        insert into platform_edge_registered_nodes (
+          node_ref, provider_ref, region_ref, role_ref, channel_refs_json,
+          image_manifest_ref, release_ref, lifecycle, status, first_boot_packet_ref,
+          registered_at, updated_at, metadata_json
+        ) values (
+          @nodeRef, @providerRef, @regionRef, @roleRef, @channelRefsJson,
+          @imageManifestRef, @releaseRef, @lifecycle, @status, @firstBootPacketRef,
+          @registeredAt, @updatedAt, @metadataJson
+        )
+        on conflict(node_ref) do update set
+          provider_ref = excluded.provider_ref,
+          region_ref = excluded.region_ref,
+          role_ref = excluded.role_ref,
+          channel_refs_json = excluded.channel_refs_json,
+          image_manifest_ref = excluded.image_manifest_ref,
+          release_ref = excluded.release_ref,
+          lifecycle = excluded.lifecycle,
+          status = excluded.status,
+          first_boot_packet_ref = excluded.first_boot_packet_ref,
+          updated_at = excluded.updated_at,
+          metadata_json = excluded.metadata_json
+      `), record);
+      return getEdgeRegisteredNode(record.nodeRef);
+    }).immediate();
   }
 
   // Insert-only counterpart of upsertEdgeRegisteredNode: the single
@@ -8760,23 +8968,27 @@ export function createSqliteSubscriptionControlStore({
   // record) instead of a check-then-upsert sequence that two concurrent
   // writers could interleave into a silent overwrite.
   function insertEdgeRegisteredNodeIfAbsent(input) {
-    const record = edgeRegisteredNodeRecord(input);
-    const info = sqliteRun(db.prepare(`
-      insert into platform_edge_registered_nodes (
-        node_ref, provider_ref, region_ref, role_ref, channel_refs_json,
-        image_manifest_ref, release_ref, lifecycle, status, first_boot_packet_ref,
-        registered_at, updated_at, metadata_json
-      ) values (
-        @nodeRef, @providerRef, @regionRef, @roleRef, @channelRefsJson,
-        @imageManifestRef, @releaseRef, @lifecycle, @status, @firstBootPacketRef,
-        @registeredAt, @updatedAt, @metadataJson
-      )
-      on conflict(node_ref) do nothing
-    `), record);
-    return {
-      inserted: info.changes > 0,
-      record: getEdgeRegisteredNode(record.nodeRef)
-    };
+    return db.transaction(() => {
+      // U-F13: phase fence, first statement.
+      assertWritable(db);
+      const record = edgeRegisteredNodeRecord(input);
+      const info = sqliteRun(db.prepare(`
+        insert into platform_edge_registered_nodes (
+          node_ref, provider_ref, region_ref, role_ref, channel_refs_json,
+          image_manifest_ref, release_ref, lifecycle, status, first_boot_packet_ref,
+          registered_at, updated_at, metadata_json
+        ) values (
+          @nodeRef, @providerRef, @regionRef, @roleRef, @channelRefsJson,
+          @imageManifestRef, @releaseRef, @lifecycle, @status, @firstBootPacketRef,
+          @registeredAt, @updatedAt, @metadataJson
+        )
+        on conflict(node_ref) do nothing
+      `), record);
+      return {
+        inserted: info.changes > 0,
+        record: getEdgeRegisteredNode(record.nodeRef)
+      };
+    }).immediate();
   }
 
   function getEdgeRegisteredNode(nodeRef) {
@@ -8901,7 +9113,42 @@ export function createSqliteSubscriptionControlStore({
     };
   }
 
+  // V-04 narrow diagnostic (2026-11-27): read/audit visibility only. Lists
+  // portal edge credentials whose access request never arrived; they are
+  // NOT active credentials and this function never feeds the desired-state
+  // builder. The strict E6 behaviour of getLatestEdgeDesiredStateForChannel
+  // (withhold without the parent row) is unchanged.
+  function diagnoseDanglingEdgeDesiredState(channelRef, filters = {}) {
+    assertNoUnsafeFields(filters);
+    const safeChannelRef = requiredText(channelRef, "channelRef");
+    const rows = db.prepare(`
+      select
+        c.edge_channel_ref,
+        c.edge_credential_ref,
+        c.edge_material_digest
+      from platform_portal_edge_credentials c
+      left join platform_portal_access_requests r on r.id = c.request_id
+      where r.id is null
+        and c.edge_channel_ref = ?
+      order by c.edge_credential_ref asc
+    `).all(safeChannelRef);
+    const unmigratedRows = rows.map((row) => ({
+      edgeChannelRef: row.edge_channel_ref,
+      edgeCredentialRef: row.edge_credential_ref,
+      edgeMaterialDigest: row.edge_material_digest,
+      requestStatus: null
+    }));
+    logV04Diagnostic("edge-desired-state", unmigratedRows.length);
+    return {
+      channelRef: safeChannelRef,
+      unmigratedCount: unmigratedRows.length,
+      unmigratedRows
+    };
+  }
+
   function recordEdgeApplyReceipt(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const actionCounts = input.actionCounts ?? {};
     const record = {
@@ -8952,6 +9199,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function syncEdgeDesiredStateNotificationFromReceipt(record) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const notificationStatus = (
       record.status === "applied"
       && record.configTestOk === 1
@@ -8998,6 +9247,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordEdgeDesiredStateNotification(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const now = isoText(input.updatedAt || input.createdAt, "updatedAt");
     const record = {
@@ -9086,6 +9337,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function acquireEdgeAgentLease(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       leaseRef: requiredText(input.leaseRef, "leaseRef"),
@@ -9209,6 +9462,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function upsertPortalAccessRequest(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = {
       id: requiredText(input.id, "id"),
       portalUserRef: requiredText(input.portalUserRef, "portalUserRef"),
@@ -9339,6 +9594,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createPortalEntry(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = {
       id: requiredText(input.id, "id"),
       accountId: requiredText(input.accountId, "accountId"),
@@ -9376,6 +9633,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markPortalEntryUsed(id, { usedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const result = db.prepare(`
       update platform_portal_entries
       set status = 'used', use_count = use_count + 1, used_at = ?, updated_at = ?
@@ -9388,6 +9647,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createPortalTotpCredential(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = {
       id: requiredText(input.id, "id"),
       accountId: requiredText(input.accountId, "accountId"),
@@ -9426,6 +9687,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordPortalTotpVerificationFailure(id, { lockedUntil = null, updatedAt } = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const nextLockedUntil = optionalIsoText(lockedUntil, "lockedUntil");
     const result = db.prepare(`
       update platform_portal_totp_credentials
@@ -9445,6 +9708,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markPortalTotpVerified(id, { verifiedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const result = db.prepare(`
       update platform_portal_totp_credentials
       set failure_count = 0, locked_until = null, last_verified_at = ?, updated_at = ?
@@ -9457,6 +9722,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createPortalPasswordCredential(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = {
       id: requiredText(input.id, "id"),
       accountId: requiredText(input.accountId, "accountId"),
@@ -9496,6 +9763,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordPortalPasswordVerificationFailure(id, { updatedAt, lockedUntil } = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const nextLockedUntil = optionalIsoText(lockedUntil, "lockedUntil");
     const result = db.prepare(`
       update platform_portal_password_credentials
@@ -9517,6 +9786,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markPortalPasswordVerified(id, { verifiedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const result = db.prepare(`
       update platform_portal_password_credentials
       set failure_count = 0, status = 'active', locked_until = null,
@@ -9534,32 +9805,36 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createPortalPasskeyCredential(input) {
-    const record = {
-      id: requiredText(input.id, "id"),
-      accountId: requiredText(input.accountId, "accountId"),
-      credentialId: requiredText(input.credentialId, "credentialId"),
-      credentialIdHash: requiredText(input.credentialIdHash, "credentialIdHash"),
-      publicKeyJwkJson: jsonObject(input.publicKeyJwk, "publicKeyJwk"),
-      signCount: integer(input.signCount ?? 0, "signCount", { min: 0 }),
-      transportsJson: jsonArray(input.transports ?? [], "transports"),
-      status: requiredText(input.status || "active", "status"),
-      createdAt: isoText(input.createdAt, "createdAt"),
-      lastVerifiedAt: optionalIsoText(input.lastVerifiedAt, "lastVerifiedAt"),
-      revokedAt: optionalIsoText(input.revokedAt, "revokedAt"),
-      updatedAt: isoText(input.updatedAt, "updatedAt")
-    };
-    sqliteRun(db.prepare(`
-      insert into platform_portal_passkey_credentials (
-        id, account_id, credential_id, credential_id_hash, public_key_jwk_json,
-        sign_count, transports_json, status, created_at, last_verified_at,
-        revoked_at, updated_at
-      ) values (
-        @id, @accountId, @credentialId, @credentialIdHash, @publicKeyJwkJson,
-        @signCount, @transportsJson, @status, @createdAt, @lastVerifiedAt,
-        @revokedAt, @updatedAt
-      )
-    `), record);
-    return getPortalPasskeyCredential(record.id);
+    return db.transaction(() => {
+      // U-F13 (W-012, ex-LATENT): phase fence, first statement.
+      assertWritable(db);
+      const record = {
+        id: requiredText(input.id, "id"),
+        accountId: requiredText(input.accountId, "accountId"),
+        credentialId: requiredText(input.credentialId, "credentialId"),
+        credentialIdHash: requiredText(input.credentialIdHash, "credentialIdHash"),
+        publicKeyJwkJson: jsonObject(input.publicKeyJwk, "publicKeyJwk"),
+        signCount: integer(input.signCount ?? 0, "signCount", { min: 0 }),
+        transportsJson: jsonArray(input.transports ?? [], "transports"),
+        status: requiredText(input.status || "active", "status"),
+        createdAt: isoText(input.createdAt, "createdAt"),
+        lastVerifiedAt: optionalIsoText(input.lastVerifiedAt, "lastVerifiedAt"),
+        revokedAt: optionalIsoText(input.revokedAt, "revokedAt"),
+        updatedAt: isoText(input.updatedAt, "updatedAt")
+      };
+      sqliteRun(db.prepare(`
+        insert into platform_portal_passkey_credentials (
+          id, account_id, credential_id, credential_id_hash, public_key_jwk_json,
+          sign_count, transports_json, status, created_at, last_verified_at,
+          revoked_at, updated_at
+        ) values (
+          @id, @accountId, @credentialId, @credentialIdHash, @publicKeyJwkJson,
+          @signCount, @transportsJson, @status, @createdAt, @lastVerifiedAt,
+          @revokedAt, @updatedAt
+        )
+      `), record);
+      return getPortalPasskeyCredential(record.id);
+    }).immediate();
   }
 
   function getPortalPasskeyCredential(id) {
@@ -9579,23 +9854,29 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markPortalPasskeyVerified(id, { verifiedAt, signCount, updatedAt }) {
-    const result = db.prepare(`
-      update platform_portal_passkey_credentials
-      set sign_count = ?, last_verified_at = ?, updated_at = ?
-      where id = ? and status = 'active'
-    `).run(
-      integer(signCount, "signCount", { min: 0 }),
-      isoText(verifiedAt, "verifiedAt"),
-      isoText(updatedAt, "updatedAt"),
-      requiredText(id, "id")
-    );
-    if (result.changes !== 1) {
-      throw platformError("not_found", "active portal passkey credential not found");
-    }
-    return getPortalPasskeyCredential(id);
+    return db.transaction(() => {
+      // U-F13 (W-013, ex-LATENT): phase fence, first statement.
+      assertWritable(db);
+      const result = db.prepare(`
+        update platform_portal_passkey_credentials
+        set sign_count = ?, last_verified_at = ?, updated_at = ?
+        where id = ? and status = 'active'
+      `).run(
+        integer(signCount, "signCount", { min: 0 }),
+        isoText(verifiedAt, "verifiedAt"),
+        isoText(updatedAt, "updatedAt"),
+        requiredText(id, "id")
+      );
+      if (result.changes !== 1) {
+        throw platformError("not_found", "active portal passkey credential not found");
+      }
+      return getPortalPasskeyCredential(id);
+    }).immediate();
   }
 
   function createPortalSecondFactorChallenge(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     if (input.rememberMe !== undefined && typeof input.rememberMe !== "boolean") {
       throw platformError("validation_error", "rememberMe must be a boolean");
     }
@@ -9632,6 +9913,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markPortalSecondFactorChallengeUsed(id, { usedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const result = db.prepare(`
       update platform_portal_second_factor_challenges
       set status = 'used', used_at = ?, updated_at = ?
@@ -9648,6 +9931,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordPortalSecondFactorChallengeFailure(id, { locked = false, updatedAt } = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const result = db.prepare(`
       update platform_portal_second_factor_challenges
       set failure_count = failure_count + 1,
@@ -9662,6 +9947,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createPortalSession(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = {
       id: requiredText(input.id, "id"),
       accountId: requiredText(input.accountId, "accountId"),
@@ -9688,6 +9975,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function revokePortalSession(id, { revokedAt, updatedAt } = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const sessionId = requiredText(id, "id");
     // A repeated logout does not alter the first revocation timestamp. Expired
     // or already-revoked rows cannot be moved back into an active state.
@@ -9718,11 +10007,17 @@ export function createSqliteSubscriptionControlStore({
   // Tables that still reference an account and are NOT part of the
   // deletion scope (entitlements, issuance requests, data-pack resources
   // and rotations, quota counters, usage samples/rollups, device bindings,
-  // identity bindings) block step 5: deleting the account row would either
-  // cascade-delete them or fail on their NO ACTION / RESTRICT rules, and
-  // their handling is pending the C5 retention decision. The deletion
-  // service fails step 5 closed with the blocking tables named instead of
-  // deleting undecided data.
+  // identity bindings, registration welcome-coin grants) block step 5:
+  // deleting the account row would either cascade-delete them or fail on
+  // their NO ACTION / RESTRICT rules, and their handling is pending the
+  // C5 retention decision. The deletion service fails step 5 closed
+  // with the blocking tables named instead of deleting undecided data.
+  // The welcome-coin grants table is a financial record (10 bonus coins
+  // per grant) whose FK is ON DELETE CASCADE, so without this entry a
+  // physical deletion would silently delete grant rows. It lives in the
+  // separate welcome-bonus migrations, not in this store's schema, so
+  // readIdentityDeletionState counts it as 0 when the table is absent
+  // (no table means no grant rows can exist).
   const IDENTITY_DELETION_BLOCKING_TABLES = Object.freeze([
     "platform_entitlements",
     "platform_issuance_requests",
@@ -9733,7 +10028,8 @@ export function createSqliteSubscriptionControlStore({
     "platform_usage_samples",
     "platform_usage_rollups",
     "platform_device_bindings",
-    "platform_identity_bindings"
+    "platform_identity_bindings",
+    "platform_portal_registration_welcome_coin_grants"
   ]);
 
   // B2-4c fix (P1-1): whitelist of platform_accounts.metadata_json keys
@@ -9827,6 +10123,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createIdentityDeletionJob(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     if (!IDENTITY_DELETION_AUTHORIZATION_BASES.has(input.authorizationBasis)) {
       throw platformError("validation_error", "identity deletion authorization basis is invalid");
@@ -9887,6 +10185,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function updateIdentityDeletionJob(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       id: safeControlRef(input.id, "id"),
@@ -9918,6 +10218,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createIdentityDeletionProof(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     if (!IDENTITY_DELETION_VERIFICATION_MODES.has(input.verificationMode)) {
       throw platformError("validation_error", "identity deletion verification mode is invalid");
@@ -9958,6 +10260,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createIdentityDeletionTombstone(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       id: safeControlRef(input.id, "id"),
@@ -9992,6 +10296,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function freezeAccountForDeletion({ accountId, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     // Freeze is the persisted, queryable state that blocks new sessions:
     // the portal and admin login paths already reject any account whose
     // status is not 'active'. Re-freezing an already frozen account is a
@@ -10005,6 +10311,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function revokePortalPasswordCredentialsForAccount({ accountId, revokedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     // Locked rows are revoked too: a locked credential is still a live
     // credential reference, and deletion must neutralize it.
     const result = db.prepare(`
@@ -10020,6 +10328,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function revokePortalTotpCredentialsForAccount({ accountId, revokedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const result = db.prepare(`
       update platform_portal_totp_credentials
       set status = 'revoked', revoked_at = ?, updated_at = ?
@@ -10033,6 +10343,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function revokePortalPasskeyCredentialsForAccount({ accountId, revokedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const result = db.prepare(`
       update platform_portal_passkey_credentials
       set status = 'revoked', revoked_at = ?, updated_at = ?
@@ -10046,6 +10358,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function deletePortalCredentialsForAccount({ accountId }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const account = requiredText(accountId, "accountId");
     const counts = {};
     for (const table of [
@@ -10061,6 +10375,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function deletePortalSessionsForAccount({ accountId }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     return {
       deletedCount: db.prepare(
         "delete from platform_portal_sessions where account_id = ?"
@@ -10069,6 +10385,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function deletePortalSecondFactorChallengesForAccount({ accountId }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     return {
       deletedCount: db.prepare(
         "delete from platform_portal_second_factor_challenges where account_id = ?"
@@ -10077,6 +10395,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function deletePortalEntriesForAccount({ accountId }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     return {
       deletedCount: db.prepare(
         "delete from platform_portal_entries where account_id = ?"
@@ -10085,6 +10405,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function deleteAccountRowForDeletion({ accountId }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     // Only a frozen account row may be deleted through this path: either
     // 'suspended' (set by the freeze step) or 'disabled' (already frozen
     // before the request; logins reject both). The caller must have
@@ -10100,6 +10422,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function redactAccountMetadataForDeletion({ accountId, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     // Logical mode only: strip every metadata key that is not on the
     // retainable whitelist (see IDENTITY_DELETION_RETAINED_METADATA_KEYS).
     // The personal originals (loginRef / displayRef / displayName) are
@@ -10156,9 +10480,19 @@ export function createSqliteSubscriptionControlStore({
     const metadata = accountRow ? parseJsonObject(accountRow.metadata_json) : {};
     const blocking = {};
     for (const table of IDENTITY_DELETION_BLOCKING_TABLES) {
-      blocking[table] = db.prepare(
-        `select count(*) as count from ${table} where account_id = ?`
-      ).get(requiredText(accountId, "accountId")).count;
+      // The welcome-coin grants table is owned by a separate migration
+      // and may be absent on databases where it was never applied; an
+      // absent table cannot hold rows, so it counts as 0 instead of
+      // failing the read. Every other blocking table is created by this
+      // store's own schema and must exist.
+      const exists = db.prepare(
+        "select 1 from sqlite_master where type = 'table' and name = ?"
+      ).pluck().get(table);
+      blocking[table] = exists
+        ? db.prepare(
+          `select count(*) as count from ${table} where account_id = ?`
+        ).get(requiredText(accountId, "accountId")).count
+        : 0;
     }
     const sessionRow = db.prepare(`
       select
@@ -10274,15 +10608,187 @@ export function createSqliteSubscriptionControlStore({
     }
   }
 
-  function runInTransaction(callback) {
+  // D1 Stage 1B: service-layer write transactions. Every call runs inside
+  // one BEGIN IMMEDIATE business transaction that reads and enforces the
+  // authority before any write. Another connection cannot freeze the
+  // database between the fence and the first business write. The epoch,
+  // when supplied, must come from a durable
+  // coordinator receipt; it is never defaulted or guessed here. Callers
+  // without a receipt get the phase-only fence, which is what stops old
+  // and background processes that hold no epoch.
+  function runInTransaction(callback, options = {}) {
     if (typeof callback !== "function") {
       throw platformError("validation_error", "transaction callback is required");
     }
-    return db.transaction(callback)();
+    return guardedTransaction(db, options.writerEpoch, callback);
+  }
+
+  // D1 control-plane read path (2026-11-26, feat/d1-control-plane-read).
+  // Async variants of the pure-SQL reads. When the store was constructed
+  // with a D1 read client, the SELECT runs against E4 over the D1 HTTP
+  // API with D1-specific read queries. Only those remote reads may see
+  // an incomplete target. When no client is configured, the async
+  // method delegates to the strict local SQLite implementation. This never activates D1_ACTIVE
+  // and never changes the write path.
+  //
+  // Rules for the D1 path:
+  // - reads only: the client refuses any non-SELECT statement;
+  // - list pagination is PK keyset, never OFFSET;
+  // - NEVER call these from inside a better-sqlite3 transaction: a D1
+  //   read cannot see rows the local transaction has just written
+  //   (read-your-write breaks), so in-transaction re-reads
+  //   (recordUsageSample / recordCumulativeUsageSample returns, and the
+  //   confirm/capture re-reads) must keep using the sync local reads.
+  async function listIssuedSubscriptionBindingsAsync(filters = {}) {
+    if (!d1ReadClient) return listIssuedSubscriptionBindings(filters);
+    assertNoUnsafeFields(filters);
+    const clauses = [
+      "l.status = 'active'",
+      "(r.id is null or r.status = 'issued')",
+      "(e.id is null or e.status = 'active')"
+    ];
+    const params = [];
+    const accountId = optionalText(filters.accountId);
+    const nodeId = optionalText(filters.nodeId);
+    const tenantRef = optionalText(filters.tenantRef);
+    if (accountId) {
+      clauses.push("r.account_id = ?");
+      params.push(accountId);
+    }
+    if (nodeId) {
+      clauses.push("r.node_id = ?");
+      params.push(nodeId);
+    }
+    if (tenantRef) {
+      clauses.push("l.tenant_ref = ?");
+      params.push(tenantRef);
+    }
+    const selectList = `
+        l.id as link_id,
+        l.request_id,
+        l.tenant_ref,
+        l.artifact_ref,
+        l.status as link_status,
+        l.created_at as link_created_at,
+        l.updated_at as link_updated_at,
+        r.account_id,
+        r.entitlement_id,
+        r.status as request_status,
+        r.node_id,
+        e.plan,
+        e.status as entitlement_status,
+        e.valid_from,
+        e.valid_until,
+        e.traffic_limit_bytes`;
+    const rows = await d1ReadClient.queryAllKeyset({
+      pageQuery: (cursor) => {
+        const keyset = cursor
+          ? " and (l.created_at > ? or (l.created_at = ? and l.id > ?))"
+          : "";
+        const keysetParams = cursor
+          ? [cursor.createdAt, cursor.createdAt, cursor.id]
+          : [];
+        return {
+          sql: `
+            select ${selectList}
+            from platform_issued_subscription_links l
+            left join platform_issuance_requests r on r.id = l.request_id
+            left join platform_entitlements e on e.id = r.entitlement_id
+            where ${clauses.join(" and ")}${keyset}
+            order by l.created_at asc, l.id asc
+            limit ?`,
+          params: [...params, ...keysetParams],
+        };
+      },
+      keyOf: (row) => ({ createdAt: row.link_created_at, id: row.link_id }),
+    });
+    return rows.map(mapIssuedSubscriptionBinding);
+  }
+
+  async function findUsageBindingByTenantRefAsync(tenantRef, options) {
+    if (!d1ReadClient) return findUsageBindingByTenantRef(tenantRef);
+    const row = await d1ReadClient.queryOne(`
+      select
+        l.id as link_id,
+        l.request_id,
+        l.tenant_ref,
+        l.artifact_ref,
+        l.status as link_status,
+        l.created_at as link_created_at,
+        l.updated_at as link_updated_at,
+        r.account_id,
+        r.entitlement_id,
+        r.status as request_status,
+        r.node_id,
+        e.plan,
+        e.status as entitlement_status,
+        e.valid_from,
+        e.valid_until,
+        e.traffic_limit_bytes,
+        p.edge_credential_ref,
+        p.portal_user_ref
+      from platform_issued_subscription_links l
+      left join platform_issuance_requests r on r.id = l.request_id
+      left join platform_entitlements e on e.id = r.entitlement_id
+      left join platform_portal_access_requests p on p.id = r.id
+      where l.status = 'active'
+        and (r.id is null or r.status = 'issued')
+        and (e.id is null or e.status = 'active')
+        and l.tenant_ref = ?
+      order by l.created_at desc, l.id desc
+      limit 1
+    `, [requiredText(tenantRef, "tenantRef")], options);
+    return mapUsageBinding(row);
+  }
+
+  async function getUsageRollupByEdgeCredentialRefAsync(edgeCredentialRef, options) {
+    if (!d1ReadClient) {
+      return getUsageRollupByEdgeCredentialRef(edgeCredentialRef);
+    }
+    const row = await d1ReadClient.queryOne(`
+      select * from platform_usage_rollups
+      where edge_credential_ref = ?
+    `, [requiredText(edgeCredentialRef, "edgeCredentialRef")], options);
+    return mapUsageRollup(row);
+  }
+
+  async function listPortalEdgeCredentialsAsync(requestId) {
+    if (!d1ReadClient) return listPortalEdgeCredentials(requestId);
+    const rows = await d1ReadClient.query(`
+      select edge_channel_ref, edge_credential_ref, edge_material_digest
+      from platform_portal_edge_credentials
+      where request_id = ?
+      order by ordinal asc, edge_channel_ref asc
+    `, [requiredText(requestId, "requestId")]);
+    return rows.map(mapPortalEdgeCredential);
+  }
+
+  // Partial D1 port (documented): the desired-state and
+  // edge-credential binding reads also consult the data-pack desired
+  // state rows and other local-only helpers (readDataPackDesiredStateRows,
+  // getIssuanceRequest, lifetimeDataPackQuotaBytesFor), which have no
+  // D1 equivalent yet. Until those are ported, the async variants
+  // delegate to the local sync implementations so callers can already
+  // await a stable async shape. The D1 SQL port for these two is
+  // remaining work, not a silent local fallback at cutover: a store
+  // constructed with a D1 client still serves these two locally.
+  async function getLatestEdgeDesiredStateForChannelAsync(channelRef, filters = {}) {
+    return getLatestEdgeDesiredStateForChannel(channelRef, filters);
+  }
+
+  async function findIssuedSubscriptionBindingByEdgeCredentialRefAsync(edgeCredentialRef) {
+    return findIssuedSubscriptionBindingByEdgeCredentialRef(edgeCredentialRef);
   }
 
   return {
-    recordPortalReferralRegistration(input) { return recordReferralRegistration(db, input); },
+    d1SubscriptionUsageReadAvailable: Boolean(d1ReadClient),
+    recordPortalReferralRegistration(input) {
+      // U-F13 (W-019): phase fence, first statement. The write itself
+      // happens in portal-referral-contract.recordReferralRegistration;
+      // fencing this definition covers every callsite through the store.
+      assertWritable(db);
+      return recordReferralRegistration(db, input);
+    },
     getPortalSubscriptionLinkResetStore(options = {}) {
       return createPortalSubscriptionLinkResetStore({ database: db, nowFn: options.nowFn });
     },
@@ -10353,14 +10859,19 @@ export function createSqliteSubscriptionControlStore({
     getIssuedLink,
     setIssuedLinkStatus,
     listIssuedSubscriptionBindings,
+    diagnoseDanglingIssuedSubscriptionBindings,
+    listIssuedSubscriptionBindingsAsync,
     findIssuedSubscriptionBindingByTenantRef,
     findIssuedSubscriptionBindingByEdgeCredentialRef,
+    findIssuedSubscriptionBindingByEdgeCredentialRefAsync,
     findUsageBindingByTenantRef,
+    findUsageBindingByTenantRefAsync,
     getThirdPartySubscriptionEligibilityByTenantRefs,
     recordUsageSample,
     recordCumulativeUsageSample,
     getUsageSampleByDigest,
     getUsageRollupByEdgeCredentialRef,
+    getUsageRollupByEdgeCredentialRefAsync,
     getUsageCounterCursor,
     listUsageRollupsByRequestId,
     listUsageSamples,
@@ -10417,6 +10928,11 @@ export function createSqliteSubscriptionControlStore({
     getEdgeRegisteredNode,
     listEdgeRegisteredNodes,
     getLatestEdgeDesiredStateForChannel,
+    diagnoseDanglingEdgeDesiredState,
+    getLatestEdgeDesiredStateForChannelAsync,
+    listPortalEdgeCredentialsAsync,
+    verifyLegacyAgentFenceAtStartup(mode) { return assertAgentScopeAvailable(db, { mode }); },
+    runLegacyAgentOperation(mode, callback) { return guardLegacyAgentOperation(db, mode, callback); },
     recordEdgeApplyReceipt,
     getEdgeApplyReceipt,
     listEdgeApplyReceipts,
@@ -10459,6 +10975,16 @@ export function createSqliteSubscriptionControlStore({
     revokePortalSession,
     listPortalSessions,
     getAccountControlSummary,
+    // Freeze executor (D1 Stage 2, D6 harness): the raw better-sqlite3
+    // handle the store already owns. The freeze coordinator and its
+    // receipts need db.prepare / db.transaction on this same
+    // connection; exposing the handle reuses the existing connection
+    // instead of opening a second one.
+    // D1 read client this store was constructed with (null when the
+    // local SQLite path is in effect). Read-only: it never activates
+    // D1_ACTIVE and never changes the write path.
+    d1ReadClient: d1ReadClient ?? null,
+    database: db,
     close
   };
 }

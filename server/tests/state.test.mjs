@@ -256,6 +256,9 @@ function fakeCoinCommerceStore(overrides = {}) {
     captureClaimedOrder() {
       return null;
     },
+    diagnoseDanglingOrderHolds() {
+      return { unmigratedCount: 0, unmigratedRows: [] };
+    },
     recoverNonTerminalOrders() {
       return {
         scanned: 0,
@@ -363,7 +366,7 @@ test("data-pack order handoff is absent by default and composed only with protec
     assert.equal(typeof optedIn.platform.coinCommerceDataPackRotationCoordinator.start, "function");
     optedIn.platform.coinCommerceDataPackRotationCoordinator.start();
     assert.deepEqual(optedIn.platform.coinCommerceDataPackRotationCoordinator.getStatus(), {
-      running: true, completedBatches: 1, failedBatches: 0, failedIntents: 0
+      running: true, completedBatches: 1, failedBatches: 0, failedIntents: 0, timerArmed: true
     });
     optedIn.platform.coinCommerceDataPackRotationCoordinator.stop();
     assert.throws(() => optedIn.platform.coinCommerceDataPackOrderDelivery.get({
@@ -2687,7 +2690,7 @@ test("createRuntimeState exposes one injected Commerce Store wallet and never cl
   let state;
 
   try {
-    assert.equal(Reflect.ownKeys(store).length, 21);
+    assert.equal(Reflect.ownKeys(store).length, 22);
     state = createRuntimeState(injectedCommerceStateOptions(dir, { store }));
     assert.equal(state.platform.coinsCommerceEnabled, true);
     assert.equal(state.platform.coinCommerceStore, store);

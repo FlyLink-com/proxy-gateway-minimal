@@ -44,7 +44,9 @@ import { createPayPalSandboxRuntime } from "./services/platform/paypal-payment-r
 import { createXsdPaymentRuntime } from "./services/platform/xsd-payment-runtime.mjs";
 import { createChaoJiPayPaymentRuntime } from "./services/platform/chaojipay-payment-runtime.mjs";
 import { createProductionCnyPaymentRechargeOffers } from "./services/platform/production-cny-payment-recharge-price-book.mjs";
+import { parseAgentAuthorityMode, wireLegacyAgentFence } from "./services/platform/c1-agent-startup.mjs";
 import { createSqliteSubscriptionControlStore } from "./services/platform/subscription-control-db.mjs";
+import { createD1ReadClientFromEnv } from "./services/platform/d1-read-client.mjs";
 import { createAdminUsageLedgerReader } from "./services/platform/admin-usage-ledger-reader.mjs";
 import { createAdminUserCommerceService } from "./services/platform/admin-user-commerce.mjs";
 import { createAdminOrderStatusSummaryService } from "./services/platform/admin-order-status-summary.mjs";
@@ -136,6 +138,7 @@ const COIN_COMMERCE_STORE_FIELDS = Object.freeze([
   "listOrders",
   "claimDueCaptures",
   "captureClaimedOrder",
+  "diagnoseDanglingOrderHolds",
   "recoverNonTerminalOrders",
   "claimNextFulfillmentCommand",
   "completeFulfillmentCommand",
@@ -1327,7 +1330,12 @@ function durableEdgeCredentialOrders({ controlStore, materialStore, nodeId } = {
         validUntil: binding.validUntil,
         edgeChannelRef: nodeId || binding.nodeId,
         edgeCredentialRef: materialSummary.credentialRef,
-        edgeMaterialDigest: materialSummary.materialDigest
+        edgeMaterialDigest: materialSummary.materialDigest,
+        // V-04 narrow (2026-11-27): visibility marker only. This order is
+        // produced by the legacy path because no portal access request
+        // exists for the binding; the marker does not change dedup,
+        // priority, or lifecycle handling (those read only known fields).
+        requestStatus: null
       };
     })
     .filter(Boolean);
@@ -1556,6 +1564,7 @@ export function createRuntimeState(options = {}) {
   const trafficUsageCollectionScope = normalizeTrafficUsageCollectionScope(options.trafficUsageCollectionScope);
   const rootDir = rootPathFrom(options.rootDir || new URL("..", import.meta.url));
   const env = options.env || process.env;
+  const c1AgentAuthorityMode = parseAgentAuthorityMode(env.C1_AGENT_AUTHORITY_MODE);
   const releaseIdentity = loadControlPlaneReleaseIdentity({
     path: env.CONTROL_PLANE_RELEASE_IDENTITY_PATH
   });
@@ -1952,7 +1961,27 @@ export function createRuntimeState(options = {}) {
     ownsSubscriptionStore ? createSqliteSubscriptionStore({ dbPath: subscriptionDbPath }) : null
   );
   const ownsControlStore = !options.platformControlStore;
-  const platformControlStore = options.platformControlStore || createSqliteSubscriptionControlStore({ dbPath: controlDbPath });
+  // D1 control-plane read path (2026-11-26): the client is built only
+  // when the process environment carries all three values
+  // (CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
+  // CLOUDFLARE_D1_DATABASE_ID/D1_DATABASE_ID). Otherwise null, and the
+  // control store keeps serving from local SQLite. Constructing the
+  // client does not activate D1_ACTIVE, does not change the write path,
+  // and does not change subscription delivery: the sync reads stay the
+  // serving path until callers switch to the Async methods.
+  const d1ReadClient = options.d1ReadClient
+    ?? createD1ReadClientFromEnv(env);
+  const platformControlStore = options.platformControlStore || createSqliteSubscriptionControlStore({
+    dbPath: controlDbPath,
+    d1ReadClient,
+  });
+  try {
+    wireLegacyAgentFence(null, platformControlStore, c1AgentAuthorityMode);
+  } catch (error) {
+    if (ownsControlStore) platformControlStore.close?.();
+    if (ownsSubscriptionStore) subscriptionStore?.close?.();
+    throw error;
+  }
   if (coinsCommercePlanSwitchEnabled) {
     let planSwitchSchemaReady = false;
     try {
@@ -2651,7 +2680,7 @@ export function createRuntimeState(options = {}) {
       tokenSha256: optionalEnvText(env.EDGE_DATA_PLANE_AGENT_TOKEN_SHA256 || env.EDGE_DATA_PLANE_AGENT_TOKEN_HASH)
     }] : [])
   ];
-  const dataPlaneAgentService = options.dataPlaneAgentService || (
+  const unguardedDataPlaneAgentService = options.dataPlaneAgentService || (
     dataPlaneAgentRoutesEnabled
       ? createDataPlaneAgentService({
         controlStore: platformControlStore,
@@ -2660,6 +2689,7 @@ export function createRuntimeState(options = {}) {
       })
       : null
   );
+  const dataPlaneAgentService = wireLegacyAgentFence(unguardedDataPlaneAgentService, platformControlStore, c1AgentAuthorityMode);
   let coinCommerceStore = null;
   let adsConsentStore = options.adsConsentStore || null;
   let ownsAdsConsentStore = false;

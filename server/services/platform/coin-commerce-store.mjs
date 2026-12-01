@@ -53,6 +53,7 @@ import {
   validateAccountResourceAuthorityCommerceSchema
 } from "./account-resource-authority-commerce-migrations.mjs";
 import { DATA_PACK_TECHNICAL_VALID_UNTIL } from "./usage-billing-cycle.mjs";
+import { assertWritable, isWriterAuthorityError, readWriterAuthority, WRITER_PHASES } from "./single-writer-authority.mjs";
 
 const BUSY_TIMEOUT_MS = 2_000;
 const DEFAULT_CANCEL_WINDOW_MS = 3_000;
@@ -96,6 +97,7 @@ const STORE_METHODS = [
   "listOrders",
   "claimDueCaptures",
   "captureClaimedOrder",
+  "diagnoseDanglingOrderHolds",
   "recoverNonTerminalOrders",
   "claimNextFulfillmentCommand",
   "completeFulfillmentCommand",
@@ -145,6 +147,14 @@ function commerceError(code) {
   return error;
 }
 
+// V-04 narrow diagnostics (2026-11-27): count-only log line. Never include
+// an identifier; the diagnostic rows themselves carry the markers.
+function logV04Diagnostic(kind, count) {
+  if (count > 0) {
+    console.warn(`v04 unmigrated diagnostic: kind=${kind} count=${count}`);
+  }
+}
+
 function isCommerceError(error) {
   return (
     KNOWN_CODES.has(error?.code)
@@ -154,6 +164,11 @@ function isCommerceError(error) {
 
 function normalizeError(error) {
   if (isCommerceError(error)) return error;
+  // D1 Stage 1B: a writer-fence rejection keeps its own code so callers
+  // (and the migration coordinator) can tell a frozen / D1-active
+  // database apart from an infrastructure failure. Any other
+  // non-commerce error still maps to commerce_infrastructure_error.
+  if (isWriterAuthorityError(error)) return error;
   if (error?.code === "wallet_not_active") {
     return commerceError("wallet_not_active");
   }
@@ -579,15 +594,45 @@ export function createSqliteCoinCommerceStore(options = {}) {
   // Drops queued recovery enqueues without writing anything. Used when
   // the transaction that queued them has failed: those orders must never
   // be flushed later against state the transaction did not commit.
+  // Returns the number of enqueues dropped (U-F11 J2: the freeze drain
+  // records the discarded count in its receipt).
   function discardAdsRecoveryEnqueues(orderRefs) {
+    let discarded = 0;
     for (const orderRef of adsRecoveryBatch(orderRefs)) {
-      pendingAdsRecoveryEnqueues.delete(orderRef);
+      if (pendingAdsRecoveryEnqueues.delete(orderRef)) discarded += 1;
     }
+    return discarded;
+  }
+
+  // U-F11 J2: the freeze drain reads the queue length before discarding
+  // it, so the drain receipt can prove discarded == queued-before.
+  function pendingAdsRecoveryEnqueueCount() {
+    return pendingAdsRecoveryEnqueues.size;
   }
 
   function flushAdsRecoveryEnqueues(orderRefs) {
     const refs = adsRecoveryBatch(orderRefs);
     if (refs.length === 0) return;
+    // U-F11 J1: phase gate. Measurement flush writes real rows into
+    // the frozen database (platform_ads_conversion_outbox), so it must
+    // stop while the writer is not BWH_ACTIVE: FROZEN, D1_ACTIVE and
+    // RECOVERY all discard the batch without writing. A missing or
+    // unreadable authority record fails closed the same way
+    // (measurement only: never throws a business error). Only
+    // BWH_ACTIVE proceeds. The check is read-only and never installs
+    // authority. It runs before the ads-binding check and before the
+    // in-transaction self-guard, so a frozen flush discards even when
+    // the binding is on.
+    let current = null;
+    try {
+      current = readWriterAuthority(db);
+    } catch {
+      current = null;
+    }
+    if (current?.phase !== WRITER_PHASES.BWH_ACTIVE) {
+      discardAdsRecoveryEnqueues(refs);
+      return;
+    }
     if (!adsBindingEnabled()) {
       discardAdsRecoveryEnqueues(refs);
       return;
@@ -962,7 +1007,21 @@ export function createSqliteCoinCommerceStore(options = {}) {
     );
   }
 
+  // D1 Stage 1B: phase-only writer fence for the commerce connection.
+  // Every named write transaction below calls this as its first
+  // statement, inside the same BEGIN IMMEDIATE transaction as the
+  // business writes. The fence installs authority for an uninstalled legacy
+  // database on first use and enforces the existing state thereafter. A frozen
+  // / D1-active database rejects the write before any ledger, order, or
+  // receipt effect. Internal writers hold no coordinator receipt, so no
+  // epoch is matched here; epoch matching stays with the
+  // coordinator-guarded path.
+  function assertCommerceWritable() {
+    assertWritable(db);
+  }
+
   const publishTransaction = db.transaction((normalizedOffer) => {
+    assertCommerceWritable();
     const existing = findOfferVersion(normalizedOffer.offerVersionRef);
     if (existing) {
       const projected = offerFromRow(existing);
@@ -1007,6 +1066,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const bootstrapTransaction = db.transaction((normalizedOffers) => {
+    assertCommerceWritable();
     const pending = [];
     for (const normalizedOffer of normalizedOffers) {
       const existing = findOfferVersion(normalizedOffer.offerVersionRef);
@@ -1128,6 +1188,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const retireTransaction = db.transaction(({ offerRef, offerVersionRef }) => {
+    assertCommerceWritable();
     const row = db.prepare(`
       select * from platform_coin_commerce_offer_versions
        where offer_ref = ? and offer_version_ref = ?
@@ -1200,6 +1261,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const createQuoteTransaction = db.transaction((request) => {
+    assertCommerceWritable();
     requireAccount(request.accountId);
     const authority = authorityEnabled
       ? resolveCurrentAuthority(request.accountId)
@@ -1907,18 +1969,26 @@ export function createSqliteCoinCommerceStore(options = {}) {
     }
     const hold = db.prepare(`
       select h.*,
+             w.wallet_ref as joined_wallet_ref,
              w.account_id as wallet_account_id,
              w.status as wallet_status,
              w.version as wallet_version,
              w.created_at as wallet_created_at,
              w.updated_at as wallet_updated_at
         from platform_coin_holds h
-        join platform_coin_wallets w on w.wallet_ref = h.wallet_ref
+        left join platform_coin_wallets w on w.wallet_ref = h.wallet_ref
        where h.hold_ref = ?
     `).get(order.hold_ref);
+    // A missing hold and a present hold whose wallet is missing are
+    // distinct diagnostic states. Both remain invalid.
+    if (!hold) {
+      return { valid: false, hold: null, holdMissing: true };
+    }
+    if (hold.joined_wallet_ref === null) {
+      return { valid: false, hold: null, walletMissing: true };
+    }
     if (
-      !hold
-      || !isSafeWalletReference(hold.hold_ref)
+      !isSafeWalletReference(hold.hold_ref)
       || !isSafeWalletReference(hold.wallet_ref)
       || hold.wallet_account_id !== order.account_id
       || !["active", "frozen", "closed"].includes(hold.wallet_status)
@@ -2243,6 +2313,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const confirmTransaction = db.transaction((request) => {
+    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     const replay = resolveReceiptReplay({
       operationType: "confirm_order",
@@ -2485,6 +2556,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const cancelTransaction = db.transaction((request) => {
+    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     const replay = resolveReceiptReplay({
       operationType: "cancel_order",
@@ -2875,6 +2947,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
 
   const planSwitchCapture = planSwitchEnabled ? createPlanSwitchCaptureParticipant(db) : null;
   const claimCapturesTransaction = db.transaction((limit) => {
+    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     const rows = db.prepare(`
       select order_ref
@@ -3347,6 +3420,11 @@ export function createSqliteCoinCommerceStore(options = {}) {
     },
     complete(input) {
       return initialConfirmationAction(() => {
+        // U-F8/U-F13 (W-063): phase fence, first statement. This
+        // participant runs inside a caller's transaction; the fence is
+        // the first statement of this callback, before any of the
+        // receipt/command/order writes below.
+        assertCommerceWritable();
         const value = assertPlainObject(input);
         assertExactDataFields(value, new Set(["confirmationRef"]));
         const row = initialConfirmationRow("confirmation", normalizeReference(value.confirmationRef));
@@ -3554,6 +3632,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   function captureOrderBody(orderRef, { recovery = false, occurredAtOverride } = {}) {
+    assertCommerceWritable();
     const occurredAt = occurredAtOverride ?? readDatabaseUtc(db);
     const order = findOrder(orderRef);
     if (!order) throw commerceError("commerce_not_found");
@@ -3808,6 +3887,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const recoverTransaction = db.transaction((request) => {
+    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     let auditRows = [];
     let actionRows = [];
@@ -3974,6 +4054,43 @@ export function createSqliteCoinCommerceStore(options = {}) {
     };
   });
 
+  // V-04 narrow diagnostic (2026-11-27): read/audit visibility only.
+  // Reports a missing hold separately from a present hold missing its wallet.
+  // Keep this query separate from selectAuditRecoveryRows, which feeds
+  // recoverTransaction. Both missing edges stay fail-closed.
+  function diagnoseDanglingOrderHolds(diagnoseInput = {}) {
+    return execute(() => {
+      const value = assertPlainObject(diagnoseInput);
+      assertExactDataFields(value, new Set(["limit"]), new Set());
+      const limit = value.limit === undefined ? 100 : normalizeLimit(value.limit);
+      const rows = db.prepare(`
+        select o.order_ref, o.account_id, o.amount_units, o.payment_status,
+               o.hold_ref, o.updated_at,
+               h.hold_ref as joined_hold_ref
+          from platform_coin_commerce_orders o
+          left join platform_coin_holds h on h.hold_ref = o.hold_ref
+          left join platform_coin_wallets w on w.wallet_ref = h.wallet_ref
+         where o.payment_status in ('held', 'capture_pending', 'captured', 'capture_failed')
+           and (h.hold_ref is null or w.wallet_ref is null)
+         order by o.updated_at, o.order_ref
+         limit ?
+      `).all(limit);
+      const unmigratedRows = rows.map((row) => ({
+        orderRef: row.order_ref,
+        accountId: row.account_id,
+        amountUnits: row.amount_units,
+        paymentStatus: row.payment_status,
+        holdRef: row.hold_ref,
+        ...(row.joined_hold_ref === null ? { holdMissing: true } : { walletMissing: true })
+      }));
+      logV04Diagnostic("order-holds", unmigratedRows.length);
+      return {
+        unmigratedCount: unmigratedRows.length,
+        unmigratedRows
+      };
+    });
+  }
+
   function recoverNonTerminalOrders(recoverInput) {
     return execute(() => {
       const value = assertPlainObject(recoverInput);
@@ -4019,6 +4136,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const claimCommandTransaction = db.transaction((leaseMs) => {
+    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     const command = db.prepare(`
       select c.*
@@ -4156,6 +4274,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const completeCommandTransaction = db.transaction((request) => {
+    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     const command = db.prepare(`
       select * from platform_coin_commerce_fulfillment_commands
@@ -4304,6 +4423,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   ]);
 
   const failCommandTransaction = db.transaction((request) => {
+    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     const command = db.prepare(`
       select * from platform_coin_commerce_fulfillment_commands
@@ -4393,6 +4513,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const nextWakeTransaction = db.transaction(() => {
+    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     const candidates = [];
     for (const command of db.prepare(`
@@ -4541,6 +4662,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
     listOrders,
     claimDueCaptures,
     captureClaimedOrder,
+    diagnoseDanglingOrderHolds,
     recoverNonTerminalOrders,
     claimNextFulfillmentCommand,
     completeFulfillmentCommand,
@@ -4555,7 +4677,8 @@ export function createSqliteCoinCommerceStore(options = {}) {
     database: db,
     participant: initialConfirmationParticipant,
     flushAdsRecoveryEnqueues,
-    discardAdsRecoveryEnqueues
+    discardAdsRecoveryEnqueues,
+    pendingAdsRecoveryEnqueueCount
   });
   return store;
 }
@@ -4582,6 +4705,7 @@ export function createCoinCommerceAdsRecoveryControls(input) {
   if (!binding || binding.database !== value.database) throw commerceError("invalid_store_contract");
   return Object.freeze({
     flushAdsRecoveryEnqueues: binding.flushAdsRecoveryEnqueues,
-    discardAdsRecoveryEnqueues: binding.discardAdsRecoveryEnqueues
+    discardAdsRecoveryEnqueues: binding.discardAdsRecoveryEnqueues,
+    pendingAdsRecoveryEnqueueCount: binding.pendingAdsRecoveryEnqueueCount
   });
 }

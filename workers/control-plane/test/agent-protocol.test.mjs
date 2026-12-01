@@ -31,6 +31,7 @@ function headersFor(agent, overrides = {}) {
     "x-agent-node-ref": overrides.nodeRef ?? agent.nodeRef,
     "x-agent-timestamp": overrides.timestamp ?? new Date().toISOString(),
     "x-agent-nonce": overrides.nonce ?? "nonce-" + crypto.randomUUID(),
+    "x-writer-epoch": overrides.writerEpoch ?? "3",
     "idempotency-key": overrides.idempotencyKey ?? "claim:" + agent.nodeRef + ":" + crypto.randomUUID(),
   };
 }
@@ -339,7 +340,7 @@ test("G4 Agent client replaces a pending claim key when its authorized channel s
       const response = await fetchDesired(
         mf,
         agent,
-        { ...headers, "idempotency-key": idempotencyKey },
+        { ...headers, "x-writer-epoch": "3", "idempotency-key": idempotencyKey },
         channelRefs,
       );
       if (!response.ok) {
@@ -354,7 +355,7 @@ test("G4 Agent client replaces a pending claim key when its authorized channel s
       return envelope;
     },
     async submitReceipt(receipt, { headers }) {
-      const response = await postReceipt(mf, agent, receipt, headers);
+      const response = await postReceipt(mf, agent, receipt, { ...headers, "x-writer-epoch": "3" });
       if (!response.ok) throw new Error("receipt HTTP " + response.status);
       await response.json();
     },
@@ -442,7 +443,7 @@ test("G4 Agent client defers receipts outside narrowed scope and resumes them wh
       const response = await fetchDesired(
         mf,
         agent,
-        { ...headers, "idempotency-key": idempotencyKey },
+        { ...headers, "x-writer-epoch": "3", "idempotency-key": idempotencyKey },
         channelRefs,
       );
       if (!response.ok) {
@@ -456,7 +457,7 @@ test("G4 Agent client defers receipts outside narrowed scope and resumes them wh
     },
     async submitReceipt(receipt, { headers }) {
       submittedChannels.push(receipt.channelRef);
-      const response = await postReceipt(mf, agent, receipt, headers);
+      const response = await postReceipt(mf, agent, receipt, { ...headers, "x-writer-epoch": "3" });
       if (!response.ok) {
         const body = await response.json().catch(() => null);
         const error = new Error("receipt HTTP " + response.status);
@@ -548,8 +549,13 @@ test("G4 Agent client completes the Worker/D1 loop and recovers a lost receipt r
   let loseFirstClaimResponse = true;
   let loseFirstReceiptResponse = true;
   let applyCount = 0;
+  const forwarded = [];
+  // This epoch is fixture-only; the test enters its synthetic D1_ACTIVE
+  // state during createWorker(). The transport itself must never add it.
+  const syntheticCoordinatorEpoch = 3;
   const transport = {
     async fetchDesiredState({ headers, channelRefs, idempotencyKey }) {
+      forwarded.push(["claim", headers["x-writer-epoch"]]);
       const response = await fetchDesired(
         mf,
         agent,
@@ -569,6 +575,7 @@ test("G4 Agent client completes the Worker/D1 loop and recovers a lost receipt r
       return envelope;
     },
     async submitReceipt(receipt, { headers }) {
+      forwarded.push(["receipt", headers["x-writer-epoch"]]);
       const response = await postReceipt(mf, agent, receipt, headers);
       if (!response.ok) throw new Error("receipt HTTP " + response.status);
       await response.json();
@@ -597,6 +604,8 @@ test("G4 Agent client completes the Worker/D1 loop and recovers a lost receipt r
     lock: createMemoryLock(),
     auth: { keyId: agent.keyId, token: agent.token },
     config: { dryRun: false, applyEnabled: true },
+    epochProvider: () => syntheticCoordinatorEpoch,
+    writerEpochForwarding: true,
     apply: async () => { applyCount += 1; },
   });
 
@@ -628,6 +637,9 @@ test("G4 Agent client completes the Worker/D1 loop and recovers a lost receipt r
     "SELECT status FROM agent_manifest_claims WHERE status = ? LIMIT 1",
   ).bind("completed").first();
   assert.equal(completedClaim.status, "completed");
+  assert.deepEqual(forwarded.map(([kind]) => kind),
+    ["claim", "claim", "receipt", "receipt", "receipt", "claim"]);
+  assert.ok(forwarded.every(([, epoch]) => epoch === "3"));
 });
 
 test("G4 rotation rejects tokens outside the Bearer authentication contract before reserving a key", async (t) => {
@@ -832,6 +844,13 @@ test("G4 expired overlap revokes only the candidate and retains the current key"
   await db.prepare(
     "UPDATE agent_api_credentials SET activated_at = ?, overlap_expires_at = ? WHERE key_id = ?",
   ).bind(activatedAt, expiredAt, nextKeyId).run();
+
+  const missingEpochHeaders = headersFor(agent, { keyId: nextKeyId, token: nextToken });
+  delete missingEpochHeaders["x-writer-epoch"];
+  const withoutEpoch = await fetchDesired(mf, agent, missingEpochHeaders);
+  assert.equal(withoutEpoch.status, 401);
+  assert.equal((await withoutEpoch.json()).error.code, "credential_overlap_expired");
+  assert.equal((await repository.findCredential(nextKeyId)).status, "overlap");
 
   const expiredResponse = await fetchDesired(
     mf,
