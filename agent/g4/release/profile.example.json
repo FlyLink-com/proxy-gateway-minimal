@@ -1,0 +1,11 @@
+{
+  "schema":"flylink-c1-agent-profile-v1",
+  "mode":"preflight-only",
+  "runtime":"hysteria2",
+  "workerOrigin":"https://replace-with-approved-worker.invalid",
+  "nodeRef":"replace-with-approved-bwh-node",
+  "channelRefs":["replace-with-approved-hysteria2-channel"],
+  "releaseManifestSha256":"replace-with-verified-release-manifest-sha256",
+  "applyEnabled":false,
+  "timerEnabled":false
+}

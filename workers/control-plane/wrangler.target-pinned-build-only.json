@@ -1,0 +1,24 @@
+{
+  "d1_databases": [
+    {
+      "database_name": "flylink-control-migration-l1-final",
+      "binding": "CONTROL_DB",
+      "database_id": "df4416ab-a22e-4d8c-a9e0-875155c3f0d3"
+    }
+  ],
+  "version_metadata": {
+    "binding": "C1_WORKER_VERSION"
+  },
+  "workers_dev": false,
+  "preview_urls": false,
+  "main": "src/index.mjs",
+  "vpc_services": [
+    {
+      "remote": true,
+      "service_id": "01a225e2-d79f-7072-b82b-296441724241",
+      "binding": "C1_SOURCE_AUTHORITY"
+    }
+  ],
+  "compatibility_date": "2025-06-01",
+  "name": "flylink-control-plane"
+}
