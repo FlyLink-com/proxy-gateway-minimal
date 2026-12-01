@@ -132,11 +132,11 @@ elif [ -s "$DIR/.test-stdout.txt" ]; then echo "FAIL f2-bad-tables: stdout not e
 elif ! grep -q 'unknown_table_in_tables_arg' "$DIR/.test-stderr.txt"; then echo "FAIL f2-bad-tables: missing unknown_table_in_tables_arg"; fail=1;
 elif ! grep -q 'nonexistent_table_xyz' "$DIR/.test-stderr.txt"; then echo "FAIL f2-bad-tables: missing bad table name"; fail=1;
 else echo "PASS f2-bad-tables (exit=2)"; fi
-# gA/gB：Yi 2026-11-27 亲跑的 A/B 反例（repro-v03.mjs，Yi 给的脚本原文）。
+# gA/gB：Yi 2026-11-27 亲跑的 A/B 反例（repro-v03.mjs，脱敏后形式，原文见冻结副本）。
 # 修后 A 须 exit 2（高水位与导出行数不符），B 须 exit 1（两条都算差异），均不报 PASS。
 # 注意：Node 22 在代理环境变量在场时会往 stderr 写 UNDICI-EHPA 警告，repro
 # 对 A 的报错做 JSON.parse(stderr) 会被警告打断——回归里先清掉代理变量再跑
-# repro（脚本本身不联网，清变量不影响比对；Yi 的脚本原文不动）。
+# repro（脚本本身不联网，清变量不影响比对；脚本文件本身不动）。
 env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy -u NODE_USE_ENV_PROXY "$NODE" "$DIR/repro-v03.mjs" "$SCRIPT" >"$DIR/.test-stdout.txt" 2>"$DIR/.test-stderr.txt"; rc=$?
 if [ "$rc" != 0 ]; then echo "FAIL repro-v03: runner exit=$rc want=0"; fail=1;
 else
