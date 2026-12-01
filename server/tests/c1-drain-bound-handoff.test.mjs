@@ -1,0 +1,363 @@
+import {createDrainBoundC1Handoff} from '../services/platform/c1/c1-drain-bound-handoff.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {readFileSync,mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {createC1HostLock,createC1SignedStage} from '../services/platform/c1/c1-async-signed-stage.mjs';
+import {createC1ScopedHandoff} from '../services/platform/c1/c1-scoped-handoff.mjs';
+import {runLocalFinalDelta,localProjectionDigest} from '../services/platform/c1/c1-final-delta-local.mjs';
+import {createC1Operator} from '../services/platform/c1/c1-cutover-operator.mjs';
+
+import {applyTargetReceipt,encode} from '../services/platform/c1/c1-target-offline.mjs';
+import {generateKeyPairSync,createHash,sign} from 'node:crypto';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+import {join} from 'node:path';
+import {openScopedCard9Candidate,installLocalCard9AgentScope} from '../services/platform/c1/c1-scoped-card9-local.mjs';
+import * as c from '../services/platform/c1/d1-card9-freeze-drain-coordinator.mjs';
+import * as f from '../services/platform/d1-stage2-freeze-drain.mjs';
+import { buildFreezeReceipt as buildAgentFreezeReceipt } from '../services/platform/c1/writer-freeze-receipt.mjs';
+import {wireLegacyAgentFence} from '../services/platform/c1-agent-startup.mjs';
+const root=fileURLToPath(new URL('../../',import.meta.url));
+const get=p=>import(pathToFileURL(join(root,'server/services',p)));
+const DB=createRequire(pathToFileURL(join(root,'package.json')))('better-sqlite3');
+const [creds,fixtures,authority,ctrl,orders,legacy]=await Promise.all([
+ 'platform/d1-stage2-credential-reconciliation.mjs','platform/d1-stage2-source-manifest.mjs','platform/single-writer-authority.mjs','platform/subscription-control-db.mjs','edge/order-credential-lifecycle.mjs','edge/data-plane-agent-service.mjs'
+].map(get));
+const {privateKey,publicKey}=generateKeyPairSync('ed25519');
+const iso='2026-11-29T04:00:00.000Z',end='2026-11-29T04:15:00.000Z',expiresAt=Date.parse(end);
+const pinned={source:'bwh-synthetic',target:'d1-synthetic',scope:'agent-only',version:'worker-fixture'};
+const snapshot='s2s-card9-offline',checkpoint='s2s-checkpoint';
+const base={...pinned,intent:'first',snapshot,checkpoint,initialEpoch:1,frozenEpoch:2,expiresAt};
+function target(t){
+ const db=new DB(':memory:'); t.after(()=>db.close());
+ for(const name of ['0005_writer_authority_guard_slice.sql','0006_writer_authority_insert_guard_slice.sql'])
+   db.exec(readFileSync(join(root,'workers/control-plane/migrations',name),'utf8'));
+ db.exec(readFileSync(new URL('../services/platform/c1/c1-target-candidate.sql',import.meta.url),'utf8'));
+ return db;
+}
+function transfer(db,{record,signature}) { return applyTargetReceipt(db,record,signature,{publicKey,pinned,now:()=>Date.parse(iso)}); }
+const mk=(t)=>{const db=new DB(':memory:');t.after(()=>db.close());authority.ensureWriterAuthority(db);installLocalCard9AgentScope(db);return db;};
+function sourceFixture(t,d=null,targetObservation){
+ const db=mk(t);
+ db.exec(fixtures.SNAPSHOT_FIXTURE_DDL.platform_portal_edge_credentials);
+ creds.ensureCredentialVersionTracking(db);
+
+ let reports;
+ const open=({readPreparedTarget})=>openScopedCard9Candidate(db,{snapshotId:snapshot,now:()=>new Date(iso),privateKey,pinned,readReports:()=>reports,readPreparedTarget});
+ const scope=open({readPreparedTarget:targetObservation??((basis)=>{
+  if(!d)return null;
+  const row=d.prepare('SELECT phase,epoch FROM platform_writer_authority').get();
+  const receipt=d.prepare("SELECT intent,proof FROM c1_target_event WHERE intent=? AND kind='prepare'").get(basis.intent);
+  return {...row,...receipt,target:pinned.target};
+ })});
+ const co=scope.coordinator;
+ const schedulerQuiescence=f.buildSchedulerQuiescenceReceipt({snapshotId:snapshot,evidence:Object.fromEntries(f.SCHEDULER_JOBS.map(j=>[j.id,true]))});
+ const callbackDrain=f.buildCallbackDrainReceipt({snapshotId:snapshot,callbacks:[]});
+ const hwm=f.buildHwmCompletenessReceipt({snapshotId:snapshot,highWaterMark:{seq:7,snapshotId:snapshot},manifestSeq:7,rowCounts:{s2s_items:2}});
+ // Agent-scoped bundle: the write-lock receipt must be built by the c1/
+ // receipt builder, the same binding Lucky's c1/ freeze-drain copy used
+ // (it imported ./writer-freeze-receipt.mjs). The c1/ builder excludes
+ // platform_agent_writer_authority from the HWM; the master builder
+ // includes it, so a master-built bundle receipt can never match the
+ // c1/ coordinator's fresh T1 receipt HWM (freeze_t1_hwm_moved).
+ // Shape mirrors d1-stage2-freeze-drain.buildWriteLockReceipt exactly;
+ // no assertion, fixture datum, or expected value changes.
+ const agentWriteLock={kind:'write-lock',snapshotId:snapshot,
+  receipt:buildAgentFreezeReceipt(db,{snapshotId:snapshot,checkpointId:checkpoint,outstandingJobs:[]}),
+  doesNotProve:['scheduler quiescence','completed async callbacks','durable high-water mark completeness','safe cross-system freeze']};
+ const readinessBundle=f.buildFreezeReadinessBundle({snapshotId:snapshot,schedulerQuiescence,callbackDrain,hwmCompleteness:hwm,
+   writeLock:agentWriteLock,
+   credentialManifestHash:creds.buildCredentialVersionManifest(db,{snapshotId:snapshot}).manifestHash});
+ const coverageMatrix=c.buildWriterCoverageMatrix({fenced:Object.fromEntries(f.UNFENCED_WRITER_BASELINE.filter(x=>x.id!=='U-F17').map(x=>[x.id,'fixture']))});
+ const drainTracker=c.createDrainTracker({timeoutMs:60000,now:()=>new Date(iso)});
+ drainTracker.markSchedulerQuiesced();
+ for(let i=0;i<2;i++)drainTracker.recordHwmObservation({rowCounts:{s2s_items:2},maxUpdatedAt:{s2s_items:iso}});
+ const {freezeReceipt}=co.freeze({readinessBundle,coverageMatrix,drainTracker,checkpointId:checkpoint});
+ const t1=freezeReceipt.receiptDigest;
+ const instruction=co.issueSnapshotGateInstruction({freezeReceipt,schedulerQuiescence,callbackDrain,operator:'s2s-fixture',windowStart:iso,windowEnd:end});
+ const manifest=c.buildSnapshotGateManifest({snapshotId:snapshot,checkpointId:checkpoint,freezeReceiptDigest:t1,basename:'s2s.sqlite',sha256:'a'.repeat(64),byteCount:4096,createdAt:iso,quickCheck:true,foreignKeys:true,schemaVersion:1,journalMode:'delete'});
+ const bind=()=>co.bindSnapshotManifest({instruction,manifest,acceptance:{quickCheck:true,foreignKeys:true}});
+ const ctx={snapshotId:snapshot,freezeReceiptDigest:t1,manifestDigest:manifest.manifestDigest};
+ reports={deltaReport:c.buildDeltaCatchupReport({...ctx,confirmedEmpty:true}),verificationReport:c.buildTwoSidedVerificationReport({snapshotId:snapshot,context:{kind:'freeze-switch',...ctx},checks:Object.fromEntries(c.VERIFICATION_CHECK_IDS.map(id=>[id,{passed:true,detail:'fixture'}]))})};
+ const basis={...base,t1,manifest:manifest.manifestDigest,delta:reports.deltaReport.reportDigest,verification:reports.verificationReport.reportDigest};
+ const switchReports={...reports,c1ApprovalRef:'fixture-approval',handover:{verifiedBy:'fixture',verifiedAt:iso,receiptRef:'fixture'}};
+ const switchD1=()=>co.switchToD1({basis,...switchReports});
+ return {db,scope,co,basis,bind,switchD1,open,switchReports,setReports:r=>reports=r};
+}
+test('scoped source signs from its committed ledger and will not sign early activation',async t=>{
+ const d=target(t),{scope,basis,bind,switchD1}=sourceFixture(t,d);
+ bind();
+ const directory=mkdtempSync(join(tmpdir(),'c1-scope-'));
+ t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ const read=async intent=>{
+  const state=d.prepare('SELECT phase,epoch FROM platform_writer_authority').get();
+  const events=Object.fromEntries(d.prepare('SELECT kind,proof FROM c1_target_event WHERE intent=?').all(intent).map(e=>[e.kind,e.proof]));
+  return {...state,target:pinned.target,version:pinned.version,intent,acceptedEpoch:d.prepare('SELECT accepted_epoch FROM platform_writer_gate').get().accepted_epoch,
+   eventCount:d.prepare('SELECT count(*) AS n FROM c1_target_event').get().n,prepareProof:events.prepare,activationProof:events.activate,abortProof:events.abort};
+ };
+ const run=createC1SignedStage({pinned:{...pinned,intent:basis.intent},publicKey,signFromSource:scope.signCurrent,
+   target:{read,apply:async signed=>transfer(d,signed)},withHostLock:createC1HostLock(join(directory,'cutover.lock')),now:()=>Date.parse(iso)});
+ assert.equal((await run('activate',basis)).code,'c1_stage_source_unverified');
+ assert.equal((await run('prepare',basis)).status,'confirmed');
+ assert.equal((await run('activate',basis)).code,'c1_stage_source_unverified');
+ switchD1();
+ assert.equal((await run('activate',basis)).status,'confirmed');
+ assert.equal((await read(basis.intent)).acceptedEpoch,0);
+});
+test('one scoped Card 9 T2 activates D1, blocks old Agent writes, retains real order receipt and notice on same BWH',t=>{
+ const d=target(t), {scope,db,basis,bind,switchD1}=sourceFixture(t,d);
+ assert.equal(authority.readWriterAuthority(db).phase,'BWH_ACTIVE');
+ assert.equal(scope.state().phase,'FROZEN');
+ assert.throws(()=>scope.signCurrent('prepare',basis),{code:'c1_coordinator_snapshot_unbound'});
+ bind();
+ scope.signCurrent('prepare',basis);
+ assert.throws(switchD1,{code:'c1_target_prepare_unverified'});
+ assert.equal(scope.state().phase,'FROZEN');
+ assert.equal(transfer(d,scope.signCurrent('prepare',basis)).state.phase,'FROZEN');
+ assert.throws(()=>scope.signCurrent('prepare',{...basis,intent:'different'}),{code:'c1_scope_basis_mismatch'});
+ assert.throws(()=>scope.signCurrent('activate',basis),{code:'c1_receipt_not_current'});
+ const result=switchD1();
+ const signed=scope.signCurrent('activate',basis);
+ assert.equal(signed.record.sourceProof,result.coordinatorReceipt.receiptDigest);
+ assert.equal(transfer(d,signed).state.epoch,3);
+ assert.equal(transfer(d,signed).replayed,true);
+ d.exec('CREATE TABLE test_business(id TEXT PRIMARY KEY)');
+ assert.throws(()=>d.exec('UPDATE platform_writer_gate SET accepted_epoch=2'),/authority_denied/);
+ d.exec("BEGIN; UPDATE platform_writer_gate SET accepted_epoch=3; INSERT INTO test_business VALUES('synthetic'); COMMIT;");
+ assert.equal(d.prepare('SELECT count(*) AS n FROM test_business').get().n,1);
+ assert.equal(scope.state().phase,'D1_ACTIVE');
+ assert.equal(authority.readWriterAuthority(db).phase,'BWH_ACTIVE');
+ assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='d1_freeze_drain_coordinator_log'").get().n,0);
+ const control=ctrl.createSqliteSubscriptionControlStore({database:db});
+ const channel='synthetic-channel',desired='desired-synth';
+ const old=wireLegacyAgentFence(legacy.createDataPlaneAgentService({controlStore:control}),control,'scoped');
+ for(const method of ['recordLease','recordReceipt','getDesiredState','getCredentialMaterials'])
+   assert.throws(()=>old[method]({nodeRef:'node-1'},{}),{code:'agent_write_authority_not_bwh'});
+ assert.equal(db.prepare('SELECT count(*) AS n FROM platform_edge_apply_receipts').get().n,0);
+ control.recordEdgeDesiredStateNotification({id:'notification-1',nodeRef:'node-1',channelRef:channel,desiredStateRef:desired,generation:'gen_0123456789abcdef01234567',reason:'order',createdAt:iso});
+ const order={id:'order-1',portalUserRef:'user-1',status:'delivered',expiresAt:'2099-01-01T00:00:00.000Z',edgeCredentialRef:'edgecred_order_1',edgeMaterialDigest:'digest_order_1',edgeChannelRef:channel};
+ const retained=orders.createOrderCredentialLifecycleService({
+  channelRef:channel,nowFn:()=>iso,executeProductionMutation:true,listOrders:()=>[order],listCurrentCredentials:()=>[],
+  runtimeAdapter:{applyCredentialReconciliation:()=>({status:'applied',mutation:true,configTest:{exitCode:0,ok:true},service:{active:true,restarted:true},listener:{udp443:true},appliedAt:iso})},
+  receiptStore:control,receiptIdFactory:()=> 'receipt-synth',desiredStateRefFactory:()=>desired
+ });
+ assert.equal(retained.reconcileOrderLifecycle({reason:'order_created',order}).ok,true);
+ assert.equal(control.getEdgeApplyReceipt('receipt-synth').status,'applied');
+ assert.equal(control.getEdgeDesiredStateNotification('notification-1').status,'applied');
+});
+test('scoped T5 before snapshot acceptance reopens only BWH scope; cannot forge D1 activation',t=>{
+ const {scope,db,basis,co}=sourceFixture(t), d=target(t);
+ co.unfreeze({reason:'snapshot did not bind',voidedFreezeReceiptRef:basis.t1});
+ assert.equal(scope.state().phase,'BWH_ACTIVE');
+ assert.equal(scope.state().epoch,3);
+ assert.equal(scope.guarded(()=>42),42);
+ assert.equal(authority.readWriterAuthority(db).epoch,1);
+ assert.throws(()=>scope.signCurrent('activate',basis),{code:'c1_receipt_not_current'});
+ assert.equal(d.prepare('SELECT phase FROM platform_writer_authority').get().phase,'BWH_ACTIVE');
+});
+test('scoped T5 after target prepare retires the exact intent on both sides',t=>{
+ const d=target(t), {scope,db,basis,bind,co}=sourceFixture(t,d);
+ bind();transfer(d,scope.signCurrent('prepare',basis));
+ co.unfreeze({reason:'target ready but cancelled before T2',voidedFreezeReceiptRef:basis.t1});
+ assert.equal(transfer(d,scope.signCurrent('abort',basis)).state.phase,'BWH_ACTIVE');
+ assert.equal(scope.state().epoch,3);
+ assert.equal(authority.readWriterAuthority(db).epoch,1);
+ assert.throws(()=>scope.signCurrent('activate',basis),{code:'c1_receipt_not_current'});
+});
+function driver(t,{lose=null,readUnavailable=false,alterDelta=false,omitDelta=false,alternateCutoff=false}={}){
+ const d=target(t),ctx=sourceFixture(t,d);
+ let blockRead=readUnavailable, corrupt=false, calls=0;
+ const repo={
+  read(intent){
+   if(blockRead)throw Error('unavailable simulation');
+   const x=d.prepare('SELECT phase,epoch FROM platform_writer_authority').get();
+   const rows=d.prepare('SELECT kind,proof FROM c1_target_event WHERE intent=?').all(intent);
+   const receipts=Object.fromEntries(rows.map(r=>[r.kind,r.proof]));
+   return {...x,intent:rows.length?intent:null,prepareProof:corrupt?'bad':receipts.prepare,activationProof:receipts.activate,
+    ...pinned,verified:true,acceptedEpoch:d.prepare('SELECT accepted_epoch FROM platform_writer_gate').get().accepted_epoch};
+  },
+  apply(signed){
+    calls++;
+    if(lose==='before'&&signed.record.kind==='activate'){lose=null;throw Error('no commit');}
+    const result=transfer(d,signed);
+    if(lose==='after'&&signed.record.kind==='activate'){lose=null;throw Error('ACK lost');}
+    return result;
+  }
+ };
+ const baseline=new DB(':memory:'),frozenSource=new DB(':memory:'),deltaTarget=d;
+ for(const db of [baseline,frozenSource,deltaTarget]){
+   if(db!==d)t.after(()=>db.close());db.exec("CREATE TABLE c1_rehearsal_rows (id TEXT PRIMARY KEY, value TEXT); INSERT INTO c1_rehearsal_rows VALUES('a','before'),('b','obsolete');");
+ }
+ frozenSource.exec("UPDATE c1_rehearsal_rows SET value='after' WHERE id='a'; DELETE FROM c1_rehearsal_rows WHERE id='b'; INSERT INTO c1_rehearsal_rows VALUES('c','new');");
+ const mapping={c1_rehearsal_rows:{pk:['id'],columns:['value']}};
+ const readFinalDelta=basis=>{
+   if(omitDelta)return undefined;
+   const expected={snapshotId:basis.snapshot,manifestDigest:basis.manifest,freezeDigest:basis.t1,cutoff:iso,targetUuid:basis.target,
+    workerVersion:basis.version,baseExportDigest:localProjectionDigest(baseline,mapping)};
+   const res=runLocalFinalDelta({baseline,frozenSource,target:deltaTarget,mapping,expected,
+     readFrozenSource:()=>({...expected,phase:ctx.scope.state().phase,cutoff:alternateCutoff?end:iso}),
+     readTarget:()=>({...expected,phase:repo.read(basis.intent).phase}),
+     now:()=>new Date(iso),
+     afterCommit:(seq)=>{if(alterDelta&&seq===3)deltaTarget.exec("UPDATE c1_rehearsal_rows SET value='unexpected' WHERE id='c'");}});
+   return res.delta;
+ };
+ const op=createC1Operator({mode:'local-rehearsal',source:ctx.scope,target:repo,pinned,now:()=>Date.parse(iso),withOperatorLock:fn=>fn(),readFinalDelta});
+ ctx.bind();
+ return {...ctx,op,repo,readFinalDelta,calls:()=>calls,block:()=>{blockRead=true;},corrupt:()=>{corrupt=true;}};
+}
+function asyncHandoff(t,f,{beforePostRead,afterSourceCommit,sourceReply,finalTableScope=['c1_rehearsal_rows'],drain}={}){
+ const directory=mkdtempSync(join(tmpdir(),'c1-handoff-'));
+ t.after(()=>rmSync(directory,{recursive:true,force:true}));
+ let commits=0;
+ const run=(drain?createDrainBoundC1Handoff:createC1ScopedHandoff)({
+  ...drain,
+  openSource:opts=>{
+   const src=f.open(opts);
+   return {...src,coordinator:{...src.coordinator,switchToD1:args=>{
+    commits++;
+    const reply=src.coordinator.switchToD1(args);
+    afterSourceCommit?.(args);
+    return sourceReply?sourceReply(reply):reply;
+   }}};
+  },
+  pinned:{...pinned,intent:f.basis.intent},publicKey,now:()=>Date.parse(iso),
+  lockPath:join(directory,'cutover.lock'),readSwitchReports:()=>f.switchReports,finalTableScope,readFinalDelta:f.readFinalDelta,
+  target:{read:async intent=>{
+   if(f.calls()===2)await beforePostRead?.();
+   const row=f.repo.read(intent);
+   return {...row,intent,eventCount:row.activationProof?2:row.prepareProof?1:0};
+  },apply:f.repo.apply}
+ });
+ return {run,commits:()=>commits};
+}
+test('same lock spans real scoped T2 and D1 readback; a competing operator cannot sign or commit',async t=>{
+ const f=driver(t,{lose:'after'});
+ let release,reached;
+ const barrier=new Promise(resolve=>{release=resolve;}), arrived=new Promise(resolve=>{reached=resolve;});
+ const h=asyncHandoff(t,f,{beforePostRead:async()=>{reached();await barrier;}});
+ assert.equal((await h.run('prepare',f.basis)).status,'confirmed');
+ const first=h.run('commit',f.basis);
+ await Promise.race([arrived,first.then(()=>{throw Error('commit did not reach target readback');})]);
+ try{
+  assert.equal(f.scope.state().phase,'D1_ACTIVE');
+  await assert.rejects(h.run('commit',f.basis),{code:'c1_lock_held'});
+ }finally{release();}
+ assert.equal((await first).status,'confirmed');
+ assert.equal(h.commits(),1);assert.equal(f.calls(),2);
+ assert.equal((await h.run('activate',f.basis)).status,'already-recorded');
+});
+test('source outcome unknown retains the same lock, performs no activation, and prevents blind retry',async t=>{
+ const f=driver(t);
+ const h=asyncHandoff(t,f,{afterSourceCommit:()=>{throw Error('source confirmation lost');}});
+ assert.equal((await h.run('prepare',f.basis)).status,'confirmed');
+ assert.equal((await h.run('commit',f.basis)).status,'unknown');
+ await assert.rejects(h.run('activate',f.basis),{code:'c1_lock_held'});
+ assert.equal(f.scope.state().phase,'D1_ACTIVE');
+ assert.equal(f.repo.read(f.basis.intent).phase,'FROZEN');
+ assert.equal(h.commits(),1);assert.equal(f.calls(),1);
+});
+test('wrong scope or cutoff does not invoke the source committer',async t=>{
+ for(const options of [{cutoff:true},{cutoff:false}]){
+  const f=driver(t,{alternateCutoff:options.cutoff});
+  const h=asyncHandoff(t,f,options.cutoff?{}:{finalTableScope:['other_table']});
+  assert.equal((await h.run('prepare',f.basis)).status,'confirmed');
+  assert.equal((await h.run('commit',f.basis)).status,'stopped');
+  assert.equal(h.commits(),0);assert.equal(f.calls(),1);
+  assert.equal(f.scope.state().phase,'FROZEN');
+ }
+});
+test('mismatched source commit proof never reaches the D1 activation write',async t=>{
+ const f=driver(t), h=asyncHandoff(t,f,{sourceReply:()=>({coordinatorReceipt:{receiptDigest:'f'.repeat(64)}})});
+ assert.equal((await h.run('prepare',f.basis)).status,'confirmed');
+ assert.equal((await h.run('commit',f.basis)).status,'unknown');
+ assert.equal(f.scope.state().phase,'D1_ACTIVE');
+ assert.equal(f.repo.read(f.basis.intent).phase,'FROZEN');
+ assert.equal(f.calls(),1);
+ await assert.rejects(h.run('activate',f.basis),{code:'c1_lock_held'});
+});
+test('operator confirms exact durable activation when ACK is lost after commit; resume does not reapply',t=>{
+ const f=driver(t,{lose:'after'});
+ assert.deepEqual(f.op.prepare(f.basis),{status:'prepared',trafficOpened:false});
+ assert.deepEqual(f.op.commit(f.basis,f.switchReports),{status:'activated',trafficOpened:false});
+ assert.deepEqual(f.op.resume(f.basis),{status:'activated',trafficOpened:false});
+ assert.equal(f.calls(),2);
+});
+test('operator parks partial commit, then resumes only the exact target; source T2 is not repeated',t=>{
+ const f=driver(t,{lose:'before'});
+ assert.equal(f.op.prepare(f.basis).status,'prepared');
+ assert.equal(f.op.commit(f.basis,f.switchReports).status,'activation_pending');
+ assert.equal(f.scope.state().phase,'D1_ACTIVE');
+ assert.equal(f.op.commit(f.basis,f.switchReports).status,'requires_resume');
+ assert.equal(f.calls(),2);
+ f.corrupt();assert.equal(f.op.resume(f.basis).status,'stop_target_mismatch');assert.equal(f.calls(),2);
+});
+test('operator refuses incorrect prepared readback and unknown results without source or target mutation',t=>{
+ const f=driver(t);
+ assert.equal(f.op.prepare(f.basis).status,'prepared');
+ f.corrupt();assert.equal(f.op.commit(f.basis,f.switchReports).status,'stop_target_mismatch');
+ assert.equal(f.scope.state().phase,'FROZEN');assert.equal(f.calls(),1);
+ f.block();assert.equal(f.op.commit(f.basis,f.switchReports).status,'stop_unknown');assert.equal(f.calls(),1);
+ assert.throws(()=>createC1Operator({mode:'production'}),{code:'c1_operator_requires_local_rehearsal'});
+});
+test('operator can explicitly resume a matching frozen target after partial commit',t=>{
+ const f=driver(t,{lose:'before'});f.op.prepare(f.basis);
+ assert.equal(f.op.commit(f.basis,f.switchReports).status,'activation_pending');
+ assert.equal(f.op.resume(f.basis).status,'activated');
+ assert.equal(f.op.resume(f.basis).status,'activated');
+ assert.equal(f.calls(),3);
+});
+test('C1 will not submit T2 for missing, mismatched-cutoff, or mismatched final data evidence',t=>{
+ for(const [options,code] of [[{omitDelta:true},'delta_context_mismatch'],[{alternateCutoff:true},'delta_source_cutoff_mismatch'],[{alterDelta:true},'comparison_not_complete']]){
+   const f=driver(t,options);
+   assert.equal(f.op.prepare(f.basis).status,'prepared');
+   assert.deepEqual(f.op.commit(f.basis,f.switchReports),{status:'stop_final_delta',trafficOpened:false,code});
+   assert.equal(f.scope.state().phase,'FROZEN');
+   assert.equal(f.calls(),1);
+ }
+});
+
+const collector=generateKeyPairSync('ed25519');
+function drainFixture(basis, changes={}, key=collector.privateKey){
+ const keys=['intent','source','target','scope','version','snapshot','t1','manifest','frozenEpoch'];
+ const record={...Object.fromEntries(keys.map(k=>[k,basis[k]])),kind:'c1-agent-drain-v1',
+  fencedReadAt:Date.parse(iso)-10,capturedAt:Date.parse(iso),sourceInventory:'1'.repeat(64),
+  nodeInventory:'2'.repeat(64),inflight:3,completed:2,stopped:1,unresolved:0,...changes};
+ return {record,signature:sign(null,encode(record),key)};
+}
+const drainDigest=e=>createHash('sha256').update(encode(e.record)).digest('hex');
+test('drain gate: exact trusted proof completes real local signed source-to-target handoff with writes closed',async t=>{
+ const f=driver(t);
+ const evidence=drainFixture(f.basis);
+ const h=asyncHandoff(t,f,{drain:{readDrain:()=>evidence,collectorKey:collector.publicKey,expectedDrainDigest:drainDigest(evidence)},
+  afterSourceCommit:args=>assert.match(args.handover.receiptRef,new RegExp('#drain-sha256:'+drainDigest(evidence)))});
+ assert.equal((await h.run('prepare',f.basis)).status,'confirmed');
+ assert.equal((await h.run('commit',f.basis)).status,'confirmed');
+ assert.equal(f.scope.state().phase,'D1_ACTIVE');
+ assert.equal(f.repo.read(f.basis.intent).phase,'D1_ACTIVE');
+ assert.equal(f.repo.read(f.basis.intent).acceptedEpoch,0);
+});
+for(const [label,get] of [
+ ['unresolved',b=>drainFixture(b,{unresolved:1})],
+ ['bad signature',b=>drainFixture(b,{},privateKey)],
+ ['wrong target',b=>drainFixture(b,{target:'wrong-d1'})],
+ ['missing',()=>null]
+]){
+ test('drain gate: '+label+' cannot sign prepare or write target',async t=>{
+  const f=driver(t);
+  const evidence=get(f.basis);
+  const h=asyncHandoff(t,f,{drain:{readDrain:()=>evidence,collectorKey:collector.publicKey,
+    expectedDrainDigest:evidence?drainDigest(evidence):'0'.repeat(64)}});
+  assert.equal((await h.run('prepare',f.basis)).status,'stopped');
+  assert.equal(f.scope.state().phase,'FROZEN');assert.equal(f.calls(),0);
+ });
+}
+test('drain gate: changed proof between prepare and commit stops before source commit',async t=>{
+ const f=driver(t);
+ let evidence=drainFixture(f.basis);
+ const h=asyncHandoff(t,f,{drain:{readDrain:()=>evidence,collectorKey:collector.publicKey,expectedDrainDigest:drainDigest(evidence)}});
+ assert.equal((await h.run('prepare',f.basis)).status,'confirmed');
+ evidence=drainFixture(f.basis,{nodeInventory:'f'.repeat(64)});
+ assert.equal((await h.run('commit',f.basis)).status,'stopped');
+ assert.equal(h.commits(),0);assert.equal(f.calls(),1);
+});
