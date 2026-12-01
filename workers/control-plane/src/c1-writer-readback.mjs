@@ -77,7 +77,7 @@ export async function handleC1WriterReadback(request,env){
     const p=JSON.parse(env.C1_WRITER_POLICY), version=env.C1_WORKER_VERSION?.id;
     if(!exact(p,["source","intent","nodeRef","channelRef","sourcePublicKey"]) ||
       ![p.source,p.intent].every(x=>typeof x==="string"&&IDENT.test(x)) ||
-      
+
       nodeRef!==p.nodeRef || channelRef!==p.channelRef || !UUID.test(version??"") ||
       typeof env.C1_SOURCE_AUTHORITY?.fetch!=="function" ||
       typeof env.C1_SOURCE_TRANSPORT_KEY!=="string" || !/^[A-Za-z0-9_-]{43}$/.test(env.C1_SOURCE_TRANSPORT_KEY) ||
