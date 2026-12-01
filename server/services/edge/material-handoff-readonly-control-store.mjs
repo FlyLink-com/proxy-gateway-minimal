@@ -102,6 +102,22 @@ export function createReadOnlyMaterialHandoffControlStore({ dbPath } = {}) {
   const db = new Database(safeDbPath, { readonly: true, fileMustExist: true });
 
   return {
+    // Keep all projection reads on one SQLite snapshot. The first read pins
+    // the DEFERRED transaction snapshot; nested read helpers use savepoints.
+    // Async callbacks are rejected so the transaction cannot commit early.
+    readSnapshot(callback) {
+      if (typeof callback !== "function") {
+        throw new TypeError("read snapshot callback is required");
+      }
+      return db.transaction(() => {
+        const result = callback();
+        if (result && typeof result.then === "function") {
+          throw new TypeError("read snapshot callback must be synchronous");
+        }
+        return result;
+      }).deferred();
+    },
+
     close() {
       db.close();
     },
