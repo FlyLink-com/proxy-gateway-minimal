@@ -5,6 +5,7 @@ import {
   ensureWriterAuthority,
   guardedTransaction,
 } from "./single-writer-authority.mjs";
+import { assertAgentScopeAvailable, guardLegacyAgentOperation } from "./c1-agent-startup.mjs";
 import { isMaskedEmailDisplay } from "./email-masking.mjs";
 import { IdentityBindingRepository } from "./d1-identity-binding-repository.mjs";
 import Database from "better-sqlite3";
@@ -10930,6 +10931,8 @@ export function createSqliteSubscriptionControlStore({
     diagnoseDanglingEdgeDesiredState,
     getLatestEdgeDesiredStateForChannelAsync,
     listPortalEdgeCredentialsAsync,
+    verifyLegacyAgentFenceAtStartup(mode) { return assertAgentScopeAvailable(db, { mode }); },
+    runLegacyAgentOperation(mode, callback) { return guardLegacyAgentOperation(db, mode, callback); },
     recordEdgeApplyReceipt,
     getEdgeApplyReceipt,
     listEdgeApplyReceipts,

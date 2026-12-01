@@ -7,6 +7,8 @@ on:
   pull_request:
     paths:
       - "workers/control-plane/**"
+      - "server/services/platform/rehearsal/**"
+      - "tools/run-plan50-tls-isolated.sh"
       - "agent/g4/**"
       - "scripts/d1-uf16-reconcile-local.mjs"
       - "package.json"
@@ -71,8 +73,9 @@ jobs:
         run: npm ci --omit=dev
       - name: Install Worker test dependencies
         run: npm ci
-      - name: Run tests
-        run: npm test
+      - name: Run tests with isolated Plan50 TLS fixtures
+        working-directory: .
+        run: bash tools/run-plan50-tls-isolated.sh --worker
       - name: Run C2 Worker configuration policy tests
         working-directory: .
         run: |
