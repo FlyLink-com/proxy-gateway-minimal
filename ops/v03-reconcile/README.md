@@ -1,5 +1,16 @@
 # v03-reconcile — BWH ↔ E4 脱敏逐行对账（V-03 数据对账件）
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: v03_reconcile
+  superseded_by: null
+  last_verified_at: 2026-12-01
+  production_authority: false
+```
+
+
 版本：1.3.0。只读命令行给定的两个导出文件与已批准偏差清单文件；不连网、
 不读任何凭证、不读 `.env`、不连任何 live 库。
 
