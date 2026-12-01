@@ -115,6 +115,13 @@ export function createC1HttpsSession({pinned,writerPublicKey,request=globalThis.
     if(!expected.includes(response.status)){
       let body;
       try {body=await readBoundedJson(response);} catch {}
+      // Preserve the claim-expiry signal: agent-client clears the persisted
+      // claim key only on code 'claim_expired' or statusCode 410. Collapsing
+      // it to c1_https_request_failed would retry the same expired claim key
+      // forever (every cycle gets 410 again). All other errors collapse as before.
+      if(body?.error?.code==='claim_expired' || response.status===410){
+        throw Object.assign(new Error('claim_expired'),{code:'claim_expired',statusCode:410});
+      }
       fail(WRITER_ERROR_CODES.has(body?.error?.code)?body.error.code:'c1_https_request_failed');
     }
     return readBoundedJson(response);
