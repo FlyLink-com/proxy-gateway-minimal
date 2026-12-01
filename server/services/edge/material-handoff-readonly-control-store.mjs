@@ -147,27 +147,44 @@ export function createReadOnlyMaterialHandoffControlStore({ dbPath } = {}) {
         where c.edge_channel_ref = ?
         order by c.edge_credential_ref asc, r.updated_at asc, r.id asc
       `).all(safeChannelRef);
-      const nowMs = Date.now();
-      const pack = readDataPackDesiredStateRows(db, safeChannelRef, nowMs);
+      const asOfMs = filters.asOfMs === undefined ? Date.now() : filters.asOfMs;
+      if (!Number.isSafeInteger(asOfMs) || asOfMs < 0) {
+        throw new Error("edge desired state asOfMs must be a non-negative safe integer");
+      }
+      if (filters.requireComplete !== undefined && typeof filters.requireComplete !== "boolean") {
+        throw new Error("edge desired state requireComplete must be a boolean");
+      }
+      const pack = readDataPackDesiredStateRows(db, safeChannelRef, asOfMs);
       const rows = [...portalRows, ...pack.rows];
       if (rows.length === 0) {
         return null;
       }
 
-      const activeRows = [...portalRows
+      const eligiblePortalRows = portalRows.filter((row) => (
+        ["delivered", "issued"].includes(row.request_status)
+        || (
+          row.request_status === "disabled"
+          && row.next_action === "traffic_supply_resume_pending"
+        )
+      ));
+      if (filters.requireComplete === true) {
+        for (const row of eligiblePortalRows) {
+          if (!row.edge_credential_ref
+            || !/^sha256:[0-9a-f]{64}$/.test(row.edge_material_digest ?? "")) {
+            throw new Error("edge desired state active credential material is incomplete");
+          }
+          if (!row.valid_until || !Number.isFinite(Date.parse(row.valid_until))) {
+            throw new Error("edge desired state active credential validity is incomplete");
+          }
+        }
+      }
+
+      const activeRows = [...eligiblePortalRows
         .map((row) => ({
           ...row,
           validUntilMs: Date.parse(row.valid_until)
         }))
-        .filter((row) => (
-          ["delivered", "issued"].includes(row.request_status)
-          || (
-            row.request_status === "disabled"
-            && row.next_action === "traffic_supply_resume_pending"
-          )
-        ))
-        .filter((row) => row.edge_credential_ref && row.edge_material_digest)
-        .filter((row) => row.valid_until && !Number.isNaN(row.validUntilMs) && row.validUntilMs > nowMs),
+        .filter((row) => row.validUntilMs > asOfMs),
         ...pack.activeRows];
       if (new Set(activeRows.map((row) => row.edge_credential_ref)).size !== activeRows.length) {
         throw new Error("edge desired state credential collision");
