@@ -60,6 +60,10 @@ import {
 import {
   createFreezeDrainCoordinator as createAgentCoordinator,
 } from "../services/platform/c1/d1-card9-freeze-drain-coordinator.mjs";
+import {
+  G1_TABLES,
+  G1_TABLE_NAMES,
+} from "../../tools/d1-stage2/g1-formal-diff-tables.mjs";
 
 const SNAPSHOT = "s2s-t07-hwm-001";
 const CHECKPOINT = "s2s-checkpoint-t07-001";
@@ -365,4 +369,87 @@ test("T07-6 a legacy receipt without hwmDefinition still verifies (historical ev
   assert.equal(legacyReceipt.hwmDefinition, undefined);
   assert.equal(verifyMasterFreezeReceipt(legacyReceipt), true);
   assert.equal(verifyC1FreezeReceipt(legacyReceipt), true);
+});
+
+// --- T07-7 (E2): one snapshot, three HWM views agree ----------------------
+//
+// E2 closes the residual HWM question left by #967: the two freeze
+// receipt builders agree (T07-1/2), but the G-1 formal diff consumes a
+// 30-table HWM (its --hwm file / hwm-kind cutoff evidence), and the
+// native-T1 normalizer derives 30-table counts from the freeze receipt
+// HWM (ops/l1-source/l1-normalize-native-t1.mjs: counts from
+// p[k].rowCount, scope check that all 30 tables are present). This test
+// proves, on one fixture database carrying the 30 tables plus both
+// authority tables plus two extra non-30 tables, that:
+//   (a) master and c1 readHighWaterMark are identical (table set,
+//       per-table row counts and maxUpdatedAt, totalRows);
+//   (b) both carry the same hwmDefinition (hwm-v1, both authority
+//       tables excluded);
+//   (c) the 30-table projection of either HWM has exactly the G-1 table
+//       set, the same per-table row counts as the fixture inserts, and
+//       a total equal to the 30-table row sum;
+//   (d) the authority tables contribute nothing to any HWM (excluded,
+//       1 row each) while the extra non-30 tables are present in the
+//       full HWM and absent from the projection, so totalRows reconciles
+//       exactly: full total = 30-table sum + extra-table sum.
+test("T07-7 master HWM, c1 HWM and the G-1 30-table projection agree on one snapshot", (t) => {
+  const db = new Database(":memory:");
+  t.after(() => { if (db.open) db.close(); });
+  const quote = (name) => `"${name.replaceAll('"', '""')}"`;
+  const expectedCounts = {};
+  for (const [index, table] of [...G1_TABLE_NAMES].sort().entries()) {
+    const { pk, columns } = G1_TABLES[table];
+    const allColumns = [...new Set([...pk, ...columns])];
+    db.exec(`create table ${quote(table)} (${allColumns.map((c) => `${quote(c)} text`).join(", ")}, primary key (${pk.map(quote).join(", ")}))`);
+    const rowCount = index % 3;
+    expectedCounts[table] = rowCount;
+    const insert = db.prepare(`insert into ${quote(table)} (${allColumns.map(quote).join(", ")}) values (${allColumns.map(() => "?").join(", ")})`);
+    for (let n = 0; n < rowCount; n += 1) {
+      insert.run(...allColumns.map((column) => (
+        column === "updated_at"
+          ? "2026-12-02T00:00:00.000Z"
+          : `SYNTH-e2-hwm-${table}-${column}-${n}`
+      )));
+    }
+  }
+  // Both authority tables installed with their single BWH_ACTIVE/1 row
+  // (the production shape); each must be excluded from every HWM.
+  ensureGlobalWriterAuthority(db, { now: FIXED_NOW });
+  ensureAgentWriterAuthority(db, { now: FIXED_NOW });
+  // Two extra non-30 tables: in the full HWM, out of the projection.
+  db.exec(`create table s2s_extra_one (id text primary key, updated_at text not null)`);
+  db.prepare(`insert into s2s_extra_one (id, updated_at) values ('SYNTH-e2-hwm-extra-0', '2026-12-02T00:00:00.000Z'), ('SYNTH-e2-hwm-extra-1', '2026-12-02T00:01:00.000Z')`).run();
+  db.exec(`create table s2s_extra_two (id text primary key)`);
+  db.prepare(`insert into s2s_extra_two (id) values ('SYNTH-e2-hwm-extra-0'), ('SYNTH-e2-hwm-extra-1'), ('SYNTH-e2-hwm-extra-2')`).run();
+
+  assert.equal(MASTER_HWM_DEFINITION, "hwm-v1:exclude=platform_writer_authority,platform_agent_writer_authority");
+  assert.equal(C1_HWM_DEFINITION, MASTER_HWM_DEFINITION);
+
+  const masterHwm = readMasterHighWaterMark(db);
+  const c1Hwm = readC1HighWaterMark(db);
+  assert.deepEqual(c1Hwm, masterHwm, "master and c1 HWM are identical on one snapshot");
+
+  const byTable = Object.fromEntries(masterHwm.tables.map((row) => [row.table, row]));
+  assert.equal(byTable.platform_writer_authority, undefined, "global authority table excluded");
+  assert.equal(byTable.platform_agent_writer_authority, undefined, "agent authority table excluded");
+  assert.equal(byTable.s2s_extra_one.rowCount, 2, "extra table 1 in full HWM");
+  assert.equal(byTable.s2s_extra_two.rowCount, 3, "extra table 2 in full HWM");
+
+  // The G-1 30-table projection: same rule the native-T1 normalizer
+  // uses (counts from p[k].rowCount for the 30 tables).
+  const projection = Object.fromEntries(
+    [...G1_TABLE_NAMES].sort().map((table) => [table, byTable[table].rowCount]),
+  );
+  assert.deepEqual(Object.keys(projection).sort(), [...G1_TABLE_NAMES].sort(), "projection table set is exactly the G-1 30");
+  assert.deepEqual(projection, expectedCounts, "projection per-table counts equal the fixture inserts");
+  const projectionTotal = Object.values(projection).reduce((sum, n) => sum + n, 0);
+  assert.equal(projectionTotal, Object.values(expectedCounts).reduce((sum, n) => sum + n, 0));
+  assert.equal(masterHwm.totalRows, projectionTotal + 2 + 3, "full total reconciles: 30-table sum + extra tables, authority rows excluded");
+  for (const table of G1_TABLE_NAMES) {
+    assert.equal(byTable[table].maxUpdatedAt,
+      G1_TABLES[table].columns.includes("updated_at") && expectedCounts[table] > 0
+        ? "2026-12-02T00:00:00.000Z"
+        : null,
+      `${table} maxUpdatedAt follows its updated_at column`);
+  }
 });
