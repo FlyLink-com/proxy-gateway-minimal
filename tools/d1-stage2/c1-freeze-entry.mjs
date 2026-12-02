@@ -21,18 +21,10 @@
 // Agent log table is the one written (and the master log table never
 // appears).
 //
-// HWM note (T07 §2.2): the shared buildWriteLockReceipt in
-// d1-stage2-freeze-drain.mjs builds its receipt with the MASTER
-// receipt module, whose HWM still includes platform_agent_writer_authority.
-// The C1 coordinator builds the T1 receipt with the C1 receipt module,
-// whose HWM excludes it — so a bundle built with the shared helper
-// would always refuse at T1 with freeze_t1_hwm_moved on a database
-// that carries an Agent authority row. Until the one-line master
-// alignment lands (a separate PR, Yi to decide), this entry builds
-// the bundle's write-lock receipt directly from the C1 receipt module
-// (buildC1WriteLockReceipt below) and asserts the bundle HWM equals
-// both of its own HWM observations. The entry does NOT change the
-// master module.
+// The shared and C1 HWM definitions exclude both authority tables.
+// This entry builds the write-lock receipt with the C1 receipt module
+// so the authority and epoch come from the Agent record. The bundle
+// HWM must match both C1 observations.
 //
 // Database: the entry only ever touches an internally built in-memory
 // synthetic fixture database (s2s-* tables, two synthetic credential
@@ -278,10 +270,7 @@ export function createC1FreezeFixture({ now = () => new Date(), withCredentialTr
   };
 }
 
-// Write-lock receipt for the readiness bundle, built with the C1
-// receipt module (see the HWM note at the top of this file). The
-// shared buildWriteLockReceipt would use the master HWM definition
-// and the C1 coordinator would refuse the freeze at T1.
+// Bind the readiness bundle's write-lock receipt to the Agent authority.
 function buildC1WriteLockReceipt(db, { snapshotId, checkpointId, now }) {
   const receipt = buildFreezeReceipt(db, { snapshotId, checkpointId, outstandingJobs: [], now });
   verifyFreezeReceipt(receipt);

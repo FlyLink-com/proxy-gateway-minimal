@@ -24,6 +24,7 @@ import {
   readWriterAuthority,
   transitionWriterAuthority,
 } from "../services/platform/c1-agent-writer-authority.mjs";
+import { ensureWriterAuthority as ensureSharedWriterAuthority } from "../services/platform/single-writer-authority.mjs";
 import {
   readHighWaterMark as readC1HighWaterMark,
   verifyFreezeReceipt,
@@ -360,18 +361,21 @@ test("admin-route isolation (behavioral): the freeze writes only Agent tables", 
   assert.equal(frozen.phase, "FROZEN");
 });
 
-test("HWM definition divergence (T07 §2.2, documented): master HWM counts the Agent authority row, C1 HWM does not", (t) => {
+test("master and C1 HWM agree on the same database and exclude both authority tables", (t) => {
   const clock = makeClock();
   const { db, close } = createC1FreezeFixture({ now: clock.now });
   t.after(close);
+  ensureSharedWriterAuthority(db, { now: clock.now });
+  const tables = tableNames(db);
+  assert.ok(tables.includes("platform_agent_writer_authority"));
+  assert.ok(tables.includes("platform_writer_authority"));
+
   const master = readMasterHighWaterMark(db);
   const c1 = readC1HighWaterMark(db);
-  const masterTables = master.tables.map((entry) => entry.table);
+  assert.deepEqual(master, c1);
   const c1Tables = c1.tables.map((entry) => entry.table);
-  assert.ok(masterTables.includes("platform_agent_writer_authority"));
   assert.ok(!c1Tables.includes("platform_agent_writer_authority"));
   assert.ok(!c1Tables.includes("platform_writer_authority"));
-  assert.equal(master.totalRows, c1.totalRows + 1);
 });
 
 test("CLI: --help, dry-run, execute JSON, and production-target refusal exit codes", (t) => {
