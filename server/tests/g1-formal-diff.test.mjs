@@ -783,3 +783,173 @@ test("CLI smoke: formal pass on temp files, desensitized stdout, empty stdout on
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// --- E2 (FL-ENGINEERING-CLOSURE-002): incremental catch-up, repeat runs,
+// exception recovery. The G-1 tool itself is read-only: it derives the
+// delta and the expected apply ops, it never applies them. These tests
+// prove the delta it derives is closable by incremental catch-up: apply
+// the derived ops to the E4 export and the same-cutoff re-run passes.
+
+function deriveApplyPlan(bwh, e4) {
+  // Independent in-test differ (pk key + compare columns only, same
+  // rule as the tool): BWH-only -> insert, E4-only -> delete, same pk
+  // with different compare columns -> update. Approved rows are not
+  // special-cased here; the fixture below carries no approved rows.
+  const plan = [];
+  const keyOf = (table, row) => JSON.stringify(G1_TABLES[table].pk.map((c) => row.pk[c]));
+  const compareFields = (table, row) => {
+    const out = {};
+    for (const column of G1_TABLES[table].columns) out[column] = row.fields[column] ?? null;
+    return out;
+  };
+  for (const entry of bwh.tables) {
+    const table = entry.table;
+    const e4Entry = e4.tables.find((x) => x.table === table);
+    const e4ByKey = new Map(e4Entry.rows.map((row) => [keyOf(table, row), row]));
+    for (const row of entry.rows) {
+      const match = e4ByKey.get(keyOf(table, row));
+      if (!match) plan.push({ kind: "insert", table, pk: row.pk, after: row });
+      else if (canonical(compareFields(table, row)) !== canonical(compareFields(table, match))) {
+        plan.push({ kind: "update", table, pk: row.pk, after: row });
+      }
+    }
+    const bwhKeys = new Set(entry.rows.map((row) => keyOf(table, row)));
+    for (const row of e4Entry.rows) {
+      if (!bwhKeys.has(keyOf(table, row))) plan.push({ kind: "delete", table, pk: row.pk });
+    }
+  }
+  return plan;
+}
+
+function applyPlan(e4, plan) {
+  const out = JSON.parse(JSON.stringify(e4));
+  const keyOf = (table, row) => JSON.stringify(G1_TABLES[table].pk.map((c) => row.pk[c]));
+  for (const op of plan) {
+    const entry = out.tables.find((x) => x.table === op.table);
+    if (op.kind === "insert") entry.rows.push(JSON.parse(JSON.stringify(op.after)));
+    else if (op.kind === "delete") {
+      entry.rows = entry.rows.filter((row) => keyOf(op.table, row) !== JSON.stringify(G1_TABLES[op.table].pk.map((c) => op.pk[c])));
+    } else if (op.kind === "update") {
+      const row = entry.rows.find((r) => keyOf(op.table, r) === JSON.stringify(G1_TABLES[op.table].pk.map((c) => op.pk[c])));
+      row.fields = JSON.parse(JSON.stringify(op.after.fields));
+    }
+  }
+  return out;
+}
+
+test("E2 incremental catch-up: derived ops close the diff, same-cutoff re-run passes", () => {
+  const bwh = buildExport({
+    mutate(exp) { addRow(exp, "platform_portal_sessions", synthRow("platform_portal_sessions", 1)); },
+  });
+  const e4 = buildExport({
+    mutate(exp) {
+      addRow(exp, "platform_accounts", synthRow("platform_accounts", 1));
+      tableEntry(exp, "platform_coin_commerce_quotes").rows[0].fields.status = "SYNTH-CHANGED";
+    },
+  });
+  const before = runG1FormalDiff({
+    formal: false, bwh, e4,
+    agentEvidence: buildAgentEvidence(bwh, { applyOps: 3 }),
+  });
+  assert.equal(before.exitCode, 1);
+  assert.equal(before.report.verdict, "DIFFERENCES");
+  assert.equal(before.report.layers.data.unapproved_bwh_only, 1);
+  assert.equal(before.report.layers.data.unapproved_e4_only, 1);
+  assert.equal(before.report.layers.data.total_value_mismatch_rows, 1);
+  assert.equal(before.report.layers.agent.verdict, "PASS", "expected ops == derived delta (3)");
+
+  const plan = deriveApplyPlan(bwh, e4);
+  assert.equal(plan.length, 3);
+  assert.deepEqual(plan.map((op) => `${op.kind}:${op.table}`).sort(), [
+    "delete:platform_accounts",
+    "insert:platform_portal_sessions",
+    "update:platform_coin_commerce_quotes",
+  ], "deletion is identified explicitly as a delete op for the E4-only row");
+  const caughtUp = applyPlan(e4, plan);
+  assert.equal(caughtUp.cutoff, bwh.cutoff, "catch-up re-runs at the same cutoff");
+  const after = runG1FormalDiff({ formal: false, bwh, e4: caughtUp });
+  assert.equal(after.exitCode, 0, JSON.stringify(after.report ?? after.error));
+  assert.equal(after.report.verdict, "PASS");
+  assert.equal(after.report.layers.data.unapproved_bwh_only, 0);
+  assert.equal(after.report.layers.data.unapproved_e4_only, 0);
+  assert.equal(after.report.layers.data.total_value_mismatch_rows, 0);
+});
+
+test("E2 repeated execution: same inputs give identical verdicts and reports", () => {
+  const { bwh, e4, interfaceEvidence, agentEvidence } = formalPassFixture();
+  const first = runG1FormalDiff(formalInput({ bwh, e4, interfaceEvidence, agentEvidence }));
+  const second = runG1FormalDiff(formalInput({
+    bwh: JSON.parse(JSON.stringify(bwh)),
+    e4: JSON.parse(JSON.stringify(e4)),
+    interfaceEvidence: JSON.parse(JSON.stringify(interfaceEvidence)),
+    agentEvidence: JSON.parse(JSON.stringify(agentEvidence)),
+  }));
+  assert.equal(first.exitCode, 0);
+  assert.equal(second.exitCode, 0);
+  assert.deepEqual(second.report, first.report, "in-process repeat is byte-identical in structure");
+  assert.deepEqual(second, first);
+
+  const dir = mkdtempSync(join(tmpdir(), "g1-cli-repeat-"));
+  try {
+    const manifestPath = join(dir, "manifest.json");
+    const bwhPath = join(dir, "bwh.json");
+    const e4Path = join(dir, "e4.json");
+    const interfacePath = join(dir, "interface.json");
+    const agentPath = join(dir, "agent.json");
+    writeFileSync(manifestPath, JSON.stringify(MANIFEST));
+    writeFileSync(bwhPath, JSON.stringify(bwh));
+    writeFileSync(e4Path, JSON.stringify(e4));
+    writeFileSync(interfacePath, JSON.stringify(interfaceEvidence));
+    writeFileSync(agentPath, JSON.stringify(agentEvidence));
+    const runCli = (outName) => spawnSync(process.execPath, [TOOL_PATH,
+      "--bwh", bwhPath, "--e4", e4Path, "--formal",
+      "--approved-deviations", manifestPath, "--expected-manifest-sha", MANIFEST_SHA,
+      "--interface-evidence", interfacePath, "--agent-evidence", agentPath,
+      "--out", join(dir, outName),
+    ], { encoding: "utf8" });
+    const run1 = runCli("report1.json");
+    const run2 = runCli("report2.json");
+    assert.equal(run1.status, 0, run1.stderr);
+    assert.equal(run2.status, 0, run2.stderr);
+    assert.equal(run2.stdout, run1.stdout, "CLI repeat stdout is identical");
+    assert.equal(
+      readFileSync(join(dir, "report2.json"), "utf8"),
+      readFileSync(join(dir, "report1.json"), "utf8"),
+      "CLI repeat report file is identical",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("E2 exception recovery: truncated input fails closed, the next valid run passes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "g1-cli-recover-"));
+  try {
+    const { bwh, e4, interfaceEvidence, agentEvidence } = formalPassFixture();
+    const manifestPath = join(dir, "manifest.json");
+    const bwhPath = join(dir, "bwh.json");
+    const e4Path = join(dir, "e4.json");
+    const interfacePath = join(dir, "interface.json");
+    const agentPath = join(dir, "agent.json");
+    writeFileSync(manifestPath, JSON.stringify(MANIFEST));
+    writeFileSync(e4Path, JSON.stringify(e4));
+    writeFileSync(interfacePath, JSON.stringify(interfaceEvidence));
+    writeFileSync(agentPath, JSON.stringify(agentEvidence));
+    const args = [
+      "--bwh", bwhPath, "--e4", e4Path, "--formal",
+      "--approved-deviations", manifestPath, "--expected-manifest-sha", MANIFEST_SHA,
+      "--interface-evidence", interfacePath, "--agent-evidence", agentPath,
+    ];
+    const full = JSON.stringify(bwh);
+    writeFileSync(bwhPath, full.slice(0, Math.floor(full.length / 2)));
+    const broken = spawnSync(process.execPath, [TOOL_PATH, ...args], { encoding: "utf8" });
+    assert.equal(broken.status, 2, broken.stderr);
+    assert.equal(broken.stdout, "", "error run emits no report on stdout");
+    writeFileSync(bwhPath, full);
+    const recovered = spawnSync(process.execPath, [TOOL_PATH, ...args], { encoding: "utf8" });
+    assert.equal(recovered.status, 0, recovered.stderr);
+    assert.equal(JSON.parse(recovered.stdout).verdict, "PASS");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
