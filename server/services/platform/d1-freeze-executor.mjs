@@ -33,9 +33,14 @@
 //
 // The two long waits (the W-115 ≥60 s tick observation and the A2
 // 60 s HWM interval) are real sleeps by default; tests inject a fake
-// `sleep`. The purge-CLI runner and the referral-CLI process check
-// are injectable for the same reason; their defaults run the real
-// `scripts/platform-lead-retention.mjs` CLI and the real `ps`.
+// `sleep`. The formal observation interval is floored at 60 s (see
+// MIN_OBSERVATION_INTERVAL_MS): the configured interval is refused
+// below the floor at construction, and each window is verified against
+// the elapsed injected-clock time, so a fake sleep must advance the
+// injected clock by at least the floor. The purge-CLI runner and the
+// referral-CLI process check are injectable for the same reason; their
+// defaults run the real `scripts/platform-lead-retention.mjs` CLI and
+// the real `ps`.
 
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -122,7 +127,20 @@ export function deriveFreezeCoverageExpectedCounts() {
 export const D1_FREEZE_COVERAGE_EXPECTED_COUNTS = Object.freeze(deriveFreezeCoverageExpectedCounts());
 
 const SNAPSHOT_ID_PATTERN = /^s2s-[a-z0-9-]{3,80}$/;
-const OBSERVATION_INTERVAL_MS = 60000;
+// T07 B-line: the formal observation-interval floor. Both observation
+// windows (the W-115 ≥60 s tick observation and the A2 60 s HWM
+// interval) sleep observationIntervalMs and must actually last at
+// least this long. A caller-supplied observationIntervalMs below the
+// floor is refused at construction (fail-closed); a sleep that returns
+// early — or a clock that did not advance — is refused at the window
+// itself with freeze_observation_window_too_short. The floor is a
+// formal minimum, not a tuning knob: production configuration must
+// never shrink the observation interval to zero (or to anything below
+// 60 s). Synthetic tests may inject a fake clock/sleep to fast-forward
+// the wait, but the injected clock must still advance by at least the
+// floor, or the freeze refuses.
+export const MIN_OBSERVATION_INTERVAL_MS = 60000;
+const OBSERVATION_INTERVAL_MS = MIN_OBSERVATION_INTERVAL_MS;
 const DRAIN_TIMEOUT_MS = 600000;
 const INFLIGHT_POLL_INTERVAL_MS = 2000;
 const INFLIGHT_POLL_TIMEOUT_MS = 60000;
@@ -145,6 +163,21 @@ export class FreezeExecutorError extends Error {
 
 function freezeExecutorError(code, message, executionEvidence) {
   return new FreezeExecutorError(code, message, executionEvidence);
+}
+
+// T07 B-line: shared elapsed-window gate. `window` names the
+// observation ("W-115 referral tick" / "A2 HWM"); the caller records
+// observedMs in the evidence before calling, so a refusal still
+// carries the measured window.
+function assertObservationWindowElapsed(window, observedMs, evidence) {
+  if (observedMs < MIN_OBSERVATION_INTERVAL_MS) {
+    throw freezeExecutorError(
+      "freeze_observation_window_too_short",
+      `${window} observation lasted ${observedMs} ms, below the ${MIN_OBSERVATION_INTERVAL_MS} ms formal observation-interval floor — the observation window is too short to prove quiescence; stop and report, do not freeze on an unobserved drain`,
+      evidence
+    );
+  }
+  return observedMs;
 }
 
 // Both high-water marks come from the same readHighWaterMark()
@@ -432,6 +465,15 @@ export function createD1FreezeExecutor({
   if (!coordinator || typeof coordinator.freeze !== "function" || typeof coordinator.snapshotId !== "string") {
     throw freezeExecutorError("freeze_validation_error", "freeze executor requires the startup-held freeze coordinator");
   }
+  // T07 B-line: refuse a sub-floor observation interval at
+  // construction, before any scheduler is stopped (stops are terminal
+  // in-process). The check is on the configured value; the windows
+  // themselves are additionally verified against the elapsed clock
+  // below, so a conforming configuration with a misbehaving sleep
+  // still cannot produce a short observation.
+  if (typeof observationIntervalMs !== "number" || !Number.isFinite(observationIntervalMs) || observationIntervalMs < MIN_OBSERVATION_INTERVAL_MS) {
+    throw freezeExecutorError("freeze_validation_error", `observationIntervalMs must be a finite number >= ${MIN_OBSERVATION_INTERVAL_MS} ms (formal observation-interval floor); got ${JSON.stringify(observationIntervalMs)}`);
+  }
 
   const timestamp = () => now().toISOString();
   const wiring = coordinator.scheduler || {};
@@ -691,12 +733,22 @@ export function createD1FreezeExecutor({
       const pre = portalRef.getTickStatus();
       const stopTickCalledAt = timestamp();
       const stopTickResult = await portalRef.stopTick();
+      const observationStartedAtMs = now().getTime();
       await sleep(observationIntervalMs);
+      // T07 B-line: observedForMs is the elapsed time on the injected
+      // clock, not the configured interval — a sleep that returns
+      // early must not be mistaken for a completed observation.
+      const observedForMs = now().getTime() - observationStartedAtMs;
       const post = portalRef.getTickStatus();
       schedulerJobs["W-115"] = {
         created: true, pre, stopTickCalledAt, stopTickResult,
-        observedForMs: observationIntervalMs, post
+        observedForMs, requestedObservationIntervalMs: observationIntervalMs, post
       };
+      // Record the A1 jobs so far: a refusal at this window still
+      // carries the measured observation in the evidence (the final
+      // assignment at the end of A1 re-assigns the same object).
+      evidence.steps.a1SchedulerJobs = schedulerJobs;
+      assertObservationWindowElapsed("W-115 referral tick", observedForMs, evidence);
       if (post.timerArmed !== false || post.tickInFlight !== false) {
         throw freezeExecutorError("freeze_scheduler_not_quiesced", `W-115 referral tick did not stop: ${JSON.stringify(post)}`, evidence);
       }
@@ -825,6 +877,7 @@ export function createD1FreezeExecutor({
     schedulerJobs["W-118"] = { created: true, evidence: "no sample write in flight (inFlightCumulativeSampleWrites 0)", at: timestamp() };
     schedulerJobs["METERING"] = { created: true, evidence: "no business call in flight (inFlightObservations 0)", at: timestamp() };
 
+    const hwmFirstAtMs = now().getTime();
     const hwmFirst = readHighWaterMark(db);
     tracker.recordHwmObservation(hwmFirst);
     // N1: the credential manifest is re-read at each HWM observation
@@ -846,11 +899,19 @@ export function createD1FreezeExecutor({
     assertSameCredentialManifest(credentialLockManifest, credentialFirst, evidence);
     await sleep(observationIntervalMs);
     const hwmSecond = readHighWaterMark(db);
+    // T07 B-line: the interval between the two HWM observations is
+    // measured on the injected clock. A conforming configuration with
+    // a sleep that returned early (or a clock that did not advance)
+    // must not be mistaken for two observations 60 s apart.
+    const hwmObservedForMs = now().getTime() - hwmFirstAtMs;
     tracker.recordHwmObservation(hwmSecond);
     const credentialSecond = readCredentialManifest(db, snapshotId, evidence);
     evidence.steps.a2Hwm.second = hwmSecond;
+    evidence.steps.a2Hwm.observedForMs = hwmObservedForMs;
+    evidence.steps.a2Hwm.requestedObservationIntervalMs = observationIntervalMs;
     evidence.steps.a2Hwm.credentialManifestHashes.second = credentialSecond.manifestHash;
     evidence.steps.a2Hwm.trackerStatus = tracker.status();
+    assertObservationWindowElapsed("A2 HWM", hwmObservedForMs, evidence);
     assertSameCredentialManifest(credentialLockManifest, credentialSecond, evidence);
     // The two observations must each equal the A2 lock receipt's HWM:
     // a write landing anywhere in the drain window moves the HWM and
