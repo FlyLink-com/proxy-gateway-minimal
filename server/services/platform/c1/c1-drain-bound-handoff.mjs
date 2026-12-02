@@ -1,6 +1,7 @@
 import {createHash, verify} from 'node:crypto';
 import {encode} from './c1-target-offline.mjs';
 import {createC1ScopedHandoff} from './c1-scoped-handoff.mjs';
+import {DRAIN_COLLECTOR_SCHEMA_VERSION, DRAIN_EVIDENCE_TYPE} from './c1-drain-collector.mjs';
 
 const fields=['intent','source','target','scope','version','snapshot','t1','manifest','frozenEpoch'];
 const sha=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
@@ -9,10 +10,25 @@ const fail=code=>{throw Object.assign(new Error(code),{code});};
 
 // The collector, not the operator, attests coverage of the node-side inventory.
 // This gate verifies the attestation; it does not discover or drain real jobs.
+//
+// Gate-level detail enforcement (T07 #964): the gate verifies BOTH
+// signatures — the 18-field record signature (as before) and the detail
+// signature over encode(detail) with the same collector key — and binds
+// the detail to this exact record: detail.recordDigest must equal the
+// record digest, and the shared event fields (collectedAt/fencedReadAt,
+// inventories, in-flight counts) must match the record. A missing detail
+// signature, a wrong signature, a tampered detail, or a detail spliced
+// in from another receipt all fail here, fail-closed. Only envelope
+// version DRAIN_COLLECTOR_SCHEMA_VERSION is accepted: an older receipt
+// (schemaVersion 1, no recordDigest binding) is refused with
+// c1_drain_evidence_version_unsupported. It is preserved exactly as
+// collected — never re-signed, never rewritten — and the only path to a
+// gate-acceptable receipt is a fresh collection.
 export function requireC1Drain({evidence,basis,collectorKey,expectedDigest,now}){
  const r=evidence?.record,s=evidence?.signature;
  if(!r||!basis||basis.scope!=='agent-only'||collectorKey?.type!=='public'||collectorKey.asymmetricKeyType!=='ed25519'||
     !(s instanceof Uint8Array)||s.length!==64||!sha(expectedDigest))fail('c1_drain_evidence_unavailable');
+ if(evidence?.type!==DRAIN_EVIDENCE_TYPE||evidence?.schemaVersion!==DRAIN_COLLECTOR_SCHEMA_VERSION)fail('c1_drain_evidence_version_unsupported');
  const extra=['kind','capturedAt','fencedReadAt','sourceInventory','nodeInventory','inflight','completed','stopped','unresolved'];
  if(Object.keys(r).length!==fields.length+extra.length||[...fields,...extra].some(k=>!Object.hasOwn(r,k))||
     r.kind!=='c1-agent-drain-v1'||fields.some(k=>r[k]!==basis[k]||r[k]===undefined))fail('c1_drain_context_mismatch');
@@ -25,6 +41,22 @@ export function requireC1Drain({evidence,basis,collectorKey,expectedDigest,now})
     !sha(r.sourceInventory)||!sha(r.nodeInventory))fail('c1_drain_time_or_inventory_invalid');
  if(![r.completed,r.stopped,r.inflight,r.unresolved].every(count)||
     r.completed+r.stopped!==r.inflight||r.unresolved!==0)fail('c1_drain_incomplete');
+ // Detail enforcement (gate-level; fail-closed): the detail is part of
+ // the attestation, not an annotation. Presence, digest, signature and
+ // binding are all required; there is no legacy path in the gate.
+ const d=evidence?.detail;
+ if(!d||typeof d!=='object'||Array.isArray(d))fail('c1_drain_detail_missing');
+ if(!sha(evidence.detailDigest))fail('c1_drain_detail_digest_mismatch');
+ const ds=evidence.detailSignature;
+ if(!(ds instanceof Uint8Array)||ds.length!==64)fail('c1_drain_detail_signature_missing');
+ const detailBytes=encode(d);
+ if(createHash('sha256').update(detailBytes).digest('hex')!==evidence.detailDigest)fail('c1_drain_detail_digest_mismatch');
+ if(!verify(null,detailBytes,collectorKey,ds))fail('c1_drain_detail_signature_invalid');
+ if(d.recordDigest!==digest||d.collectedAt!==r.capturedAt||d.fencedReadAt!==r.fencedReadAt||
+    !d.inventories||d.inventories.sourceInventory!==r.sourceInventory||
+    d.inventories.nodeInventory!==r.nodeInventory||!d.inflight||!d.inflight.counts||
+    d.inflight.counts.inflight!==r.inflight||d.inflight.counts.completed!==r.completed||
+    d.inflight.counts.stopped!==r.stopped||d.inflight.counts.unresolved!==r.unresolved)fail('c1_drain_detail_binding_mismatch');
  return digest;
 }
 
