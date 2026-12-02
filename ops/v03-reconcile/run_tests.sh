@@ -14,7 +14,11 @@
 # 一份合成清单（虚构白名单，与夹具一致），算 SHA 后经环境变量传入；全部夹具
 # 与生成器均用完全虚构的主键，真实值绝不出现于此文件或夹具中。
 set -u
-NODE="$HOME/node-v22.23.1-linux-x64/bin/node"
+NODE="${V03_NODE_BIN:-node}"
+if ! command -v -- "$NODE" >/dev/null 2>&1; then
+  echo 'V-03 self-tests require Node.js on PATH or an executable set in V03_NODE_BIN.' >&2
+  exit 127
+fi
 DIR="$(cd "$(dirname "$0")" && pwd)"
 FX="$DIR/test-fixtures"
 SCRIPT="$DIR/reconcile.mjs"

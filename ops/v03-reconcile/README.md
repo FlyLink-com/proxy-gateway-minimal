@@ -75,6 +75,9 @@ document_metadata:
 ./run_tests.sh   # 28 项，末尾须见 ALL SELF-TESTS PASSED，exit 0
 ```
 
+回归默认从 `PATH` 查找 `node`。CI 使用 `actions/setup-node` 提供的 Node.js 22。
+本地可用 `V03_NODE_BIN` 指定 Node.js 可执行文件。
+
 其中 m1–m3 断言 fail-closed 行为：缺清单、摘要不符、清单不可读时工具均以
 exit 2 拒绝运行；m4 断言显式 `--manifest` / `--expected-manifest-sha` 旗标
 与环境变量路径等价。
