@@ -31,7 +31,8 @@ import {
   D1_FREEZE_COVERAGE_FENCED_REFS,
   D1_FREEZE_COVERAGE_WAIVERS,
   D1_FREEZE_COVERAGE_WAIVER_AUTHORIZATION_IDS,
-  D1_FREEZE_COVERAGE_OUT_OF_SCOPE
+  D1_FREEZE_COVERAGE_OUT_OF_SCOPE,
+  MIN_OBSERVATION_INTERVAL_MS
 } from "../services/platform/d1-freeze-executor.mjs";
 import {
   ensureCredentialVersionTracking,
@@ -837,4 +838,90 @@ test("A0 refuses an inconsistent coordinator history before stopping any schedul
   await assert.rejects(() => ctx.executor.executeFreeze({}), { code: "freeze_coordinator_log_authority_mismatch" });
   assert.deepEqual([ctx.commerce.state.stopCalls, ctx.welcome.state.stopCalls, ctx.portal.state.stopTickCalls], [0, 0, 0]);
   assert.deepEqual([readWriterAuthority(ctx.db).phase, readWriterAuthority(ctx.db).epoch], ["BWH_ACTIVE", 3]);
+});
+
+// ---- T07 B-line: the formal observation interval is floored at 60 s ----
+// A caller-supplied observationIntervalMs below the floor is refused at
+// construction (before executeFreeze is ever invoked, so no scheduler
+// can have been stopped); each observation window is additionally
+// verified against the elapsed injected-clock time, so a sleep that
+// returns early cannot masquerade as a completed observation.
+// Synthetic tests fast-forward with the injected clock, but the clock
+// must still advance by at least the floor.
+
+for (const badInterval of [0, 1, MIN_OBSERVATION_INTERVAL_MS - 1, -1, NaN]) {
+  test(`T07-B: observationIntervalMs ${String(badInterval)} is refused at construction with freeze_validation_error`, (t) => {
+    assert.throws(
+      () => makeExecutor(t, { executor: { observationIntervalMs: badInterval } }),
+      (error) => {
+        assert.equal(error.code, "freeze_validation_error");
+        assert.match(error.message, /observationIntervalMs/);
+        assert.match(error.message, /formal observation-interval floor/);
+        return true;
+      }
+    );
+  });
+}
+
+for (const goodInterval of [MIN_OBSERVATION_INTERVAL_MS, MIN_OBSERVATION_INTERVAL_MS + 30000]) {
+  test(`T07-B: observationIntervalMs ${goodInterval} (at/above the floor) runs the freeze end to end`, async (t) => {
+    const { db, executor } = makeExecutor(t, { executor: { observationIntervalMs: goodInterval } });
+    const beforeEpoch = readWriterAuthority(db).epoch;
+    const result = await executor.executeFreeze({});
+    assert.equal(result.transitionId, "T1");
+    assert.equal(result.authority.epoch, beforeEpoch + 1);
+    // Both windows record the actually elapsed time, not the request.
+    assert.equal(result.executionEvidence.steps.a1SchedulerJobs["W-115"].observedForMs, goodInterval);
+    assert.equal(result.executionEvidence.steps.a2Hwm.observedForMs, goodInterval);
+    assert.equal(readWriterAuthority(db).phase, "FROZEN");
+  });
+}
+
+test("T07-B: a sleep that does not advance the clock refuses the freeze at W-115 with freeze_observation_window_too_short", async (t) => {
+  const { db, executor } = makeExecutor(t, {
+    executor: {
+      sleep: async () => { /* returns immediately; the injected clock never advances */ },
+    },
+  });
+  await assert.rejects(
+    () => executor.executeFreeze({}),
+    (error) => {
+      assert.equal(error.code, "freeze_observation_window_too_short");
+      assert.match(error.message, /W-115 referral tick/);
+      assert.equal(error.executionEvidence.steps.a1SchedulerJobs["W-115"].observedForMs, 0);
+      // Refused in A1, before the A2 write lock is ever built.
+      assert.equal(typeof error.executionEvidence.steps.a2WriteLock, "undefined");
+      return true;
+    }
+  );
+  assert.equal(readWriterAuthority(db).phase, "BWH_ACTIVE");
+});
+
+test("T07-B: an A2 HWM interval 1 ms short of the floor refuses the freeze with freeze_observation_window_too_short", async (t) => {
+  // Sleep call order in the happy path: the W-115 observation sleep
+  // is the 1st call (A1), the HWM interval sleep is the 2nd (A2).
+  // The 2nd sleep advances the injected clock by one millisecond less
+  // than the floor: the configured interval is conforming, but the
+  // actually elapsed observation is not.
+  let sleepCalls = 0;
+  const { db, clock, executor } = makeExecutor(t, {
+    executor: {
+      sleep: async (ms) => {
+        sleepCalls += 1;
+        clock.advance(sleepCalls === 2 ? ms - 1 : ms);
+      },
+    },
+  });
+  await assert.rejects(
+    () => executor.executeFreeze({}),
+    (error) => {
+      assert.equal(error.code, "freeze_observation_window_too_short");
+      assert.match(error.message, /A2 HWM/);
+      assert.equal(error.executionEvidence.steps.a2Hwm.observedForMs, MIN_OBSERVATION_INTERVAL_MS - 1);
+      assert.equal(error.executionEvidence.steps.a2Hwm.requestedObservationIntervalMs, MIN_OBSERVATION_INTERVAL_MS);
+      assert.equal(sleepCalls, 2);
+      return true;
+    }
+  );
+  assert.equal(readWriterAuthority(db).phase, "BWH_ACTIVE");
 });
