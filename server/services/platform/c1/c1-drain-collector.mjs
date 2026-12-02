@@ -56,13 +56,23 @@
 // The detail envelope is signed too, with the same key, over its
 // canonical bytes: `detailDigest` is the SHA-256 of encode(detail) and
 // `detailSignature` is the Ed25519 signature of the same bytes. The
-// record stays exactly 18 fields — requireC1Drain rejects any other
+// The record stays exactly 18 fields — requireC1Drain rejects any other
 // key count — so the detail binding lives in the envelope, not the
-// record; verifyDrainEvidenceCompleteness recomputes the digest (and
-// verifies the signature when given the collector public key), so a
-// detail modified after collection fails validation. The C1 gate
-// (requireC1Drain) still verifies only the record; gate-level
-// enforcement of the detail signature is a separate verifier change.
+// record. The detail carries `recordDigest` (the SHA-256 of
+// encode(record)), so the detail is cryptographically bound to this
+// exact record, not merely to a matching timestamp.
+// verifyDrainEvidenceCompleteness recomputes the digest, checks the
+// binding, and verifies the signature when given the collector public
+// key, so a detail modified after collection — or spliced in from
+// another receipt — fails validation. The C1 gate (requireC1Drain)
+// enforces the same checks at the gate: it verifies the record
+// signature AND the detail signature with the collector key and refuses
+// a detail that does not belong to the record.
+// Envelope versions: schemaVersion 2 is the current envelope (detail
+// carries recordDigest). A schemaVersion 1 receipt is recognised and
+// refused with an explicit version code, at the gate and here. It is
+// preserved exactly as collected: never re-signed, never rewritten.
+// The only path to a gate-acceptable receipt is a fresh collection.
 // All production inputs are injected (db handle, status readers, signer,
 // clock, sleep): this module holds no production wiring and opens no
 // connection, so the same code runs against a synthetic database in
@@ -74,7 +84,14 @@ import {SCHEDULER_JOBS} from '../d1-stage2-freeze-drain.mjs';
 import {readHighWaterMark as readAgentHighWaterMark} from './writer-freeze-receipt.mjs';
 import {encode} from './c1-target-offline.mjs';
 
-export const DRAIN_COLLECTOR_SCHEMA_VERSION = 1;
+export const DRAIN_COLLECTOR_SCHEMA_VERSION = 2;
+// Envelope version 2: the detail carries `recordDigest`, binding it to
+// the exact record it was collected with. A schemaVersion 1 receipt —
+// collected before this binding existed — is recognised and refused
+// with an explicit version code, at the gate and in the completeness
+// check. It is preserved exactly as collected: never re-signed, never
+// rewritten. The only path to a gate-acceptable receipt is a fresh
+// collection with the current collector.
 export const DRAIN_COLLECTOR_RECORD_KIND = 'c1-agent-drain-v1';
 export const DRAIN_EVIDENCE_TYPE = 'c1-agent-drain-evidence';
 
@@ -480,6 +497,11 @@ export async function collectDrainEvidence({
   // because requireC1Drain rejects any record that is not exactly
   // the 18 fields.
   const detail = {
+    // Binds this detail to the exact record above: the gate and the
+    // completeness check both require detail.recordDigest === digest,
+    // so a detail from any other receipt fails even though its own
+    // digest and signature verify.
+    recordDigest: digest,
     drainScope,
     scheduler,
     outstandingJobs,
@@ -544,12 +566,20 @@ export async function collectDrainEvidence({
 // digest (keyless), and — when the collector public key is passed —
 // on the signature. Pass the key whenever it is available: the digest
 // alone proves the detail is unchanged since collection, the signature
-// additionally proves it was signed by the collector key holder.
+// additionally proves it was signed by the collector key holder. The
+// version is checked first: a schemaVersion 1 receipt fails with
+// c1_drain_collector_version_unsupported and is never upgraded in
+// place. After the digest, the binding is checked: detail.recordDigest
+// must equal the record digest and the shared event fields must match,
+// so a detail spliced in from another receipt fails even though its
+// own digest and signature verify.
 export function verifyDrainEvidenceCompleteness(evidence, collectorKey = null) {
   if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)
-    || evidence.type !== DRAIN_EVIDENCE_TYPE
-    || evidence.schemaVersion !== DRAIN_COLLECTOR_SCHEMA_VERSION) {
+    || evidence.type !== DRAIN_EVIDENCE_TYPE) {
     fail('c1_drain_collector_incomplete', 'drain evidence envelope is malformed');
+  }
+  if (evidence.schemaVersion !== DRAIN_COLLECTOR_SCHEMA_VERSION) {
+    fail('c1_drain_collector_version_unsupported', `drain evidence schemaVersion ${evidence.schemaVersion} is not supported (expected ${DRAIN_COLLECTOR_SCHEMA_VERSION}) — the receipt is preserved as collected and must be re-collected with the current collector, never re-signed or rewritten`);
   }
   const {record, signature, digest, detail, detailDigest, detailSignature} = evidence;
   if (!record || typeof record !== 'object' || Array.isArray(record)) {
@@ -625,6 +655,18 @@ export function verifyDrainEvidenceCompleteness(evidence, collectorKey = null) {
   // fails here, even though the record signature still verifies.
   if (!isSha256Hex(detailDigest) || detailDigest !== sha256Hex(encode(detail))) {
     fail('c1_drain_collector_digest_mismatch', 'drain evidence detail digest does not match its detail — the detail was modified after collection');
+  }
+  // Binding: this detail must belong to this record — the same
+  // collection event. A detail spliced in from another receipt has a
+  // valid digest and signature of its own, so only the binding catches
+  // it: its recordDigest names the other receipt, and its event fields
+  // (collectedAt, fencedReadAt, inventories) differ.
+  if (detail.recordDigest !== digest
+    || detail.collectedAt !== record.capturedAt
+    || detail.fencedReadAt !== record.fencedReadAt
+    || !detail.inventories || detail.inventories.sourceInventory !== record.sourceInventory
+    || detail.inventories.nodeInventory !== record.nodeInventory) {
+    fail('c1_drain_collector_binding_mismatch', 'drain evidence detail does not belong to its record — the detail was spliced in from a different collection event');
   }
   if (!(detailSignature instanceof Uint8Array) || detailSignature.length !== 64) {
     fail('c1_drain_collector_incomplete', 'drain evidence detail signature must be a 64-byte Uint8Array');
