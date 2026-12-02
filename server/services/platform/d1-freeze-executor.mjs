@@ -170,7 +170,10 @@ function freezeExecutorError(code, message, executionEvidence) {
 // observedMs in the evidence before calling, so a refusal still
 // carries the measured window.
 function assertObservationWindowElapsed(window, observedMs, evidence) {
-  if (observedMs < MIN_OBSERVATION_INTERVAL_MS) {
+  // Fail-closed comparison: !(observedMs >= MIN) also refuses a NaN
+  // elapsed value (a broken clock must never pass as an observation),
+  // where a plain `< MIN` would let NaN through.
+  if (!(observedMs >= MIN_OBSERVATION_INTERVAL_MS)) {
     throw freezeExecutorError(
       "freeze_observation_window_too_short",
       `${window} observation lasted ${observedMs} ms, below the ${MIN_OBSERVATION_INTERVAL_MS} ms formal observation-interval floor — the observation window is too short to prove quiescence; stop and report, do not freeze on an unobserved drain`,
