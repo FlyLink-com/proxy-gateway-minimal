@@ -31,6 +31,7 @@
 // streams, and diagnostics expose counts/status only.
 
 import { bindAdsClickConsentClaim, hasAdsClickConsentClaim, hasAdsConsentForAccount } from "./ads-consent-store.mjs";
+import { readWriterAuthority, WRITER_PHASES } from "./single-writer-authority.mjs";
 
 const CLICK_TYPES = new Set(["gclid", "gbraid", "wbraid"]);
 const CLICK_VALUE_PATTERN = /^[A-Za-z0-9_.-]{1,512}$/;
@@ -49,6 +50,33 @@ const SAFE_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_:/-]{0,127}$/;
 export function adsBindingEnabled(env = process.env) {
   const value = env?.ADS_CLICK_BINDING_ENABLED;
   return value === true || value === "true";
+}
+
+// N-2 (FL-005): phase fence, J1 pattern verbatim from
+// coin-commerce-store.mjs flushAdsRecoveryEnqueues. Read-only: it never
+// installs authority. Only BWH_ACTIVE admits an ads write; FROZEN /
+// D1_ACTIVE / RECOVERY and a missing or unreadable authority record all
+// fail closed (discard, return null, never throw). The check runs before
+// any ensureAdsConversionSchema call, so a frozen call cannot even create
+// the ads tables.
+let adsFenceDiscards = 0;
+
+function adsWritePhaseActive(db) {
+  let current = null;
+  try {
+    current = readWriterAuthority(db);
+  } catch {
+    current = null;
+  }
+  if (current?.phase === WRITER_PHASES.BWH_ACTIVE) return true;
+  adsFenceDiscards += 1;
+  return false;
+}
+
+// Memory-only observability for the fence (N2-9): how many measurement
+// events this process has discarded. A count only, never click values.
+export function adsFenceDiscardCount() {
+  return adsFenceDiscards;
 }
 
 export function ensureAdsConversionSchema(db) {
@@ -258,6 +286,8 @@ export function recordAdsClickClaim(db, input = {}, options = {}) {
       claimState = "invalid_click";
     }
   }
+  // N-2: phase fence, before ensureAdsConversionSchema (see above).
+  if (!adsWritePhaseActive(db)) return null;
   ensureAdsConversionSchema(db);
   const transaction = db.transaction(() => {
     const inserted = db.prepare(`
@@ -334,6 +364,8 @@ export function materializeAdsClickBinding(db, input = {}, options = {}) {
   const orderRef = safeRef(input.orderRef);
   if (!orderRef) return null;
   const at = normalizeNow(options.now);
+  // N-2: phase fence, before ensureAdsConversionSchema (see above).
+  if (!adsWritePhaseActive(db)) return null;
   ensureAdsConversionSchema(db);
   const claim = getAdsClickClaim(db, orderRef);
   if (!claim || claim.claimState !== "click") {
@@ -432,6 +464,8 @@ export function enqueueAdsConversion(db, input = {}, options = {}) {
   const terminalAt = Number.isSafeInteger(input.terminalAt) && input.terminalAt > 0
     ? input.terminalAt
     : at;
+  // N-2: phase fence, before ensureAdsConversionSchema (see above).
+  if (!adsWritePhaseActive(db)) return null;
   ensureAdsConversionSchema(db);
   const claim = getAdsClickClaim(db, orderRef);
   const binding = getAdsClickBinding(db, orderRef);
@@ -516,6 +550,9 @@ export function enqueueAdsConversion(db, input = {}, options = {}) {
 export function safeCaptureAdsClickForOrder(db, input = {}, options = {}) {
   const env = options.env ?? process.env;
   if (!adsBindingEnabled(env)) return null;
+  // N-2: phase fence, after the master switch, before any wrapped call
+  // (hence before any ensureAdsConversionSchema).
+  if (!adsWritePhaseActive(db)) return null;
   try {
     recordAdsClickClaim(db, input, options);
     return materializeAdsClickBinding(db, { orderRef: input.orderRef }, options);
@@ -529,6 +566,9 @@ export function safeCaptureAdsClickForOrder(db, input = {}, options = {}) {
 export function safeMaterializeAdsClickForOrder(db, input = {}, options = {}) {
   const env = options.env ?? process.env;
   if (!adsBindingEnabled(env)) return null;
+  // N-2: phase fence, after the master switch, before any wrapped call
+  // (hence before any ensureAdsConversionSchema).
+  if (!adsWritePhaseActive(db)) return null;
   try {
     return materializeAdsClickBinding(db, { orderRef: input.orderRef }, options);
   } catch {
@@ -545,6 +585,9 @@ export function safeMaterializeAdsClickForOrder(db, input = {}, options = {}) {
 export function safeEnqueueAdsConversion(db, input = {}, options = {}) {
   const env = options.env ?? process.env;
   if (!adsBindingEnabled(env)) return null;
+  // N-2: phase fence, after the master switch, before any wrapped call
+  // (hence before any ensureAdsConversionSchema).
+  if (!adsWritePhaseActive(db)) return null;
   try {
     materializeAdsClickBinding(db, { orderRef: input.orderRef }, options);
   } catch {
