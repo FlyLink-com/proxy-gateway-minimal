@@ -13,6 +13,13 @@ import Database from "better-sqlite3";
 
 import { ensureWriterAuthority, readWriterAuthority } from "../services/platform/single-writer-authority.mjs";
 import {
+  ensureWriterAuthority as ensureAgentWriterAuthority,
+} from "../services/platform/c1-agent-writer-authority.mjs";
+import {
+  createFreezeDrainCoordinator as createAgentCoordinator,
+} from "../services/platform/c1/d1-card9-freeze-drain-coordinator.mjs";
+import { buildFreezeReceipt as buildC1FreezeReceipt } from "../services/platform/c1/writer-freeze-receipt.mjs";
+import {
   buildWriteLockReceipt,
   buildSchedulerQuiescenceReceipt,
   buildCallbackDrainReceipt,
@@ -29,6 +36,7 @@ import {
 } from "../services/platform/d1-stage2-credential-reconciliation.mjs";
 import { SNAPSHOT_FIXTURE_DDL } from "../services/platform/d1-stage2-source-manifest.mjs";
 import { readHighWaterMark } from "../services/platform/writer-freeze-receipt.mjs";
+import { ensureDeltaJournal } from "../services/platform/d1-card8-delta-journal.mjs";
 import {
   FREEZE_DRAIN_COORDINATOR_VERSION,
   ROLLBACK_TRIGGERS,
@@ -103,6 +111,11 @@ function makeCoordinator(t) {
 }
 
 function buildBundleFor(db, snapshotId, { withCredentialHash = true } = {}) {
+  // A2 step (production executor d1-freeze-executor.mjs:830): the
+  // journal tables must exist before the bundle's write-lock receipt
+  // scans the table set — the reverse-direction gap (D-3 §4.1), which
+  // only the bundle side can guarantee.
+  ensureDeltaJournal(db);
   const writeLock = buildWriteLockReceipt(db, { snapshotId, checkpointId: CHECKPOINT, outstandingJobs: [] });
   const schedulerQuiescence = buildSchedulerQuiescenceReceipt({
     snapshotId,
@@ -1178,4 +1191,98 @@ test("R1 reverification digest covers the T3 receipt identity", () => {
     ...original,
     context: { ...original.context, recoveryReceiptDigest: "b".repeat(64) },
   })), "freeze_verification_digest_mismatch");
+});
+
+// --- G1 hwm-v2 (PR-4): T5 / T7 --------------------------------------------
+
+test("G1-T5 a business write between A3 and T1 still refuses the freeze with freeze_t1_hwm_moved (negative control)", (t) => {
+  const { db, coordinator, clock } = makeCoordinator(t);
+  const bundle = buildBundle(db);
+  db.prepare("insert into s2s_notes (id, body) values (2, 'late')").run();
+  // The fresh HWM itself moved away from the bundle HWM: the refusal
+  // below is a real HWM move, not a definition mismatch.
+  assert.notEqual(
+    JSON.stringify(readHighWaterMark(db)),
+    JSON.stringify(bundle.receipts.writeLock.receipt.highWaterMark),
+  );
+  assert.equal(codeOf(() => coordinator.freeze(n5FreezeArgs(db, clock, bundle))), "freeze_t1_hwm_moved");
+  assert.deepEqual([readWriterAuthority(db).phase, readWriterAuthority(db).epoch], ["BWH_ACTIVE", 1]);
+  assert.equal(coordinator.readLog().length, 0);
+});
+
+test("G1-T7 coordinator-first order no longer mis-reports freeze_t1_hwm_moved (D-3 gap J, both coordinator variants)", (t) => {
+  // AJ-style order (D-3 §3): the bundle is built on DB1, where the
+  // executor A2 already ensured the journal tables; freeze() runs on
+  // DB2, where only the coordinator was constructed (no A2). Before
+  // the D-3 option 1 fix, freeze() reported freeze_t1_hwm_moved with
+  // zero writes — the T1 side simply lacked the two journal tables.
+  // This is gap J only: the bundle here is built AFTER the coordinator
+  // is constructed on DB1, so gap C (bundle built before coordinator
+  // construction) does not apply.
+  const cases = [
+    {
+      name: "master",
+      createCoordinator: createFreezeDrainCoordinator,
+      buildBundleOn(db) { return buildBundle(db); },
+    },
+    {
+      name: "c1",
+      createCoordinator: createAgentCoordinator,
+      buildBundleOn(db) {
+        // Same bundle shape as buildBundle, but with the c1
+        // write-lock receipt (the c1 coordinator reads the Agent
+        // authority table).
+        ensureDeltaJournal(db);
+        const writeLock = {
+          kind: "write-lock",
+          snapshotId: SNAPSHOT,
+          receipt: buildC1FreezeReceipt(db, { snapshotId: SNAPSHOT, checkpointId: CHECKPOINT, outstandingJobs: [] }),
+          doesNotProve: [],
+        };
+        const schedulerQuiescence = buildSchedulerQuiescenceReceipt({
+          snapshotId: SNAPSHOT,
+          evidence: Object.fromEntries(SCHEDULER_JOBS.map((job) => [job.id, true])),
+        });
+        const callbackDrain = buildCallbackDrainReceipt({ snapshotId: SNAPSHOT, callbacks: [] });
+        const hwmCompleteness = buildHwmCompletenessReceipt({
+          snapshotId: SNAPSHOT,
+          highWaterMark: { seq: 7, snapshotId: SNAPSHOT },
+          manifestSeq: 7,
+          rowCounts: { s2s_items: 2 },
+        });
+        return buildFreezeReadinessBundle({
+          snapshotId: SNAPSHOT, writeLock, schedulerQuiescence, callbackDrain, hwmCompleteness,
+          credentialManifestHash: buildCredentialVersionManifest(db, { snapshotId: SNAPSHOT }).manifestHash,
+        });
+      },
+    },
+  ];
+  for (const { name, createCoordinator, buildBundleOn } of cases) {
+    const clock1 = makeClock(t);
+    const db1 = makeDb(t);
+    ensureAgentWriterAuthority(db1);
+    // The version-tracking trigger stamps platform_credential_versions
+    // rows with SQLite's wall clock (strftime 'now'), so two databases
+    // seeded at different real instants would carry different
+    // maxUpdatedAt values and differ in the HWM for a reason unrelated
+    // to this test. Pin both to one fixed value: the manifest hash
+    // excludes updated_at, so the credential baseline stays equal.
+    db1.prepare("update platform_credential_versions set updated_at = '2026-11-21T00:00:00.000Z'").run();
+    createCoordinator(db1, { snapshotId: SNAPSHOT, now: clock1.now });
+    ensureDeltaJournal(db1);
+    const bundle = buildBundleOn(db1);
+    const clock2 = makeClock(t);
+    const db2 = makeDb(t);
+    ensureAgentWriterAuthority(db2);
+    db2.prepare("update platform_credential_versions set updated_at = '2026-11-21T00:00:00.000Z'").run();
+    const coordinator = createCoordinator(db2, { snapshotId: SNAPSHOT, now: clock2.now });
+    // The T1 side has no journal tables yet — the D-3 ensure inside
+    // freeze() must create them before the receipt scan.
+    assert.equal(db2.prepare("select count(*) as n from sqlite_master where type = 'table' and name = 'd1_delta_journal'").get().n, 0, name);
+    const result = coordinator.freeze(n5FreezeArgs(db2, clock2, bundle));
+    assert.equal(result.transitionId, "T1", name);
+    assert.deepEqual([result.authority.phase, result.authority.epoch], ["FROZEN", 2], name);
+    assert.deepEqual(result.freezeReceipt.highWaterMark, bundle.receipts.writeLock.receipt.highWaterMark, name);
+    assert.equal(db2.prepare("select count(*) as n from sqlite_master where type = 'table' and name = 'd1_delta_journal'").get().n, 1, name);
+  }
 });

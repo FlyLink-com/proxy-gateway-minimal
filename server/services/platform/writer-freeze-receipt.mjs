@@ -30,20 +30,71 @@ import {
 export const FREEZE_RECEIPT_TYPE = "bwh_freeze_receipt";
 export const FREEZE_RECEIPT_VERSION = 1;
 
-// High-water-mark definition version (T07 HWM alignment, 2026-12-01).
-// The mark excludes both writer-authority tables: the global table
-// (platform_writer_authority) and the Agent table
-// (platform_agent_writer_authority). The master and c1 receipt builders
-// must carry the same definition, or the coordinator T1 byte-level HWM
-// comparison refuses the freeze with freeze_t1_hwm_moved even when no
-// write landed. The value is recorded on every receipt so a preparation
-// bundle and a fresh receipt can be checked for definition agreement;
-// verifyFreezeReceipt tolerates a missing marker (pre-fix receipts are
-// historical evidence) but refuses a present marker that does not match.
-export const HWM_DEFINITION =
+// High-water-mark definition version (hwm-v2, G1/FL-005 D-1).
+// The mark excludes seven tables, in alphabetical order: the two
+// writer-authority tables (v1, retained), the two freeze/drain
+// coordinator log tables (c1 + master variants), the two snapshot-gate
+// log tables (c1 + master variants), and the scoped signed-basis table.
+// The excluded tables carry no business-authority data and each has
+// its own integrity protection (hash chain, or immutability triggers
+// plus re-encode comparison for the basis table); see
+// docs/D1_FREEZE_HWM_DEFINITION.md and G1 §3-§4. The delta journal
+// (d1_delta_journal / d1_delta_checkpoint) is deliberately NOT
+// excluded (FL-005 D-2): journal entries are business-change
+// fingerprints, so any append or replay after T1 must move the HWM
+// and fail V-5. Excluding a table in future requires a new HWM
+// version, never an in-place edit of v2.
+// The master and c1 receipt builders must carry the same definition,
+// or the coordinator T1 byte-level HWM comparison refuses the freeze
+// with freeze_t1_hwm_moved even when no write landed. The value is
+// recorded on every receipt so a preparation bundle and a fresh
+// receipt can be checked for definition agreement.
+export const EXCLUDED_TABLES = Object.freeze([
+  "c1_scoped_signed_basis",
+  "d1_agent_freeze_drain_coordinator_log",
+  "d1_agent_snapshot_gate_log",
+  "d1_freeze_drain_coordinator_log",
+  "d1_snapshot_gate_log",
+  "platform_agent_writer_authority",
+  "platform_writer_authority",
+]);
+
+// The frozen v2 definition string (G1 §6.1). Copy this value verbatim;
+// never retype or reorder it. HWM_DEFINITION is derived from
+// EXCLUDED_TABLES so the definition string and the SQL NOT IN list can
+// never drift apart again (#969).
+export const HWM_DEFINITION = `hwm-v2:exclude=${EXCLUDED_TABLES.join(",")}`;
+
+// Legacy v1 definition, retained only so the historical verifier can
+// recognise v1 receipts. It must never be used to build a receipt or
+// to accept one on the operational path.
+export const HWM_V1_DEFINITION =
   "hwm-v1:exclude=platform_writer_authority,platform_agent_writer_authority";
 
-function canonicalJson(value) {
+// Load-time self-check (G1 §6.2, fail-closed): the derived definition
+// must equal the frozen v2 string. If this module is ever edited so
+// the two disagree, it refuses to load at all, and verifyFreezeReceipt
+// re-checks before every verification (see
+// assertHwmDefinitionConsistent). The cross-module agreement of the
+// two builders is additionally checked at load time by each freeze/
+// drain coordinator, which imports both definitions and compares them.
+if (HWM_DEFINITION !== "hwm-v2:exclude=c1_scoped_signed_basis,d1_agent_freeze_drain_coordinator_log,d1_agent_snapshot_gate_log,d1_freeze_drain_coordinator_log,d1_snapshot_gate_log,platform_agent_writer_authority,platform_writer_authority") {
+  throw new WriterAuthorityError(
+    "freeze_v5_hwm_definition_mismatch",
+    `freeze receipt hwm definition drift: derived ${HWM_DEFINITION} does not match the frozen hwm-v2 definition`,
+  );
+}
+
+function assertHwmDefinitionConsistent() {
+  if (HWM_DEFINITION !== `hwm-v2:exclude=${EXCLUDED_TABLES.join(",")}`) {
+    throw new WriterAuthorityError(
+      "freeze_v5_hwm_definition_mismatch",
+      "freeze receipt hwm definition mismatch: the builder definition no longer matches its excluded-table list",
+    );
+  }
+}
+
+export function canonicalJson(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
   const keys = Object.keys(value).sort();
@@ -81,24 +132,30 @@ function assertOutstandingJobs(jobs) {
 
 // Durable high-water mark: per-table row count plus the newest
 // updated_at where the table carries one. Tables are sorted by name so
-// the mark is deterministic. Both authority tables are excluded: the
-// authority rows are recorded in the receipt's own phase/epoch fields,
-// and the c1 receipt builder excludes the same two tables, so the two
-// builders agree on one database (T07 HWM alignment).
+// the mark is deterministic. The seven EXCLUDED_TABLES are excluded:
+// the authority rows are recorded in the receipt's own phase/epoch
+// fields, and the five log/basis tables are freeze-process audit
+// records whose post-receipt growth must not read as a business write
+// (hwm-v2). The c1 receipt builder excludes the same seven tables,
+// so the two builders agree on one database (hwm-v2). The SQL
+// exclusion list is derived from the same EXCLUDED_TABLES array as
+// HWM_DEFINITION (parameterized placeholders) — never hand write a
+// second list.
 //
 // Exported for the freeze executor (D1 Stage 2, D6 harness): the A2
 // drain proof reads this twice, 60 s apart, and requires the two
 // observations to be equal. Export only; no logic change.
 export function readHighWaterMark(db) {
+  assertHwmDefinitionConsistent();
   const tables = db
     .prepare(
       `select name from sqlite_master
         where type = 'table'
           and name not like 'sqlite_%'
-          and name not in ('platform_writer_authority','platform_agent_writer_authority')
+          and name not in (${EXCLUDED_TABLES.map(() => "?").join(",")})
         order by name asc`,
     )
-    .all()
+    .all(...EXCLUDED_TABLES)
     .map((row) => row.name);
   const marks = [];
   let totalRows = 0;
@@ -132,6 +189,7 @@ export function buildFreezeReceipt(
   db,
   { snapshotId, checkpointId, outstandingJobs = [], now = () => new Date() } = {},
 ) {
+  assertHwmDefinitionConsistent();
   assertNonEmptyString(snapshotId, "snapshotId");
   assertNonEmptyString(checkpointId, "checkpointId");
   const jobs = assertOutstandingJobs(outstandingJobs);
@@ -178,7 +236,34 @@ export function buildFreezeReceipt(
 // mismatch. This is the check the coordinator runs before issuing the
 // FROZEN transition; it proves the receipt was not altered after it
 // was built, not that the database is still in the same state.
+//
+// Operational path (verifyFreezeReceipt): only hwm-v2 receipts are
+// accepted. A v1 receipt, a receipt with any other definition, and a
+// receipt with no marker at all are all refused as a definition
+// mismatch — never as a moved HWM, and never by silently re-reading
+// the HWM under a different definition (G1 §8.2). The missing-marker
+// tolerance that T07 left in the operational path is closed here: it
+// now lives only in verifyFreezeReceiptHistorical, which is for audit
+// tools only and is never called by the freeze/drain/T2 paths.
+// A definition mismatch and a moved HWM are different failures and
+// must never be reported as each other.
 export function verifyFreezeReceipt(receipt) {
+  return verifyFreezeReceiptInternal(receipt, { historical: false });
+}
+
+// Historical path (audit tools only): accepts a missing marker and
+// the exact v1 definition string, and verifies the receipt's structure
+// (field shapes, totals, digest recomputation) against its own
+// recorded definition. A v1 receipt's HWM value is never recomputed
+// under v2 — recomputing would change totalRows and invalidate the
+// original digest. Unknown definitions are refused. This function
+// must never be called by the freeze/drain/T2 operational paths.
+export function verifyFreezeReceiptHistorical(receipt) {
+  return verifyFreezeReceiptInternal(receipt, { historical: true });
+}
+
+function verifyFreezeReceiptInternal(receipt, { historical }) {
+  assertHwmDefinitionConsistent();
   if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
     throw freezeReceiptError("freeze receipt must be an object");
   }
@@ -189,11 +274,21 @@ export function verifyFreezeReceipt(receipt) {
     throw freezeReceiptError(`freeze receipt version must be ${FREEZE_RECEIPT_VERSION}`);
   }
   // The definition marker is recorded on every receipt built after the
-  // T07 alignment. A missing marker is tolerated: pre-fix receipts are
-  // historical evidence and still verify. A present marker that does not
-  // match this module's definition is refused here, so a definition
-  // mismatch is reported as a definition mismatch, not as a moved HWM.
-  if (receipt.hwmDefinition !== undefined && receipt.hwmDefinition !== HWM_DEFINITION) {
+  // hwm-v2 landing. Operational path: the marker must equal this
+  // module's hwm-v2 definition exactly. Historical path: a missing
+  // marker (pre-T07 receipts) or the exact v1 string still verifies
+  // structurally; any other value is an unknown definition and is
+  // refused. Either way a definition mismatch is reported as a
+  // definition mismatch, not as a moved HWM.
+  if (historical) {
+    if (receipt.hwmDefinition !== undefined
+      && receipt.hwmDefinition !== HWM_V1_DEFINITION
+      && receipt.hwmDefinition !== HWM_DEFINITION) {
+      throw freezeReceiptError(
+        `freeze receipt hwm definition mismatch: unknown historical definition ${receipt.hwmDefinition}`,
+      );
+    }
+  } else if (receipt.hwmDefinition !== HWM_DEFINITION) {
     throw freezeReceiptError(
       `freeze receipt hwm definition mismatch: expected ${HWM_DEFINITION}, got ${receipt.hwmDefinition}`,
     );

@@ -49,6 +49,7 @@ import {
   ensureCredentialVersionTracking,
   buildCredentialVersionManifest,
 } from "../../server/services/platform/d1-stage2-credential-reconciliation.mjs";
+import { ensureDeltaJournal } from "../../server/services/platform/d1-card8-delta-journal.mjs";
 import { SNAPSHOT_FIXTURE_DDL } from "../../server/services/platform/d1-stage2-source-manifest.mjs";
 import {
   VERIFICATION_CHECK_IDS,
@@ -226,6 +227,11 @@ export function bwhWrite(db, { epoch, fn }) {
 // tests: synthetic s2s/e4 rows, real builders, real verification) --------
 
 export function buildBundleFor(db, snapshotId, checkpointId, { withCredentialHash = true } = {}) {
+  // A2 step (production executor d1-freeze-executor.mjs:830): the
+  // journal tables must exist before the bundle's write-lock receipt
+  // scans the table set — the reverse-direction gap (D-3 §4.1), which
+  // only the bundle side can guarantee.
+  ensureDeltaJournal(db);
   const writeLock = buildWriteLockReceipt(db, { snapshotId, checkpointId, outstandingJobs: [] });
   const schedulerQuiescence = buildSchedulerQuiescenceReceipt({
     snapshotId,

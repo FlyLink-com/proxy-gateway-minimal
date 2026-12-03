@@ -80,7 +80,9 @@ import {
   buildCredentialVersionManifest,
   isCredentialReconciliationError,
 } from "../d1-stage2-credential-reconciliation.mjs";
-import { verifyFreezeReceipt, buildFreezeReceipt } from "./writer-freeze-receipt.mjs";
+import { verifyFreezeReceipt, buildFreezeReceipt, HWM_DEFINITION as OWN_HWM_DEFINITION } from "./writer-freeze-receipt.mjs";
+import { HWM_DEFINITION as MASTER_HWM_DEFINITION } from "../writer-freeze-receipt.mjs";
+import { ensureDeltaJournal } from "../d1-card8-delta-journal.mjs";
 
 export const FREEZE_DRAIN_COORDINATOR_VERSION = 1;
 export const COORDINATOR_RECEIPT_TYPE = "d1_freeze_drain_coordinator_receipt";
@@ -134,6 +136,17 @@ export function isFreezeDrainCoordinatorError(error) {
 
 function coordinatorError(code, message, detail) {
   return new FreezeDrainCoordinatorError(code, message, detail);
+}
+
+// Load-time self-check (hwm-v2, G1 §6.2, fail-closed): the two receipt
+// builders must carry one HWM definition. If they ever drift, this
+// coordinator refuses to load at all (freeze_v5_hwm_definition_mismatch)
+// instead of freezing under a definition the other side would refuse.
+if (OWN_HWM_DEFINITION !== MASTER_HWM_DEFINITION) {
+  throw coordinatorError(
+    "freeze_v5_hwm_definition_mismatch",
+    `freeze receipt hwm definition mismatch: c1 builder carries ${OWN_HWM_DEFINITION}, master builder carries ${MASTER_HWM_DEFINITION}`,
+  );
 }
 
 function sha256Hex(value) {
@@ -1227,6 +1240,17 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
       if (typeof baselineCredentialManifestHash !== "string" || !/^[0-9a-f]{64}$/.test(baselineCredentialManifestHash)) {
         throw coordinatorError("freeze_readiness_bundle_credential_manifest_missing", "freeze (T1) requires the readiness bundle to carry the A2/A3 credential manifest hash (credentialManifestHash); a bundle without it cannot prove no credential rotation happened after A3 — refusing the freeze");
       }
+      // D-3 option 1 (FL-005, G1 §5.5): stabilize the journal table
+      // set before the T1 receipt scans it. ensureDeltaJournal is
+      // idempotent (CREATE TABLE IF NOT EXISTS); on the normal path
+      // the executor A2 already created these tables, so this is a
+      // no-op. This only fixes gap J (the T1 side missing the journal
+      // tables). It does NOT fix gap C (the bundle built before this
+      // coordinator was constructed, so the bundle side lacks the
+      // coordinator log tables) — gap C stays an exercise-order
+      // constraint: construct the coordinator before building the
+      // bundle. Do not add further table-creation calls here.
+      ensureDeltaJournal(db);
       // The manifest re-read, the T1 receipt build and the HWM
       // comparison run under one immediate transaction, so no
       // concurrent writer can land between the re-read and the
@@ -1240,7 +1264,7 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
         verifyFreezeReceipt(receipt);
         const bundleHwm = readinessBundle.receipts.writeLock.receipt.highWaterMark;
         if (JSON.stringify(receipt.highWaterMark) !== JSON.stringify(bundleHwm)) {
-          throw coordinatorError("freeze_t1_hwm_moved", "a write landed between the A3 bundle and the T1 freeze: the fresh freeze receipt's high-water mark does not match the bundle's write-lock receipt HWM — stop and report, do not freeze on a moved HWM");
+          throw coordinatorError("freeze_t1_hwm_moved", "a write landed between the A3 bundle and the T1 freeze: the fresh freeze receipt's high-water mark does not match the bundle's write-lock receipt HWM — stop and report, do not freeze on a moved HWM. Note: this error can also be triggered by a table-set mismatch (tables present on one side only), not only by a data write.");
         }
         return { freezeReceipt: receipt, t1CredentialManifestHash: observedManifestHash };
       })();

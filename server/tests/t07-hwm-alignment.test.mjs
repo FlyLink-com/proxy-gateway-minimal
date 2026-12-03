@@ -16,6 +16,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
 import {
@@ -28,16 +30,23 @@ import {
 } from "../services/platform/c1-agent-writer-authority.mjs";
 import {
   HWM_DEFINITION as MASTER_HWM_DEFINITION,
+  HWM_V1_DEFINITION as MASTER_HWM_V1_DEFINITION,
+  EXCLUDED_TABLES as MASTER_EXCLUDED_TABLES,
   readHighWaterMark as readMasterHighWaterMark,
   buildFreezeReceipt as buildMasterFreezeReceipt,
   verifyFreezeReceipt as verifyMasterFreezeReceipt,
+  verifyFreezeReceiptHistorical as verifyMasterFreezeReceiptHistorical,
 } from "../services/platform/writer-freeze-receipt.mjs";
 import {
   HWM_DEFINITION as C1_HWM_DEFINITION,
+  HWM_V1_DEFINITION as C1_HWM_V1_DEFINITION,
+  EXCLUDED_TABLES as C1_EXCLUDED_TABLES,
   readHighWaterMark as readC1HighWaterMark,
   buildFreezeReceipt as buildC1FreezeReceipt,
   verifyFreezeReceipt as verifyC1FreezeReceipt,
+  verifyFreezeReceiptHistorical as verifyC1FreezeReceiptHistorical,
 } from "../services/platform/c1/writer-freeze-receipt.mjs";
+import { appendDeltaEntries } from "../services/platform/d1-card8-delta-journal.mjs";
 import {
   buildWriteLockReceipt,
   buildSchedulerQuiescenceReceipt,
@@ -57,6 +66,7 @@ import {
   createDrainTracker,
   createFreezeDrainCoordinator as createMasterCoordinator,
 } from "../services/platform/d1-card9-freeze-drain-coordinator.mjs";
+import { ensureDeltaJournal } from "../services/platform/d1-card8-delta-journal.mjs";
 import {
   createFreezeDrainCoordinator as createAgentCoordinator,
 } from "../services/platform/c1/d1-card9-freeze-drain-coordinator.mjs";
@@ -165,6 +175,13 @@ function toLegacyMasterReceipt(receipt, db) {
 }
 
 function buildBundleFor(db, snapshotId, { writeLockReceipt } = {}) {
+  // A2 step (production executor d1-freeze-executor.mjs:830): the
+  // journal tables must exist before the bundle's write-lock receipt
+  // scans the table set. Without this, the coordinator's D-3 ensure in
+  // freeze() would add them only on the T1 side and the HWM comparison
+  // would fail — the reverse-direction gap (D-3 §4.1), which only the
+  // bundle side can guarantee.
+  ensureDeltaJournal(db);
   const writeLock = writeLockReceipt
     ? {
       kind: "write-lock",
@@ -292,18 +309,27 @@ test("T07-2 master and c1 buildFreezeReceipt agree on the whole receipt for the 
 
 // --- T07-3: mixed use is refused (fail-closed) ------------------------------
 
-test("T07-3 a legacy master-definition bundle is refused by the c1 coordinator with freeze_t1_hwm_moved", (t) => {
+test("T07-3 a legacy master-definition bundle is refused at bundle verification with freeze_receipt_invalid", (t) => {
   const clock = makeClock(t);
   const db = makeDb(t);
   const coordinator = createAgentCoordinator(db, { snapshotId: SNAPSHOT, now: clock.now });
   const fresh = buildMasterFreezeReceipt(db, { snapshotId: SNAPSHOT, checkpointId: CHECKPOINT, outstandingJobs: [] });
   const legacyReceipt = toLegacyMasterReceipt(fresh, db);
-  // The legacy receipt is internally consistent (it still verifies: a
-  // missing marker is tolerated for pre-fix historical receipts).
-  assert.equal(verifyMasterFreezeReceipt(legacyReceipt), true);
+  // The legacy receipt is internally consistent as historical evidence:
+  // the historical verifier accepts it, and the operational verifier
+  // refuses it as a definition mismatch (never as a moved HWM).
+  assert.equal(verifyMasterFreezeReceiptHistorical(legacyReceipt), true);
+  assert.equal(verifyC1FreezeReceiptHistorical(legacyReceipt), true);
+  assert.equal(codeOf(() => verifyMasterFreezeReceipt(legacyReceipt)), "freeze_receipt_invalid");
+  assert.match(messageOf(() => verifyMasterFreezeReceipt(legacyReceipt)), /hwm definition mismatch/);
   assert.equal(legacyReceipt.highWaterMark.totalRows, fresh.highWaterMark.totalRows + 1);
-  const bundle = buildBundleFor(db, SNAPSHOT, { writeLockReceipt: legacyReceipt });
-  assert.equal(codeOf(() => coordinator.freeze(freezeArgs(db, clock, bundle))), "freeze_t1_hwm_moved");
+  // The bundle cannot even be built from the legacy receipt: bundle
+  // construction runs the operational verifier on the write-lock
+  // receipt, so the freeze is refused before any coordinator runs.
+  assert.equal(
+    codeOf(() => buildBundleFor(db, SNAPSHOT, { writeLockReceipt: legacyReceipt })),
+    "freeze_receipt_invalid",
+  );
   assert.deepEqual(
     [readAgentWriterAuthority(db).phase, readAgentWriterAuthority(db).epoch],
     ["BWH_ACTIVE", 1],
@@ -311,14 +337,17 @@ test("T07-3 a legacy master-definition bundle is refused by the c1 coordinator w
   assert.equal(coordinator.readLog().length, 0);
 });
 
-test("T07-3b a legacy master-definition bundle is refused by the master coordinator with freeze_t1_hwm_moved", (t) => {
+test("T07-3b a legacy master-definition bundle is refused at bundle verification with freeze_receipt_invalid", (t) => {
   const clock = makeClock(t);
   const db = makeDb(t);
   const coordinator = createMasterCoordinator(db, { snapshotId: SNAPSHOT, now: clock.now });
   const fresh = buildMasterFreezeReceipt(db, { snapshotId: SNAPSHOT, checkpointId: CHECKPOINT, outstandingJobs: [] });
   const legacyReceipt = toLegacyMasterReceipt(fresh, db);
-  const bundle = buildBundleFor(db, SNAPSHOT, { writeLockReceipt: legacyReceipt });
-  assert.equal(codeOf(() => coordinator.freeze(freezeArgs(db, clock, bundle))), "freeze_t1_hwm_moved");
+  assert.equal(verifyMasterFreezeReceiptHistorical(legacyReceipt), true);
+  assert.equal(
+    codeOf(() => buildBundleFor(db, SNAPSHOT, { writeLockReceipt: legacyReceipt })),
+    "freeze_receipt_invalid",
+  );
   assert.deepEqual(
     [readGlobalWriterAuthority(db).phase, readGlobalWriterAuthority(db).epoch],
     ["BWH_ACTIVE", 1],
@@ -362,13 +391,19 @@ test("T07-5 a receipt carrying an unknown hwmDefinition is refused as a definiti
   }
 });
 
-test("T07-6 a legacy receipt without hwmDefinition still verifies (historical evidence stays verifiable)", (t) => {
+test("T07-6 a legacy receipt without hwmDefinition still verifies historically; the operational path refuses it", (t) => {
   const db = makeDb(t);
   const fresh = buildMasterFreezeReceipt(db, { snapshotId: SNAPSHOT, checkpointId: CHECKPOINT, outstandingJobs: [] });
   const legacyReceipt = toLegacyMasterReceipt(fresh, db);
   assert.equal(legacyReceipt.hwmDefinition, undefined);
-  assert.equal(verifyMasterFreezeReceipt(legacyReceipt), true);
-  assert.equal(verifyC1FreezeReceipt(legacyReceipt), true);
+  // Historical evidence stays verifiable through the dedicated
+  // historical function (G1 §8.2); the operational function refuses
+  // a marker-less receipt as a definition mismatch.
+  assert.equal(verifyMasterFreezeReceiptHistorical(legacyReceipt), true);
+  assert.equal(verifyC1FreezeReceiptHistorical(legacyReceipt), true);
+  assert.equal(codeOf(() => verifyMasterFreezeReceipt(legacyReceipt)), "freeze_receipt_invalid");
+  assert.equal(codeOf(() => verifyC1FreezeReceipt(legacyReceipt)), "freeze_receipt_invalid");
+  assert.match(messageOf(() => verifyMasterFreezeReceipt(legacyReceipt)), /hwm definition mismatch/);
 });
 
 // --- T07-7 (E2): one snapshot, three HWM views agree ----------------------
@@ -383,8 +418,8 @@ test("T07-6 a legacy receipt without hwmDefinition still verifies (historical ev
 // authority tables plus two extra non-30 tables, that:
 //   (a) master and c1 readHighWaterMark are identical (table set,
 //       per-table row counts and maxUpdatedAt, totalRows);
-//   (b) both carry the same hwmDefinition (hwm-v1, both authority
-//       tables excluded);
+//   (b) both carry the same hwmDefinition (hwm-v2, seven tables
+//       excluded);
 //   (c) the 30-table projection of either HWM has exactly the G-1 table
 //       set, the same per-table row counts as the fixture inserts, and
 //       a total equal to the 30-table row sum;
@@ -422,7 +457,7 @@ test("T07-7 master HWM, c1 HWM and the G-1 30-table projection agree on one snap
   db.exec(`create table s2s_extra_two (id text primary key)`);
   db.prepare(`insert into s2s_extra_two (id) values ('SYNTH-e2-hwm-extra-0'), ('SYNTH-e2-hwm-extra-1'), ('SYNTH-e2-hwm-extra-2')`).run();
 
-  assert.equal(MASTER_HWM_DEFINITION, "hwm-v1:exclude=platform_writer_authority,platform_agent_writer_authority");
+  assert.equal(MASTER_HWM_DEFINITION, "hwm-v2:exclude=c1_scoped_signed_basis,d1_agent_freeze_drain_coordinator_log,d1_agent_snapshot_gate_log,d1_freeze_drain_coordinator_log,d1_snapshot_gate_log,platform_agent_writer_authority,platform_writer_authority");
   assert.equal(C1_HWM_DEFINITION, MASTER_HWM_DEFINITION);
 
   const masterHwm = readMasterHighWaterMark(db);
@@ -452,4 +487,112 @@ test("T07-7 master HWM, c1 HWM and the G-1 30-table projection agree on one snap
         : null,
       `${table} maxUpdatedAt follows its updated_at column`);
   }
+});
+
+// --- G1 hwm-v2 (PR-4): T1 / T8 / T9 ---------------------------------------
+//
+// Fixture carrying every v2-excluded table with rows, plus the journal
+// and credential-version tables that must stay in the scan.
+function makeV2FixtureDb(t) {
+  const db = makeDb(t);
+  const clock = makeClock(t);
+  // Constructing both coordinators creates both variants of the two
+  // log tables (c1 + master names).
+  createAgentCoordinator(db, { snapshotId: SNAPSHOT, now: clock.now });
+  createMasterCoordinator(db, { snapshotId: SNAPSHOT, now: clock.now });
+  // The scoped basis table (created by openScopedCard9Candidate in
+  // production; the plain table + one row is all the HWM fixture needs).
+  db.exec(`create table if not exists c1_scoped_signed_basis (
+    freeze_digest text primary key, intent text not null unique, basis_text text not null
+  )`);
+  db.prepare("insert into c1_scoped_signed_basis (freeze_digest, intent, basis_text) values (?, ?, ?)")
+    .run("s2s-freeze-digest", "s2s-intent", "s2s-basis");
+  // One row in each coordinator log table (direct insert: the HWM only
+  // reads row counts, and the log-entry shape is covered by the
+  // coordinator tests, not by this fixture).
+  for (const table of ["d1_agent_freeze_drain_coordinator_log", "d1_freeze_drain_coordinator_log"]) {
+    db.prepare(`insert into ${table} (seq, transition_id, from_phase, to_phase, from_epoch, to_epoch, snapshot_id, receipt_ref, gate_refs, created_at, previous_digest, receipt_digest) values (1, 'T1', 'BWH_ACTIVE', 'FROZEN', 1, 2, ?, 's2s-receipt', '{}', '2026-12-01T00:00:00.000Z', 's2s-prev', 's2s-digest')`).run(SNAPSHOT);
+  }
+  for (const table of ["d1_agent_snapshot_gate_log", "d1_snapshot_gate_log"]) {
+    db.prepare(`insert into ${table} (seq, kind, snapshot_id, checkpoint_id, freeze_receipt_digest, gate_refs, operator_ref, window_start, window_end, created_at, previous_digest, receipt_digest) values (1, 'instruction', ?, ?, 's2s-freeze-digest', '{}', 's2s-op', '2026-12-01T00:00:00.000Z', '2026-12-01T01:00:00.000Z', '2026-12-01T00:00:00.000Z', 's2s-prev', 's2s-digest')`).run(SNAPSHOT, CHECKPOINT);
+  }
+  // One real journal entry (and its checkpoint row) via the journal API.
+  appendDeltaEntries(db, {
+    snapshotId: SNAPSHOT,
+    entries: [{ table: "s2s_items", pk: "1", kind: "update", fingerprint: "0".repeat(64) }],
+    now: () => new Date("2026-12-01T00:00:00.000Z"),
+  });
+  return db;
+}
+
+test("G1-T1 v2 cross-builder consistency: master and c1 readHighWaterMark agree on a fixture carrying all seven excluded tables", (t) => {
+  const db = makeV2FixtureDb(t);
+  const masterHwm = readMasterHighWaterMark(db);
+  const c1Hwm = readC1HighWaterMark(db);
+  assert.deepEqual(masterHwm, c1Hwm);
+  assert.equal(MASTER_HWM_DEFINITION, C1_HWM_DEFINITION);
+  assert.equal(
+    MASTER_HWM_DEFINITION,
+    "hwm-v2:exclude=c1_scoped_signed_basis,d1_agent_freeze_drain_coordinator_log,d1_agent_snapshot_gate_log,d1_freeze_drain_coordinator_log,d1_snapshot_gate_log,platform_agent_writer_authority,platform_writer_authority",
+  );
+  for (const table of MASTER_EXCLUDED_TABLES) {
+    assert.equal(masterHwm.tables.some((entry) => entry.table === table), false, `${table} is excluded from the HWM`);
+    assert.equal(db.prepare(`select count(*) as n from ${table}`).get().n, 1, `${table} carries a row in the fixture`);
+  }
+  // The journal and credential-version tables stay in the scan.
+  assert.equal(masterHwm.tables.find((entry) => entry.table === "d1_delta_journal").rowCount, 1);
+  assert.equal(masterHwm.tables.find((entry) => entry.table === "d1_delta_checkpoint").rowCount, 1);
+  assert.equal(masterHwm.tables.find((entry) => entry.table === "platform_credential_versions").rowCount, 1);
+  // Both builders' receipts agree on the whole receipt too.
+  const args = { snapshotId: SNAPSHOT, checkpointId: CHECKPOINT, outstandingJobs: [], now: FIXED_NOW };
+  assert.deepEqual(buildMasterFreezeReceipt(db, args), buildC1FreezeReceipt(db, args));
+});
+
+test("G1-T8 v1 receipts are refused on the operational path and verify through the historical path", (t) => {
+  const db = makeDb(t);
+  assert.equal(MASTER_HWM_V1_DEFINITION, C1_HWM_V1_DEFINITION);
+  const fresh = buildMasterFreezeReceipt(db, { snapshotId: SNAPSHOT, checkpointId: CHECKPOINT, outstandingJobs: [] });
+  // A v1-marked receipt: same body, v1 marker, digest recomputed.
+  const v1Marked = resignFreezeReceipt({ ...fresh, hwmDefinition: MASTER_HWM_V1_DEFINITION });
+  assert.equal(v1Marked.hwmDefinition, "hwm-v1:exclude=platform_writer_authority,platform_agent_writer_authority");
+  for (const verify of [verifyMasterFreezeReceipt, verifyC1FreezeReceipt]) {
+    assert.equal(codeOf(() => verify(v1Marked)), "freeze_receipt_invalid");
+    assert.match(messageOf(() => verify(v1Marked)), /hwm definition mismatch/);
+  }
+  for (const verifyHistorical of [verifyMasterFreezeReceiptHistorical, verifyC1FreezeReceiptHistorical]) {
+    assert.equal(verifyHistorical(v1Marked), true);
+  }
+  // A marker-less legacy receipt (v1-scope HWM, digest recomputed):
+  // operational refusal, historical verification.
+  const legacyReceipt = toLegacyMasterReceipt(fresh, db);
+  assert.equal(verifyMasterFreezeReceiptHistorical(legacyReceipt), true);
+  assert.equal(verifyC1FreezeReceiptHistorical(legacyReceipt), true);
+  assert.equal(codeOf(() => verifyMasterFreezeReceipt(legacyReceipt)), "freeze_receipt_invalid");
+  // An unknown definition is refused on both paths.
+  const unknown = resignFreezeReceipt({ ...fresh, hwmDefinition: "hwm-v99:exclude=nothing" });
+  assert.equal(codeOf(() => verifyMasterFreezeReceipt(unknown)), "freeze_receipt_invalid");
+  assert.equal(codeOf(() => verifyMasterFreezeReceiptHistorical(unknown)), "freeze_receipt_invalid");
+});
+
+test("G1-T9 definition three-way consistency: parsed HWM_DEFINITION == SQL actual exclusion == documented list", (t) => {
+  // (1) The two builders export one definition, derived from one list.
+  assert.equal(MASTER_HWM_DEFINITION, C1_HWM_DEFINITION);
+  assert.deepEqual(MASTER_EXCLUDED_TABLES, C1_EXCLUDED_TABLES);
+  assert.deepEqual([...MASTER_EXCLUDED_TABLES].sort(), [...MASTER_EXCLUDED_TABLES]);
+  const parsed = MASTER_HWM_DEFINITION.replace("hwm-v2:exclude=", "").split(",");
+  assert.deepEqual(parsed, [...MASTER_EXCLUDED_TABLES]);
+  // (2) The SQL scan actually excludes exactly that list, and nothing else.
+  const db = makeV2FixtureDb(t);
+  const hwm = readMasterHighWaterMark(db);
+  const scanned = hwm.tables.map((entry) => entry.table);
+  for (const table of MASTER_EXCLUDED_TABLES) {
+    assert.equal(scanned.includes(table), false, `${table} is excluded by the SQL scan`);
+  }
+  const present = db.prepare("select name from sqlite_master where type = 'table' and name not like 'sqlite_%' order by name asc").all().map((row) => row.name);
+  assert.deepEqual(scanned, present.filter((name) => !MASTER_EXCLUDED_TABLES.includes(name)));
+  // (3) The documented list matches.
+  const doc = readFileSync(fileURLToPath(new URL("../../docs/D1_FREEZE_HWM_DEFINITION.md", import.meta.url)), "utf8");
+  const match = doc.match(/hwm-v2:exclude=([a-z0-9_,]+)/);
+  assert.ok(match, "v2 definition string is documented");
+  assert.deepEqual(match[1].split(","), [...MASTER_EXCLUDED_TABLES]);
 });
