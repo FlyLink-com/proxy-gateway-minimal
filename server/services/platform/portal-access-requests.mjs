@@ -13,6 +13,7 @@ import {
 import {
   WALLET_FIRST_COMMERCIAL_MODEL
 } from "./coin-commerce-deferred-transition-policy.mjs";
+import { assertWritable } from "./single-writer-authority.mjs";
 
 const PLANS = {
   trial: { durationDays: TRIAL_DURATION_DAYS, label: "7-day trial" },
@@ -2381,6 +2382,21 @@ export function createPortalAccessRequestService(options = {}) {
       let store;
       try { store = controlStore.getPortalSubscriptionLinkResetStore({ nowFn }); }
       catch { throw platformError("subscription_link_reset_unavailable", "Subscription link reset is unavailable"); }
+      // N-1 fence (PR-1): BWH writes require phase BWH_ACTIVE. The
+      // availability gate above stays first, so a disabled feature still
+      // reports subscription_link_reset_unavailable. This check runs
+      // before store.get(key) and before any write (store.prepare,
+      // store.complete, runtime artifact rotation). The control store
+      // exposes its raw SQLite handle as `database` (the same handle the
+      // freeze coordinator reuses); without a usable handle the operation
+      // fails closed as unavailable instead of guessing at the phase.
+      // assertWritable throws writer_authority_not_bwh outside the
+      // try/catch below, so the phase refusal is not remapped.
+      const writerDatabase = controlStore?.database;
+      if (!writerDatabase || typeof writerDatabase.prepare !== "function") {
+        throw platformError("subscription_link_reset_unavailable", "Subscription link reset is unavailable");
+      }
+      assertWritable(writerDatabase);
       const scope = { requestRef: request.id, ownerRef: request.portalUserRef };
       const operationKeyDigest = createHash("sha256").update(JSON.stringify([
         "portal-subscription-link-reset-v1", scope.ownerRef, scope.requestRef, input.idempotencyKey
