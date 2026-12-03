@@ -9,13 +9,17 @@
 // cutover entry point and never opens a connection to a Worker or D1.
 // A phase transition only happens when the migration coordinator calls
 // transitionWriterAuthority explicitly; nothing here auto-promotes
-// authority, and RECOVERY -> BWH_ACTIVE stays blocked until reverse
-// reconciliation is implemented and verified.
+// authority. RECOVERY -> BWH_ACTIVE stays blocked (T4) until reverse
+// reconciliation is implemented and verified — with one exception: the
+// single-use T6 return transfer (PR-7, G-6 option 2), which carries its
+// own §3-approved evidence bundle and is validated by
+// assertT6ReturnEvidence before the transition runs.
 //
 // State machine (epoch increments by exactly one per transition):
 //   BWH_ACTIVE -> FROZEN -> D1_ACTIVE -> RECOVERY
 //   FROZEN -> BWH_ACTIVE and RECOVERY -> D1_ACTIVE are explicit
-//   abort/resume paths. RECOVERY -> BWH_ACTIVE is BLOCKED.
+//   abort/resume paths. RECOVERY -> BWH_ACTIVE is BLOCKED (T4), except
+//   for the single-use T6 return transfer carrying §3-approved evidence.
 //
 // x-writer-epoch is a decimal ASCII integer in 1..2147483647 with no
 // leading zeroes. It is NOT authentication and it only ever comes from a
@@ -49,15 +53,76 @@ const AUTHORITY_BY_PHASE = Object.freeze({
   RECOVERY: "D1",
 });
 
-// Allowed phase transitions. RECOVERY -> BWH_ACTIVE is deliberately
-// absent: it is blocked until reverse reconciliation is implemented and
-// verified, and it is reported with its own error code.
+// Allowed phase transitions. RECOVERY -> BWH_ACTIVE is listed here so
+// the durable trigger permits its SHAPE, but it is reachable only
+// through the T6 evidence check in transitionWriterAuthority below:
+// without a validated T6 bundle the call still throws
+// writer_transition_blocked (T4 stays sealed). The trigger enforces
+// shape + epoch +1; the §3 gates are enforced in the coordinator and
+// re-checked here, never by the trigger.
 const ALLOWED_WRITER_TRANSITIONS = Object.freeze({
   BWH_ACTIVE: new Set(["FROZEN"]),
   FROZEN: new Set(["D1_ACTIVE", "BWH_ACTIVE"]),
   D1_ACTIVE: new Set(["RECOVERY"]),
-  RECOVERY: new Set(["D1_ACTIVE"]),
+  RECOVERY: new Set(["D1_ACTIVE", "BWH_ACTIVE"]),
 });
+
+// T6 single-use return transfer (PR-7, G-6 option 2; H1 §3 + gap-fill
+// §3.3). T6 is NOT T4 unblocked: T4's gates demand a reverse
+// reconciliation that does not exist, and T4 stays sealed. T6 is a
+// separate transfer with its own five §3 gates, bound to one round
+// (snapshotId) and one R1 rejection receipt, consumed on use.
+// The D1-side disposition is decided (C-5): the D1 authority row flips
+// to BWH/BWH_ACTIVE/epoch+1, mirroring the BWH row — the D1 trigger
+// enforces epoch +1 per flip and has no RECOVERY -> FROZEN transition,
+// so leaving the D1 row at RECOVERY would strand the next round's
+// T1/T2 flips. Only this value is accepted here.
+export const T6_D1_DISPOSITION_FLIP_TO_BWH = "flip-to-bwh";
+
+export const T6_GATE_NAMES = Object.freeze([
+  "yi-approval",
+  "rejection-receipt",
+  "difference-explanations",
+  "d1-disposition",
+  "credential-manifest-disposition",
+]);
+
+// Validate the shape of a T6 evidence bundle. This checks presence and
+// form only — the same F6-style limitation as every caller-supplied
+// approval ref: a well-formed string cannot be proven genuine by this
+// module; the record is audited against its own §3 source afterwards.
+export function assertT6ReturnEvidence(evidence) {
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) {
+    throw writerError("writer_t6_evidence_invalid", "T6 requires the §3-approved return evidence bundle");
+  }
+  const {
+    snapshotId,
+    yiApprovalRef,
+    rejectionReceiptDigest,
+    differenceExplanationsDigest,
+    d1Disposition,
+    credentialManifestDispositionRef,
+  } = evidence;
+  if (typeof snapshotId !== "string" || snapshotId.length === 0) {
+    throw writerError("writer_t6_evidence_invalid", "T6 evidence requires snapshotId");
+  }
+  if (typeof yiApprovalRef !== "string" || yiApprovalRef.length === 0) {
+    throw writerError("writer_t6_evidence_invalid", "T6 evidence requires yiApprovalRef (Yi written approval ref)");
+  }
+  if (typeof rejectionReceiptDigest !== "string" || !/^[0-9a-f]{64}$/.test(rejectionReceiptDigest)) {
+    throw writerError("writer_t6_evidence_invalid", "T6 evidence requires rejectionReceiptDigest (64-hex digest of the original R1 rejection receipt)");
+  }
+  if (typeof differenceExplanationsDigest !== "string" || !/^[0-9a-f]{64}$/.test(differenceExplanationsDigest)) {
+    throw writerError("writer_t6_evidence_invalid", "T6 evidence requires differenceExplanationsDigest (64-hex digest of the per-table difference explanation list)");
+  }
+  if (d1Disposition !== T6_D1_DISPOSITION_FLIP_TO_BWH) {
+    throw writerError("writer_t6_evidence_invalid", "T6 evidence requires d1Disposition flip-to-bwh (the decided C-5 disposition)");
+  }
+  if (typeof credentialManifestDispositionRef !== "string" || credentialManifestDispositionRef.length === 0) {
+    throw writerError("writer_t6_evidence_invalid", "T6 evidence requires credentialManifestDispositionRef (which manifest the new baseline uses)");
+  }
+  return evidence;
+}
 
 const EPOCH_PATTERN = /^(0|[1-9][0-9]*)$/;
 
@@ -328,9 +393,10 @@ export function guardedTransaction(db, expectedEpoch, fn) {
 // transaction, increments epoch by exactly one, and records the receipt
 // reference that authorized the transition (empty string when the caller
 // supplies none). Illegal transitions throw writer_transition_illegal;
-// RECOVERY -> BWH_ACTIVE throws writer_transition_blocked. This is the
-// ONLY way the durable phase changes; no route or timer calls it.
-export function transitionWriterAuthority(db, { to, expectedEpoch, receiptRef = "", now = () => new Date() } = {}) {
+// RECOVERY -> BWH_ACTIVE without a validated T6 evidence bundle throws
+// writer_transition_blocked (T4 stays sealed). This is the ONLY way the
+// durable phase changes; no route or timer calls it.
+export function transitionWriterAuthority(db, { to, expectedEpoch, receiptRef = "", t6Evidence, now = () => new Date() } = {}) {
   if (!db || typeof db.transaction !== "function") {
     throw writerError("writer_authority_unavailable", "writer transition requires a database handle");
   }
@@ -353,11 +419,18 @@ export function transitionWriterAuthority(db, { to, expectedEpoch, receiptRef = 
       }
     }
     if (current.phase === WRITER_PHASES.RECOVERY && to === WRITER_PHASES.BWH_ACTIVE) {
-      throw writerError(
-        "writer_transition_blocked",
-        "RECOVERY -> BWH_ACTIVE is blocked until reverse reconciliation is implemented and verified",
-        { from: current.phase, to },
-      );
+      // T6 only: a validated §3-approved single-use return bundle opens
+      // this one transition. Without any bundle this is T4, which stays
+      // sealed and keeps its own error code; a supplied but malformed
+      // bundle is refused by assertT6ReturnEvidence.
+      if (t6Evidence === undefined) {
+        throw writerError(
+          "writer_transition_blocked",
+          "RECOVERY -> BWH_ACTIVE is blocked until reverse reconciliation is implemented and verified",
+          { from: current.phase, to },
+        );
+      }
+      assertT6ReturnEvidence(t6Evidence);
     }
     const allowed = ALLOWED_WRITER_TRANSITIONS[current.phase];
     if (!allowed || !allowed.has(to)) {

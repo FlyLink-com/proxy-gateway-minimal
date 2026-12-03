@@ -62,6 +62,7 @@ import { SNAPSHOT_FIXTURE_DDL } from "../services/platform/d1-stage2-source-mani
 import { ensureDeltaJournal, appendDeltaEntries } from "../services/platform/d1-card8-delta-journal.mjs";
 import {
   FREEZE_DRAIN_COORDINATOR_VERSION,
+  FREEZE_DRAIN_TRANSITIONS,
   VERIFICATION_CHECK_IDS,
   buildSnapshotGateManifest,
   buildWriterCoverageMatrix,
@@ -677,4 +678,77 @@ test("PR6-R-14 c1: after a check #3 refusal, T4 and T5 stay unreachable; a repai
   assert.deepEqual([readAgentWriterAuthority(ctx.db).phase, readAgentWriterAuthority(ctx.db).epoch], ["RECOVERY", 4]);
   ctx.db.prepare("delete from s2s_notes where id = 2").run();
   assert.equal(ctx.coordinator.resumeToD1({ ...resumeArgsWith(ctx, recovery, r1Evidence(ctx)) }).authority.phase, "D1_ACTIVE");
+});
+
+// --- PR-7: T6 single-use return transfer (G-6 option 2), c1 mirror ----
+// Mirrors PR7-T6-01/02/04 on the c1 coordinator (agent authority table,
+// agent coordinator log). The log-scan single-use rule across a second
+// round is covered once, on the master side, in
+// d1-card9-freeze-drain-coordinator.test.mjs (identical method body,
+// verified by the twin diff); the D1 side of acceptance ⑤ is covered
+// by d1-t6-authority-trigger.test.mjs.
+
+function t6Evidence(overrides = {}) {
+  return {
+    yiApprovalRef: "s2s-yi-approval-t6-001",
+    rejectionReceiptDigest: "c".repeat(64),
+    differenceExplanationsDigest: "d".repeat(64),
+    d1Disposition: "flip-to-bwh",
+    credentialManifestDispositionRef: "s2s-credential-manifest-t6-001",
+    ...overrides,
+  };
+}
+
+test("PR7-T6-01 c1: return via T6 lands BWH_ACTIVE epoch 5 with the five gates in the log", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const result = ctx.coordinator.returnToBwhViaT6(t6Evidence());
+  assert.equal(result.transitionId, "T6");
+  assert.deepEqual([result.authority.phase, result.authority.epoch], ["BWH_ACTIVE", 5]);
+  const receipt = result.coordinatorReceipt;
+  assert.equal(receipt.transitionId, "T6");
+  assert.deepEqual([receipt.from, receipt.to, receipt.fromEpoch, receipt.toEpoch], ["RECOVERY", "BWH_ACTIVE", 4, 5]);
+  assert.equal(receipt.gateRefs.yiApprovalRef, "s2s-yi-approval-t6-001");
+  assert.equal(receipt.gateRefs.rejectionReceiptDigest, "c".repeat(64));
+  assert.equal(receipt.gateRefs.differenceExplanationsDigest, "d".repeat(64));
+  assert.equal(receipt.gateRefs.d1Disposition, "flip-to-bwh");
+  assert.equal(receipt.gateRefs.credentialManifestDispositionRef, "s2s-credential-manifest-t6-001");
+  assert.equal(receipt.gateRefs.recoveryEpoch, 4);
+  assert.equal(receipt.gateRefs.recoveryReceiptDigest, recovery.receiptDigest);
+  assert.deepEqual(ctx.coordinator.verifyLog(), { valid: true, entries: 4 });
+  assert.deepEqual(ctx.coordinator.readLog().map((entry) => entry.transitionId), ["T1", "T2", "T3", "T6"]);
+  assert.deepEqual([readAgentWriterAuthority(ctx.db).phase, readAgentWriterAuthority(ctx.db).epoch], ["BWH_ACTIVE", 5]);
+});
+
+test("PR7-T6-02 c1: T6 without any §3 gate is refused and the phase does not move", (t) => {
+  const cases = [
+    [{}, "yi-approval"],
+    [t6Evidence({ yiApprovalRef: "" }), "yi-approval"],
+    [t6Evidence({ rejectionReceiptDigest: "c".repeat(63) }), "rejection-receipt"],
+    [t6Evidence({ differenceExplanationsDigest: "z".repeat(64) }), "difference-explanations"],
+    [t6Evidence({ d1Disposition: "keep-recovery" }), "d1-disposition"],
+    [t6Evidence({ credentialManifestDispositionRef: "" }), "credential-manifest-disposition"],
+  ];
+  for (const [evidence, gate] of cases) {
+    const { db, coordinator } = driveToRecovery(t);
+    assert.equal(codeOf(() => coordinator.returnToBwhViaT6(evidence)), "freeze_t6_gate_missing", `missing ${gate} must refuse`);
+    assert.deepEqual([readAgentWriterAuthority(db).phase, readAgentWriterAuthority(db).epoch], ["RECOVERY", 4]);
+    assert.equal(coordinator.readLog().length, 3);
+    assert.equal(coordinator.readLog().at(-1).transitionId, "T3");
+  }
+});
+
+test("PR7-T6-04 c1: a repeat T6 is refused by the phase check; T4 stays sealed in the table and in the method", (t) => {
+  const t4 = FREEZE_DRAIN_TRANSITIONS.find((entry) => entry.id === "T4");
+  assert.equal(t4.blocked, true);
+  assert.deepEqual(t4.gates, ["reverse-reconciliation", "yi-approval"]);
+  const t6 = FREEZE_DRAIN_TRANSITIONS.find((entry) => entry.id === "T6");
+  assert.deepEqual([t6.from, t6.to], ["RECOVERY", "BWH_ACTIVE"]);
+  assert.deepEqual(t6.gates, ["yi-approval", "rejection-receipt", "difference-explanations", "d1-disposition", "credential-manifest-disposition"]);
+  const { db, coordinator } = driveToRecovery(t);
+  assert.equal(codeOf(() => coordinator.returnToBwh()), "freeze_return_blocked");
+  coordinator.returnToBwhViaT6(t6Evidence());
+  assert.deepEqual([readAgentWriterAuthority(db).phase, readAgentWriterAuthority(db).epoch], ["BWH_ACTIVE", 5]);
+  assert.equal(codeOf(() => coordinator.returnToBwhViaT6(t6Evidence())), "freeze_coordinator_wrong_state");
+  assert.equal(codeOf(() => coordinator.returnToBwh()), "freeze_return_blocked");
+  assert.deepEqual(coordinator.verifyLog(), { valid: true, entries: 4 });
 });

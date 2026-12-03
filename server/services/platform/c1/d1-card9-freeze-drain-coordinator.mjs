@@ -20,6 +20,8 @@
 //   T2  FROZEN -> D1_ACTIVE       (switch; needs delta + verification + C1 + handover)
 //   T3  D1_ACTIVE -> RECOVERY     (rollback trigger; one of four triggers)
 //   T4  RECOVERY -> BWH_ACTIVE    BLOCKED — intentionally sealed; always refused
+//   T6  RECOVERY -> BWH_ACTIVE    (single-use §3-approved return; NOT T4 —
+//                                  T4 stays sealed; needs all five T6 gates)
 //   T5  FROZEN -> BWH_ACTIVE      (unfreeze; epoch goes 2 -> 3, never back to 1)
 //   R1  RECOVERY -> D1_ACTIVE     (resume; needs the 15-check verification again)
 // Forbidden by construction: BWH_ACTIVE -> D1_ACTIVE (skips FROZEN),
@@ -69,6 +71,7 @@ import {
   WRITER_PHASES,
   readWriterAuthority,
   transitionWriterAuthority,
+  T6_D1_DISPOSITION_FLIP_TO_BWH,
 } from "../c1-agent-writer-authority.mjs";
 import {
   SCHEDULER_JOBS,
@@ -99,6 +102,12 @@ export const FREEZE_DRAIN_TRANSITIONS = Object.freeze([
   { id: "T2", from: "FROZEN", to: "D1_ACTIVE", gates: ["delta-catchup", "two-sided-verification", "c1-approval", "staged-handover"] },
   { id: "T3", from: "D1_ACTIVE", to: "RECOVERY", gates: ["rollback-trigger"] },
   { id: "T4", from: "RECOVERY", to: "BWH_ACTIVE", gates: ["reverse-reconciliation", "yi-approval"], blocked: true },
+  // T6 is NOT T4 unblocked: T4 (above) stays sealed — its gates demand
+  // a reverse reconciliation that does not exist. T6 is a separate,
+  // single-use return transfer (PR-7, G-6 option 2): bound to this
+  // round's snapshotId and the original R1 rejection receipt digest,
+  // consumed on use, and gated on the §3 approval record.
+  { id: "T6", from: "RECOVERY", to: "BWH_ACTIVE", gates: ["yi-approval", "rejection-receipt", "difference-explanations", "d1-disposition", "credential-manifest-disposition"] },
   { id: "T5", from: "FROZEN", to: "BWH_ACTIVE", gates: ["unfreeze-receipt"] },
   { id: "R1", from: "RECOVERY", to: "D1_ACTIVE", gates: ["reverification"] },
 ]);
@@ -1091,10 +1100,10 @@ function assertCredentialManifestUnmoved(db, snapshotId, baselineHash) {
 // savepoints, so a failure in the log write rolls the phase move back
 // as well: the phase never moves without its log entry, and the log
 // never gains an entry for a phase that did not move.
-function transitionWithReceipt(db, { transitionId, from, to, fromEpoch, snapshotId, receiptRef, gateRefs, now }) {
+function transitionWithReceipt(db, { transitionId, from, to, fromEpoch, snapshotId, receiptRef, gateRefs, t6Evidence, now }) {
   return db.transaction(() => {
     readVerifiedCoordinatorLog(db);
-    const next = transitionWriterAuthority(db, { to, expectedEpoch: fromEpoch, receiptRef, now });
+    const next = transitionWriterAuthority(db, { to, expectedEpoch: fromEpoch, receiptRef, t6Evidence, now });
     const coordinatorReceipt = issueCoordinatorReceipt(db, {
       transitionId, from, to, fromEpoch, toEpoch: next.epoch, snapshotId, receiptRef, gateRefs, now,
     });
@@ -1701,6 +1710,84 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
         { from: current?.phase, to: "BWH_ACTIVE" },
       );
     },
+
+    // T6 single-use return transfer (PR-7, G-6 option 2, H1 §3 +
+    // gap-fill §3.3): RECOVERY -> BWH_ACTIVE under the §3
+    // recovery-baseline approval, after a check #3 refusal the round
+    // cannot repair in place. This is NOT T4 unblocked — returnToBwh()
+    // above still always refuses, and T4's table entry stays
+    // blocked: true. T6 has its own five gates (the transition table
+    // lists them) and its own audit: the T6 receipt (transitionId T6,
+    // from/to, epoch, snapshotId, original rejection receipt digest, Yi
+    // approval ref) is written to the hash-chained coordinator log by
+    // transitionWithReceipt. Single-use is bound to (snapshotId,
+    // rejectionReceiptDigest): the phase check refuses a repeat in this
+    // round, and the log scan below refuses re-consuming the same
+    // approval bundle even if this snapshotId is frozen again later.
+    // The rejection digest itself is recorded verbatim (F6-style
+    // limitation, as with C1 approval refs: the coordinator cannot tell
+    // a real §3 record from a fabricated string by itself; the record
+    // is audited against its own source afterwards). D1-side
+    // disposition (C-5, decided): the D1 authority row flips to
+    // BWH/BWH_ACTIVE/epoch+1, mirroring this BWH row — the D1 trigger
+    // enforces epoch +1 per flip and has no RECOVERY -> FROZEN
+    // transition, so leaving the D1 row at RECOVERY would strand the
+    // next round's T1/T2 flips. The coordinator only flips the BWH row
+    // (it never touches D1); the D1 flip is an execution-time step
+    // authorized by this T6 receipt, and acceptance ⑤ verifies both
+    // rows agree before the new round starts.
+    returnToBwhViaT6: underWriterLock(({ yiApprovalRef, rejectionReceiptDigest, differenceExplanationsDigest, d1Disposition, credentialManifestDispositionRef } = {}) => {
+      const current = requirePhase(WRITER_PHASES.RECOVERY, "return to BWH via T6");
+      if (typeof yiApprovalRef !== "string" || yiApprovalRef.length === 0) {
+        throw coordinatorError("freeze_t6_gate_missing", "T6 gate missing: yi-approval (Yi written approval ref)");
+      }
+      if (typeof rejectionReceiptDigest !== "string" || !/^[0-9a-f]{64}$/.test(rejectionReceiptDigest)) {
+        throw coordinatorError("freeze_t6_gate_missing", "T6 gate missing: rejection-receipt (64-hex digest of the original R1 rejection receipt)");
+      }
+      if (typeof differenceExplanationsDigest !== "string" || !/^[0-9a-f]{64}$/.test(differenceExplanationsDigest)) {
+        throw coordinatorError("freeze_t6_gate_missing", "T6 gate missing: difference-explanations (64-hex digest of the per-table difference explanation list)");
+      }
+      if (d1Disposition !== T6_D1_DISPOSITION_FLIP_TO_BWH) {
+        throw coordinatorError("freeze_t6_gate_missing", "T6 gate missing: d1-disposition must be the decided flip-to-bwh disposition (C-5)");
+      }
+      if (typeof credentialManifestDispositionRef !== "string" || credentialManifestDispositionRef.length === 0) {
+        throw coordinatorError("freeze_t6_gate_missing", "T6 gate missing: credential-manifest-disposition (which manifest the new baseline uses)");
+      }
+      // Bind to the current recovery of this round: the log tip must be
+      // the T3 entry for this snapshot. A T6 for another round's
+      // recovery, or for a round with no T3, is refused here.
+      const entries = readVerifiedCoordinatorLog(db);
+      const recoveryEntry = entries.at(-1);
+      if (recoveryEntry?.transitionId !== "T3" || recoveryEntry.snapshotId !== snapshotId) {
+        throw coordinatorError("freeze_recovery_context_missing", "T6 requires the current T3 recovery for this snapshot");
+      }
+      // Single-use per approval bundle: this exact (snapshotId,
+      // rejection receipt digest) must not already have a T6 log row.
+      if (entries.some((entry) => entry.transitionId === "T6" && entry.snapshotId === snapshotId && entry.gateRefs?.rejectionReceiptDigest === rejectionReceiptDigest)) {
+        throw coordinatorError("freeze_t6_already_consumed", "T6 for this snapshot and rejection receipt was already executed; a new §3 approval is required for any further return");
+      }
+      const t6Evidence = { snapshotId, yiApprovalRef, rejectionReceiptDigest, differenceExplanationsDigest, d1Disposition, credentialManifestDispositionRef };
+      const gateRefs = {
+        yiApprovalRef,
+        rejectionReceiptDigest,
+        differenceExplanationsDigest,
+        d1Disposition,
+        credentialManifestDispositionRef,
+        recoveryEpoch: current.epoch,
+        recoveryReceiptDigest: recoveryEntry.receiptDigest,
+      };
+      const receiptRef = transitionReceiptRef("T6", gateRefs);
+      const { next, coordinatorReceipt } = transitionWithReceipt(db, {
+        transitionId: "T6", from: current.phase, to: WRITER_PHASES.BWH_ACTIVE,
+        fromEpoch: current.epoch, snapshotId, receiptRef, gateRefs, t6Evidence, now,
+      });
+      return {
+        transitionId: "T6",
+        authority: next,
+        coordinatorReceipt,
+        epochNote: `epoch incremented by exactly one (${current.epoch} -> ${next.epoch}); the D1 authority row must be flipped to BWH/BWH_ACTIVE/${next.epoch} with this T6 receipt before the new round starts (C-5)`,
+      };
+    }),
 
     readLog() {
       return readCoordinatorLog(db);
