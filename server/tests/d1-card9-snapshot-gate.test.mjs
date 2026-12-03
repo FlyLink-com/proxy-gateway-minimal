@@ -40,6 +40,7 @@ import {
   buildCredentialVersionManifest,
 } from "../services/platform/d1-stage2-credential-reconciliation.mjs";
 import { ensureDeltaJournal } from "../services/platform/d1-card8-delta-journal.mjs";
+import { verifyV5FreezeHwm } from "../services/platform/writer-freeze-receipt.mjs";
 import { SNAPSHOT_FIXTURE_DDL } from "../services/platform/d1-stage2-source-manifest.mjs";
 import {
   buildSnapshotGateManifest,
@@ -142,12 +143,27 @@ function drainedTracker(clock) {
   return tracker;
 }
 
-function passingVerification(freezeReceiptDigest, snapshotId = SNAPSHOT, manifestDigest) {
+function passingVerification(freezeReceiptDigest, snapshotId = SNAPSHOT, manifestDigest, v5Detail) {
   return buildTwoSidedVerificationReport({
     snapshotId,
     context: freezeReceiptDigest ? { kind: "freeze-switch", freezeReceiptDigest, manifestDigest } : null,
-    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: `synthetic ${id}` }])),
+    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: id === "V-5" && v5Detail ? v5Detail : `synthetic ${id}` }])),
   });
+}
+
+// G2 check #2 (PR-5, B4-D6 option B): caller-produced precommit
+// observation; audit association only — check #2 re-reads
+// in-transaction.
+function precommitEvidence(ctx) {
+  const { evidence } = verifyV5FreezeHwm(ctx.db, {
+    snapshotId: SNAPSHOT,
+    freezeReceipt: ctx.result.freezeReceipt,
+    frozenEpoch: readWriterAuthority(ctx.db).epoch,
+    observedBy: "v5-master-precommit",
+    evidenceKind: "master",
+    now: ctx.clock.now,
+  });
+  return evidence;
 }
 
 function appliedDelta(freezeReceiptDigest, snapshotId = SNAPSHOT, manifestDigest) {
@@ -219,11 +235,14 @@ function bindSynthetic(ctx, manifest = syntheticManifest(ctx)) {
 
 function switchArgs(ctx, manifestDigest = syntheticManifest(ctx).manifestDigest) {
   const digest = ctx.result.freezeReceipt.receiptDigest;
+  const evidence = precommitEvidence(ctx);
   return {
     deltaReport: appliedDelta(digest, SNAPSHOT, manifestDigest),
-    verificationReport: passingVerification(digest, SNAPSHOT, manifestDigest),
+    verificationReport: passingVerification(digest, SNAPSHOT, manifestDigest, `v5:${evidence.evidenceDigest}`),
     c1ApprovalRef: "s2s-c1-approval-001",
     handover: { verifiedBy: "s2s-reviewer-001", verifiedAt: "2026-11-21T00:05:00.000Z", receiptRef: "s2s-handover-001" },
+    freezeReceipt: ctx.result.freezeReceipt,
+    v5PrepareEvidence: evidence,
   };
 }
 
@@ -572,11 +591,16 @@ test("T2 uses the exact live manifest named by both reports, not the first bindi
   const second = bindSynthetic(ctx, syntheticManifest(ctx, "c".repeat(64)));
   const digest = ctx.result.freezeReceipt.receiptDigest;
   const evidence = switchArgs(ctx, second.manifestDigest);
+  // The overridden reports below differ from `evidence` ONLY in the
+  // manifest they name, so the refusal under test is the manifest
+  // mismatch: each of them still cites the same V-5 evidence digest,
+  // otherwise check #2 (report mismatch) would fire first.
+  const v5Detail = `v5:${evidence.v5PrepareEvidence.evidenceDigest}`;
   for (const reports of [
     { deltaReport: appliedDelta(digest, SNAPSHOT, first.manifestDigest) },
-    { verificationReport: passingVerification(digest, SNAPSHOT, first.manifestDigest) },
+    { verificationReport: passingVerification(digest, SNAPSHOT, first.manifestDigest, v5Detail) },
     { deltaReport: appliedDelta(digest) },
-    { verificationReport: passingVerification(digest) },
+    { verificationReport: passingVerification(digest, SNAPSHOT, undefined, v5Detail) },
   ]) {
     assert.equal(codeOf(() => ctx.coordinator.switchToD1({ ...evidence, ...reports })), "freeze_snapshot_report_manifest_mismatch");
     assert.equal(ctx.coordinator.readLog().length, 1);

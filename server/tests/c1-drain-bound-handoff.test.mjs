@@ -20,6 +20,8 @@ import Database from 'better-sqlite3';
 
 import {SCHEDULER_JOBS} from '../services/platform/d1-stage2-freeze-drain.mjs';
 import {encode} from '../services/platform/c1/c1-target-offline.mjs';
+import {ensureWriterAuthority as ensureAgentWriterAuthority} from '../services/platform/c1-agent-writer-authority.mjs';
+import {buildFreezeReceipt, readHighWaterMark} from '../services/platform/c1/writer-freeze-receipt.mjs';
 import {createDrainBoundC1Handoff, requireC1Drain} from '../services/platform/c1/c1-drain-bound-handoff.mjs';
 import {
   DRAIN_COLLECTOR_SCHEMA_VERSION,
@@ -121,10 +123,10 @@ function gateCall(evidence, clock, keys, basisOverrides = {}) {
 // Two receipts from two different collection events: different
 // snapshots (so the records differ) and a clock advance between them
 // (so the event timestamps differ too).
-async function collectTwoReceipts(clock, keys, db) {
-  const first = await collectDrainEvidence(collectDefaults({clock, keys, db}));
+async function collectTwoReceipts(clock, keys, db, basisOverrides = {}) {
+  const first = await collectDrainEvidence(collectDefaults({clock, keys, db, overrides: {basis: makeBasis(clock, basisOverrides)}}));
   clock.advance(1000);
-  const secondBasis = makeBasis(clock, {snapshot: 's2s-t07-drain-snapshot-002'});
+  const secondBasis = makeBasis(clock, {snapshot: 's2s-t07-drain-snapshot-002', ...basisOverrides});
   const second = await collectDrainEvidence(collectDefaults({
     clock, keys, db, overrides: {basis: secondBasis},
   }));
@@ -362,9 +364,25 @@ test('the formal prepare path refuses a spliced receipt before the source signer
   const tmp = mkdtempSync(join(tmpdir(), 'c1-drain-gate-'));
   chmodSync(tmp, 0o700);
   try {
-    const {first, second} = await collectTwoReceipts(clock, keys, db);
+    // G2 check #1 (PR-5): the stage's V-5 callbacks read the real T1
+    // receipt and the live source HWM. The receipt is built on the
+    // same db with the frozen clock (so its timestamp is inside the
+    // basis window) BEFORE the drain evidence is collected, because
+    // the drain evidence binds the full basis: t1 must be the real
+    // receipt digest and frozenEpoch 2 must be receipt epoch 1 + 1
+    // (B4-F1). Building the receipt writes nothing, so it does not
+    // move the HWM the drain collector observes.
+    ensureAgentWriterAuthority(db);
+    const stageBasis = {...makeBasis(clock), initialEpoch: 1, frozenEpoch: 2, t1: null};
+    const freezeReceipt = buildFreezeReceipt(db, {
+      snapshotId: stageBasis.snapshot,
+      checkpointId: 's2s-t07-drain-checkpoint-001',
+      outstandingJobs: [],
+      now: () => new Date(clock.nowMs()),
+    });
+    stageBasis.t1 = freezeReceipt.receiptDigest;
+    const {first, second} = await collectTwoReceipts(clock, keys, db, {t1: stageBasis.t1, frozenEpoch: 2});
     const spliced = spliceDetail(first, second);
-    const stageBasis = {...makeBasis(clock), initialEpoch: 0, frozenEpoch: 1};
     const pinned = {
       source: 'agent-only-source',
       target: 'agent-only-target',
@@ -380,6 +398,8 @@ test('the formal prepare path refuses a spliced receipt before the source signer
       }),
       readSwitchReports: () => ({}),
       readDrain,
+      readFreezeReceipt: () => freezeReceipt,
+      readSourceHighWaterMark: () => readHighWaterMark(db),
       collectorKey: keys.publicKey,
       expectedDrainDigest: first.digest,
       publicKey: operator.publicKey,
@@ -417,6 +437,97 @@ test('the formal prepare path refuses a spliced receipt before the source signer
     const delegated = await validStage('prepare', stageBasis);
     assert.equal(validSignerCalls, 1);
     assert.equal(delegated.code, 'c1_stage_receipt_mismatch');
+  } finally {
+    db.close();
+    rmSync(tmp, {recursive: true, force: true});
+  }
+});
+
+test('G2 T-08: a handoff without V-5 callbacks refuses construction (check #1 is not optional)', async () => {
+  const clock = makeClock();
+  const keys = makeKeys();
+  const operator = makeKeys();
+  const db = makeDb();
+  const tmp = mkdtempSync(join(tmpdir(), 'c1-drain-gate-'));
+  chmodSync(tmp, 0o700);
+  try {
+    const {first} = await collectTwoReceipts(clock, keys, db);
+    // No readFreezeReceipt / readSourceHighWaterMark: construction
+    // must fail closed rather than build a handoff whose prepare
+    // would run without check #1.
+    assert.throws(() => createDrainBoundC1Handoff({
+      openSource: () => db,
+      readSwitchReports: () => ({}),
+      readDrain: () => first,
+      collectorKey: keys.publicKey,
+      expectedDrainDigest: first.digest,
+      publicKey: operator.publicKey,
+      pinned: {source: 'agent-only-source', target: 'agent-only-target', version: 'c1-agent-drain-v1', intent: 's2s-t07-drain-intent-001', scope: 'agent-only'},
+      target: {read: async () => ({}), apply: async () => {}},
+      finalTableScope: ['t_orders', 't_wallets'],
+      readFinalDelta: async () => ({digest: 'f'.repeat(64), newRows: [], changedRows: [], removedRows: []}),
+      lockPath: join(tmp, 'lock'),
+      now: clock.nowMs,
+    }), (error) => error.code === 'c1_drain_gate_unconfigured');
+  } finally {
+    db.close();
+    rmSync(tmp, {recursive: true, force: true});
+  }
+});
+
+test('G2 check #1: a business write after T1 stops prepare before the source signer runs', async () => {
+  const clock = makeClock();
+  const keys = makeKeys();
+  const operator = makeKeys();
+  const db = makeDb();
+  const tmp = mkdtempSync(join(tmpdir(), 'c1-drain-gate-'));
+  chmodSync(tmp, 0o700);
+  try {
+    // Receipt first (see the formal-path test): the drain evidence
+    // is bound to a basis whose t1 is this receipt's digest and whose
+    // frozenEpoch is 2, so the only refusal cause below is the HWM drift.
+    ensureAgentWriterAuthority(db);
+    const stageBasis = {...makeBasis(clock), initialEpoch: 1, frozenEpoch: 2, t1: null};
+    const freezeReceipt = buildFreezeReceipt(db, {
+      snapshotId: stageBasis.snapshot,
+      checkpointId: 's2s-t07-drain-checkpoint-001',
+      outstandingJobs: [],
+      now: () => new Date(clock.nowMs()),
+    });
+    stageBasis.t1 = freezeReceipt.receiptDigest;
+    const {first} = await collectTwoReceipts(clock, keys, db, {t1: stageBasis.t1, frozenEpoch: 2});
+    let signerCalls = 0;
+    const stage = createDrainBoundC1Handoff({
+      openSource: () => ({
+        signCurrent: () => { signerCalls += 1; return {record: {}, signature: new Uint8Array(64)}; },
+        coordinator: {switchToD1: () => ({})},
+      }),
+      readSwitchReports: () => ({}),
+      readDrain: () => first,
+      readFreezeReceipt: () => freezeReceipt,
+      readSourceHighWaterMark: () => readHighWaterMark(db),
+      collectorKey: keys.publicKey,
+      expectedDrainDigest: first.digest,
+      publicKey: operator.publicKey,
+      pinned: {source: 'agent-only-source', target: 'agent-only-target', version: 'c1-agent-drain-v1', intent: 's2s-t07-drain-intent-001', scope: 'agent-only'},
+      target: {read: async () => ({}), apply: async () => {}},
+      finalTableScope: ['t_orders', 't_wallets'],
+      readFinalDelta: async () => ({digest: 'f'.repeat(64), newRows: [], changedRows: [], removedRows: []}),
+      lockPath: join(tmp, 'lock'),
+      now: clock.nowMs,
+    });
+    // The drain evidence was collected against the frozen HWM. A
+    // business write now moves the HWM: the drain check still passes
+    // (it verifies the collected evidence, not the live db), but
+    // check #1 re-reads the live HWM and refuses prepare before the
+    // source signer runs. No basis row is written.
+    db.prepare("INSERT INTO t_orders (id, updated_at) VALUES (9001, '2026-12-01T00:00:00.000Z')").run();
+    const refused = await stage('prepare', stageBasis);
+    assert.equal(signerCalls, 0);
+    assert.deepEqual(refused, {status: 'stopped', code: 'c1_stage_source_unverified', trafficOpened: false});
+    // signerCalls === 0 is the proof no basis row was written: the
+    // scoped signCurrent (the only writer of c1_scoped_signed_basis)
+    // was never reached.
   } finally {
     db.close();
     rmSync(tmp, {recursive: true, force: true});

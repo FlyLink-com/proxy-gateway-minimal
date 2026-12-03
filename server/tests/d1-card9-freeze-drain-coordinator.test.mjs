@@ -36,6 +36,7 @@ import {
 } from "../services/platform/d1-stage2-credential-reconciliation.mjs";
 import { SNAPSHOT_FIXTURE_DDL } from "../services/platform/d1-stage2-source-manifest.mjs";
 import { readHighWaterMark } from "../services/platform/writer-freeze-receipt.mjs";
+import { verifyV5FreezeHwm } from "../services/platform/writer-freeze-receipt.mjs";
 import { ensureDeltaJournal } from "../services/platform/d1-card8-delta-journal.mjs";
 import {
   FREEZE_DRAIN_COORDINATOR_VERSION,
@@ -174,12 +175,29 @@ function drainedTracker(clock) {
   return tracker;
 }
 
-function passingVerification(freezeReceiptDigest, snapshotId = SNAPSHOT, manifestDigest) {
+function passingVerification(freezeReceiptDigest, snapshotId = SNAPSHOT, manifestDigest, v5Detail) {
   return buildTwoSidedVerificationReport({
     snapshotId,
     context: freezeReceiptDigest ? { kind: "freeze-switch", freezeReceiptDigest, manifestDigest } : null,
-    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: `synthetic ${id}` }])),
+    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: id === "V-5" && v5Detail ? v5Detail : `synthetic ${id}` }])),
   });
+}
+
+// G2 check #2 (PR-5, B4-D6 option B): the master side has no prepare
+// step, so the caller produces the precommit observation itself with
+// the shared verifyV5FreezeHwm and passes it to switchToD1. The
+// evidence is audit association only — check #2 re-reads the HWM
+// in-transaction, and that re-read is the release decision.
+function precommitEvidence(ctx) {
+  const { evidence } = verifyV5FreezeHwm(ctx.db, {
+    snapshotId: SNAPSHOT,
+    freezeReceipt: ctx.result.freezeReceipt,
+    frozenEpoch: readWriterAuthority(ctx.db).epoch,
+    observedBy: "v5-master-precommit",
+    evidenceKind: "master",
+    now: ctx.clock.now,
+  });
+  return evidence;
 }
 
 function appliedDelta(freezeReceiptDigest, snapshotId = SNAPSHOT, manifestDigest) {
@@ -205,11 +223,14 @@ function freezeHappy(t) {
 function driveToD1(t) {
   const ctx = freezeHappy(t);
   const { manifestDigest } = bindFrozenSnapshot(ctx);
+  const evidence = precommitEvidence(ctx);
   const switched = ctx.coordinator.switchToD1({
     deltaReport: appliedDelta(ctx.result.freezeReceipt.receiptDigest, SNAPSHOT, manifestDigest),
-    verificationReport: passingVerification(ctx.result.freezeReceipt.receiptDigest, SNAPSHOT, manifestDigest),
+    verificationReport: passingVerification(ctx.result.freezeReceipt.receiptDigest, SNAPSHOT, manifestDigest, `v5:${evidence.evidenceDigest}`),
     c1ApprovalRef: "s2s-c1-approval-001",
     handover: { verifiedBy: "s2s-reviewer-001", verifiedAt: "2026-11-21T00:05:00.000Z", receiptRef: "s2s-handover-001" },
+    freezeReceipt: ctx.result.freezeReceipt,
+    v5PrepareEvidence: evidence,
   });
   return { ...ctx, switched };
 }
@@ -777,22 +798,28 @@ test("S-8 switch with a failed verification check stays in FROZEN", (t) => {
 
 test("S-9 switch without a C1 approval ref is refused (the coordinator never self-approves)", (t) => {
   const ctx = freezeHappy(t);
+  const evidence = precommitEvidence(ctx);
   assert.equal(codeOf(() => ctx.coordinator.switchToD1({
     deltaReport: appliedDelta(ctx.result.freezeReceipt.receiptDigest),
-    verificationReport: passingVerification(ctx.result.freezeReceipt.receiptDigest),
+    verificationReport: passingVerification(ctx.result.freezeReceipt.receiptDigest, SNAPSHOT, undefined, `v5:${evidence.evidenceDigest}`),
     c1ApprovalRef: "",
     handover: { verifiedBy: "s2s-reviewer-001", verifiedAt: "2026-11-21T00:05:00.000Z", receiptRef: "s2s-handover-001" },
+    freezeReceipt: ctx.result.freezeReceipt,
+    v5PrepareEvidence: evidence,
   })), "freeze_c1_approval_missing");
   assert.equal(readWriterAuthority(ctx.db).phase, "FROZEN");
 });
 
 test("S-10 switch without a staged-handover verification is refused", (t) => {
   const ctx = freezeHappy(t);
+  const evidence = precommitEvidence(ctx);
   assert.equal(codeOf(() => ctx.coordinator.switchToD1({
     deltaReport: appliedDelta(ctx.result.freezeReceipt.receiptDigest),
-    verificationReport: passingVerification(ctx.result.freezeReceipt.receiptDigest),
+    verificationReport: passingVerification(ctx.result.freezeReceipt.receiptDigest, SNAPSHOT, undefined, `v5:${evidence.evidenceDigest}`),
     c1ApprovalRef: "s2s-c1-approval-001",
     handover: { verifiedBy: "", verifiedAt: "2026-11-21T00:05:00.000Z", receiptRef: "s2s-handover-001" },
+    freezeReceipt: ctx.result.freezeReceipt,
+    v5PrepareEvidence: evidence,
   })), "freeze_handover_unverified");
   assert.equal(readWriterAuthority(ctx.db).phase, "FROZEN");
 });
@@ -1044,12 +1071,16 @@ test("M-10 U-F16 is locked: agent epoch forwarding defaults OFF and run-once doe
   assert.equal(matrix.cutoverBlocked, true);
 });
 
-function switchEvidence(digest, manifestDigest) {
+function switchEvidence(ctx, manifestDigest) {
+  const digest = ctx.result.freezeReceipt.receiptDigest;
+  const evidence = precommitEvidence(ctx);
   return {
     deltaReport: appliedDelta(digest, SNAPSHOT, manifestDigest),
-    verificationReport: passingVerification(digest, SNAPSHOT, manifestDigest),
+    verificationReport: passingVerification(digest, SNAPSHOT, manifestDigest, `v5:${evidence.evidenceDigest}`),
     c1ApprovalRef: "s2s-c1-approval-current",
     handover: { verifiedBy: "s2s-reviewer", verifiedAt: "2026-11-21T00:05:00.000Z", receiptRef: "s2s-handover" },
+    freezeReceipt: ctx.result.freezeReceipt,
+    v5PrepareEvidence: evidence,
   };
 }
 
@@ -1071,7 +1102,7 @@ test("T2 independently requires snapshot and T1 binding in both reports", (t) =>
   const digest = ctx.result.freezeReceipt.receiptDigest;
   assert.notEqual(digest, oldDigest);
   const { manifestDigest } = bindFrozenSnapshot(ctx);
-  const valid = switchEvidence(digest, manifestDigest);
+  const valid = switchEvidence(ctx, manifestDigest);
   const other = "s2s-other-snapshot";
   const scenarios = [
     [{ deltaReport: appliedDelta(digest, other) }, "freeze_delta_context_mismatch"],
