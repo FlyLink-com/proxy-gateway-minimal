@@ -403,6 +403,7 @@ export const V5_OBSERVED_BY = Object.freeze({
   PREPARE: "v5-prepare",
   COMMIT: "v5-commit",
   MASTER_PRECOMMIT: "v5-master-precommit",
+  R1: "v5-r1",
 });
 
 const V5_DIGEST_RE = /^[0-9a-f]{64}$/;
@@ -484,9 +485,12 @@ export function verifyV5FreezeHwm(db, {
   if (evidenceKind !== "c1" && evidenceKind !== "master") {
     throw v5Error("freeze_v5_evidence_missing", "V-5 verification requires evidenceKind 'c1' or 'master'");
   }
+  // PR-6 adds the R1 observation to both kinds. Check #1/#2 callers
+  // keep passing their own observedBy values; this only permits the
+  // new "v5-r1" value, it changes no existing acceptance.
   const allowedObservedBy = evidenceKind === "c1"
-    ? [V5_OBSERVED_BY.PREPARE, V5_OBSERVED_BY.COMMIT]
-    : [V5_OBSERVED_BY.MASTER_PRECOMMIT, V5_OBSERVED_BY.COMMIT];
+    ? [V5_OBSERVED_BY.PREPARE, V5_OBSERVED_BY.COMMIT, V5_OBSERVED_BY.R1]
+    : [V5_OBSERVED_BY.MASTER_PRECOMMIT, V5_OBSERVED_BY.COMMIT, V5_OBSERVED_BY.R1];
   if (!allowedObservedBy.includes(observedBy)) {
     throw v5Error("freeze_v5_evidence_missing", `V-5 evidence kind '${evidenceKind}' requires observedBy ${allowedObservedBy.join(" or ")}`);
   }
@@ -555,7 +559,19 @@ export function verifyV5FreezeHwm(db, {
     }
   }
   if (!sameHighWaterMark(fresh, freezeReceipt.highWaterMark)) {
-    throw v5Error("freeze_v5_hwm_mismatch", "fresh high-water mark does not match the T1 freeze receipt", hwmMismatchDetail(fresh, freezeReceipt.highWaterMark));
+    // R1 rejection receipt (H1 §2.2 S-1; PR-6 acceptance ④): the
+    // refusal itself carries the out-of-band record — code, detail,
+    // observedBy, both HWM digests and the observation timestamp —
+    // so a caller that catches it can save the rejection verbatim
+    // without re-deriving anything from a summary. Additive only:
+    // checks #1/#2 read .code/.detail and are unaffected.
+    const mismatch = v5Error("freeze_v5_hwm_mismatch", "fresh high-water mark does not match the T1 freeze receipt", hwmMismatchDetail(fresh, freezeReceipt.highWaterMark));
+    mismatch.observedBy = observedBy;
+    mismatch.freshHwmDigest = digestJson(fresh);
+    mismatch.receiptHwmDigest = digestJson(freezeReceipt.highWaterMark);
+    mismatch.observedAt = observedAt;
+    mismatch.observedAtIso = new Date(observedAt).toISOString();
+    throw mismatch;
   }
   // V5Evidence: pure data, never written to the source database. The
   // evidenceDigest covers every other field (canonicalJson + SHA-256,
@@ -649,4 +665,79 @@ export function verifyV5CommitGate(db, {
     expectedReceiptDigest,
   });
   return { commitEvidence, prepareEvidenceDigest: v5PrepareEvidence.evidenceDigest };
+}
+
+// G2 check #3 (PR-6): the R1 resume gate. The coordinator calls this
+// inside resumeToD1, in the same BEGIN IMMEDIATE transaction as the
+// state transition, with the frozen epoch read from the T1 log entry
+// (B4-F1: the T1 entry's toEpoch is the FROZEN epoch; the receipt's
+// epoch is one lower). Steps, in order:
+//   1. the T1 receipt and the caller's R1 evidence must both be present;
+//   2. the R1 evidence must be the "v5-r1" observation for this side,
+//      with a digest that recomputes;
+//   3. the evidence must bind this round, this T1 tip, and this
+//      frozen epoch (cross-round evidence never passes);
+//   4. the evidence must not predate the T1 receipt;
+//   5. the two-sided reverification report's V-5 item must cite
+//      exactly this evidence (detail === `v5:<evidenceDigest>`);
+//   6. the HWM is re-read from this transaction and compared with
+//      the T1 receipt — the authoritative step. The report and the
+//      evidence agreeing with each other is never enough on its own.
+// Returns { r1Evidence, r1EvidenceDigest }. r1Evidence is the fresh
+// in-transaction observation (observedBy 'v5-r1'); the caller records
+// its freshHwmDigest in the R1 gateRefs. r1EvidenceDigest is the
+// caller's pre-evidence digest, kept for audit association only.
+export function verifyV5ResumeGate(db, {
+  snapshotId,
+  frozenEpoch,
+  freezeReceipt,
+  v5R1Evidence,
+  reverificationReport,
+  evidenceKind,
+  expectedReceiptDigest,
+  now = () => new Date(),
+} = {}) {
+  if (!freezeReceipt || typeof freezeReceipt !== "object" || Array.isArray(freezeReceipt)) {
+    throw v5Error("freeze_v5_receipt_unavailable", "R1 requires the T1 freeze receipt");
+  }
+  if (!v5R1Evidence || typeof v5R1Evidence !== "object" || Array.isArray(v5R1Evidence)) {
+    throw v5Error("freeze_v5_evidence_missing", "R1 requires the V-5 R1 evidence");
+  }
+  if (v5R1Evidence.evidenceKind !== evidenceKind || v5R1Evidence.observedBy !== V5_OBSERVED_BY.R1) {
+    throw v5Error("freeze_v5_evidence_missing", `R1 requires ${V5_OBSERVED_BY.R1} evidence for side '${evidenceKind}'`);
+  }
+  if (typeof v5R1Evidence.evidenceDigest !== "string" || !V5_DIGEST_RE.test(v5R1Evidence.evidenceDigest)
+    || recomputeV5EvidenceDigest(v5R1Evidence) !== v5R1Evidence.evidenceDigest) {
+    throw v5Error("freeze_v5_evidence_missing", "V-5 R1 evidence digest is missing or does not match its contents");
+  }
+  if (v5R1Evidence.snapshotId !== snapshotId
+    || v5R1Evidence.freezeReceiptDigest !== freezeReceipt.receiptDigest
+    || v5R1Evidence.frozenEpoch !== frozenEpoch
+    || v5R1Evidence.hwmDefinition !== HWM_DEFINITION) {
+    throw v5Error("freeze_v5_round_mismatch", "V-5 R1 evidence does not bind to this round");
+  }
+  if (expectedReceiptDigest !== undefined && freezeReceipt.receiptDigest !== expectedReceiptDigest) {
+    throw v5Error("freeze_v5_round_mismatch", "V-5 freeze receipt digest does not match the current T1 tip");
+  }
+  const receiptTimestampMs = Date.parse(freezeReceipt.timestamp);
+  if (typeof v5R1Evidence.observedAt !== "number" || Number.isNaN(receiptTimestampMs)
+    || v5R1Evidence.observedAt < receiptTimestampMs) {
+    throw v5Error("freeze_v5_evidence_stale", "V-5 R1 evidence predates the T1 freeze receipt");
+  }
+  const reported = reverificationReport?.checks?.["V-5"];
+  if (reported?.passed !== true || reported?.detail !== `v5:${v5R1Evidence.evidenceDigest}`) {
+    throw v5Error("freeze_v5_report_mismatch", "two-sided reverification report V-5 does not cite the supplied V-5 R1 evidence");
+  }
+  const { evidence: r1Evidence } = verifyV5FreezeHwm(db, {
+    snapshotId,
+    freezeReceipt,
+    frozenEpoch,
+    intent: v5R1Evidence.intent ?? null,
+    drainDigest: v5R1Evidence.drainDigest ?? null,
+    observedBy: V5_OBSERVED_BY.R1,
+    evidenceKind,
+    now,
+    expectedReceiptDigest,
+  });
+  return { r1Evidence, r1EvidenceDigest: v5R1Evidence.evidenceDigest };
 }

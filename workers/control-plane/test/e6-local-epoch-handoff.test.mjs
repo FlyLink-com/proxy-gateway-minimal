@@ -226,14 +226,28 @@ function bindFrozenSnapshot(ctx) {
 
 import { createWorker } from "./helpers.mjs";
 
-function resumeAfterRecovery(coordinator, recoveryReceipt) {
-  return coordinator.resumeToD1({
+// G2 check #3 (PR-6): the caller's R1 observation (master side,
+// observedBy "v5-r1"); check #3 re-reads the HWM in-transaction
+// before committing R1. frozenEpoch is the FROZEN epoch (B4-F1):
+// the T1 receipt records the pre-freeze epoch.
+function resumeAfterRecovery(ctx, recoveryReceipt) {
+  const { evidence } = verifyV5FreezeHwm(ctx.db, {
+    snapshotId: SNAPSHOT,
+    freezeReceipt: ctx.result.freezeReceipt,
+    frozenEpoch: ctx.result.freezeReceipt.epoch + 1,
+    observedBy: "v5-r1",
+    evidenceKind: "master",
+    now: ctx.clock.now,
+  });
+  return ctx.coordinator.resumeToD1({
     reverificationReport: passingVerification({
       kind: "recovery-resume",
       epoch: recoveryReceipt.toEpoch,
       trigger: recoveryReceipt.gateRefs.trigger,
       recoveryReceiptDigest: recoveryReceipt.receiptDigest,
-    }),
+    }, `v5:${evidence.evidenceDigest}`),
+    freezeReceipt: ctx.result.freezeReceipt,
+    v5R1Evidence: evidence,
   });
 }
 
@@ -245,7 +259,7 @@ async function mirrorFixtureAuthority(db, receipt) {
 }
 
 test("the isolated Worker accepts current T2 and R1 epochs, but not historical evidence", async t => {
-  const { db: source, coordinator, switched } = driveToD1(t);
+  const { db: source, coordinator, switched, clock, result } = driveToD1(t);
   const receipt = switched.coordinatorReceipt;
   assert.equal(verifyCoordinatorReceipt(source, receipt).valid, true);
   assert.equal(receipt.transitionId, "T2");
@@ -289,7 +303,7 @@ test("the isolated Worker accepts current T2 and R1 epochs, but not historical e
   assert.equal((await duringRecovery.json()).error.code, "writer_authority_not_d1");
   assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM agent_manifest_claims").first()).n, 1);
 
-  const { coordinatorReceipt: resumed } = resumeAfterRecovery(coordinator, recovery.coordinatorReceipt);
+  const { coordinatorReceipt: resumed } = resumeAfterRecovery({ db: source, coordinator, clock, result }, recovery.coordinatorReceipt);
   assert.equal(resumed.transitionId, "R1");
   assert.equal(verifyCoordinatorReceipt(source, resumed).valid, true);
   assert.equal(resumed.toEpoch, readWriterAuthority(source).epoch);
@@ -316,7 +330,7 @@ import { localEpochProvider, localHandoffBytes } from "./fixtures/local-epoch-ha
 import { reconcileHistoricalAgentEvidence } from "../../../agent/g4/local-epoch-reconciliation.mjs";
 
 test("the local test launcher recovers receipts after T2 and keeps old-epoch work pending after R1", async t => {
-  const { db: source, coordinator, switched } = driveToD1(t);
+  const { db: source, coordinator, switched, clock, result } = driveToD1(t);
   const receipt = switched.coordinatorReceipt;
   assert.equal(verifyCoordinatorReceipt(source, receipt).valid, true);
   assert.equal(readWriterAuthority(source).epoch, receipt.toEpoch);
@@ -495,7 +509,7 @@ test("the local test launcher recovers receipts after T2 and keeps old-epoch wor
   assert.deepEqual(await readFile(statePath), pending, "old receipts stay pending");
   assert.deepEqual(await ledgerCounts(), beforeRecovery, "no claims, receipts or consumed nonces");
 
-  const { coordinatorReceipt: resumed } = resumeAfterRecovery(coordinator, recovery.coordinatorReceipt);
+  const { coordinatorReceipt: resumed } = resumeAfterRecovery({ db: source, coordinator, clock, result }, recovery.coordinatorReceipt);
   await mirrorFixtureAuthority(db, resumed);
   // The publisher has not removed or renewed the signed file yet.
   assert.deepEqual(await readFile(handoffFile), oldSignedProjection);
@@ -579,7 +593,7 @@ test("the local test launcher recovers receipts after T2 and keeps old-epoch wor
     }
     const recoveryAgain = coordinator.enterRecovery({ trigger: "e4-unavailable" });
     await mirrorFixtureAuthority(db, recoveryAgain.coordinatorReceipt);
-    const { coordinatorReceipt: next } = resumeAfterRecovery(coordinator, recoveryAgain.coordinatorReceipt);
+    const { coordinatorReceipt: next } = resumeAfterRecovery({ db: source, coordinator, clock, result }, recoveryAgain.coordinatorReceipt);
     await mirrorFixtureAuthority(db, next);
     await publish({ candidate: next, signingKey: rotated.privateKey });
     for (const checkRefuses of strandedCopies) await checkRefuses();

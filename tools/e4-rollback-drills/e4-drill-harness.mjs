@@ -288,12 +288,32 @@ export function appliedDelta(freezeReceiptDigest, snapshotId, manifestDigest) {
   });
 }
 
-export function recoveryVerification(trigger, epoch, recoveryReceiptDigest, snapshotId) {
+export function recoveryVerification(trigger, epoch, recoveryReceiptDigest, snapshotId, v5Detail) {
   return buildTwoSidedVerificationReport({
     snapshotId,
-    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: `e4 synthetic ${id}` }])),
+    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: id === "V-5" && v5Detail ? v5Detail : `e4 synthetic ${id}` }])),
     context: { kind: "recovery-resume", epoch, trigger, recoveryReceiptDigest },
   });
+}
+
+// G2 check #3 (PR-6): the R1 observation for the drill, same pattern
+// as the T2 prepare evidence in driveToD1 above — a real HWM
+// observation, null intent/drainDigest (no basis/drain gate here),
+// observedBy "v5-r1". Check #3 re-reads again in-transaction
+// before committing R1. frozenEpoch is the FROZEN epoch (B4-F1):
+// the T1 receipt records the pre-freeze epoch.
+export function r1Evidence(ctx) {
+  const { evidence } = verifyV5FreezeHwm(ctx.db, {
+    snapshotId: ctx.snapshotId,
+    freezeReceipt: ctx.result.freezeReceipt,
+    frozenEpoch: ctx.result.freezeReceipt.epoch + 1,
+    intent: null,
+    drainDigest: null,
+    observedBy: "v5-r1",
+    evidenceKind: "c1",
+    now: ctx.clock.now,
+  });
+  return evidence;
 }
 
 export function freezeHappy(ctx) {

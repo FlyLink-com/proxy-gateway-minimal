@@ -45,6 +45,7 @@ import {
   makeStoreDb,
   promoteVersion,
   recoveryVerification,
+  r1Evidence,
   rollbackVersion,
   sealExport,
   assertAuthoritiesAgree,
@@ -245,9 +246,16 @@ test("D-2 T3->R1: D1_ACTIVE -> RECOVERY -> D1_ACTIVE with zero data loss (T2-aft
   assert.equal(readAgentAuthority(ctx.db).phase, "RECOVERY");
 
   // R1: RECOVERY -> D1_ACTIVE (epoch 4 -> 5) on a bound passing report.
+  // PR-6: the report's V-5 item now cites a real "v5-r1" observation
+  // (H1 §10.2 — the pre-placed "e4 synthetic V-5" detail no longer
+  // authorizes R1); check #3 re-reads the HWM in-transaction.
+  const evidence = r1Evidence(d1);
   const r1 = ctx.coordinator.resumeToD1({
-    reverificationReport: recoveryVerification("post-switch-mismatch", 4, t3.coordinatorReceipt.receiptDigest, E4_SNAPSHOT_ID),
+    reverificationReport: recoveryVerification("post-switch-mismatch", 4, t3.coordinatorReceipt.receiptDigest, E4_SNAPSHOT_ID, `v5:${evidence.evidenceDigest}`),
+    freezeReceipt: d1.result.freezeReceipt,
+    v5R1Evidence: evidence,
   });
+  assert.equal(r1.v5R1Evidence.observedBy, "v5-r1");
   receipts.push(r1.coordinatorReceipt);
   transitionSharedAuthority(ctx.db, {
     to: WRITER_PHASES.D1_ACTIVE, expectedEpoch: 4,

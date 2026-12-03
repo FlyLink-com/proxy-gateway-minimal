@@ -80,7 +80,7 @@ import {
   buildCredentialVersionManifest,
   isCredentialReconciliationError,
 } from "./d1-stage2-credential-reconciliation.mjs";
-import { verifyFreezeReceipt, buildFreezeReceipt, verifyV5CommitGate, HWM_DEFINITION as OWN_HWM_DEFINITION } from "./writer-freeze-receipt.mjs";
+import { verifyFreezeReceipt, buildFreezeReceipt, verifyV5CommitGate, verifyV5ResumeGate, HWM_DEFINITION as OWN_HWM_DEFINITION } from "./writer-freeze-receipt.mjs";
 import { HWM_DEFINITION as C1_HWM_DEFINITION } from "./c1/writer-freeze-receipt.mjs";
 import { ensureDeltaJournal } from "./d1-card8-delta-journal.mjs";
 
@@ -1624,7 +1624,7 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
       };
     }),
 
-    resumeToD1: underWriterLock(({ reverificationReport } = {}) => {
+    resumeToD1: underWriterLock(({ reverificationReport, freezeReceipt, v5R1Evidence } = {}) => {
       const current = requirePhase(WRITER_PHASES.RECOVERY, "resume to D1 (R1)");
       // Gate on the verdict recomputed from the checks by verify(),
       // never on the verdict string the report itself carries (C1).
@@ -1647,18 +1647,45 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
         || context.recoveryReceiptDigest !== recoveryEntry.receiptDigest) {
         throw coordinatorError("freeze_reverification_context_mismatch", "R1 report does not match the current recovery snapshot, epoch, trigger and T3 receipt");
       }
+      // G2 check #3 (PR-6, Q-8 sync): the master side carries the
+      // same R1 protection as the c1 side — same verifyV5FreezeHwm,
+      // same T1 baseline, same hwm-v2, same BEGIN IMMEDIATE
+      // transaction, observedBy "v5-r1". The T1 lineage is scanned
+      // from the log by transitionId (H1 §8 5.2): at R1 the log tip
+      // is T3, so requireCurrentFreeze() is unusable here.
+      // frozenEpoch is the FROZEN epoch from the T1 log entry
+      // (B4-F1); the receipt's epoch is one lower. B4-D4 option A:
+      // master evidence carries no intent/drainDigest. B4-D5: no
+      // master production caller is invented here; the gate is
+      // defensive and test-driven until one is determined.
+      const t1Entry = entries.filter((entry) => entry.transitionId === "T1" && entry.snapshotId === snapshotId).at(-1);
+      if (!t1Entry) {
+        throw coordinatorError("freeze_v5_receipt_unavailable", "R1 requires a T1 log entry for this snapshot");
+      }
+      const { r1Evidence, r1EvidenceDigest } = verifyV5ResumeGate(db, {
+        snapshotId,
+        frozenEpoch: t1Entry.toEpoch,
+        freezeReceipt,
+        v5R1Evidence,
+        reverificationReport,
+        evidenceKind: "master",
+        expectedReceiptDigest: t1Entry.gateRefs?.freezeReceiptDigest,
+        now,
+      });
       const gateRefs = {
         reverificationDigest: reverificationReport.reportDigest,
         recoveryEpoch: current.epoch,
         recoveryReceiptDigest: recoveryEntry.receiptDigest,
         trigger: expectedTrigger,
+        v5R1HwmDigest: r1Evidence.freshHwmDigest,
+        v5R1EvidenceDigest: r1EvidenceDigest,
       };
       const receiptRef = transitionReceiptRef("R1", gateRefs);
       const { next, coordinatorReceipt } = transitionWithReceipt(db, {
         transitionId: "R1", from: current.phase, to: WRITER_PHASES.D1_ACTIVE,
         fromEpoch: current.epoch, snapshotId, receiptRef, gateRefs, now,
       });
-      return { transitionId: "R1", authority: next, coordinatorReceipt };
+      return { transitionId: "R1", authority: next, coordinatorReceipt, v5R1Evidence: r1Evidence };
     }),
 
     // T4 is intentionally sealed: RECOVERY -> BWH_ACTIVE is blocked

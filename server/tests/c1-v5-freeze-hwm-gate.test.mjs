@@ -535,3 +535,146 @@ test("T-15 gate refusal and void rows are excluded from the HWM: verifyV5FreezeH
   });
   assert.equal(passed, true);
 });
+
+// --- Check #3 (PR-6): R1 third checkpoint, c1 side -------------------------
+// H1 §10 R-01–R-15 on the c1 coordinator (evidenceKind "c1",
+// observedBy "v5-r1"). The master side mirrors these in
+// d1-card9-freeze-drain-coordinator.test.mjs. R-12 (credential
+// rotation blind spot) and R-13 (D1-side reverify) are NOT covered:
+// the manifest re-check落点 (H1-11) and the D1-side fencing carrier
+// (H1-10) are still undetermined, so no code in this PR claims them.
+
+function recoveryVerification(trigger, epoch, recoveryReceiptDigest, v5Detail) {
+  return buildTwoSidedVerificationReport({
+    snapshotId: SNAPSHOT,
+    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: id === "V-5" && v5Detail ? v5Detail : `synthetic ${id}` }])),
+    context: { kind: "recovery-resume", epoch, trigger, recoveryReceiptDigest },
+  });
+}
+
+// G2 check #3 (PR-6): the caller's R1 observation. frozenEpoch is
+// the FROZEN epoch (B4-F1): receipt.epoch + 1, never the live
+// RECOVERY epoch. intent/drainDigest are null here (no basis/drain
+// gate on this path) — never invented.
+function r1Evidence(ctx) {
+  const { evidence } = verifyV5FreezeHwm(ctx.db, {
+    snapshotId: SNAPSHOT,
+    freezeReceipt: ctx.result.freezeReceipt,
+    frozenEpoch: ctx.result.freezeReceipt.epoch + 1,
+    intent: null,
+    drainDigest: null,
+    observedBy: "v5-r1",
+    evidenceKind: "c1",
+    now: ctx.clock.now,
+  });
+  return evidence;
+}
+
+function driveToD1(t) {
+  const ctx = freezeHappy(t);
+  const { manifestDigest } = bindFrozenSnapshot(ctx);
+  const switched = ctx.coordinator.switchToD1(switchArgs(ctx, manifestDigest));
+  return { ...ctx, switched };
+}
+
+function driveToRecovery(t, trigger = "post-switch-mismatch") {
+  const ctx = driveToD1(t);
+  const { coordinatorReceipt: recovery } = ctx.coordinator.enterRecovery({ trigger });
+  return { ...ctx, recovery };
+}
+
+function resumeArgsWith(ctx, recovery, evidence, trigger = "post-switch-mismatch") {
+  return {
+    reverificationReport: recoveryVerification(trigger, recovery.toEpoch, recovery.receiptDigest, `v5:${evidence.evidenceDigest}`),
+    freezeReceipt: ctx.result.freezeReceipt,
+    v5R1Evidence: evidence,
+  };
+}
+
+function assertC1R1Rejection(rejection, evidence) {
+  assert.equal(rejection.code, "freeze_v5_hwm_mismatch");
+  assert.deepEqual(rejection.detail, {
+    tableDiffs: [{ table: "s2s_notes", receiptRowCount: 1, freshRowCount: 2, rowCountDiff: 1 }],
+    totalRowsDiff: 1,
+  });
+  assert.equal(rejection.observedBy, "v5-r1");
+  assert.match(rejection.freshHwmDigest, /^[0-9a-f]{64}$/);
+  assert.notEqual(rejection.freshHwmDigest, evidence.freshHwmDigest);
+  assert.equal(rejection.receiptHwmDigest, evidence.receiptHwmDigest);
+  assert.equal(rejection.observedAtIso, new Date(rejection.observedAt).toISOString());
+}
+
+test("PR6-R-01 normal round: R1 passes on the c1 side and gateRefs cite the v5-r1 evidence", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const evidence = r1Evidence(ctx);
+  const resumed = ctx.coordinator.resumeToD1(resumeArgsWith(ctx, recovery, evidence));
+  assert.deepEqual([resumed.authority.phase, resumed.authority.epoch], ["D1_ACTIVE", 5]);
+  assert.equal(resumed.transitionId, "R1");
+  assert.equal(resumed.v5R1Evidence.observedBy, "v5-r1");
+  assert.equal(resumed.v5R1Evidence.evidenceKind, "c1");
+  assert.equal(resumed.v5R1Evidence.frozenEpoch, 2);
+  assert.equal(resumed.coordinatorReceipt.gateRefs.v5R1EvidenceDigest, evidence.evidenceDigest);
+  assert.equal(
+    resumed.coordinatorReceipt.gateRefs.v5R1HwmDigest,
+    sha256Hex(canonicalJson(readAgentHighWaterMark(ctx.db))),
+  );
+});
+
+test("PR6-R-02/R-03 c1: a business write after T2, or during RECOVERY, makes check #3 refuse", (t) => {
+  // D1_ACTIVE window (after T2, before T3).
+  const first = driveToD1(t);
+  const firstEvidence = r1Evidence(first);
+  first.db.prepare("insert into s2s_notes (id, body) values (2, 'drift')").run();
+  const firstRecovery = first.coordinator.enterRecovery({ trigger: "post-switch-mismatch" }).coordinatorReceipt;
+  let rejection;
+  try {
+    first.coordinator.resumeToD1(resumeArgsWith(first, firstRecovery, firstEvidence));
+    assert.fail("expected resumeToD1 to refuse");
+  } catch (error) {
+    rejection = error;
+  }
+  assertC1R1Rejection(rejection, firstEvidence);
+  assert.deepEqual([readAgentWriterAuthority(first.db).phase, readAgentWriterAuthority(first.db).epoch], ["RECOVERY", 4]);
+  assert.equal(first.coordinator.readLog().at(-1).transitionId, "T3");
+
+  // RECOVERY window (after T3, before R1).
+  const { recovery, ...second } = driveToRecovery(t);
+  const secondEvidence = r1Evidence(second);
+  second.db.prepare("insert into s2s_notes (id, body) values (2, 'drift')").run();
+  try {
+    second.coordinator.resumeToD1(resumeArgsWith(second, recovery, secondEvidence));
+    assert.fail("expected resumeToD1 to refuse");
+  } catch (error) {
+    rejection = error;
+  }
+  assertC1R1Rejection(rejection, secondEvidence);
+  assert.deepEqual([readAgentWriterAuthority(second.db).phase, readAgentWriterAuthority(second.db).epoch], ["RECOVERY", 4]);
+  assert.equal(second.coordinator.readLog().at(-1).transitionId, "T3");
+});
+
+test("PR6-R-09 c1: a forged V-5 report citation refuses with freeze_v5_report_mismatch", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const evidence = r1Evidence(ctx);
+  const forged = recoveryVerification("post-switch-mismatch", recovery.toEpoch, recovery.receiptDigest, `v5:${"0".repeat(64)}`);
+  assert.equal(
+    codeOf(() => ctx.coordinator.resumeToD1({ reverificationReport: forged, freezeReceipt: ctx.result.freezeReceipt, v5R1Evidence: evidence })),
+    "freeze_v5_report_mismatch",
+  );
+  assert.deepEqual([readAgentWriterAuthority(ctx.db).phase, readAgentWriterAuthority(ctx.db).epoch], ["RECOVERY", 4]);
+});
+
+test("PR6-R-14 c1: after a check #3 refusal, T4 and T5 stay unreachable; a repaired retry passes", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const evidence = r1Evidence(ctx);
+  ctx.db.prepare("insert into s2s_notes (id, body) values (2, 'drift')").run();
+  assert.equal(codeOf(() => ctx.coordinator.resumeToD1(resumeArgsWith(ctx, recovery, evidence))), "freeze_v5_hwm_mismatch");
+  assert.equal(codeOf(() => ctx.coordinator.returnToBwh()), "freeze_return_blocked");
+  assert.equal(
+    codeOf(() => ctx.coordinator.unfreeze({ reason: "synthetic", voidedFreezeReceiptRef: ctx.result.freezeReceipt.receiptDigest })),
+    "freeze_coordinator_wrong_state",
+  );
+  assert.equal(codeOf(() => ctx.coordinator.enterRecovery({ trigger: "e4-unavailable" })), "freeze_coordinator_wrong_state");
+  assert.deepEqual([readAgentWriterAuthority(ctx.db).phase, readAgentWriterAuthority(ctx.db).epoch], ["RECOVERY", 4]);
+  ctx.db.prepare("delete from s2s_notes where id = 2").run();
+  assert.equal(ctx.coordinator.resumeToD1({ ...resumeArgsWith(ctx, recovery, r1Evidence(ctx)) }).authority.phase, "D1_ACTIVE");
+});
