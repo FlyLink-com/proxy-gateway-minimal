@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import Database from "better-sqlite3";
 import test from "node:test";
 import { createSqliteAdsConsentStore } from "../services/platform/ads-consent-store.mjs";
@@ -254,6 +257,57 @@ test("N2-7: freeze landing between purchase commit and the measurement step disc
     assert.equal(getAdsConversionOutboxRow(db, "order_n2_007"), null);
   });
 });
+
+for (const [name, run] of Object.entries({
+  capture: safeCaptureAdsClickForOrder,
+  materialize: safeMaterializeAdsClickForOrder,
+  enqueue: safeEnqueueAdsConversion
+})) {
+  test(`N2: ${name} writes nothing when a concurrent freeze commits first`, () => {
+    const directory = mkdtempSync(join(tmpdir(), "flylink-n2-fence-"));
+    const filename = join(directory, "fixture.sqlite");
+    try {
+      const ads = new Database(filename);
+      const coordinator = new Database(filename);
+      try {
+        ensureWriterAuthority(ads);
+        const tablesBefore = tableNames(ads);
+        const countsBefore = adsRowCounts(ads);
+        const exec = ads.exec.bind(ads);
+        const transaction = ads.transaction.bind(ads);
+        let freeze;
+        const freezeBeforeWrite = () => {
+          freeze ??= transitionWriterAuthority(coordinator, { to: "FROZEN", expectedEpoch: 1 });
+        };
+        // Run the coordinator on another connection after the caller's early
+        // phase check, before either a bare DDL call or a writer transaction.
+        ads.exec = (sql) => {
+          freezeBeforeWrite();
+          return exec(sql);
+        };
+        ads.transaction = (write) => {
+          freezeBeforeWrite();
+          return transaction(write);
+        };
+
+        const result = run(ads, captureInput("order_n2_race", { valueUnits: 20, terminalAt: NOW }), {
+          env: ENABLED,
+          now: NOW
+        });
+
+        assert.equal(freeze?.phase, "FROZEN");
+        assert.equal(result, null);
+        assert.deepEqual(tableNames(ads), tablesBefore);
+        assert.deepEqual(adsRowCounts(ads), countsBefore);
+      } finally {
+        coordinator.close();
+        ads.close();
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
 
 test("N2-8: direct calls bypassing the wrappers are fenced at the same gate (FROZEN)", () => {
   withDb((db) => {

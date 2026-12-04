@@ -52,13 +52,9 @@ export function adsBindingEnabled(env = process.env) {
   return value === true || value === "true";
 }
 
-// N-2 (FL-005): phase fence, J1 pattern verbatim from
-// coin-commerce-store.mjs flushAdsRecoveryEnqueues. Read-only: it never
-// installs authority. Only BWH_ACTIVE admits an ads write; FROZEN /
-// D1_ACTIVE / RECOVERY and a missing or unreadable authority record all
-// fail closed (discard, return null, never throw). The check runs before
-// any ensureAdsConversionSchema call, so a frozen call cannot even create
-// the ads tables.
+// N-2 (FL-005): like the J1 recovery flush, this phase check is read-only
+// and never installs authority. Missing or unreadable authority and phases
+// other than BWH_ACTIVE all discard the measurement.
 let adsFenceDiscards = 0;
 
 function adsWritePhaseActive(db) {
@@ -77,6 +73,18 @@ function adsWritePhaseActive(db) {
 // events this process has discarded. A count only, never click values.
 export function adsFenceDiscardCount() {
   return adsFenceDiscards;
+}
+
+// A freeze on another connection can commit after the entry point's phase
+// check. Take the SQLite writer lock before rechecking and hold it through
+// schema initialization and the write, in a separate transaction from the
+// purchase that triggered the measurement.
+function withAdsWriteTransaction(db, write) {
+  return db.transaction(() => {
+    if (!adsWritePhaseActive(db)) return null;
+    ensureAdsConversionSchema(db);
+    return write();
+  }).immediate();
 }
 
 export function ensureAdsConversionSchema(db) {
@@ -286,10 +294,7 @@ export function recordAdsClickClaim(db, input = {}, options = {}) {
       claimState = "invalid_click";
     }
   }
-  // N-2: phase fence, before ensureAdsConversionSchema (see above).
-  if (!adsWritePhaseActive(db)) return null;
-  ensureAdsConversionSchema(db);
-  const transaction = db.transaction(() => {
+  return withAdsWriteTransaction(db, () => {
     const inserted = db.prepare(`
       insert into platform_ads_click_claims (
         order_ref, account_ref, model, claim_state, click_type, click_value,
@@ -323,7 +328,6 @@ export function recordAdsClickClaim(db, input = {}, options = {}) {
     }
     return getAdsClickClaim(db, orderRef);
   });
-  return transaction.immediate();
 }
 
 function mapBinding(row) {
@@ -364,37 +368,36 @@ export function materializeAdsClickBinding(db, input = {}, options = {}) {
   const orderRef = safeRef(input.orderRef);
   if (!orderRef) return null;
   const at = normalizeNow(options.now);
-  // N-2: phase fence, before ensureAdsConversionSchema (see above).
-  if (!adsWritePhaseActive(db)) return null;
-  ensureAdsConversionSchema(db);
-  const claim = getAdsClickClaim(db, orderRef);
-  if (!claim || claim.claimState !== "click") {
-    db.prepare("delete from platform_ads_click_bindings where order_ref = ?").run(orderRef);
-    return null;
-  }
-  if (!hasAdsClickConsentClaim(db, orderRef, claim.accountRef)) {
-    db.prepare("delete from platform_ads_click_bindings where order_ref = ?").run(orderRef);
-    return null;
-  }
-  db.prepare(`
-    insert into platform_ads_click_bindings (
-      order_ref, account_ref, model, click_type, click_value, click_at,
-      consent_ad_user_data, consent_ad_personalization, created_at, updated_at
-    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    on conflict(order_ref) do nothing
-  `).run(
-    claim.orderRef,
-    claim.accountRef,
-    claim.model,
-    claim.clickType,
-    claim.clickValue,
-    claim.clickAt,
-    claim.consentAdUserData ? 1 : 0,
-    claim.consentAdPersonalization ? 1 : 0,
-    at,
-    at
-  );
-  return getAdsClickBinding(db, orderRef);
+  return withAdsWriteTransaction(db, () => {
+    const claim = getAdsClickClaim(db, orderRef);
+    if (!claim || claim.claimState !== "click") {
+      db.prepare("delete from platform_ads_click_bindings where order_ref = ?").run(orderRef);
+      return null;
+    }
+    if (!hasAdsClickConsentClaim(db, orderRef, claim.accountRef)) {
+      db.prepare("delete from platform_ads_click_bindings where order_ref = ?").run(orderRef);
+      return null;
+    }
+    db.prepare(`
+      insert into platform_ads_click_bindings (
+        order_ref, account_ref, model, click_type, click_value, click_at,
+        consent_ad_user_data, consent_ad_personalization, created_at, updated_at
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      on conflict(order_ref) do nothing
+    `).run(
+      claim.orderRef,
+      claim.accountRef,
+      claim.model,
+      claim.clickType,
+      claim.clickValue,
+      claim.clickAt,
+      claim.consentAdUserData ? 1 : 0,
+      claim.consentAdPersonalization ? 1 : 0,
+      at,
+      at
+    );
+    return getAdsClickBinding(db, orderRef);
+  });
 }
 
 function mapOutboxRow(row) {
@@ -464,79 +467,78 @@ export function enqueueAdsConversion(db, input = {}, options = {}) {
   const terminalAt = Number.isSafeInteger(input.terminalAt) && input.terminalAt > 0
     ? input.terminalAt
     : at;
-  // N-2: phase fence, before ensureAdsConversionSchema (see above).
-  if (!adsWritePhaseActive(db)) return null;
-  ensureAdsConversionSchema(db);
-  const claim = getAdsClickClaim(db, orderRef);
-  const binding = getAdsClickBinding(db, orderRef);
-  let status = "pending";
-  let skipReason = null;
-  if (!claim) {
-    db.prepare("delete from platform_ads_click_bindings where order_ref = ?").run(orderRef);
-    status = "skipped";
-    skipReason = "claim_missing";
-  } else if (claim.claimState === "no_click") {
-    db.prepare("delete from platform_ads_click_bindings where order_ref = ?").run(orderRef);
-    status = "skipped";
-    skipReason = "no_click";
-  } else if (claim.claimState === "invalid_click") {
-    db.prepare("delete from platform_ads_click_bindings where order_ref = ?").run(orderRef);
-    status = "skipped";
-    skipReason = hasAdsConsentForAccount(db, claim.accountRef)
-      ? "invalid_click"
-      : "consent_denied";
-  } else if (!hasAdsClickConsentClaim(db, orderRef, claim.accountRef)) {
-    db.prepare("delete from platform_ads_click_bindings where order_ref = ?").run(orderRef);
-    status = "skipped";
-    skipReason = hasAdsConsentForAccount(db, claim.accountRef)
-      ? "consent_unverified"
-      : "consent_denied";
-  } else if (!binding) {
-    status = "skipped";
-    skipReason = "binding_failed";
-  } else if (!binding.consentAdUserData) {
-    status = "skipped";
-    skipReason = "consent_denied";
-  }
-  db.prepare(`
-    insert into platform_ads_conversion_outbox (
-      order_ref, model, transaction_id, value_units, value_unit, terminal_at,
-      status, skip_reason, attempts, next_attempt_at, last_error,
-      google_request_id, created_at, updated_at
-    ) values (?, ?, ?, ?, 'COIN', ?, ?, ?, 0, null, null, null, ?, ?)
-    on conflict(order_ref) do update set
-      status = case
-        when excluded.status = 'pending' then 'pending'
-        else platform_ads_conversion_outbox.status
-      end,
-      skip_reason = case
-        when excluded.status = 'pending' then null
-        when platform_ads_conversion_outbox.skip_reason is not null
-          then platform_ads_conversion_outbox.skip_reason
-        else excluded.skip_reason
-      end,
-      value_units = case
-        when excluded.status = 'pending' then excluded.value_units
-        else platform_ads_conversion_outbox.value_units
-      end,
-      terminal_at = case
-        when excluded.status = 'pending' then excluded.terminal_at
-        else platform_ads_conversion_outbox.terminal_at
-      end,
-      updated_at = excluded.updated_at
-    where platform_ads_conversion_outbox.status = 'skipped'
-  `).run(
-    orderRef,
-    input.model,
-    orderRef,
-    input.valueUnits,
-    terminalAt,
-    status,
-    skipReason,
-    at,
-    at
-  );
-  return getAdsConversionOutboxRow(db, orderRef);
+  return withAdsWriteTransaction(db, () => {
+    const claim = getAdsClickClaim(db, orderRef);
+    const binding = getAdsClickBinding(db, orderRef);
+    let status = "pending";
+    let skipReason = null;
+    if (!claim) {
+      db.prepare("delete from platform_ads_click_bindings where order_ref = ?").run(orderRef);
+      status = "skipped";
+      skipReason = "claim_missing";
+    } else if (claim.claimState === "no_click") {
+      db.prepare("delete from platform_ads_click_bindings where order_ref = ?").run(orderRef);
+      status = "skipped";
+      skipReason = "no_click";
+    } else if (claim.claimState === "invalid_click") {
+      db.prepare("delete from platform_ads_click_bindings where order_ref = ?").run(orderRef);
+      status = "skipped";
+      skipReason = hasAdsConsentForAccount(db, claim.accountRef)
+        ? "invalid_click"
+        : "consent_denied";
+    } else if (!hasAdsClickConsentClaim(db, orderRef, claim.accountRef)) {
+      db.prepare("delete from platform_ads_click_bindings where order_ref = ?").run(orderRef);
+      status = "skipped";
+      skipReason = hasAdsConsentForAccount(db, claim.accountRef)
+        ? "consent_unverified"
+        : "consent_denied";
+    } else if (!binding) {
+      status = "skipped";
+      skipReason = "binding_failed";
+    } else if (!binding.consentAdUserData) {
+      status = "skipped";
+      skipReason = "consent_denied";
+    }
+    db.prepare(`
+      insert into platform_ads_conversion_outbox (
+        order_ref, model, transaction_id, value_units, value_unit, terminal_at,
+        status, skip_reason, attempts, next_attempt_at, last_error,
+        google_request_id, created_at, updated_at
+      ) values (?, ?, ?, ?, 'COIN', ?, ?, ?, 0, null, null, null, ?, ?)
+      on conflict(order_ref) do update set
+        status = case
+          when excluded.status = 'pending' then 'pending'
+          else platform_ads_conversion_outbox.status
+        end,
+        skip_reason = case
+          when excluded.status = 'pending' then null
+          when platform_ads_conversion_outbox.skip_reason is not null
+            then platform_ads_conversion_outbox.skip_reason
+          else excluded.skip_reason
+        end,
+        value_units = case
+          when excluded.status = 'pending' then excluded.value_units
+          else platform_ads_conversion_outbox.value_units
+        end,
+        terminal_at = case
+          when excluded.status = 'pending' then excluded.terminal_at
+          else platform_ads_conversion_outbox.terminal_at
+        end,
+        updated_at = excluded.updated_at
+      where platform_ads_conversion_outbox.status = 'skipped'
+    `).run(
+      orderRef,
+      input.model,
+      orderRef,
+      input.valueUnits,
+      terminalAt,
+      status,
+      skipReason,
+      at,
+      at
+    );
+    return getAdsConversionOutboxRow(db, orderRef);
+  });
 }
 
 // --- Post-commit safe entry points -------------------------------------
