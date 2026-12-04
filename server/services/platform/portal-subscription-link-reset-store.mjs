@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { portalAccessEventJson } from "./control-json-contracts.mjs";
+import { guardedTransaction } from "./single-writer-authority.mjs";
 
 const TABLE = "platform_portal_subscription_link_resets";
 const COLUMNS = ["operation_key_digest", "request_ref", "owner_ref", "tenant_id", "previous_artifact_id",
@@ -165,7 +166,7 @@ export function createPortalSubscriptionLinkResetStore({ database, nowFn = () =>
       const cooldownMs = input.cooldownMs ?? 300_000;
       if (!Number.isSafeInteger(cooldownMs) || cooldownMs < 0 || cooldownMs > 31 * 86400_000) throw fail("validation_error");
       validatePlan(input.plan, at);
-      return db.transaction(() => {
+      return guardedTransaction(db, undefined, () => {
         const existing = read(input);
         if (existing) {
           if (JSON.stringify(mapped(existing).plan) !== JSON.stringify({ tenantId: input.plan.tenantId,
@@ -187,12 +188,12 @@ export function createPortalSubscriptionLinkResetStore({ database, nowFn = () =>
             input.plan.previousArtifactId, input.plan.replacementArtifactId, input.plan.subscriptionUrl,
             input.plan.preparedAt, hash(request));
         return mapped(read(input, true));
-      }).immediate();
+      });
     },
     complete(input) {
       keys(input);
       if (typeof input.commitRuntime !== "function") throw fail("validation_error");
-      return db.transaction(() => {
+      return guardedTransaction(db, undefined, () => {
         const row = read(input, true);
         const operation = mapped(row);
         const at = now();
@@ -214,7 +215,7 @@ export function createPortalSubscriptionLinkResetStore({ database, nowFn = () =>
         db.prepare(`update ${TABLE} set state = 'completed', completed_at = ? where operation_key_digest = ? and state = 'prepared'`)
           .run(at, row.operation_key_digest);
         return mapped(read(input, true));
-      }).immediate();
+      });
     }
   });
 }
