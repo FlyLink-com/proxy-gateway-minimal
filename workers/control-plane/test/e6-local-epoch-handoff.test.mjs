@@ -35,6 +35,7 @@ import {
   createFreezeDrainCoordinator,
   verifyCoordinatorReceipt,
 } from "../../../server/services/platform/d1-card9-freeze-drain-coordinator.mjs";
+import { verifyV5FreezeHwm } from "../../../server/services/platform/writer-freeze-receipt.mjs";
 
 const SNAPSHOT = "s2s-card9-freeze-drain-001";
 const CHECKPOINT = "s2s-checkpoint-card9-001";
@@ -128,12 +129,27 @@ function drainedTracker(clock) {
   return tracker;
 }
 
-function passingVerification(context) {
+function passingVerification(context, v5Detail) {
   return buildTwoSidedVerificationReport({
     snapshotId: SNAPSHOT,
     context,
-    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: `synthetic ${id}` }])),
+    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: id === "V-5" && v5Detail ? v5Detail : `synthetic ${id}` }])),
   });
+}
+
+// G2 check #2 (PR-5, B4-D6 option B): caller-produced precommit
+// observation; audit association only — check #2 re-reads
+// in-transaction.
+function precommitEvidence(ctx) {
+  const { evidence } = verifyV5FreezeHwm(ctx.db, {
+    snapshotId: SNAPSHOT,
+    freezeReceipt: ctx.result.freezeReceipt,
+    frozenEpoch: readWriterAuthority(ctx.db).epoch,
+    observedBy: "v5-master-precommit",
+    evidenceKind: "master",
+    now: ctx.clock.now,
+  });
+  return evidence;
 }
 
 function appliedDelta(freezeReceiptDigest, manifestDigest) {
@@ -159,11 +175,14 @@ function driveToD1(t) {
   const ctx = freezeHappy(t);
   const { manifestDigest } = bindFrozenSnapshot(ctx);
   const { receiptDigest: freezeReceiptDigest } = ctx.result.freezeReceipt;
+  const evidence = precommitEvidence(ctx);
   const switched = ctx.coordinator.switchToD1({
     deltaReport: appliedDelta(freezeReceiptDigest, manifestDigest),
-    verificationReport: passingVerification({ kind: "freeze-switch", freezeReceiptDigest, manifestDigest }),
+    verificationReport: passingVerification({ kind: "freeze-switch", freezeReceiptDigest, manifestDigest }, `v5:${evidence.evidenceDigest}`),
     c1ApprovalRef: "s2s-c1-approval-001",
     handover: { verifiedBy: "s2s-reviewer-001", verifiedAt: "2026-11-21T00:05:00.000Z", receiptRef: "s2s-handover-001" },
+    freezeReceipt: ctx.result.freezeReceipt,
+    v5PrepareEvidence: evidence,
   });
   return { ...ctx, switched };
 }

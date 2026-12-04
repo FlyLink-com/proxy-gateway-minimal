@@ -17,7 +17,7 @@ import {join} from 'node:path';
 import {openScopedCard9Candidate,installLocalCard9AgentScope} from '../services/platform/c1/c1-scoped-card9-local.mjs';
 import * as c from '../services/platform/c1/d1-card9-freeze-drain-coordinator.mjs';
 import * as f from '../services/platform/d1-stage2-freeze-drain.mjs';
-import { buildFreezeReceipt as buildAgentFreezeReceipt, readHighWaterMark as readAgentHighWaterMark } from '../services/platform/c1/writer-freeze-receipt.mjs';
+import { buildFreezeReceipt as buildAgentFreezeReceipt, readHighWaterMark as readAgentHighWaterMark, verifyV5FreezeHwm as verifyV5FreezeHwmAgent } from '../services/platform/c1/writer-freeze-receipt.mjs';
 import { ensureDeltaJournal } from '../services/platform/d1-card8-delta-journal.mjs';
 import {wireLegacyAgentFence} from '../services/platform/c1-agent-startup.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url));
@@ -80,11 +80,46 @@ function sourceFixture(t,d=null,targetObservation){
  const manifest=c.buildSnapshotGateManifest({snapshotId:snapshot,checkpointId:checkpoint,freezeReceiptDigest:t1,basename:'s2s.sqlite',sha256:'a'.repeat(64),byteCount:4096,createdAt:iso,quickCheck:true,foreignKeys:true,schemaVersion:1,journalMode:'delete'});
  const bind=()=>co.bindSnapshotManifest({instruction,manifest,acceptance:{quickCheck:true,foreignKeys:true}});
  const ctx={snapshotId:snapshot,freezeReceiptDigest:t1,manifestDigest:manifest.manifestDigest};
- reports={deltaReport:c.buildDeltaCatchupReport({...ctx,confirmedEmpty:true}),verificationReport:c.buildTwoSidedVerificationReport({snapshotId:snapshot,context:{kind:'freeze-switch',...ctx},checks:Object.fromEntries(c.VERIFICATION_CHECK_IDS.map(id=>[id,{passed:true,detail:'fixture'}]))})};
+ // V-5 de-presetting (G2 §5 / PR-5): the V-5 item is no longer a
+ // pre-set pass. It is the real conclusion of the shared
+ // verifyV5FreezeHwm over this fixture's frozen source db, and its
+ // detail cites the evidence digest (v5:<evidenceDigest>) that
+ // switchToD1 cross-checks in check #2. The same evidence object is
+ // passed to switchToD1 as v5PrepareEvidence — this models the
+ // production flow (check #1 observation -> report builder ->
+ // switchToD1 input). The drain-bound scenario uses the digest of
+ // the exact collector receipt verified by createDrainBoundC1Handoff.
+ // The other 14 items remain caller-asserted fixture values, and are
+ // labelled as such — this fixture tests handoff mechanics, not the
+ // checks themselves. Conclusion source per item:
+ //   C-1..C-7, V-1..V-4, V-6..V-8: caller-asserted synthetic fixture
+ //   value (detail 'fixture'); NOT a measured conclusion.
+ //   V-5: measured by verifyV5FreezeHwm (real HWM re-read).
+ // Any test that needs a real conclusion for one of the 14 must
+ // compute it (as V-5 does here) instead of pre-setting it.
+ const v5Report=(drainDigest=null)=>{
+   const {evidence: v5PrepareEvidence}=verifyV5FreezeHwmAgent(db,{
+     snapshotId:snapshot,freezeReceipt,frozenEpoch:base.frozenEpoch,intent:base.intent,
+     drainDigest,observedBy:'v5-prepare',evidenceKind:'c1',
+     now:()=>new Date(iso),expiresAt,expectedReceiptDigest:t1,
+   });
+   const checks=Object.fromEntries(c.VERIFICATION_CHECK_IDS.map(id=>[id,
+     id==='V-5' ? {passed:true,detail:`v5:${v5PrepareEvidence.evidenceDigest}`} : {passed:true,detail:'fixture'}]));
+   const verificationReport=c.buildTwoSidedVerificationReport({snapshotId:snapshot,context:{kind:'freeze-switch',...ctx},checks});
+   return {verificationReport,v5PrepareEvidence};
+ };
+ const {v5PrepareEvidence,verificationReport}=v5Report();
+ reports={deltaReport:c.buildDeltaCatchupReport({...ctx,confirmedEmpty:true}),verificationReport};
  const basis={...base,t1,manifest:manifest.manifestDigest,delta:reports.deltaReport.reportDigest,verification:reports.verificationReport.reportDigest};
- const switchReports={...reports,c1ApprovalRef:'fixture-approval',handover:{verifiedBy:'fixture',verifiedAt:iso,receiptRef:'fixture'}};
+ const switchReports={...reports,freezeReceipt,v5PrepareEvidence,c1ApprovalRef:'fixture-approval',handover:{verifiedBy:'fixture',verifiedAt:iso,receiptRef:'fixture'}};
  const switchD1=()=>co.switchToD1({basis,...switchReports});
- return {db,scope,co,basis,bind,switchD1,open,switchReports,setReports:r=>reports=r,freezeReceipt,manifest};
+ const bindDrainReport=(digest)=>{
+   const bound=v5Report(digest);
+   reports={...reports,verificationReport:bound.verificationReport};
+   basis.verification=bound.verificationReport.reportDigest;
+   Object.assign(switchReports,bound);
+ };
+ return {db,scope,co,basis,bind,switchD1,open,switchReports,bindDrainReport,setReports:r=>reports=r,freezeReceipt,manifest};
 }
 test('scoped source signs from its committed ledger and will not sign early activation',async t=>{
  const d=target(t),{scope,basis,bind,switchD1}=sourceFixture(t,d);
@@ -213,6 +248,9 @@ function asyncHandoff(t,f,{beforePostRead,afterSourceCommit,sourceReply,finalTab
  let commits=0;
  const run=(drain?createDrainBoundC1Handoff:createC1ScopedHandoff)({
   ...drain,
+  // G2 check #1 (PR-5): the drain handoff's prepare-time V-5 gate is
+  // bound to this fixture's real source db and real T1 receipt.
+  ...(drain?{readFreezeReceipt:()=>f.freezeReceipt,readSourceHighWaterMark:()=>readAgentHighWaterMark(f.db)}:{}),
   openSource:opts=>{
    const src=f.open(opts);
    return {...src,coordinator:{...src.coordinator,switchToD1:args=>{
@@ -338,6 +376,7 @@ const freezeSchedulerStates=f.SCHEDULER_JOBS.map(({id})=>[id,{stopped:true,evide
 test('drain gate: exact trusted proof completes real local signed source-to-target handoff with writes closed',async t=>{
  const f=driver(t);
  const evidence=await drainFixture(f);
+ f.bindDrainReport(evidence.digest);
  const h=asyncHandoff(t,f,{drain:{readDrain:()=>evidence,collectorKey:collector.publicKey,expectedDrainDigest:evidence.digest},
   afterSourceCommit:args=>assert.match(args.handover.receiptRef,new RegExp('#drain-sha256:'+evidence.digest))});
  assert.equal((await h.run('prepare',f.basis)).status,'confirmed');
@@ -363,15 +402,42 @@ for(const [label,code,get] of [
   assert.equal(f.scope.state().phase,'FROZEN');assert.equal(f.calls(),0);
  });
 }
+test('drain gate: the V-5 report must bind the verified drain receipt before T2',async t=>{
+ const f=driver(t);
+ const evidence=await drainFixture(f);
+ const h=asyncHandoff(t,f,{drain:{readDrain:()=>evidence,collectorKey:collector.publicKey,expectedDrainDigest:evidence.digest}});
+ assert.equal((await h.run('prepare',f.basis)).status,'confirmed');
+ assert.deepEqual(await h.run('commit',f.basis),{status:'unknown',retainLock:true,trafficOpened:false});
+ assert.equal(f.scope.state().phase,'FROZEN');
+ assert.equal(h.commits(),0);
+});
+
 test('drain gate: changed proof between prepare and commit stops before source commit',async t=>{
  const f=driver(t);
  let evidence=await drainFixture(f);
  const expectedDigest=evidence.digest;
+ f.bindDrainReport(expectedDigest);
  const h=asyncHandoff(t,f,{drain:{readDrain:()=>evidence,collectorKey:collector.publicKey,expectedDrainDigest:expectedDigest}});
  assert.equal((await h.run('prepare',f.basis)).status,'confirmed');
  evidence=await drainFixture(f,{nodeInventory:'f'.repeat(64)});
  assert.equal((await h.run('commit',f.basis)).status,'stopped');
  assert.equal(h.commits(),0);assert.equal(f.calls(),1);
+});
+
+test('G2 check #1: a business write after T1 stops prepare before the source signer runs',async t=>{
+ const f=driver(t);
+ const evidence=await drainFixture(f);
+ const h=asyncHandoff(t,f,{drain:{readDrain:()=>evidence,collectorKey:collector.publicKey,expectedDrainDigest:evidence.digest}});
+ // The drain evidence still verifies — it was collected against the
+ // frozen HWM — but a business write into a non-excluded source table
+ // moves the live HWM, so check #1 refuses prepare before the source
+ // signer runs. The exact freeze_v5_* code is asserted at the
+ // verifyV5FreezeHwm unit level (the stage masks sign errors as
+ // c1_stage_source_unverified); here the stopped status, the FROZEN
+ // phase, and the zero signer calls are the integration assertions.
+ f.db.prepare("INSERT INTO platform_portal_edge_credentials (request_id, edge_channel_ref, edge_credential_ref, edge_material_digest, ordinal) VALUES ('s2s-drift-001', 's2s-channel-a', 's2s-cred-drift', 'sha256:s2s-synthetic-material', 0)").run();
+ assert.equal((await h.run('prepare',f.basis)).status,'stopped');
+ assert.equal(f.scope.state().phase,'FROZEN');assert.equal(f.calls(),0);
 });
 
 // --- G1 hwm-v2 (PR-4): T2 / T3 / T4 / T10 / T11 / T12 ----------------------

@@ -33,6 +33,18 @@ export function openScopedCard9Candidate(db,{snapshotId,now,scheduler,privateKey
           args.verificationReport?.reportDigest!==basis.verification) deny('c1_scope_basis_mismatch');
        const current=scopedAuthority.readWriterAuthority(db);
        if(current?.phase!=='FROZEN'||current.epoch!==basis.frozenEpoch) deny('c1_receipt_not_current');
+       // G2 check #2, basis-bound half (PR-5): the raw coordinator
+       // cannot see the basis, so the intent binding and the expiresAt
+       // window are enforced here, where the basis is in scope. The
+       // raw coordinator enforces the rest (report cross-check +
+       // in-transaction re-read). Missing params are refused by the
+       // raw coordinator (freeze_v5_receipt_unavailable /
+       // freeze_v5_evidence_missing); this wrapper only adds the two
+       // basis-bound checks when evidence is present.
+       if(args.v5PrepareEvidence!==undefined){
+         if(args.v5PrepareEvidence.intent!==basis.intent) deny('freeze_v5_round_mismatch');
+         if(typeof args.v5PrepareEvidence.observedAt!=='number'||args.v5PrepareEvidence.observedAt>=basis.expiresAt) deny('freeze_v5_evidence_stale');
+       }
        const prepared=signCurrent('prepare',basis).record;
        const proof=createHash('sha256').update(encode(prepared)).digest('hex');
        if(state?.target!==pinned.target||state.intent!==basis.intent||state.phase!=='FROZEN'||state.epoch!==basis.frozenEpoch||

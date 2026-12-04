@@ -63,7 +63,7 @@ import {
   buildCredentialVersionManifest,
   isCredentialReconciliationError,
 } from "../d1-stage2-credential-reconciliation.mjs";
-import { verifyFreezeReceipt, buildFreezeReceipt, HWM_DEFINITION as OWN_HWM_DEFINITION } from "./writer-freeze-receipt.mjs";
+import { verifyFreezeReceipt, buildFreezeReceipt, verifyV5CommitGate, HWM_DEFINITION as OWN_HWM_DEFINITION } from "./writer-freeze-receipt.mjs";
 import { HWM_DEFINITION as MASTER_HWM_DEFINITION } from "../writer-freeze-receipt.mjs";
 import { ensureDeltaJournal } from "../d1-card8-delta-journal.mjs";
 
@@ -670,6 +670,16 @@ export function verifyTwoSidedVerificationReport(report) {
   if (expected !== report.reportDigest) {
     throw coordinatorError("freeze_verification_digest_mismatch", "two-sided verification report digest does not match its contents");
   }
+  // G2 §3.1 (PR-5), placement note: the V-5 detail requirement
+  // (detail === `v5:<evidenceDigest>`) is enforced in switchToD1 by
+  // check #2 (verifyV5CommitGate), NOT here. verify() runs before the
+  // context and verdict checks, so a shape error raised here would
+  // mask the existing freeze_verification_context_mismatch /
+  // freeze_verification_failed refusals. The commit gate's equality
+  // check is strictly stronger than a shape check (exact digest
+  // match, not just `v5:<hex>` form), and it runs after context and
+  // verdict have passed — so every report that reaches T2 is held to
+  // it, and no existing refusal code changes.
   return { valid: true, verdict: recomputed.verdict, failedIds: recomputed.failedIds, context: normalizedContext };
 }
 
@@ -1239,7 +1249,7 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
       // helpers nest under this write lock until the coordinator commits.
       return underWriterLock(() => {
         const t1CredentialManifestHash = assertCredentialManifestUnmoved(db, snapshotId, baselineCredentialManifestHash);
-        const freezeReceipt = buildFreezeReceipt(db, { snapshotId, checkpointId, outstandingJobs });
+        const freezeReceipt = buildFreezeReceipt(db, { snapshotId, checkpointId, outstandingJobs, now });
         verifyFreezeReceipt(freezeReceipt);
         const bundleHwm = readinessBundle.receipts.writeLock.receipt.highWaterMark;
         if (JSON.stringify(freezeReceipt.highWaterMark) !== JSON.stringify(bundleHwm)) {
@@ -1449,7 +1459,7 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
       return verifySnapshotGateLog(db);
     },
 
-    switchToD1: underWriterLock(({ deltaReport, verificationReport, c1ApprovalRef, handover = {} } = {}) => {
+    switchToD1: underWriterLock(({ deltaReport, verificationReport, c1ApprovalRef, handover = {}, freezeReceipt, v5PrepareEvidence } = {}) => {
       const current = requirePhase(WRITER_PHASES.FROZEN, "switch to D1 (T2)");
       verifyDeltaCatchupReport(deltaReport);
       const boundFreezeDigest = requireCurrentFreeze();
@@ -1466,6 +1476,25 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
       if (verification.verdict !== "pass") {
         throw coordinatorError("freeze_verification_failed", `two-sided verification failed: ${verification.failedIds.join(", ")}; staying in FROZEN`, { failedIds: verification.failedIds });
       }
+      // G2 check #2 (PR-5): T2 submits only on a fresh in-transaction
+      // V-5 re-read. verifyV5CommitGate cross-checks the report's V-5
+      // claim against the prepare evidence, then re-reads the HWM from
+      // this same BEGIN IMMEDIATE transaction and compares it with the
+      // T1 receipt. The report and the evidence agreeing with each
+      // other is never enough: a drift after prepare still refuses
+      // here with freeze_v5_hwm_mismatch, the transaction rolls back,
+      // and phase stays FROZEN. frozenEpoch is the live FROZEN epoch
+      // (B4-F1); the receipt's epoch is one lower.
+      const { commitEvidence: v5CommitEvidence, prepareEvidenceDigest: v5PrepareEvidenceDigest } = verifyV5CommitGate(db, {
+        snapshotId,
+        frozenEpoch: current.epoch,
+        freezeReceipt,
+        v5PrepareEvidence,
+        verificationReport,
+        evidenceKind: "c1",
+        expectedReceiptDigest: boundFreezeDigest,
+        now,
+      });
       // F6 (recorded limitation): these refs are checked only for
       // presence / form and are recorded verbatim in the coordinator
       // log, so a real approval can be audited against its own record
@@ -1505,6 +1534,8 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
         freezeReceiptDigest: boundFreezeDigest,
         deltaDigest: deltaReport.reportDigest,
         verificationDigest: verificationReport.reportDigest,
+        v5CommitHwmDigest: v5CommitEvidence.freshHwmDigest,
+        v5PrepareEvidenceDigest,
         snapshotBindingDigest: binding.receiptDigest,
         snapshotManifestDigest: binding.gateRefs.manifestDigest,
         c1ApprovalRef,

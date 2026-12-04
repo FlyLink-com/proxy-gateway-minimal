@@ -64,6 +64,7 @@ import {
   readCoordinatorLog,
 } from "../../server/services/platform/c1/d1-card9-freeze-drain-coordinator.mjs";
 import { createSqliteSubscriptionControlStore } from "../../server/services/platform/subscription-control-db.mjs";
+import { verifyV5FreezeHwm } from "../../server/services/platform/c1/writer-freeze-receipt.mjs";
 
 export const E4_SNAPSHOT_ID = "s2s-e4-drill-snapshot-001";
 export const E4_CHECKPOINT_ID = "s2s-e4-drill-checkpoint-001";
@@ -270,11 +271,11 @@ export function drainedTracker(clock) {
   return tracker;
 }
 
-export function passingVerification(freezeReceiptDigest, snapshotId, manifestDigest) {
+export function passingVerification(freezeReceiptDigest, snapshotId, manifestDigest, v5Detail) {
   return buildTwoSidedVerificationReport({
     snapshotId,
     context: freezeReceiptDigest ? { kind: "freeze-switch", freezeReceiptDigest, manifestDigest } : null,
-    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: `e4 synthetic ${id}` }])),
+    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: id === "V-5" && v5Detail ? v5Detail : `e4 synthetic ${id}` }])),
   });
 }
 
@@ -348,11 +349,27 @@ export function bindFrozenSnapshot(ctx) {
 export function driveToD1(ctx) {
   const frozen = freezeHappy(ctx);
   const { manifestDigest } = bindFrozenSnapshot(frozen);
+  // G2 check #2 (PR-5): the drill harness has no basis and no drain
+  // gate, so its c1 evidence carries null intent/drainDigest — never
+  // invented values. The HWM observation itself is real, and check #2
+  // re-reads again in-transaction before committing T2.
+  const { evidence } = verifyV5FreezeHwm(frozen.db, {
+    snapshotId: frozen.snapshotId,
+    freezeReceipt: frozen.result.freezeReceipt,
+    frozenEpoch: readAgentAuthority(frozen.db).epoch,
+    intent: null,
+    drainDigest: null,
+    observedBy: "v5-prepare",
+    evidenceKind: "c1",
+    now: frozen.clock.now,
+  });
   const switched = frozen.coordinator.switchToD1({
     deltaReport: appliedDelta(frozen.result.freezeReceipt.receiptDigest, frozen.snapshotId, manifestDigest),
-    verificationReport: passingVerification(frozen.result.freezeReceipt.receiptDigest, frozen.snapshotId, manifestDigest),
+    verificationReport: passingVerification(frozen.result.freezeReceipt.receiptDigest, frozen.snapshotId, manifestDigest, `v5:${evidence.evidenceDigest}`),
     c1ApprovalRef: "e4-c1-approval-001",
     handover: { verifiedBy: "e4-reviewer-001", verifiedAt: "2026-12-02T00:05:00.000Z", receiptRef: "e4-handover-001" },
+    freezeReceipt: frozen.result.freezeReceipt,
+    v5PrepareEvidence: evidence,
   });
   // Lockstep: Shared table follows the coordinator's Agent-table T2
   // transition (epoch 2 -> 3, FROZEN -> D1_ACTIVE).
