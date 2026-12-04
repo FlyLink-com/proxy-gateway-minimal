@@ -342,3 +342,29 @@ test("user-monitor capability gates stay specific and set no-store", async () =>
     assert.equal(malformed.headers.get("cache-control"), "no-store");
   });
 });
+
+test("account shadow hook only sees authorized valid GETs and never controls the response", async () => {
+  const calls = [];
+  let notify;
+  const observed = new Promise((resolve) => { notify = resolve; });
+  const hook = (query, primary) => {
+    calls.push(query);
+    notify(primary);
+    return Promise.reject(new Error("shadow unavailable"));
+  };
+  await withApp({ accountDirectoryShadow: hook }, async ({ baseUrl, controlStore }) => {
+    putAccount(controlStore, "acct_shadow", FROM, { registrationSource: "self_service_portal" });
+    const path = baseUrl + ROOT + "/accounts";
+    assert.equal((await fetch(path)).status, 401);
+    assert.equal((await fetch(path + "?limit=0", { headers: COOKIE })).status, 400);
+    assert.equal((await fetch(path, { method: "HEAD", headers: COOKIE })).status, 200);
+    assert.equal(calls.length, 0);
+    const res = await fetch(path + "?limit=1", { headers: COOKIE });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    const body = await res.json();
+    assert.equal(body.items[0].registrationSource, "self_service_portal");
+    assert.deepEqual(await observed, body);
+    assert.equal(calls.length, 1);
+  });
+});

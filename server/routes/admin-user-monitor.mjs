@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { loadAccountShadowTrial } from "../services/platform/account-shadow-runtime.mjs";
 import { requireAdminCapability } from "../middleware/admin-authorization.mjs";
 import { createAdminUserMonitorService } from "../services/platform/admin-user-monitor.mjs";
 
@@ -22,6 +23,7 @@ function sendMonitor(res, action) {
 
 export function adminUserMonitorRoutes(state) {
   const router = Router();
+  const configuredShadow = loadAccountShadowTrial();
   const usersRead = requireAdminCapability("users.read");
   const walletRead = requireAdminCapability("wallet.read");
   const runtimeRead = requireAdminCapability("runtime.read");
@@ -89,7 +91,19 @@ export function adminUserMonitorRoutes(state) {
   router.get(
     "/api/admin/platform/user-monitor/accounts",
     usersRead,
-    (req, res) => sendMonitor(res, () => service().readAccounts(req.query))
+    (req, res) => sendMonitor(res, () => {
+      const query = req.query;
+      const primary = service().readAccounts(query);
+      if (req.method === "GET") {
+        res.once("finish", () => {
+          try {
+            const shadow = state.platform?.accountDirectoryShadow ?? configuredShadow;
+            if (typeof shadow === "function") Promise.resolve(shadow(query, primary)).catch(() => {});
+          } catch {}
+        });
+      }
+      return primary;
+    })
   );
   router.get(
     "/api/admin/platform/user-monitor/accounts/:accountId/coins",
