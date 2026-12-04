@@ -87,10 +87,8 @@ function sourceFixture(t,d=null,targetObservation){
  // switchToD1 cross-checks in check #2. The same evidence object is
  // passed to switchToD1 as v5PrepareEvidence — this models the
  // production flow (check #1 observation -> report builder ->
- // switchToD1 input). drainDigest is null here: this fixture has no
- // drain gate, so there is no drain evidence to bind; where a drain
- // gate exists, the prepare-time check #1 binds the real digest
- // (see createDrainBoundC1Handoff).
+ // switchToD1 input). The drain-bound scenario uses the digest of
+ // the exact collector receipt verified by createDrainBoundC1Handoff.
  // The other 14 items remain caller-asserted fixture values, and are
  // labelled as such — this fixture tests handoff mechanics, not the
  // checks themselves. Conclusion source per item:
@@ -99,20 +97,29 @@ function sourceFixture(t,d=null,targetObservation){
  //   V-5: measured by verifyV5FreezeHwm (real HWM re-read).
  // Any test that needs a real conclusion for one of the 14 must
  // compute it (as V-5 does here) instead of pre-setting it.
- const {evidence: v5PrepareEvidence} = verifyV5FreezeHwmAgent(db,{
-   snapshotId: snapshot, freezeReceipt, frozenEpoch: base.frozenEpoch, intent: base.intent,
-   drainDigest: null, observedBy: 'v5-prepare', evidenceKind: 'c1',
-   now: () => new Date(iso), expiresAt, expectedReceiptDigest: t1,
- });
- const verificationChecks = Object.fromEntries(c.VERIFICATION_CHECK_IDS.map(id => [id,
-   id === 'V-5'
-     ? {passed: true, detail: `v5:${v5PrepareEvidence.evidenceDigest}`}
-     : {passed: true, detail: 'fixture'}]));
- reports={deltaReport:c.buildDeltaCatchupReport({...ctx,confirmedEmpty:true}),verificationReport:c.buildTwoSidedVerificationReport({snapshotId:snapshot,context:{kind:'freeze-switch',...ctx},checks:verificationChecks})};
+ const v5Report=(drainDigest=null)=>{
+   const {evidence: v5PrepareEvidence}=verifyV5FreezeHwmAgent(db,{
+     snapshotId:snapshot,freezeReceipt,frozenEpoch:base.frozenEpoch,intent:base.intent,
+     drainDigest,observedBy:'v5-prepare',evidenceKind:'c1',
+     now:()=>new Date(iso),expiresAt,expectedReceiptDigest:t1,
+   });
+   const checks=Object.fromEntries(c.VERIFICATION_CHECK_IDS.map(id=>[id,
+     id==='V-5' ? {passed:true,detail:`v5:${v5PrepareEvidence.evidenceDigest}`} : {passed:true,detail:'fixture'}]));
+   const verificationReport=c.buildTwoSidedVerificationReport({snapshotId:snapshot,context:{kind:'freeze-switch',...ctx},checks});
+   return {verificationReport,v5PrepareEvidence};
+ };
+ const {v5PrepareEvidence,verificationReport}=v5Report();
+ reports={deltaReport:c.buildDeltaCatchupReport({...ctx,confirmedEmpty:true}),verificationReport};
  const basis={...base,t1,manifest:manifest.manifestDigest,delta:reports.deltaReport.reportDigest,verification:reports.verificationReport.reportDigest};
  const switchReports={...reports,freezeReceipt,v5PrepareEvidence,c1ApprovalRef:'fixture-approval',handover:{verifiedBy:'fixture',verifiedAt:iso,receiptRef:'fixture'}};
  const switchD1=()=>co.switchToD1({basis,...switchReports});
- return {db,scope,co,basis,bind,switchD1,open,switchReports,setReports:r=>reports=r,freezeReceipt,manifest};
+ const bindDrainReport=(digest)=>{
+   const bound=v5Report(digest);
+   reports={...reports,verificationReport:bound.verificationReport};
+   basis.verification=bound.verificationReport.reportDigest;
+   Object.assign(switchReports,bound);
+ };
+ return {db,scope,co,basis,bind,switchD1,open,switchReports,bindDrainReport,setReports:r=>reports=r,freezeReceipt,manifest};
 }
 test('scoped source signs from its committed ledger and will not sign early activation',async t=>{
  const d=target(t),{scope,basis,bind,switchD1}=sourceFixture(t,d);
@@ -369,6 +376,7 @@ const freezeSchedulerStates=f.SCHEDULER_JOBS.map(({id})=>[id,{stopped:true,evide
 test('drain gate: exact trusted proof completes real local signed source-to-target handoff with writes closed',async t=>{
  const f=driver(t);
  const evidence=await drainFixture(f);
+ f.bindDrainReport(evidence.digest);
  const h=asyncHandoff(t,f,{drain:{readDrain:()=>evidence,collectorKey:collector.publicKey,expectedDrainDigest:evidence.digest},
   afterSourceCommit:args=>assert.match(args.handover.receiptRef,new RegExp('#drain-sha256:'+evidence.digest))});
  assert.equal((await h.run('prepare',f.basis)).status,'confirmed');
@@ -394,10 +402,21 @@ for(const [label,code,get] of [
   assert.equal(f.scope.state().phase,'FROZEN');assert.equal(f.calls(),0);
  });
 }
+test('drain gate: the V-5 report must bind the verified drain receipt before T2',async t=>{
+ const f=driver(t);
+ const evidence=await drainFixture(f);
+ const h=asyncHandoff(t,f,{drain:{readDrain:()=>evidence,collectorKey:collector.publicKey,expectedDrainDigest:evidence.digest}});
+ assert.equal((await h.run('prepare',f.basis)).status,'confirmed');
+ assert.deepEqual(await h.run('commit',f.basis),{status:'unknown',retainLock:true,trafficOpened:false});
+ assert.equal(f.scope.state().phase,'FROZEN');
+ assert.equal(h.commits(),0);
+});
+
 test('drain gate: changed proof between prepare and commit stops before source commit',async t=>{
  const f=driver(t);
  let evidence=await drainFixture(f);
  const expectedDigest=evidence.digest;
+ f.bindDrainReport(expectedDigest);
  const h=asyncHandoff(t,f,{drain:{readDrain:()=>evidence,collectorKey:collector.publicKey,expectedDrainDigest:expectedDigest}});
  assert.equal((await h.run('prepare',f.basis)).status,'confirmed');
  evidence=await drainFixture(f,{nodeInventory:'f'.repeat(64)});

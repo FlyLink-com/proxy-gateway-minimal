@@ -95,12 +95,23 @@ The v2 definition string above is frozen (FL-005 D-1, G1 §6.1). Copy it
 verbatim; never retype or reorder it. The exclusion list is alphabetical
 order — that is the only ordering rule, independent of history.
 
-Rules (unchanged from v1 except the exclusion list):
+The exclusion list and table contents are recorded independently.
 
 - The HWM enumerates every table in `sqlite_master` except `sqlite_%`
   internals and the seven tables above.
 - Per table the mark records `rowCount` and `maxUpdatedAt` (normalized to
   a string, or `null` when the table carries no `updated_at` column).
+- Each table also carries `contentSha256`. The shared builder uses a single
+  SQLite snapshot, hashes each row with SQLite storage classes and byte
+  lengths, and hashes the sorted row digests and column layout into the
+  table digest. When a table exposes a hidden rowid, that value is bound
+  to its row because queries can use it as a tie-breaker. Duplicate rows
+  contribute separately. The builder outputs the digest and the existing
+  count and timestamp fields.
+- `highWaterMark.contentDefinition = "sqlite-table-content-sha256-v1"`
+  identifies the content algorithm. The field and every table's digest are
+  required for new freeze receipts and signed drain observations. The
+  scope definition string above remains unchanged.
 - Tables are sorted by name; `totalRows` is the sum of the row counts.
 - The definition version is recorded on every freeze receipt as the
   `hwmDefinition` field and is covered by the receipt digest.
@@ -182,10 +193,10 @@ lives in the PR body / exercise procedure, not in code.
 
 ### Legacy rules (G1 §8)
 
-- One round, one version: every receipt in a single freeze round (A2
+- Every receipt in a single freeze round (A2
   lock receipt, A3 bundle write-lock receipt, T1 fresh receipt, drain
-  observations) must carry the same definition (v2). Cross-version
-  comparison is refused, never downgraded.
+  observations) uses the current scope and content definitions. A round
+  prepared with count-only evidence needs fresh observations and receipts.
 - v1 receipts are never rewritten or recomputed. A v1 receipt's HWM
   value is a v1-scope snapshot; recomputing it under v2 would change
   `totalRows` and invalidate the original digest.
@@ -197,19 +208,13 @@ lives in the PR body / exercise procedure, not in code.
 
 ## Legacy receipts
 
-Receipts built before this fix carry no `hwmDefinition` marker and the
-old (one-table-excluded) HWM; receipts built under v1 carry the v1
-marker. Both are historical evidence only: they still verify
-structurally through the dedicated historical function
-(`verifyFreezeReceiptHistorical`, which accepts a missing marker and
-the exact v1 string), but the operational `verifyFreezeReceipt` refuses
-them as a definition mismatch — they must never be reused as the
-write-lock receipt of a new preparation bundle and never be compared
-against a fresh receipt. A bundle built from such a receipt is refused
-at bundle verification (`freeze_receipt_invalid`, definition mismatch),
-before any freeze runs. A receipt that carries any other definition
-value is refused at verification with a `hwm definition mismatch`
-error, not as a moved HWM.
+The historical verifier (`verifyFreezeReceiptHistorical`) can verify
+markerless, v1, and original count-only v2 freeze receipts against their
+recorded bytes. The operational verifier requires both the v2 scope
+definition and the current content definition. Bundle verification
+refuses an older receipt with `freeze_receipt_invalid` before the freeze
+runs. An unknown scope definition produces a `hwm definition mismatch`
+error.
 
 ## Verification
 

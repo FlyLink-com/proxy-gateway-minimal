@@ -552,8 +552,13 @@ test("G1-T8 v1 receipts are refused on the operational path and verify through t
   const db = makeDb(t);
   assert.equal(MASTER_HWM_V1_DEFINITION, C1_HWM_V1_DEFINITION);
   const fresh = buildMasterFreezeReceipt(db, { snapshotId: SNAPSHOT, checkpointId: CHECKPOINT, outstandingJobs: [] });
-  // A v1-marked receipt: same body, v1 marker, digest recomputed.
-  const v1Marked = resignFreezeReceipt({ ...fresh, hwmDefinition: MASTER_HWM_V1_DEFINITION });
+  const legacy = toLegacyMasterReceipt(fresh, db);
+  const v1Tables = legacy.highWaterMark.tables.filter(({ table }) => table !== "platform_agent_writer_authority");
+  const v1Marked = resignFreezeReceipt({
+    ...legacy,
+    hwmDefinition: MASTER_HWM_V1_DEFINITION,
+    highWaterMark: { tables: v1Tables, totalRows: v1Tables.reduce((sum, entry) => sum + entry.rowCount, 0) },
+  });
   assert.equal(v1Marked.hwmDefinition, "hwm-v1:exclude=platform_writer_authority,platform_agent_writer_authority");
   for (const verify of [verifyMasterFreezeReceipt, verifyC1FreezeReceipt]) {
     assert.equal(codeOf(() => verify(v1Marked)), "freeze_receipt_invalid");
@@ -572,6 +577,86 @@ test("G1-T8 v1 receipts are refused on the operational path and verify through t
   const unknown = resignFreezeReceipt({ ...fresh, hwmDefinition: "hwm-v99:exclude=nothing" });
   assert.equal(codeOf(() => verifyMasterFreezeReceipt(unknown)), "freeze_receipt_invalid");
   assert.equal(codeOf(() => verifyMasterFreezeReceiptHistorical(unknown)), "freeze_receipt_invalid");
+});
+
+test("R-4b hashes typed row contents regardless of scan order", (t) => {
+  const db = makeDb(t);
+  db.exec(`create table "r4b notes" (a, b);
+    insert into "r4b notes" values ('a|b', 'c'), (9007199254740992, x'aa'), (null, cast(x'80' as text));`);
+  const mark = () => readMasterHighWaterMark(db).tables.find((entry) => entry.table === "r4b notes");
+  const original = mark();
+  assert.match(original.contentSha256, /^[0-9a-f]{64}$/);
+  const scanOrder = () => db.prepare('select rowid from "r4b notes"').pluck().all();
+  const originalOrder = scanOrder();
+  db.pragma("reverse_unordered_selects = ON");
+  assert.deepEqual(scanOrder(), originalOrder.toReversed());
+  assert.deepEqual(mark(), original);
+  for (const statement of [
+    `update "r4b notes" set a = 'a', b = 'b|c' where a = 'a|b'`,
+    `update "r4b notes" set a = 9007199254740993 where a = 9007199254740992`,
+    `update "r4b notes" set b = 'aa' where typeof(b) = 'blob'`,
+    `update "r4b notes" set b = cast(x'81' as text) where a is null`,
+  ]) {
+    const before = mark();
+    db.exec(statement);
+    const after = mark();
+    assert.equal(after.rowCount, before.rowCount);
+    assert.equal(after.maxUpdatedAt, null);
+    assert.notEqual(after.contentSha256, before.contentSha256);
+  }
+  assert.deepEqual(readMasterHighWaterMark(db), readC1HighWaterMark(db));
+});
+
+test("R-4b binds an accessible rowid used to break a notification ordering tie", (t) => {
+  const db = makeDb(t);
+  db.exec(`create table r4b_notifications (id text primary key, created_at text);
+    insert into r4b_notifications(rowid, id, created_at) values
+      (1, 'first', '2026-12-01T00:00:00.000Z'), (2, 'second', '2026-12-01T00:00:00.000Z');
+    create table r4b_without_rowid (id text primary key) without rowid;
+    insert into r4b_without_rowid values ('without rowid');
+    create table r4b_shadowed_rowid (_rowid_ text, rowid text, oid text);
+    insert into r4b_shadowed_rowid values ('declared 1', 'declared 2', 'declared 3');`);
+  const declared = () => db.prepare("select * from r4b_notifications order by id").all();
+  const newest = () => db.prepare("select id from r4b_notifications order by created_at desc, rowid desc limit 1").pluck().get();
+  const mark = () => readMasterHighWaterMark(db).tables.find((entry) => entry.table === "r4b_notifications");
+  const before = mark();
+  const declaredBefore = declared();
+  assert.equal(newest(), "second");
+  db.exec("update r4b_notifications set rowid = 3 where id = 'first'");
+  const after = mark();
+  assert.equal(newest(), "first");
+  assert.deepEqual(declared(), declaredBefore);
+  assert.equal(after.rowCount, before.rowCount);
+  assert.notEqual(after.contentSha256, before.contentSha256);
+  assert.deepEqual(readMasterHighWaterMark(db), readC1HighWaterMark(db));
+});
+
+test("R-4b verifies old v2 receipts only historically and rejects incomplete current marks", (t) => {
+  const db = makeDb(t);
+  const receipt = buildMasterFreezeReceipt(db, { snapshotId: SNAPSHOT, checkpointId: CHECKPOINT });
+  const { tables, totalRows } = receipt.highWaterMark;
+  const countOnly = tables.map(({ table, rowCount, maxUpdatedAt }) => ({ table, rowCount, maxUpdatedAt }));
+  const historical = resignFreezeReceipt({ ...receipt, highWaterMark: { tables: countOnly, totalRows } });
+  const incomplete = resignFreezeReceipt({
+    ...receipt,
+    highWaterMark: { ...receipt.highWaterMark, tables: countOnly },
+  });
+  const malformed = resignFreezeReceipt({
+    ...receipt,
+    highWaterMark: { ...receipt.highWaterMark, tables: [null, ...tables.slice(1)] },
+  });
+  for (const [verify, verifyHistorical] of [
+    [verifyMasterFreezeReceipt, verifyMasterFreezeReceiptHistorical],
+    [verifyC1FreezeReceipt, verifyC1FreezeReceiptHistorical],
+  ]) {
+    assert.equal(verify(receipt), true);
+    assert.equal(verifyHistorical(receipt), true);
+    assert.equal(verifyHistorical(historical), true);
+    assert.equal(codeOf(() => verify(historical)), "freeze_receipt_invalid");
+    assert.equal(codeOf(() => verify(incomplete)), "freeze_receipt_invalid");
+    assert.equal(codeOf(() => verifyHistorical(incomplete)), "freeze_receipt_invalid");
+    assert.equal(codeOf(() => verify(malformed)), "freeze_receipt_invalid");
+  }
 });
 
 test("G1-T9 definition three-way consistency: parsed HWM_DEFINITION == SQL actual exclusion == documented list", (t) => {

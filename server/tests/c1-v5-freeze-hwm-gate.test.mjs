@@ -11,9 +11,7 @@
 //   R-2  -> T-02 (write after T1 refuses at check #1's core)
 //   R-3  -> existing A2 freeze tests (frozen write lock), not repeated here
 //   R-4a -> T-12 (journal outlet A: journal rows are NOT excluded)
-//   R-4b -> NOT TESTED: no-`updated_at` table content change is
-//           undecided in the implementation plan §5. No test asserts
-//           either outcome (content-summary vs accept-blind-spot).
+//   R-4b -> T-03 (content update without changing row count or updated_at)
 //   R-5  -> T-03 (write between prepare and T2 refuses, rolls back)
 //   R-6  -> T-10 (refusal atomicity: phase/epoch/log/tip unchanged)
 //   R-7  -> T-06 (cross-round reuse refuses round_mismatch)
@@ -43,7 +41,9 @@ import {
   buildFreezeReceipt as buildC1FreezeReceipt,
   canonicalJson,
   readHighWaterMark as readAgentHighWaterMark,
+  recomputeV5EvidenceDigest,
   verifyV5FreezeHwm,
+  verifyV5ResumeGate,
 } from "../services/platform/c1/writer-freeze-receipt.mjs";
 import {
   buildWriteLockReceipt,
@@ -308,9 +308,16 @@ test("T-03 a write between prepare and T2 refuses the switch and rolls back (R-5
   const ctx = freezeHappy(t);
   const { manifestDigest } = bindFrozenSnapshot(ctx);
   const args = switchArgs(ctx, manifestDigest);
-  ctx.db.prepare("insert into s2s_notes (id, body) values (2, 'late')").run();
+  ctx.db.prepare("update s2s_notes set body = 'late' where id = 1").run();
   const logBefore = ctx.coordinator.readLog().length;
-  assert.equal(codeOf(() => ctx.coordinator.switchToD1(args)), "freeze_v5_hwm_mismatch");
+  assert.throws(() => ctx.coordinator.switchToD1(args), (error) => {
+    assert.equal(error.code, "freeze_v5_hwm_mismatch");
+    assert.deepEqual(error.detail, {
+      tableDiffs: [{ table: "s2s_notes", receiptRowCount: 1, freshRowCount: 1, rowCountDiff: 0 }],
+      totalRowsDiff: 0,
+    });
+    return true;
+  });
   assert.deepEqual([readAgentWriterAuthority(ctx.db).phase, readAgentWriterAuthority(ctx.db).epoch], ["FROZEN", 2]);
   assert.equal(ctx.coordinator.readLog().length, logBefore);
 });
@@ -618,6 +625,50 @@ test("PR6-R-01 normal round: R1 passes on the c1 side and gateRefs cite the v5-r
     resumed.coordinatorReceipt.gateRefs.v5R1HwmDigest,
     sha256Hex(canonicalJson(readAgentHighWaterMark(ctx.db))),
   );
+});
+
+test("R1 requires the current round's T1 digest on the C1 side", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const args = resumeArgsWith(ctx, recovery, r1Evidence(ctx));
+  const authority = readAgentWriterAuthority(ctx.db);
+  const log = ctx.coordinator.readLog();
+  for (const expectedReceiptDigest of [undefined, "invalid", "0".repeat(64)]) {
+    assert.throws(() => verifyV5ResumeGate(ctx.db, {
+      ...args,
+      snapshotId: SNAPSHOT,
+      frozenEpoch: args.freezeReceipt.epoch + 1,
+      evidenceKind: "c1",
+      expectedReceiptDigest,
+      now: ctx.clock.now,
+    }), { code: "freeze_v5_round_mismatch" });
+  }
+  assert.deepEqual(readAgentWriterAuthority(ctx.db), authority);
+  assert.deepEqual(ctx.coordinator.readLog(), log);
+});
+
+test("R1 requires a current content HWM and consistent digests on the C1 side", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const evidence = r1Evidence(ctx);
+  const { tables, totalRows } = evidence.freshHwm;
+  const legacyMark = {
+    tables: tables.map(({ table, rowCount, maxUpdatedAt }) => ({ table, rowCount, maxUpdatedAt })),
+    totalRows,
+  };
+  const authority = readAgentWriterAuthority(ctx.db);
+  const log = ctx.coordinator.readLog();
+  for (const fields of [
+    { freshHwm: legacyMark, freshHwmDigest: sha256Hex(canonicalJson(legacyMark)) },
+    { freshHwmDigest: "0".repeat(64) },
+    { receiptHwmDigest: "0".repeat(64) },
+  ]) {
+    const observation = { ...evidence, ...fields };
+    observation.evidenceDigest = recomputeV5EvidenceDigest(observation);
+    assert.throws(() => ctx.coordinator.resumeToD1(resumeArgsWith(ctx, recovery, observation)), {
+      code: "freeze_v5_evidence_missing",
+    });
+  }
+  assert.deepEqual(readAgentWriterAuthority(ctx.db), authority);
+  assert.deepEqual(ctx.coordinator.readLog(), log);
 });
 
 test("PR6-R-02/R-03 c1: a business write after T2, or during RECOVERY, makes check #3 refuse", (t) => {
