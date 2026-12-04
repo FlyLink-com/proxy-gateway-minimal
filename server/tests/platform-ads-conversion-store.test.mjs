@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import test from "node:test";
 import { createSqliteAdsConsentStore } from "../services/platform/ads-consent-store.mjs";
+import { ensureWriterAuthority } from "../services/platform/single-writer-authority.mjs";
 import {
   adsBindingEnabled,
   enqueueAdsConversion,
@@ -402,6 +403,9 @@ test("safe wrappers return null instead of throwing when the database fails", ()
 
 test("enqueueAdsConversion records skipped/claim_missing when no claim was ever recorded, in Coins", () => {
   withDb((db) => {
+    // N-2: the production BWH database always carries the writer
+    // authority record; install it so the phase fence admits the write.
+    ensureWriterAuthority(db);
     // No claim row exists for this order: whether the first request
     // carried a click is unknown, so the outcome is claim_missing and
     // must not be reported as a definite no_click.
@@ -427,6 +431,8 @@ test("enqueueAdsConversion records skipped/claim_missing when no claim was ever 
 
 test("enqueueAdsConversion records skipped/no_click for an explicit no-click claim", () => {
   withDb((db) => {
+    // N-2: install the writer authority record (see claim_missing test).
+    ensureWriterAuthority(db);
     recordAdsClickClaim(db, {
       orderRef: "order_ads_021",
       accountRef: "account_ads_001",
@@ -560,6 +566,8 @@ test("safeEnqueue records binding_failed through the real entry point when only 
 
 test("a failed claim write surfaces as claim_missing at the terminal step, never as no_click", () => {
   withDb((db) => {
+    // N-2: install the writer authority record (see claim_missing test).
+    ensureWriterAuthority(db);
     ensureAdsConversionSchema(db);
     db.exec(`
       create trigger ads_test_fail_claims_insert
@@ -627,6 +635,8 @@ test("a failed outbox write is swallowed by the safe entry point and a later cal
 
 test("client-declared denial is stored as a value-free invalid click claim", () => {
   withDb((db) => {
+    // N-2: install the writer authority record (see claim_missing test).
+    ensureWriterAuthority(db);
     safeCaptureAdsClickForOrder(db, {
       orderRef: "order_ads_009",
       accountRef: "account_ads_001",
