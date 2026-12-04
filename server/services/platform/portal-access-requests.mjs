@@ -2386,7 +2386,8 @@ export function createPortalAccessRequestService(options = {}) {
       // availability gate above stays first, so a disabled feature still
       // reports subscription_link_reset_unavailable. This check runs
       // before store.get(key) and before any write (store.prepare,
-      // store.complete, runtime artifact rotation). The control store
+      // store.complete, runtime artifact rotation). The reset store
+      // also checks the phase inside each write transaction. The control store
       // exposes its raw SQLite handle as `database` (the same handle the
       // freeze coordinator reuses); without a usable handle the operation
       // fails closed as unavailable instead of guessing at the phase.
@@ -2426,7 +2427,8 @@ export function createPortalAccessRequestService(options = {}) {
         return summarizeVisibleOnce(getRecord(request.id));
       } catch (error) {
         if (["not_found", "validation_error", "subscription_link_reset_conflict", "subscription_link_reset_state_changed",
-          "subscription_link_reset_rate_limited", "subscription_link_reset_unavailable"].includes(error.code)) throw error;
+          "subscription_link_reset_rate_limited", "subscription_link_reset_unavailable",
+          "writer_authority_not_bwh"].includes(error.code)) throw error;
         // No raw storage error or new URL is allowed into a public error.
         throw platformError(completionAttempted ? "subscription_link_reset_reconciliation_required" : "subscription_link_reset_unavailable",
           "Subscription link reset could not be confirmed");

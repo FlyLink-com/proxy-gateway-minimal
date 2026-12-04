@@ -54,6 +54,10 @@ function fixture(t, { enabled = true } = {}) {
     subscriptionLinkResetEnabled: enabled, subscriptionLinkResetCooldownMs: 300000, refreshCooldownMs: 300000 });
   return { db, control, core, service,
     resetRowCount() { return db.prepare("select count(*) from platform_portal_subscription_link_resets").pluck().get(); },
+    preparedResetRowCount() {
+      return db.prepare("select count(*) from platform_portal_subscription_link_resets where state = 'prepared'")
+        .pluck().get();
+    },
     artifactCount() { return core.listSubscriptionArtifacts("tenant_reset_n1").length; },
     moveTo(phase) {
       const path = { FROZEN: ["FROZEN"], D1_ACTIVE: ["FROZEN", "D1_ACTIVE"],
@@ -86,4 +90,54 @@ test("N-1 fence keeps the disabled-feature gate first, even when frozen", t => {
   assert.throws(() => f.service.resetSubscriptionLink(input), { code: "subscription_link_reset_unavailable" });
   assert.equal(f.resetRowCount(), 0);
   assert.equal(f.artifactCount(), 1);
+});
+
+// Advance the real SQLite authority immediately before the selected reset
+// transaction takes its write lock. The service has already passed its check.
+function resetWithFreezeBeforeTransaction(f, transactionNumber) {
+  const transaction = f.db.transaction;
+  let openedTransactions = 0;
+  f.db.transaction = function (callback) {
+    const pending = transaction.call(this, callback);
+    openedTransactions += 1;
+    if (openedTransactions !== transactionNumber) return pending;
+    return {
+      immediate() {
+        f.db.transaction = transaction;
+        assert.equal(f.db.inTransaction, false);
+        f.moveTo("FROZEN");
+        return pending.immediate();
+      }
+    };
+  };
+  try {
+    return f.service.resetSubscriptionLink(input);
+  } finally {
+    f.db.transaction = transaction;
+  }
+}
+
+test("N-1 refuses prepare if the BWH phase changes before its write lock", t => {
+  const f = fixture(t);
+  assert.throws(() => resetWithFreezeBeforeTransaction(f, 1), { code: "writer_authority_not_bwh" });
+  assert.equal(f.resetRowCount(), 0);
+  assert.equal(f.artifactCount(), 1);
+});
+
+test("N-1 preserves a prepared reset when the BWH phase changes before the completion lock", t => {
+  const f = fixture(t);
+  assert.throws(() => resetWithFreezeBeforeTransaction(f, 2), { code: "writer_authority_not_bwh" });
+  assert.equal(f.preparedResetRowCount(), 1);
+  assert.equal(f.artifactCount(), 1);
+
+  assert.throws(() => f.service.resetSubscriptionLink(input), { code: "writer_authority_not_bwh" });
+  assert.equal(f.preparedResetRowCount(), 1);
+  assert.equal(f.artifactCount(), 1);
+
+  transitionWriterAuthority(f.db, { to: "BWH_ACTIVE", expectedEpoch: 2 });
+  const result = f.service.resetSubscriptionLink(input);
+  assert.equal(result.event.type, "subscription_link_reset");
+  assert.equal(f.preparedResetRowCount(), 0);
+  assert.equal(f.resetRowCount(), 1);
+  assert.equal(f.artifactCount(), 2);
 });
