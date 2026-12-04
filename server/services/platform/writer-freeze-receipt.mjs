@@ -20,6 +20,7 @@
 // freeze time, not something this receipt observes.
 
 import { createHash } from "node:crypto";
+import { hasHwmContent, readContentHighWaterMark } from "./freeze-hwm-content.mjs";
 
 import {
   WRITER_PHASES,
@@ -130,59 +131,11 @@ function assertOutstandingJobs(jobs) {
   });
 }
 
-// Durable high-water mark: per-table row count plus the newest
-// updated_at where the table carries one. Tables are sorted by name so
-// the mark is deterministic. The seven EXCLUDED_TABLES are excluded:
-// the authority rows are recorded in the receipt's own phase/epoch
-// fields, and the five log/basis tables are freeze-process audit
-// records whose post-receipt growth must not read as a business write
-// (hwm-v2). The c1 receipt builder excludes the same seven tables,
-// so the two builders agree on one database (hwm-v2). The SQL
-// exclusion list is derived from the same EXCLUDED_TABLES array as
-// HWM_DEFINITION (parameterized placeholders) — never hand write a
-// second list.
-//
-// Exported for the freeze executor (D1 Stage 2, D6 harness): the A2
-// drain proof reads this twice, 60 s apart, and requires the two
-// observations to be equal. Export only; no logic change.
+// The durable high-water mark binds row counts, update times and row
+// contents for all tables outside the frozen exclusion list.
 export function readHighWaterMark(db) {
   assertHwmDefinitionConsistent();
-  const tables = db
-    .prepare(
-      `select name from sqlite_master
-        where type = 'table'
-          and name not like 'sqlite_%'
-          and name not in (${EXCLUDED_TABLES.map(() => "?").join(",")})
-        order by name asc`,
-    )
-    .all(...EXCLUDED_TABLES)
-    .map((row) => row.name);
-  const marks = [];
-  let totalRows = 0;
-  for (const table of tables) {
-    const columns = db.prepare(`pragma table_info(${table})`).all();
-    const hasUpdatedAt = columns.some((column) => column.name === "updated_at");
-    const rowCount = Number(db.prepare(`select count(*) as n from ${table}`).get().n);
-    totalRows += rowCount;
-    // The mark is a stability fingerprint: two observations agree when
-    // the value agrees. Most tables carry updated_at as ISO text, but
-    // the ads-conversion tables carry it as integer epoch millis
-    // (ads-conversion-store.mjs schema), and verifyFreezeReceipt only
-    // accepts a string or null. Normalize to a string here so a
-    // production-shaped database (any confirmed order records an ads
-    // claim row) can produce a verifiable freeze receipt at all; the
-    // digest is computed over the normalized value, so build and verify
-    // stay consistent and stability comparison still holds.
-    const rawMaxUpdatedAt = hasUpdatedAt
-      ? db.prepare(`select max(updated_at) as m from ${table}`).get().m ?? null
-      : null;
-    marks.push({
-      table,
-      rowCount,
-      maxUpdatedAt: rawMaxUpdatedAt === null ? null : String(rawMaxUpdatedAt),
-    });
-  }
-  return { tables: marks, totalRows };
+  return readContentHighWaterMark(db, EXCLUDED_TABLES);
 }
 
 export function buildFreezeReceipt(
@@ -238,7 +191,7 @@ export function buildFreezeReceipt(
 // was built, not that the database is still in the same state.
 //
 // Operational path (verifyFreezeReceipt): only hwm-v2 receipts are
-// accepted. A v1 receipt, a receipt with any other definition, and a
+// accepted, with a content digest for every included table. A v1 receipt, a receipt with any other definition, and a
 // receipt with no marker at all are all refused as a definition
 // mismatch — never as a moved HWM, and never by silently re-reading
 // the HWM under a different definition (G1 §8.2). The missing-marker
@@ -252,7 +205,8 @@ export function verifyFreezeReceipt(receipt) {
 }
 
 // Historical path (audit tools only): accepts a missing marker and
-// the exact v1 definition string, and verifies the receipt's structure
+// the exact v1 definition string or the original count-only v2 shape,
+// and verifies the receipt's structure
 // (field shapes, totals, digest recomputation) against its own
 // recorded definition. A v1 receipt's HWM value is never recomputed
 // under v2 — recomputing would change totalRows and invalidate the
@@ -318,6 +272,10 @@ function verifyFreezeReceiptInternal(receipt, { historical }) {
   if (!marks || typeof marks !== "object" || !Array.isArray(marks.tables)
     || !Number.isInteger(marks.totalRows) || marks.totalRows < 0) {
     throw freezeReceiptError("freeze receipt high-water mark is malformed");
+  }
+  if (!hasHwmContent(marks, { allowLegacy: historical })
+    || (receipt.hwmDefinition !== HWM_DEFINITION && Object.hasOwn(marks, "contentDefinition"))) {
+    throw freezeReceiptError("freeze receipt high-water mark content definition or digest is invalid");
   }
   const summed = marks.tables.reduce((sum, entry) => {
     if (typeof entry.table !== "string" || entry.table.length === 0
@@ -461,7 +419,8 @@ function hwmMismatchDetail(fresh, receiptHwm) {
     const freshRowCount = freshEntry?.rowCount ?? 0;
     if (receiptEntry === undefined || freshEntry === undefined
       || receiptRowCount !== freshRowCount
-      || (receiptEntry?.maxUpdatedAt ?? null) !== (freshEntry?.maxUpdatedAt ?? null)) {
+      || (receiptEntry?.maxUpdatedAt ?? null) !== (freshEntry?.maxUpdatedAt ?? null)
+      || receiptEntry?.contentSha256 !== freshEntry?.contentSha256) {
       tableDiffs.push({ table, receiptRowCount, freshRowCount, rowCountDiff: freshRowCount - receiptRowCount });
     }
   }
@@ -514,6 +473,9 @@ export function verifyV5FreezeHwm(db, {
     verifyFreezeReceipt(freezeReceipt);
   } catch (error) {
     throw v5Error("freeze_v5_receipt_invalid", `V-5 freeze receipt failed verification: ${error?.message ?? "invalid receipt"}`);
+  }
+  if (!hasHwmContent(freezeReceipt.highWaterMark)) {
+    throw v5Error("freeze_v5_hwm_definition_mismatch", "V-5 requires current table content digests in the T1 receipt");
   }
   if (freezeReceipt.snapshotId !== snapshotId) {
     throw v5Error("freeze_v5_round_mismatch", "V-5 freeze receipt snapshotId does not match this round");
@@ -648,5 +610,12 @@ export function verifyV5CommitGate(db, {
     now,
     expectedReceiptDigest,
   });
+  // The report identifies a prepare observation. Its observed mark must
+  // also match the T1 mark independently verified by this transaction.
+  const { freshHwm, freshHwmDigest, receiptHwmDigest } = v5PrepareEvidence;
+  if (!hasHwmContent(freshHwm) || digestJson(freshHwm) !== freshHwmDigest
+    || freshHwmDigest !== commitEvidence.receiptHwmDigest || receiptHwmDigest !== commitEvidence.receiptHwmDigest) {
+    throw v5Error("freeze_v5_evidence_missing", "V-5 prepare evidence must contain the verified T1 high-water mark and its digest");
+  }
   return { commitEvidence, prepareEvidenceDigest: v5PrepareEvidence.evidenceDigest };
 }

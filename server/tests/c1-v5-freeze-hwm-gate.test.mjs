@@ -11,9 +11,7 @@
 //   R-2  -> T-02 (write after T1 refuses at check #1's core)
 //   R-3  -> existing A2 freeze tests (frozen write lock), not repeated here
 //   R-4a -> T-12 (journal outlet A: journal rows are NOT excluded)
-//   R-4b -> NOT TESTED: no-`updated_at` table content change is
-//           undecided in the implementation plan §5. No test asserts
-//           either outcome (content-summary vs accept-blind-spot).
+//   R-4b -> T-03 (content update without changing row count or updated_at)
 //   R-5  -> T-03 (write between prepare and T2 refuses, rolls back)
 //   R-6  -> T-10 (refusal atomicity: phase/epoch/log/tip unchanged)
 //   R-7  -> T-06 (cross-round reuse refuses round_mismatch)
@@ -308,9 +306,16 @@ test("T-03 a write between prepare and T2 refuses the switch and rolls back (R-5
   const ctx = freezeHappy(t);
   const { manifestDigest } = bindFrozenSnapshot(ctx);
   const args = switchArgs(ctx, manifestDigest);
-  ctx.db.prepare("insert into s2s_notes (id, body) values (2, 'late')").run();
+  ctx.db.prepare("update s2s_notes set body = 'late' where id = 1").run();
   const logBefore = ctx.coordinator.readLog().length;
-  assert.equal(codeOf(() => ctx.coordinator.switchToD1(args)), "freeze_v5_hwm_mismatch");
+  assert.throws(() => ctx.coordinator.switchToD1(args), (error) => {
+    assert.equal(error.code, "freeze_v5_hwm_mismatch");
+    assert.deepEqual(error.detail, {
+      tableDiffs: [{ table: "s2s_notes", receiptRowCount: 1, freshRowCount: 1, rowCountDiff: 0 }],
+      totalRowsDiff: 0,
+    });
+    return true;
+  });
   assert.deepEqual([readAgentWriterAuthority(ctx.db).phase, readAgentWriterAuthority(ctx.db).epoch], ["FROZEN", 2]);
   assert.equal(ctx.coordinator.readLog().length, logBefore);
 });

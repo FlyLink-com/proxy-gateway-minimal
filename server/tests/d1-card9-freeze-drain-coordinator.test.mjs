@@ -8,12 +8,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import Database from "better-sqlite3";
 
 import { ensureWriterAuthority, readWriterAuthority } from "../services/platform/single-writer-authority.mjs";
 import {
   ensureWriterAuthority as ensureAgentWriterAuthority,
+  readWriterAuthority as readAgentWriterAuthority,
 } from "../services/platform/c1-agent-writer-authority.mjs";
 import {
   createFreezeDrainCoordinator as createAgentCoordinator,
@@ -69,8 +72,8 @@ function makeClock(t) {
   };
 }
 
-function makeDb(t) {
-  const db = new Database(":memory:");
+function makeDb(t, path = ":memory:") {
+  const db = new Database(path);
   t.after(() => { if (db.open) db.close(); });
   db.exec(`create table s2s_items (id integer primary key, value text not null, updated_at text not null);
     create table s2s_notes (id integer primary key, body text not null);`);
@@ -575,7 +578,7 @@ test("T-1 freeze refuses a readiness bundle built for a different snapshot (T)",
 // --- N5 (PR #932 r4701898636): T1 re-verifies the credential
 // manifest against the A2/A3 bundle baseline. The window under test
 // is A3 -> T1: a rotation landing after the bundle is built must
-// refuse the freeze, even though the HWM cannot see it. Assertions
+// refuse the freeze with a credential-specific error. Assertions
 // compare derived values (live manifest hash, live HWM, phase);
 // no epoch / snapshot / hash value is hardcoded as a pass criterion.
 
@@ -636,7 +639,7 @@ test("N5-c missing credential tracking at T1 refuses the freeze (fail-closed)", 
   assert.equal(coordinator.readLog().length, 0);
 });
 
-test("N5-d in-place rotation refuses even though the credential table's HWM entry does not move", (t) => {
+test("N5-d in-place rotation moves the content digest and retains the credential-specific refusal", (t) => {
   const { db, coordinator, clock } = makeCoordinator(t);
   const bundle = buildBundle(db);
   const credentialMark = (hwm) => hwm.tables.find((entry) => entry.table === "platform_portal_edge_credentials");
@@ -644,12 +647,11 @@ test("N5-d in-place rotation refuses even though the credential table's HWM entr
   db.prepare("update platform_portal_edge_credentials set edge_credential_ref = ?, edge_material_digest = ? where request_id = ? and edge_channel_ref = ?").run(
     "s2s-cred-001-rotated", "sha256:s2s-rotated-material", "s2s-request-001", "s2s-channel-a",
   );
-  // The rotation is invisible to the HWM for the credentials table
-  // itself: same row count, and the table carries no updated_at.
-  // (Only the version table's trigger timestamp can move, which is
-  // the tracking working — not the HWM seeing the rotation.)
-  assert.deepEqual(credentialMark(readHighWaterMark(db)), markBefore);
-  assert.deepEqual(credentialMark(readHighWaterMark(db)), credentialMark(bundle.receipts.writeLock.receipt.highWaterMark));
+  const markAfter = credentialMark(readHighWaterMark(db));
+  assert.deepEqual(markBefore, credentialMark(bundle.receipts.writeLock.receipt.highWaterMark));
+  assert.equal(markAfter.rowCount, markBefore.rowCount);
+  assert.equal(markAfter.maxUpdatedAt, markBefore.maxUpdatedAt);
+  assert.notEqual(markAfter.contentSha256, markBefore.contentSha256);
   assert.equal(codeOf(() => coordinator.freeze(n5FreezeArgs(db, clock, bundle))), "freeze_credential_version_moved");
   assert.equal(readWriterAuthority(db).phase, "BWH_ACTIVE");
   assert.equal(coordinator.readLog().length, 0);
@@ -674,6 +676,69 @@ test("N5-f a non-credential write between A3 and T1 refuses the freeze (HWM belt
   assert.equal(codeOf(() => coordinator.freeze(n5FreezeArgs(db, clock, bundle))), "freeze_t1_hwm_moved");
   assert.equal(readWriterAuthority(db).phase, "BWH_ACTIVE");
   assert.equal(coordinator.readLog().length, 0);
+});
+
+test("R-4b T1 refuses a same-count change to a table without updated_at", (t) => {
+  const { db, coordinator, clock } = makeCoordinator(t);
+  const bundle = buildBundle(db);
+  const result = db.prepare("update s2s_notes set body = 'changed' where id = 1").run();
+  assert.equal(result.changes, 1);
+  assert.equal(codeOf(() => coordinator.freeze(n5FreezeArgs(db, clock, bundle))), "freeze_t1_hwm_moved");
+  assert.equal(readWriterAuthority(db).phase, "BWH_ACTIVE");
+  assert.equal(coordinator.readLog().length, 0);
+});
+
+test("T1 protects the sampled HWM until phase and receipt commit", async (t) => {
+  for (const [name, createCoordinator, readAuthority] of [
+    ["global", createFreezeDrainCoordinator, readWriterAuthority],
+    ["C1", createAgentCoordinator, readAgentWriterAuthority],
+  ]) {
+    await t.test(name, (t) => {
+      const directory = mkdtempSync(join(tmpdir(), "flylink-t1-lock-"));
+      const dbPath = join(directory, "source.sqlite");
+      const db = makeDb(t, dbPath);
+      const contender = new Database(dbPath, { timeout: 0 });
+      t.after(() => {
+        contender.close();
+        if (db.open) db.close();
+        rmSync(directory, { recursive: true, force: true });
+      });
+      ensureAgentWriterAuthority(db);
+      const clock = makeClock(t);
+      const coordinator = createCoordinator(db, { snapshotId: SNAPSHOT, now: clock.now });
+      const bundle = buildBundle(db);
+      const lateWrite = contender.prepare("update s2s_notes set body = 'late' where id = 1");
+      const prepare = db.prepare.bind(db);
+      let readingHwm = false;
+      db.prepare = (sql) => {
+        if (sql.startsWith("select name from main.sqlite_master")) readingHwm = true;
+        return prepare(sql);
+      };
+      const transaction = db.transaction.bind(db);
+      let competingWrite;
+      db.transaction = (work) => {
+        // Once the HWM scan begins, the next transaction is the phase and
+        // receipt write. Probe from a separate connection at its boundary.
+        if (readingHwm && competingWrite === undefined) {
+          try {
+            lateWrite.run();
+            competingWrite = "committed";
+          } catch (error) {
+            competingWrite = error.code ?? error.message;
+          }
+        }
+        return transaction(work);
+      };
+
+      const result = coordinator.freeze(n5FreezeArgs(db, clock, bundle));
+      assert.equal(competingWrite, "SQLITE_BUSY");
+      assert.deepEqual(readHighWaterMark(contender), result.freezeReceipt.highWaterMark);
+      const { phase, epoch } = readAuthority(contender);
+      assert.deepEqual([phase, epoch], ["FROZEN", result.freezeReceipt.epoch + 1]);
+      assert.equal(result.coordinatorReceipt.gateRefs.freezeReceiptDigest, result.freezeReceipt.receiptDigest);
+      assert.equal(coordinator.readLog().length, 1);
+    });
+  }
 });
 
 // --- Coordinator state machine: S-1..S-16 ---------------------------------
