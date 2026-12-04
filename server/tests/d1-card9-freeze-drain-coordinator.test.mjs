@@ -38,8 +38,8 @@ import {
   CREDENTIAL_VERSION_TRIGGERS,
 } from "../services/platform/d1-stage2-credential-reconciliation.mjs";
 import { SNAPSHOT_FIXTURE_DDL } from "../services/platform/d1-stage2-source-manifest.mjs";
-import { readHighWaterMark } from "../services/platform/writer-freeze-receipt.mjs";
-import { verifyV5FreezeHwm } from "../services/platform/writer-freeze-receipt.mjs";
+import { canonicalJson, readHighWaterMark } from "../services/platform/writer-freeze-receipt.mjs";
+import { verifyV5FreezeHwm, recomputeV5EvidenceDigest, verifyV5ResumeGate } from "../services/platform/writer-freeze-receipt.mjs";
 import { ensureDeltaJournal } from "../services/platform/d1-card8-delta-journal.mjs";
 import {
   FREEZE_DRAIN_COORDINATOR_VERSION,
@@ -145,11 +145,13 @@ function buildBundle(db) {
 }
 
 // Recovery-bound verification report (V): a report for the recovery
-// that entered RECOVERY at `epoch` via `trigger`.
-function recoveryVerification(trigger, epoch, recoveryReceiptDigest, snapshotId = SNAPSHOT) {
+// that entered RECOVERY at `epoch` via `trigger`. `v5Detail` cites
+// the caller's V-5 R1 evidence (PR-6); without it the V-5 item keeps
+// its synthetic detail and check #3 refuses report_mismatch.
+function recoveryVerification(trigger, epoch, recoveryReceiptDigest, snapshotId = SNAPSHOT, v5Detail) {
   return buildTwoSidedVerificationReport({
     snapshotId,
-    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: `synthetic ${id}` }])),
+    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: id === "V-5" && v5Detail ? v5Detail : `synthetic ${id}` }])),
     context: { kind: "recovery-resume", epoch, trigger, recoveryReceiptDigest },
   });
 }
@@ -201,6 +203,52 @@ function precommitEvidence(ctx) {
     now: ctx.clock.now,
   });
   return evidence;
+}
+
+// G2 check #3 (PR-6, B4-D6 option B applied to R1): the caller
+// produces the R1 observation itself with the shared
+// verifyV5FreezeHwm and passes it to resumeToD1. The evidence is
+// audit association only — check #3 re-reads the HWM
+// in-transaction, and that re-read is the release decision.
+// frozenEpoch is the FROZEN epoch (B4-F1): the T1 receipt records
+// the pre-freeze epoch, so frozenEpoch is receipt.epoch + 1 —
+// never the live RECOVERY epoch (4).
+function r1Evidence(ctx) {
+  const { evidence } = verifyV5FreezeHwm(ctx.db, {
+    snapshotId: SNAPSHOT,
+    freezeReceipt: ctx.result.freezeReceipt,
+    frozenEpoch: ctx.result.freezeReceipt.epoch + 1,
+    observedBy: "v5-r1",
+    evidenceKind: "master",
+    now: ctx.clock.now,
+  });
+  return evidence;
+}
+
+// Full R1 call arguments for a coordinator already in RECOVERY:
+// the caller's R1 evidence plus a reverification report whose V-5
+// item cites exactly that evidence.
+function resumeArgs(ctx, recovery, trigger = "post-switch-mismatch") {
+  return resumeArgsWith(ctx, recovery, r1Evidence(ctx), trigger);
+}
+
+// Same as resumeArgs, but the evidence is supplied by the caller —
+// so a test can observe the evidence BEFORE injecting drift, then
+// show check #3 refusing on its own in-transaction re-read.
+function resumeArgsWith(ctx, recovery, evidence, trigger = "post-switch-mismatch") {
+  return {
+    reverificationReport: recoveryVerification(trigger, recovery.toEpoch, recovery.receiptDigest, SNAPSHOT, `v5:${evidence.evidenceDigest}`),
+    freezeReceipt: ctx.result.freezeReceipt,
+    v5R1Evidence: evidence,
+  };
+}
+
+// Drive a fresh coordinator to RECOVERY (T1 -> T2 -> T3) and return
+// the context plus the T3 receipt.
+function driveToRecovery(t, trigger = "post-switch-mismatch") {
+  const ctx = driveToD1(t);
+  const { coordinatorReceipt: recovery } = ctx.coordinator.enterRecovery({ trigger });
+  return { ...ctx, recovery };
 }
 
 function appliedDelta(freezeReceiptDigest, snapshotId = SNAPSHOT, manifestDigest) {
@@ -930,7 +978,8 @@ test("S-13 unfreeze (T5): FROZEN -> BWH_ACTIVE lands on epoch 3, never back on e
 });
 
 test("S-14 resume to D1 (R1) needs reverification; with it, RECOVERY -> D1_ACTIVE lands on epoch 5", (t) => {
-  const { db, coordinator } = driveToD1(t);
+  const ctx = driveToD1(t);
+  const { db, coordinator } = ctx;
   const { coordinatorReceipt: recovery } = coordinator.enterRecovery({ trigger: "post-switch-mismatch" });
   const failing = buildTwoSidedVerificationReport({
     snapshotId: SNAPSHOT,
@@ -940,13 +989,19 @@ test("S-14 resume to D1 (R1) needs reverification; with it, RECOVERY -> D1_ACTIV
   assert.equal(readWriterAuthority(db).phase, "RECOVERY");
   // enterRecovery landed on epoch 4 via trigger post-switch-mismatch,
   // so the re-verification must be bound to exactly that recovery.
-  const result = coordinator.resumeToD1({ reverificationReport: recoveryVerification("post-switch-mismatch", 4, recovery.receiptDigest) });
+  // PR-6: the R1 call now also carries the T1 receipt and the
+  // caller's "v5-r1" observation; check #3 re-reads the HWM
+  // in-transaction before the R1 transition.
+  const result = coordinator.resumeToD1(resumeArgs(ctx, recovery));
   assert.deepEqual([result.authority.phase, result.authority.epoch], ["D1_ACTIVE", 5]);
   assert.equal(result.transitionId, "R1");
+  assert.equal(result.v5R1Evidence.observedBy, "v5-r1");
   assert.equal(result.coordinatorReceipt.gateRefs.recoveryEpoch, 4);
   assert.equal(result.coordinatorReceipt.gateRefs.recoveryReceiptDigest, recovery.receiptDigest);
   assert.equal(result.coordinatorReceipt.gateRefs.trigger, "post-switch-mismatch");
   assert.match(result.coordinatorReceipt.gateRefs.reverificationDigest, /^[0-9a-f]{64}$/);
+  assert.match(result.coordinatorReceipt.gateRefs.v5R1HwmDigest, /^[0-9a-f]{64}$/);
+  assert.match(result.coordinatorReceipt.gateRefs.v5R1EvidenceDigest, /^[0-9a-f]{64}$/);
 });
 
 test("S-21 resume to D1 (R1) refuses a report bound to the wrong recovery (V)", (t) => {
@@ -1247,7 +1302,8 @@ test("the exact snapshot manifest digest is covered by both report digests", () 
 });
 
 test("T3 and R1 stay bound to the recorded snapshot and the current recovery", (t) => {
-  const { db, coordinator } = driveToD1(t);
+  const ctx = driveToD1(t);
+  const { db, coordinator } = ctx;
   const foreignSnapshot = "s2s-other-snapshot";
   const otherCoordinator = createFreezeDrainCoordinator(db, { snapshotId: foreignSnapshot });
   const trigger = "post-switch-mismatch";
@@ -1265,7 +1321,10 @@ test("T3 and R1 stay bound to the recorded snapshot and the current recovery", (
     assert.equal(coordinator.readLog().length, 3);
   }
   assert.equal(codeOf(() => otherCoordinator.resumeToD1({ reverificationReport: reportForFirst })), "freeze_recovery_context_missing");
-  assert.equal(coordinator.resumeToD1({ reverificationReport: reportForFirst }).authority.phase, "D1_ACTIVE");
+  // PR-6: the passing R1 now carries the T1 receipt and the "v5-r1"
+  // observation; the context-mismatch cases above still refuse
+  // before the V-5 gate is reached.
+  assert.equal(coordinator.resumeToD1(resumeArgs(ctx, first, trigger)).authority.phase, "D1_ACTIVE");
 
   const second = coordinator.enterRecovery({ trigger }).coordinatorReceipt;
   const reportWithOldReceipt = recoveryVerification(trigger, second.toEpoch, first.receiptDigest);
@@ -1274,7 +1333,7 @@ test("T3 and R1 stay bound to the recorded snapshot and the current recovery", (
   assert.equal(coordinator.readLog().length, 5);
 
   const reportForSecond = recoveryVerification(trigger, second.toEpoch, second.receiptDigest);
-  const resumed = coordinator.resumeToD1({ reverificationReport: reportForSecond });
+  const resumed = coordinator.resumeToD1(resumeArgs(ctx, second, trigger));
   assert.equal(resumed.authority.phase, "D1_ACTIVE");
   assert.equal(resumed.coordinatorReceipt.gateRefs.recoveryReceiptDigest, second.receiptDigest);
   assert.deepEqual(verifyCoordinatorLog(db), { valid: true, entries: 6 });
@@ -1287,6 +1346,241 @@ test("R1 reverification digest covers the T3 receipt identity", () => {
     ...original,
     context: { ...original.context, recoveryReceiptDigest: "b".repeat(64) },
   })), "freeze_verification_digest_mismatch");
+});
+
+// --- G2 check #3 (PR-6): R1 third checkpoint ---------------------------
+// H1 §10 R-01 is the updated S-14 above (normal round passes, R1
+// lands on epoch 5, gateRefs cite the "v5-r1" evidence). The tests
+// below cover R-02–R-11 and R-14/R-15 on the master side; the c1
+// side mirrors R-01/R-02/R-09 in c1-v5-freeze-hwm-gate.test.mjs.
+// R-12 (credential rotation blind spot) and R-13 (D1-side reverify)
+// are NOT covered here: the manifest re-check落点 (H1-11) and the
+// D1-side fencing carrier (H1-10) are still undetermined, so no
+// code in this PR claims them.
+
+function catchError(fn) {
+  try {
+    fn();
+  } catch (error) {
+    return error;
+  }
+  assert.fail("expected the call to throw");
+}
+
+// The rejection itself is the out-of-band record (H1 §2.2 S-1; PR-6
+// acceptance ④): assert on the caught error object verbatim —
+// code, full detail, observedBy, both HWM digests and timestamp —
+// never on a summary alone.
+function assertR1Rejection(rejection, evidence) {
+  assert.equal(rejection.code, "freeze_v5_hwm_mismatch");
+  assert.deepEqual(rejection.detail, {
+    tableDiffs: [{ table: "s2s_notes", receiptRowCount: 1, freshRowCount: 2, rowCountDiff: 1 }],
+    totalRowsDiff: 1,
+  });
+  assert.equal(rejection.observedBy, "v5-r1");
+  assert.match(rejection.freshHwmDigest, /^[0-9a-f]{64}$/);
+  assert.notEqual(rejection.freshHwmDigest, evidence.freshHwmDigest);
+  assert.equal(rejection.receiptHwmDigest, evidence.receiptHwmDigest);
+  assert.equal(rejection.observedAtIso, new Date(rejection.observedAt).toISOString());
+}
+
+function assertStillInRecovery(ctx, recovery, logLength) {
+  assert.deepEqual([readWriterAuthority(ctx.db).phase, readWriterAuthority(ctx.db).epoch], ["RECOVERY", 4]);
+  assert.equal(ctx.coordinator.readLog().length, logLength);
+  const tip = ctx.coordinator.readLog().at(-1);
+  assert.equal(tip.transitionId, "T3");
+  assert.equal(tip.receiptDigest, recovery.receiptDigest);
+}
+
+test("PR6-R-02 a business write between T2 and T3 makes check #3 refuse with freeze_v5_hwm_mismatch", (t) => {
+  const ctx = driveToD1(t);
+  const evidence = r1Evidence(ctx);
+  // Direct write into a business table while D1_ACTIVE, before T3.
+  ctx.db.prepare("insert into s2s_notes (id, body) values (2, 'drift')").run();
+  const { coordinatorReceipt: recovery } = ctx.coordinator.enterRecovery({ trigger: "post-switch-mismatch" });
+  const logLength = ctx.coordinator.readLog().length;
+  const rejection = catchError(() => ctx.coordinator.resumeToD1(resumeArgsWith(ctx, recovery, evidence)));
+  assertR1Rejection(rejection, evidence);
+  assertStillInRecovery(ctx, recovery, logLength);
+});
+
+test("PR6-R-03 a business write during RECOVERY makes check #3 refuse with freeze_v5_hwm_mismatch", (t) => {
+  const ctx = driveToD1(t);
+  const { coordinatorReceipt: recovery } = ctx.coordinator.enterRecovery({ trigger: "post-switch-mismatch" });
+  const evidence = r1Evidence(ctx);
+  // Direct write into a business table while in RECOVERY, before R1.
+  ctx.db.prepare("insert into s2s_notes (id, body) values (2, 'drift')").run();
+  const logLength = ctx.coordinator.readLog().length;
+  const rejection = catchError(() => ctx.coordinator.resumeToD1(resumeArgsWith(ctx, recovery, evidence)));
+  assertR1Rejection(rejection, evidence);
+  assertStillInRecovery(ctx, recovery, logLength);
+});
+
+test("PR6-R-04 a pre-placed all-pass report plus drifted HWM still refuses (H1 §10.2 probe)", (t) => {
+  const ctx = driveToD1(t);
+  const evidence = r1Evidence(ctx);
+  // The report cites the real pre-drift evidence and passes every
+  // check — the release decision is still the gate's own re-read.
+  ctx.db.prepare("insert into s2s_notes (id, body) values (2, 'drift')").run();
+  const { coordinatorReceipt: recovery } = ctx.coordinator.enterRecovery({ trigger: "post-switch-mismatch" });
+  const rejection = catchError(() => ctx.coordinator.resumeToD1(resumeArgsWith(ctx, recovery, evidence)));
+  assertR1Rejection(rejection, evidence);
+  assertStillInRecovery(ctx, recovery, ctx.coordinator.readLog().length);
+  // A report alone, with no R1 evidence at all, never authorizes R1.
+  const synthetic = recoveryVerification("post-switch-mismatch", recovery.toEpoch, recovery.receiptDigest);
+  assert.equal(
+    codeOf(() => ctx.coordinator.resumeToD1({ reverificationReport: synthetic, freezeReceipt: ctx.result.freezeReceipt })),
+    "freeze_v5_evidence_missing",
+  );
+  assertStillInRecovery(ctx, recovery, ctx.coordinator.readLog().length);
+});
+
+test("PR6-R-08 resumeToD1 without the T1 receipt or without R1 evidence refuses", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const evidence = r1Evidence(ctx);
+  const args = resumeArgsWith(ctx, recovery, evidence);
+  assert.equal(codeOf(() => ctx.coordinator.resumeToD1({ ...args, freezeReceipt: undefined })), "freeze_v5_receipt_unavailable");
+  assert.equal(codeOf(() => ctx.coordinator.resumeToD1({ ...args, v5R1Evidence: undefined })), "freeze_v5_evidence_missing");
+  assertStillInRecovery(ctx, recovery, ctx.coordinator.readLog().length);
+});
+
+test("PR6-R-09 a forged V-5 report citation refuses report_mismatch; a v1 receipt refuses definition_mismatch", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const evidence = r1Evidence(ctx);
+  const forgedReport = recoveryVerification("post-switch-mismatch", recovery.toEpoch, recovery.receiptDigest, SNAPSHOT, `v5:${"0".repeat(64)}`);
+  assert.equal(
+    codeOf(() => ctx.coordinator.resumeToD1({ reverificationReport: forgedReport, freezeReceipt: ctx.result.freezeReceipt, v5R1Evidence: evidence })),
+    "freeze_v5_report_mismatch",
+  );
+  // Tamper only the definition marker (digest untouched): the gate's
+  // binding still matches, so the refusal comes from the shared
+  // verifyV5FreezeHwm definition check, not from a binding failure.
+  const v1Receipt = { ...ctx.result.freezeReceipt, hwmDefinition: "hwm-v1:exclude=platform_writer_authority,platform_agent_writer_authority" };
+  assert.equal(
+    codeOf(() => ctx.coordinator.resumeToD1({ ...resumeArgsWith(ctx, recovery, evidence), freezeReceipt: v1Receipt })),
+    "freeze_v5_hwm_definition_mismatch",
+  );
+  assertStillInRecovery(ctx, recovery, ctx.coordinator.readLog().length);
+});
+
+test("PR6-R-05 a v1 receipt refuses the v5-r1 observation with freeze_v5_hwm_definition_mismatch (unit)", (t) => {
+  const ctx = freezeHappy(t);
+  const v1Receipt = { ...ctx.result.freezeReceipt, hwmDefinition: "hwm-v1:exclude=platform_writer_authority,platform_agent_writer_authority" };
+  assert.equal(codeOf(() => verifyV5FreezeHwm(ctx.db, {
+    snapshotId: SNAPSHOT,
+    freezeReceipt: v1Receipt,
+    frozenEpoch: ctx.result.freezeReceipt.epoch + 1,
+    observedBy: "v5-r1",
+    evidenceKind: "master",
+    now: ctx.clock.now,
+  })), "freeze_v5_hwm_definition_mismatch");
+});
+
+test("R1 requires the current round's T1 digest on the master side", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const args = resumeArgs(ctx, recovery);
+  const logLength = ctx.coordinator.readLog().length;
+  for (const expectedReceiptDigest of [undefined, "invalid", "0".repeat(64)]) {
+    assert.throws(() => verifyV5ResumeGate(ctx.db, {
+      ...args,
+      snapshotId: SNAPSHOT,
+      frozenEpoch: args.freezeReceipt.epoch + 1,
+      evidenceKind: "master",
+      expectedReceiptDigest,
+      now: ctx.clock.now,
+    }), { code: "freeze_v5_round_mismatch" });
+  }
+  assertStillInRecovery(ctx, recovery, logLength);
+});
+
+test("R1 requires a current content HWM and consistent digests on the master side", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const evidence = r1Evidence(ctx);
+  const { tables, totalRows } = evidence.freshHwm;
+  const legacyMark = {
+    tables: tables.map(({ table, rowCount, maxUpdatedAt }) => ({ table, rowCount, maxUpdatedAt })),
+    totalRows,
+  };
+  const logLength = ctx.coordinator.readLog().length;
+  for (const fields of [
+    { freshHwm: legacyMark, freshHwmDigest: createHash("sha256").update(canonicalJson(legacyMark)).digest("hex") },
+    { freshHwmDigest: "0".repeat(64) },
+    { receiptHwmDigest: "0".repeat(64) },
+  ]) {
+    const observation = { ...evidence, ...fields };
+    observation.evidenceDigest = recomputeV5EvidenceDigest(observation);
+    assert.throws(() => ctx.coordinator.resumeToD1(resumeArgsWith(ctx, recovery, observation)), {
+      code: "freeze_v5_evidence_missing",
+    });
+  }
+  assertStillInRecovery(ctx, recovery, logLength);
+});
+
+test("PR6-R-06 a T1 receipt from another round refuses with freeze_v5_round_mismatch", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const evidence = r1Evidence(ctx);
+  // A second coordinator on its own database freezes a different
+  // snapshot; its T1 receipt must never authorize this round's R1.
+  const otherClock = makeClock(t);
+  const otherDb = makeDb(t);
+  const otherCoordinator = createFreezeDrainCoordinator(otherDb, { snapshotId: "s2s-other-snapshot", now: otherClock.now });
+  const otherResult = otherCoordinator.freeze({
+    readinessBundle: buildBundleFor(otherDb, "s2s-other-snapshot"),
+    coverageMatrix: closedCoverage(),
+    drainTracker: drainedTracker(otherClock),
+    checkpointId: CHECKPOINT,
+  });
+  assert.equal(
+    codeOf(() => ctx.coordinator.resumeToD1({ ...resumeArgsWith(ctx, recovery, evidence), freezeReceipt: otherResult.freezeReceipt })),
+    "freeze_v5_round_mismatch",
+  );
+  assertStillInRecovery(ctx, recovery, ctx.coordinator.readLog().length);
+});
+
+test("PR6-R-07 R1 evidence predating the T1 receipt refuses with freeze_v5_evidence_stale", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const observedAt = Date.parse(ctx.result.freezeReceipt.timestamp) - 1000;
+  const stale = { ...r1Evidence(ctx), observedAt, observedAtIso: new Date(observedAt).toISOString() };
+  stale.evidenceDigest = recomputeV5EvidenceDigest(stale);
+  assert.equal(
+    codeOf(() => ctx.coordinator.resumeToD1(resumeArgsWith(ctx, recovery, stale))),
+    "freeze_v5_evidence_stale",
+  );
+  assertStillInRecovery(ctx, recovery, ctx.coordinator.readLog().length);
+});
+
+test("PR6-R-11 a refused R1 refuses again until the drift is precisely restored, then passes", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const evidence = r1Evidence(ctx);
+  ctx.db.prepare("insert into s2s_notes (id, body) values (2, 'drift')").run();
+  const args = resumeArgsWith(ctx, recovery, evidence);
+  assert.equal(codeOf(() => ctx.coordinator.resumeToD1(args)), "freeze_v5_hwm_mismatch");
+  // Blind retry without any repair refuses again with the same code.
+  assert.equal(codeOf(() => ctx.coordinator.resumeToD1(args)), "freeze_v5_hwm_mismatch");
+  assertStillInRecovery(ctx, recovery, ctx.coordinator.readLog().length);
+  // Precise restore (H1 path B): delete exactly the drifted row.
+  ctx.db.prepare("delete from s2s_notes where id = 2").run();
+  const retried = ctx.coordinator.resumeToD1(resumeArgs(ctx, recovery));
+  assert.deepEqual([retried.authority.phase, retried.authority.epoch], ["D1_ACTIVE", 5]);
+  assert.equal(retried.v5R1Evidence.observedBy, "v5-r1");
+});
+
+test("PR6-R-14/R-15 after a check #3 refusal, T4 and T5 stay unreachable and T3 cannot repeat", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const evidence = r1Evidence(ctx);
+  ctx.db.prepare("insert into s2s_notes (id, body) values (2, 'drift')").run();
+  assert.equal(codeOf(() => ctx.coordinator.resumeToD1(resumeArgsWith(ctx, recovery, evidence))), "freeze_v5_hwm_mismatch");
+  assert.equal(codeOf(() => ctx.coordinator.returnToBwh()), "freeze_return_blocked");
+  assert.equal(
+    codeOf(() => ctx.coordinator.unfreeze({ reason: "synthetic", voidedFreezeReceiptRef: ctx.result.freezeReceipt.receiptDigest })),
+    "freeze_coordinator_wrong_state",
+  );
+  assert.equal(codeOf(() => ctx.coordinator.enterRecovery({ trigger: "e4-unavailable" })), "freeze_coordinator_wrong_state");
+  assertStillInRecovery(ctx, recovery, ctx.coordinator.readLog().length);
+  // The only exit is still a repaired retry of R1 (H1 §1.4 U-5 /
+  // revision supplement: no T5 back to BWH from RECOVERY).
+  ctx.db.prepare("delete from s2s_notes where id = 2").run();
+  assert.equal(ctx.coordinator.resumeToD1(resumeArgs(ctx, recovery)).authority.phase, "D1_ACTIVE");
 });
 
 // --- G1 hwm-v2 (PR-4): T5 / T7 --------------------------------------------
