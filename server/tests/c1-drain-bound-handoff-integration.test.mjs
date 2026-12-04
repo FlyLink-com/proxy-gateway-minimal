@@ -17,7 +17,8 @@ import {join} from 'node:path';
 import {openScopedCard9Candidate,installLocalCard9AgentScope} from '../services/platform/c1/c1-scoped-card9-local.mjs';
 import * as c from '../services/platform/c1/d1-card9-freeze-drain-coordinator.mjs';
 import * as f from '../services/platform/d1-stage2-freeze-drain.mjs';
-import { buildFreezeReceipt as buildAgentFreezeReceipt } from '../services/platform/c1/writer-freeze-receipt.mjs';
+import { buildFreezeReceipt as buildAgentFreezeReceipt, readHighWaterMark as readAgentHighWaterMark } from '../services/platform/c1/writer-freeze-receipt.mjs';
+import { ensureDeltaJournal } from '../services/platform/d1-card8-delta-journal.mjs';
 import {wireLegacyAgentFence} from '../services/platform/c1-agent-startup.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url));
 const get=p=>import(pathToFileURL(join(root,'server/services',p)));
@@ -58,6 +59,11 @@ function sourceFixture(t,d=null,targetObservation){
  const hwm=f.buildHwmCompletenessReceipt({snapshotId:snapshot,highWaterMark:{seq:7,snapshotId:snapshot},manifestSeq:7,rowCounts:{s2s_items:2}});
  // Use the Agent-scoped receipt builder exercised by the C1 coordinator.
  // Both source builders now use the same HWM definition.
+ // A2 step (production executor d1-freeze-executor.mjs:830): the
+ // journal tables must exist before the bundle's write-lock receipt
+ // scans the table set — the reverse-direction gap (D-3 §4.1), which
+ // only the bundle side can guarantee.
+ ensureDeltaJournal(db);
  const agentWriteLock={kind:'write-lock',snapshotId:snapshot,
   receipt:buildAgentFreezeReceipt(db,{snapshotId:snapshot,checkpointId:checkpoint,outstandingJobs:[]}),
   doesNotProve:['scheduler quiescence','completed async callbacks','durable high-water mark completeness','safe cross-system freeze']};
@@ -78,7 +84,7 @@ function sourceFixture(t,d=null,targetObservation){
  const basis={...base,t1,manifest:manifest.manifestDigest,delta:reports.deltaReport.reportDigest,verification:reports.verificationReport.reportDigest};
  const switchReports={...reports,c1ApprovalRef:'fixture-approval',handover:{verifiedBy:'fixture',verifiedAt:iso,receiptRef:'fixture'}};
  const switchD1=()=>co.switchToD1({basis,...switchReports});
- return {db,scope,co,basis,bind,switchD1,open,switchReports,setReports:r=>reports=r};
+ return {db,scope,co,basis,bind,switchD1,open,switchReports,setReports:r=>reports=r,freezeReceipt,manifest};
 }
 test('scoped source signs from its committed ledger and will not sign early activation',async t=>{
  const d=target(t),{scope,basis,bind,switchD1}=sourceFixture(t,d);
@@ -366,4 +372,74 @@ test('drain gate: changed proof between prepare and commit stops before source c
  evidence=await drainFixture(f,{nodeInventory:'f'.repeat(64)});
  assert.equal((await h.run('commit',f.basis)).status,'stopped');
  assert.equal(h.commits(),0);assert.equal(f.calls(),1);
+});
+
+// --- G1 hwm-v2 (PR-4): T2 / T3 / T4 / T10 / T11 / T12 ----------------------
+
+test('G1-T2 v2 exclusion holds: after freeze + instruction + binding, two fresh HWM observations each equal the T1 receipt HWM',t=>{
+ const {db,bind,freezeReceipt}=sourceFixture(t);
+ bind();
+ // The two fresh reads model the two drain observations (60 s apart in
+ // production): the instruction row (+1) and the binding row (+1) are
+ // both in excluded tables, so neither moves the HWM.
+ assert.deepEqual(readAgentHighWaterMark(db),freezeReceipt.highWaterMark);
+ assert.deepEqual(readAgentHighWaterMark(db),freezeReceipt.highWaterMark);
+});
+
+test('G1-T3 prepare still equals: after signCurrent(\'prepare\'), a fresh HWM still equals the T1 receipt HWM',t=>{
+ const {db,scope,basis,bind,freezeReceipt}=sourceFixture(t);
+ bind();
+ scope.signCurrent('prepare',basis);
+ // The prepare signature writes one row to c1_scoped_signed_basis —
+ // excluded — so the HWM does not move.
+ assert.deepEqual(readAgentHighWaterMark(db),freezeReceipt.highWaterMark);
+});
+
+test('G1-T4 T2 still equals: after switchToD1, a fresh HWM still equals the T1 receipt HWM',t=>{
+ const d=target(t),{db,scope,basis,bind,switchD1,freezeReceipt}=sourceFixture(t,d);
+ bind();
+ transfer(d,scope.signCurrent('prepare',basis));
+ switchD1();
+ assert.equal(scope.state().phase,'D1_ACTIVE');
+ // The T2 transition writes one coordinator-log row — excluded — so
+ // the HWM does not move.
+ assert.deepEqual(readAgentHighWaterMark(db),freezeReceipt.highWaterMark);
+});
+
+test('G1-T10 gate refusal and void rows are excluded: fresh HWM still equals the T1 receipt HWM',t=>{
+ const {db,co,bind,freezeReceipt,manifest}=sourceFixture(t);
+ // Refusal: a scheduler receipt with one job not quiesced writes a
+ // refusal row to the snapshot-gate log.
+ const scheduler=f.buildSchedulerQuiescenceReceipt({snapshotId:snapshot,evidence:Object.fromEntries(f.SCHEDULER_JOBS.map(j=>[j.id,true]))});
+ scheduler.jobs.find(j=>j.id==='W-116').quiesced=false;
+ assert.throws(()=>co.issueSnapshotGateInstruction({freezeReceipt,schedulerQuiescence:scheduler,callbackDrain:f.buildCallbackDrainReceipt({snapshotId:snapshot,callbacks:[]}),operator:'s2s-fixture',windowStart:iso,windowEnd:end}),{code:'freeze_snapshot_gate_refused'});
+ assert.deepEqual(readAgentHighWaterMark(db),freezeReceipt.highWaterMark);
+ // Void: bind a manifest, then void it — the void row is excluded too.
+ bind();
+ co.voidSnapshotManifest({snapshotId:snapshot,manifestDigest:manifest.manifestDigest,reason:'s2s-g1-t10'});
+ assert.deepEqual(readAgentHighWaterMark(db),freezeReceipt.highWaterMark);
+});
+
+test('G1-T11 tampering with the signed-basis row still refuses switchToD1 with c1_scope_basis_mismatch',t=>{
+ const d=target(t),{db,scope,basis,bind,switchD1}=sourceFixture(t,d);
+ bind();
+ transfer(d,scope.signCurrent('prepare',basis));
+ // Simulate tampering: the basis table's immutability triggers must be
+ // dropped first — in production no code path can UPDATE the row, so
+ // dropping the trigger models an attacker bypassing the trigger.
+ db.exec('drop trigger if exists c1_scoped_basis_no_update');
+ db.prepare('update c1_scoped_signed_basis set basis_text = ? where freeze_digest = ?').run('tampered',basis.t1);
+ assert.throws(switchD1,{code:'c1_scope_basis_mismatch'});
+ assert.equal(scope.state().phase,'FROZEN');
+});
+
+test('G1-T12 deleting a middle snapshot-gate log row still refuses verification',t=>{
+ const {db,bind}=sourceFixture(t);
+ bind();
+ // The log now holds the instruction row (seq 1) and the binding row
+ // (seq 2). Deleting the middle (first) row breaks the hash chain.
+ const before=c.readSnapshotGateLog(db);
+ assert.equal(before.length,2);
+ db.prepare('delete from d1_agent_snapshot_gate_log where seq = 1').run();
+ assert.throws(()=>c.verifySnapshotGateLog(db),{code:'freeze_snapshot_gate_log_broken'});
 });

@@ -34,28 +34,11 @@
 // basis citing the inventory). The coordinator records dispositions; it
 // does not fence anything itself and does not grant waivers.
 //
-// Known limitation, stated plainly: the freeze receipt and the FROZEN
-// transition run as two separate immediate transactions. The receipt
-// proves quiescence only while its own read lock was held. A write
-// landing between the receipt and the transition would not be caught
-// here; it is caught later by the T2 verification gate (V-4 scheduler
-// still quiet, V-5 HWM matches the freeze receipt), which fails closed
-// and leaves the coordinator in FROZEN. The coordinator therefore
-// requires drain + scheduler quiescence before the receipt, and never
-// treats the receipt as proof that the switch is safe.
-//
-// N5 (PR #932 r4701898636): the A3 -> T1 window IS guarded at the
-// receipt, not only at T2. freeze() re-reads the credential manifest
-// under the same immediate transaction that builds the T1 freeze
-// receipt and refuses when it moved away from the bundle's
-// credentialManifestHash (an in-place rotation is invisible to the
-// HWM), and refuses when the fresh receipt's HWM moved away from the
-// bundle's write-lock receipt HWM. The residual gap is receipt ->
-// transition only (synchronous, in-process, no await in between);
-// a write landing there is still caught by the T2 verification gate.
-// The phase transition and the coordinator-log entry for that same
-// transition ARE one atomic transaction (see transitionWithReceipt):
-// if the log write fails, the phase does not move.
+// T1 runs after the drain and rechecks the A3 bundle's credential
+// manifest and HWM under one immediate transaction. That transaction
+// holds the writer lock through the FROZEN transition and the T1 log
+// append. A failed log write rolls back the phase move as well.
+// T2 still requires its own verification of the frozen source.
 // Known limitation, also stated plainly (F6): a C1 approval ref and a
 // staged-handover ref are caller-supplied evidence strings. The
 // coordinator checks only that they are present and well-formed and
@@ -80,7 +63,9 @@ import {
   buildCredentialVersionManifest,
   isCredentialReconciliationError,
 } from "./d1-stage2-credential-reconciliation.mjs";
-import { verifyFreezeReceipt, buildFreezeReceipt } from "./writer-freeze-receipt.mjs";
+import { verifyFreezeReceipt, buildFreezeReceipt, HWM_DEFINITION as OWN_HWM_DEFINITION } from "./writer-freeze-receipt.mjs";
+import { HWM_DEFINITION as C1_HWM_DEFINITION } from "./c1/writer-freeze-receipt.mjs";
+import { ensureDeltaJournal } from "./d1-card8-delta-journal.mjs";
 
 export const FREEZE_DRAIN_COORDINATOR_VERSION = 1;
 export const COORDINATOR_RECEIPT_TYPE = "d1_freeze_drain_coordinator_receipt";
@@ -134,6 +119,17 @@ export function isFreezeDrainCoordinatorError(error) {
 
 function coordinatorError(code, message, detail) {
   return new FreezeDrainCoordinatorError(code, message, detail);
+}
+
+// Load-time self-check (hwm-v2, G1 §6.2, fail-closed): the two receipt
+// builders must carry one HWM definition. If they ever drift, this
+// coordinator refuses to load at all (freeze_v5_hwm_definition_mismatch)
+// instead of freezing under a definition the other side would refuse.
+if (OWN_HWM_DEFINITION !== C1_HWM_DEFINITION) {
+  throw coordinatorError(
+    "freeze_v5_hwm_definition_mismatch",
+    `freeze receipt hwm definition mismatch: master builder carries ${OWN_HWM_DEFINITION}, c1 builder carries ${C1_HWM_DEFINITION}`,
+  );
 }
 
 function sha256Hex(value) {
@@ -1227,52 +1223,58 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
       if (typeof baselineCredentialManifestHash !== "string" || !/^[0-9a-f]{64}$/.test(baselineCredentialManifestHash)) {
         throw coordinatorError("freeze_readiness_bundle_credential_manifest_missing", "freeze (T1) requires the readiness bundle to carry the A2/A3 credential manifest hash (credentialManifestHash); a bundle without it cannot prove no credential rotation happened after A3 — refusing the freeze");
       }
-      // The manifest re-read, the T1 receipt build and the HWM
-      // comparison run under one immediate transaction, so no
-      // concurrent writer can land between the re-read and the
-      // receipt. Belt-and-braces HWM check: the fresh receipt's HWM
-      // must still equal the bundle's write-lock receipt HWM, so a
-      // non-credential write landing in the A3 -> T1 window refuses
-      // the freeze here instead of leaking into the snapshot.
-      const { freezeReceipt, t1CredentialManifestHash } = underWriterLock(() => {
-        const observedManifestHash = assertCredentialManifestUnmoved(db, snapshotId, baselineCredentialManifestHash);
-        const receipt = buildFreezeReceipt(db, { snapshotId, checkpointId, outstandingJobs });
-        verifyFreezeReceipt(receipt);
+      // D-3 option 1 (FL-005, G1 §5.5): stabilize the journal table
+      // set before the T1 receipt scans it. ensureDeltaJournal is
+      // idempotent (CREATE TABLE IF NOT EXISTS); on the normal path
+      // the executor A2 already created these tables, so this is a
+      // no-op. This only fixes gap J (the T1 side missing the journal
+      // tables). It does NOT fix gap C (the bundle built before this
+      // coordinator was constructed, so the bundle side lacks the
+      // coordinator log tables) — gap C stays an exercise-order
+      // constraint: construct the coordinator before building the
+      // bundle. Do not add further table-creation calls here.
+      ensureDeltaJournal(db);
+      // Keep the fresh evidence, authority transition, and T1 log append
+      // in one immediate transaction. The receipt builder and transition
+      // helpers nest under this write lock until the coordinator commits.
+      return underWriterLock(() => {
+        const t1CredentialManifestHash = assertCredentialManifestUnmoved(db, snapshotId, baselineCredentialManifestHash);
+        const freezeReceipt = buildFreezeReceipt(db, { snapshotId, checkpointId, outstandingJobs });
+        verifyFreezeReceipt(freezeReceipt);
         const bundleHwm = readinessBundle.receipts.writeLock.receipt.highWaterMark;
-        if (JSON.stringify(receipt.highWaterMark) !== JSON.stringify(bundleHwm)) {
-          throw coordinatorError("freeze_t1_hwm_moved", "a write landed between the A3 bundle and the T1 freeze: the fresh freeze receipt's high-water mark does not match the bundle's write-lock receipt HWM — stop and report, do not freeze on a moved HWM");
+        if (JSON.stringify(freezeReceipt.highWaterMark) !== JSON.stringify(bundleHwm)) {
+          throw coordinatorError("freeze_t1_hwm_moved", "a write landed between the A3 bundle and the T1 freeze: the fresh freeze receipt's high-water mark does not match the bundle's write-lock receipt HWM — stop and report, do not freeze on a moved HWM. Note: this error can also be triggered by a table-set mismatch (tables present on one side only), not only by a data write.");
         }
-        return { freezeReceipt: receipt, t1CredentialManifestHash: observedManifestHash };
+        // U-F11 J2/J5: when the caller supplies the measurement drain
+        // counts, they must be equal non-negative integers (the queue
+        // length before freeze and the number discarded at freeze). A
+        // mismatch refuses the freeze; omitting the counts keeps the
+        // existing T1 signature compatible and records nothing.
+        let measurementGateRefs = {};
+        if (measurementDrain !== undefined) {
+          const { queueLengthBefore, discardedMeasurementEnqueues } = measurementDrain ?? {};
+          if (!Number.isInteger(queueLengthBefore) || queueLengthBefore < 0
+            || !Number.isInteger(discardedMeasurementEnqueues) || discardedMeasurementEnqueues < 0
+            || queueLengthBefore !== discardedMeasurementEnqueues) {
+            throw coordinatorError("freeze_measurement_drain_mismatch", "freeze (T1) measurement drain counts must be equal non-negative integers (queueLengthBefore === discardedMeasurementEnqueues)");
+          }
+          measurementGateRefs = { measurementQueueLengthBefore: queueLengthBefore, discardedMeasurementEnqueues };
+        }
+        const gateRefs = {
+          bundleHash: readinessBundle.bundleHash,
+          credentialManifestHash: t1CredentialManifestHash,
+          coverageDigest: coverageMatrix.matrixDigest,
+          freezeReceiptDigest: freezeReceipt.receiptDigest,
+          drain: { inflightWrites: drainStatus.inflightWrites, inflightCallbacks: drainStatus.inflightCallbacks, hwmStable: drainStatus.hwmStable },
+          ...measurementGateRefs,
+        };
+        const receiptRef = transitionReceiptRef("T1", gateRefs);
+        const { next, coordinatorReceipt } = transitionWithReceipt(db, {
+          transitionId: "T1", from: current.phase, to: WRITER_PHASES.FROZEN,
+          fromEpoch: current.epoch, snapshotId, receiptRef, gateRefs, now,
+        });
+        return { transitionId: "T1", authority: next, freezeReceipt, coordinatorReceipt };
       })();
-      // U-F11 J2/J5: when the caller supplies the measurement drain
-      // counts, they must be equal non-negative integers (the queue
-      // length before freeze and the number discarded at freeze). A
-      // mismatch refuses the freeze; omitting the counts keeps the
-      // existing T1 signature compatible and records nothing.
-      let measurementGateRefs = {};
-      if (measurementDrain !== undefined) {
-        const { queueLengthBefore, discardedMeasurementEnqueues } = measurementDrain ?? {};
-        if (!Number.isInteger(queueLengthBefore) || queueLengthBefore < 0
-          || !Number.isInteger(discardedMeasurementEnqueues) || discardedMeasurementEnqueues < 0
-          || queueLengthBefore !== discardedMeasurementEnqueues) {
-          throw coordinatorError("freeze_measurement_drain_mismatch", "freeze (T1) measurement drain counts must be equal non-negative integers (queueLengthBefore === discardedMeasurementEnqueues)");
-        }
-        measurementGateRefs = { measurementQueueLengthBefore: queueLengthBefore, discardedMeasurementEnqueues };
-      }
-      const gateRefs = {
-        bundleHash: readinessBundle.bundleHash,
-        credentialManifestHash: t1CredentialManifestHash,
-        coverageDigest: coverageMatrix.matrixDigest,
-        freezeReceiptDigest: freezeReceipt.receiptDigest,
-        drain: { inflightWrites: drainStatus.inflightWrites, inflightCallbacks: drainStatus.inflightCallbacks, hwmStable: drainStatus.hwmStable },
-        ...measurementGateRefs,
-      };
-      const receiptRef = transitionReceiptRef("T1", gateRefs);
-      const { next, coordinatorReceipt } = transitionWithReceipt(db, {
-        transitionId: "T1", from: current.phase, to: WRITER_PHASES.FROZEN,
-        fromEpoch: current.epoch, snapshotId, receiptRef, gateRefs, now,
-      });
-      return { transitionId: "T1", authority: next, freezeReceipt, coordinatorReceipt };
     },
 
     // U-F10 D-2: issue a snapshot-gate run instruction. G1 requires

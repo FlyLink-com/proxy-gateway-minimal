@@ -39,6 +39,7 @@ import {
   ensureCredentialVersionTracking,
   buildCredentialVersionManifest,
 } from "../services/platform/d1-stage2-credential-reconciliation.mjs";
+import { ensureDeltaJournal } from "../services/platform/d1-card8-delta-journal.mjs";
 import { SNAPSHOT_FIXTURE_DDL } from "../services/platform/d1-stage2-source-manifest.mjs";
 import {
   buildSnapshotGateManifest,
@@ -97,6 +98,11 @@ function makeCoordinator(t) {
 }
 
 function buildBundle(db) {
+  // A2 step (production executor d1-freeze-executor.mjs:830): the
+  // journal tables must exist before the bundle's write-lock receipt
+  // scans the table set — the reverse-direction gap (D-3 §4.1), which
+  // only the bundle side can guarantee.
+  ensureDeltaJournal(db);
   const writeLock = buildWriteLockReceipt(db, { snapshotId: SNAPSHOT, checkpointId: CHECKPOINT, outstandingJobs: [] });
   const schedulerQuiescence = buildSchedulerQuiescenceReceipt({
     snapshotId: SNAPSHOT,

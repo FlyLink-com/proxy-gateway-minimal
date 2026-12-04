@@ -1,7 +1,7 @@
 import {createHash, verify} from 'node:crypto';
 import {encode} from './c1-target-offline.mjs';
 import {createC1ScopedHandoff} from './c1-scoped-handoff.mjs';
-import {DRAIN_COLLECTOR_SCHEMA_VERSION, DRAIN_EVIDENCE_TYPE} from './c1-drain-collector.mjs';
+import {DRAIN_COLLECTOR_SCHEMA_VERSION, DRAIN_EVIDENCE_TYPE, verifyDrainHwmObservations} from './c1-drain-collector.mjs';
 
 const fields=['intent','source','target','scope','version','snapshot','t1','manifest','frozenEpoch'];
 const sha=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
@@ -57,6 +57,7 @@ export function requireC1Drain({evidence,basis,collectorKey,expectedDigest,now})
     d.inventories.nodeInventory!==r.nodeInventory||!d.inflight||!d.inflight.counts||
     d.inflight.counts.inflight!==r.inflight||d.inflight.counts.completed!==r.completed||
     d.inflight.counts.stopped!==r.stopped||d.inflight.counts.unresolved!==r.unresolved)fail('c1_drain_detail_binding_mismatch');
+ verifyDrainHwmObservations(d.hwm);
  return digest;
 }
 
