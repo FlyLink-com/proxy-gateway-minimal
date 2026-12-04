@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 
 import { ensureWriterAuthority, readWriterAuthority } from "../../../server/services/platform/single-writer-authority.mjs";
+import { ensureDeltaJournal } from "../../../server/services/platform/d1-card8-delta-journal.mjs";
 import {
   buildWriteLockReceipt,
   buildSchedulerQuiescenceReceipt,
@@ -79,6 +80,7 @@ function makeCoordinator(t) {
 }
 
 function buildBundleFor(db, snapshotId) {
+  ensureDeltaJournal(db);
   const writeLock = buildWriteLockReceipt(db, { snapshotId, checkpointId: CHECKPOINT, outstandingJobs: [] });
   const schedulerQuiescence = buildSchedulerQuiescenceReceipt({
     snapshotId,

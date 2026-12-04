@@ -615,7 +615,7 @@ test("N5-c missing credential tracking at T1 refuses the freeze (fail-closed)", 
   assert.equal(coordinator.readLog().length, 0);
 });
 
-test("N5-d in-place rotation refuses even though the credential table's HWM entry does not move", (t) => {
+test("N5-d in-place rotation moves the content digest and retains the credential-specific refusal", (t) => {
   const { db, coordinator, clock } = makeCoordinator(t);
   const bundle = buildBundle(db);
   const credentialMark = (hwm) => hwm.tables.find((entry) => entry.table === "platform_portal_edge_credentials");
@@ -623,12 +623,11 @@ test("N5-d in-place rotation refuses even though the credential table's HWM entr
   db.prepare("update platform_portal_edge_credentials set edge_credential_ref = ?, edge_material_digest = ? where request_id = ? and edge_channel_ref = ?").run(
     "s2s-cred-001-rotated", "sha256:s2s-rotated-material", "s2s-request-001", "s2s-channel-a",
   );
-  // The rotation is invisible to the HWM for the credentials table
-  // itself: same row count, and the table carries no updated_at.
-  // (Only the version table's trigger timestamp can move, which is
-  // the tracking working — not the HWM seeing the rotation.)
-  assert.deepEqual(credentialMark(readHighWaterMark(db)), markBefore);
-  assert.deepEqual(credentialMark(readHighWaterMark(db)), credentialMark(bundle.receipts.writeLock.receipt.highWaterMark));
+  const markAfter = credentialMark(readHighWaterMark(db));
+  assert.deepEqual(markBefore, credentialMark(bundle.receipts.writeLock.receipt.highWaterMark));
+  assert.equal(markAfter.rowCount, markBefore.rowCount);
+  assert.equal(markAfter.maxUpdatedAt, markBefore.maxUpdatedAt);
+  assert.notEqual(markAfter.contentSha256, markBefore.contentSha256);
   assert.equal(codeOf(() => coordinator.freeze(n5FreezeArgs(db, clock, bundle))), "freeze_credential_version_moved");
   assert.equal(readWriterAuthority(db).phase, "BWH_ACTIVE");
   assert.equal(coordinator.readLog().length, 0);
@@ -650,6 +649,16 @@ test("N5-f a non-credential write between A3 and T1 refuses the freeze (HWM belt
   // The manifest is untouched, so the manifest gate passes and the
   // HWM comparison is what refuses.
   assert.equal(buildCredentialVersionManifest(db, { snapshotId: SNAPSHOT }).manifestHash, bundle.credentialManifestHash);
+  assert.equal(codeOf(() => coordinator.freeze(n5FreezeArgs(db, clock, bundle))), "freeze_t1_hwm_moved");
+  assert.equal(readWriterAuthority(db).phase, "BWH_ACTIVE");
+  assert.equal(coordinator.readLog().length, 0);
+});
+
+test("R-4b T1 refuses a same-count change to a table without updated_at", (t) => {
+  const { db, coordinator, clock } = makeCoordinator(t);
+  const bundle = buildBundle(db);
+  const result = db.prepare("update s2s_notes set body = 'changed' where id = 1").run();
+  assert.equal(result.changes, 1);
   assert.equal(codeOf(() => coordinator.freeze(n5FreezeArgs(db, clock, bundle))), "freeze_t1_hwm_moved");
   assert.equal(readWriterAuthority(db).phase, "BWH_ACTIVE");
   assert.equal(coordinator.readLog().length, 0);
