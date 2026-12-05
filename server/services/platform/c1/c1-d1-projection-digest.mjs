@@ -22,7 +22,7 @@
 //
 // Pagination (E9 v2 §3, parameters per Yi's 2026-12-05 ruling):
 //   PAGE_ROWS = 1,000, PAGE_BYTES = 8 MB, single-batch budget = 5 s,
-//   MAX_OPS_PER_INVOCATION = 400 (the last two constrain the apply path,
+//   MAX_OPS_PER_INVOCATION = 385 (the last two constrain the apply path,
 //   see `c1-d1-delta-apply.mjs`; they are pinned here as the single source
 //   of the ruled values).
 // Keyset pagination (`WHERE (pk...) > (...) ORDER BY pk LIMIT ?`), never
@@ -40,11 +40,11 @@
 import {createHash} from 'node:crypto';
 
 export const Q12_DIGEST_PARAMETERS = Object.freeze({
-  // Ruled values (Yi 2026-12-05 03:25 PST, four-parameter ruling).
+  // Ruled values (Yi 2026-12-05 03:25 PST, four-parameter ruling; MAX_OPS_PER_INVOCATION re-ruled to 385 on 2026-12-05 07:07 PST).
   PAGE_ROWS: 1000,
   PAGE_BYTES: 8 * 1024 * 1024,
   SINGLE_BATCH_BUDGET_MS: 5000,
-  MAX_OPS_PER_INVOCATION: 400,
+  MAX_OPS_PER_INVOCATION: 385,
   // D1 hard limits (E9 v2 §1.3, verified against the official limits page).
   MAX_SQL_BYTES: 100000,
   MAX_PARAMS_PER_STATEMENT: 100,
