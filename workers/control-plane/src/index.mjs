@@ -20,6 +20,7 @@
 // All errors are JSON: { "error": { "code": "...", "message": "..." } }
 
 import { isAuthorized, isWriteAuthorized } from "./auth.mjs";
+import { handleC1WriterReadback } from "./c1-writer-readback.mjs";
 import { InvalidCursorError, REF_PATTERN } from "./cursor.mjs";
 import { randomBase64Url, sha256Hex } from "./digests.mjs";
 import {
@@ -294,6 +295,7 @@ export default {
       if (pathname === "/v1/auth/admin/callback") return await completeAdminLogin(request, env);
       if (pathname === "/v1/auth/admin/identity") return await getAdminSession(request, env);
       if (pathname === "/v1/auth/admin/logout") return await logoutAdminSession(request, env);
+      if (pathname === "/v1/agent/writer-readback") return await handleC1WriterReadback(request, env);
       if (pathname === "/v1/agent/desired-state") {
         if (request.method !== "GET") {
           return jsonError(405, "method_not_allowed", "method not allowed");

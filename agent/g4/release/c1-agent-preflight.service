@@ -1,0 +1,14 @@
+[Unit]
+Description=Flylink C1 Agent pinned release preflight only (does not poll)
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+WorkingDirectory=/opt/flylink-c1/current
+ExecStart=/usr/bin/node /opt/flylink-c1/current/agent/g4/release/preflight.mjs --preflight /etc/flylink-c1/profile.json /opt/flylink-c1/current/RELEASE-MANIFEST.json

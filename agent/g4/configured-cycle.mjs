@@ -15,10 +15,14 @@ function requiredEnv(name) {
 
 // The installed CLI never passes a staged adapter. There is no environment
 // opt-in here. The programmatic candidate is limited to synthetic loopback HTTP.
-export async function runConfiguredCycle({ validateBaseUrl, writeAppliedMaterials, stagedAdapter } = {}) {
+export async function runConfiguredCycle({ validateBaseUrl, writeAppliedMaterials, stagedAdapter, stagedMaterialsDir, stagedRuntimeApply } = {}) {
   const baseUrl = validateBaseUrl(requiredEnv("GCCGW_G4_BASE_URL"));
   const nodeRef = requiredEnv("GCCGW_G4_NODE_REF");
   const staged = stagedAdapter !== undefined;
+  if ((stagedMaterialsDir !== undefined || stagedRuntimeApply !== undefined) &&
+      (!staged || typeof stagedMaterialsDir !== "string" || typeof stagedRuntimeApply !== "function")) {
+    throw new Error("scoped staged runtime requires its protected materials directory and apply callback");
+  }
   let stageOptions = {};
   if (staged) {
     const url = new URL(baseUrl);
@@ -42,7 +46,7 @@ export async function runConfiguredCycle({ validateBaseUrl, writeAppliedMaterial
     Object.entries(keysJson).map(([id, pem]) => [id, createPublicKey(pem)]),
   );
   const stateDir = requiredEnv("GCCGW_G4_STATE_DIR");
-  const materialsDir = requiredEnv("GCCGW_G4_MATERIALS_DIR");
+  const materialsDir = stagedMaterialsDir ?? requiredEnv("GCCGW_G4_MATERIALS_DIR");
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   await chmod(stateDir, 0o700);
 
@@ -102,9 +106,9 @@ export async function runConfiguredCycle({ validateBaseUrl, writeAppliedMaterial
       dryRun: process.env.GCCGW_G4_DRY_RUN !== "false",
       applyEnabled: process.env.GCCGW_G4_APPLY_ENABLED === "true",
     },
-    apply: async ({ manifest, materials }) => {
+    apply: stagedRuntimeApply ?? (async ({ manifest, materials }) => {
       await writeAppliedMaterials(stateDir, manifest.generation, materials);
-    },
+    }),
   });
 
   return client.runOnce();
