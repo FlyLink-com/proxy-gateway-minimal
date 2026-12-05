@@ -11,8 +11,8 @@ import {createC1BoundD1Port} from '../services/platform/c1/c1-bound-d1-port.mjs'
 import {runLocalFinalDelta,localProjectionDigest} from '../services/platform/c1/c1-final-delta-local.mjs';
 import {createC1Operator} from '../services/platform/c1/c1-cutover-operator.mjs';
 
-import {applyTargetReceipt} from '../services/platform/c1/c1-target-offline.mjs';
-import {generateKeyPairSync} from 'node:crypto';
+import {applyTargetReceipt,encode} from '../services/platform/c1/c1-target-offline.mjs';
+import {generateKeyPairSync,createHash} from 'node:crypto';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {join} from 'node:path';
 import {openScopedCard9Candidate,installLocalCard9AgentScope} from '../services/platform/c1/c1-scoped-card9-local.mjs';
@@ -318,42 +318,61 @@ test('mismatched source commit proof never reaches the D1 activation write',asyn
  assert.equal(f.calls(),1);
  await assert.rejects(h.run('activate',f.basis),{code:'c1_lock_held'});
 });
-test('operator confirms exact durable activation when ACK is lost after commit; resume does not reapply',t=>{
+test('operator confirms exact durable activation when ACK is lost after commit; resume does not reapply',async t=>{
  const f=driver(t,{lose:'after'});
- assert.deepEqual(f.op.prepare(f.basis),{status:'prepared',trafficOpened:false});
- assert.deepEqual(f.op.commit(f.basis,f.switchReports),{status:'activated',trafficOpened:false});
- assert.deepEqual(f.op.resume(f.basis),{status:'activated',trafficOpened:false});
+ assert.deepEqual(await f.op.prepare(f.basis),{status:'prepared',trafficOpened:false});
+ assert.deepEqual(await f.op.commit(f.basis,f.switchReports),{status:'activated',trafficOpened:false});
+ assert.deepEqual(await f.op.resume(f.basis),{status:'activated',trafficOpened:false});
  assert.equal(f.calls(),2);
 });
-test('operator parks partial commit, then resumes only the exact target; source T2 is not repeated',t=>{
+test('operator parks partial commit, then resumes only the exact target; source T2 is not repeated',async t=>{
  const f=driver(t,{lose:'before'});
- assert.equal(f.op.prepare(f.basis).status,'prepared');
- assert.equal(f.op.commit(f.basis,f.switchReports).status,'activation_pending');
+ assert.equal((await f.op.prepare(f.basis)).status,'prepared');
+ assert.equal((await f.op.commit(f.basis,f.switchReports)).status,'activation_pending');
  assert.equal(f.scope.state().phase,'D1_ACTIVE');
- assert.equal(f.op.commit(f.basis,f.switchReports).status,'requires_resume');
+ assert.equal((await f.op.commit(f.basis,f.switchReports)).status,'requires_resume');
  assert.equal(f.calls(),2);
- f.corrupt();assert.equal(f.op.resume(f.basis).status,'stop_target_mismatch');assert.equal(f.calls(),2);
+ f.corrupt();assert.equal((await f.op.resume(f.basis)).status,'stop_target_mismatch');assert.equal(f.calls(),2);
 });
-test('operator refuses incorrect prepared readback and unknown results without source or target mutation',t=>{
+test('operator refuses incorrect prepared readback and unknown results without source or target mutation',async t=>{
  const f=driver(t);
- assert.equal(f.op.prepare(f.basis).status,'prepared');
- f.corrupt();assert.equal(f.op.commit(f.basis,f.switchReports).status,'stop_target_mismatch');
+ assert.equal((await f.op.prepare(f.basis)).status,'prepared');
+ f.corrupt();assert.equal((await f.op.commit(f.basis,f.switchReports)).status,'stop_target_mismatch');
  assert.equal(f.scope.state().phase,'FROZEN');assert.equal(f.calls(),1);
- f.block();assert.equal(f.op.commit(f.basis,f.switchReports).status,'stop_unknown');assert.equal(f.calls(),1);
+ f.block();assert.equal((await f.op.commit(f.basis,f.switchReports)).status,'stop_unknown');assert.equal(f.calls(),1);
  assert.throws(()=>createC1Operator({mode:'production'}),{code:'c1_operator_requires_local_rehearsal'});
 });
-test('operator can explicitly resume a matching frozen target after partial commit',t=>{
- const f=driver(t,{lose:'before'});f.op.prepare(f.basis);
- assert.equal(f.op.commit(f.basis,f.switchReports).status,'activation_pending');
- assert.equal(f.op.resume(f.basis).status,'activated');
- assert.equal(f.op.resume(f.basis).status,'activated');
+test('operator can explicitly resume a matching frozen target after partial commit',async t=>{
+ const f=driver(t,{lose:'before'});await f.op.prepare(f.basis);
+ assert.equal((await f.op.commit(f.basis,f.switchReports)).status,'activation_pending');
+ assert.equal((await f.op.resume(f.basis)).status,'activated');
+ assert.equal((await f.op.resume(f.basis)).status,'activated');
  assert.equal(f.calls(),3);
 });
-test('C1 will not submit T2 for missing, mismatched-cutoff, or mismatched final data evidence',t=>{
+test('D-4: signCurrent returns the same receipt for the same (kind, basis) while source state is unchanged',t=>{
+ const d=target(t),{scope,basis,bind,switchD1}=sourceFixture(t,d);
+ bind();
+ const digest=x=>createHash('sha256').update(encode(x)).digest('hex');
+ const first=scope.signCurrent('prepare',basis);
+ const second=scope.signCurrent('prepare',basis);
+ assert.deepEqual(second.record,first.record);
+ assert.ok(Buffer.from(second.signature).equals(Buffer.from(first.signature)));
+ assert.equal(first.record.sourceProof,basis.t1);
+ assert.equal(digest(first.record),digest(second.record));
+ transfer(d,first);
+ const switched=switchD1();
+ const a1=scope.signCurrent('activate',basis);
+ const a2=scope.signCurrent('activate',basis);
+ assert.deepEqual(a2.record,a1.record);
+ assert.ok(Buffer.from(a2.signature).equals(Buffer.from(a1.signature)));
+ assert.equal(a1.record.sourceProof,switched.coordinatorReceipt.receiptDigest);
+ assert.equal(digest(a1.record),digest(a2.record));
+});
+test('C1 will not submit T2 for missing, mismatched-cutoff, or mismatched final data evidence',async t=>{
  for(const [options,code] of [[{omitDelta:true},'delta_context_mismatch'],[{alternateCutoff:true},'delta_source_cutoff_mismatch'],[{alterDelta:true},'comparison_not_complete']]){
    const f=driver(t,options);
-   assert.equal(f.op.prepare(f.basis).status,'prepared');
-   assert.deepEqual(f.op.commit(f.basis,f.switchReports),{status:'stop_final_delta',trafficOpened:false,code});
+   assert.equal((await f.op.prepare(f.basis)).status,'prepared');
+   assert.deepEqual(await f.op.commit(f.basis,f.switchReports),{status:'stop_final_delta',trafficOpened:false,code});
    assert.equal(f.scope.state().phase,'FROZEN');
    assert.equal(f.calls(),1);
  }
