@@ -49,7 +49,9 @@
 import { createHash } from "node:crypto";
 
 import {
+  WRITER_AUTHORITY_TABLE,
   WRITER_PHASES,
+  configureT6WriterAuthority,
   readWriterAuthority,
   transitionWriterAuthority,
 } from "./single-writer-authority.mjs";
@@ -66,6 +68,7 @@ import {
 import { verifyFreezeReceipt, buildFreezeReceipt, verifyV5CommitGate, verifyV5ResumeGate, HWM_DEFINITION as OWN_HWM_DEFINITION } from "./writer-freeze-receipt.mjs";
 import { HWM_DEFINITION as C1_HWM_DEFINITION } from "./c1/writer-freeze-receipt.mjs";
 import { ensureDeltaJournal } from "./d1-card8-delta-journal.mjs";
+import { createT6SourceReturn } from "./t6-source-return.mjs";
 
 export const FREEZE_DRAIN_COORDINATOR_VERSION = 1;
 export const COORDINATOR_RECEIPT_TYPE = "d1_freeze_drain_coordinator_receipt";
@@ -83,6 +86,7 @@ export const FREEZE_DRAIN_TRANSITIONS = Object.freeze([
   { id: "T3", from: "D1_ACTIVE", to: "RECOVERY", gates: ["rollback-trigger"] },
   { id: "T4", from: "RECOVERY", to: "BWH_ACTIVE", gates: ["reverse-reconciliation", "yi-approval"], blocked: true },
   { id: "T5", from: "FROZEN", to: "BWH_ACTIVE", gates: ["unfreeze-receipt"] },
+  { id: "T6", from: "RECOVERY", to: "BWH_ACTIVE", gates: ["yi-approval", "rejection-receipt", "difference-explanations", "d1-disposition", "credential-manifest-disposition", "target-readback"] },
   { id: "R1", from: "RECOVERY", to: "D1_ACTIVE", gates: ["reverification"] },
 ]);
 
@@ -1142,7 +1146,7 @@ function describeSchedulerWiring(schedulerRefs) {
   return Object.freeze(description);
 }
 
-export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new Date(), scheduler = null } = {}) {
+export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new Date(), scheduler = null, readT6Target } = {}) {
   assertDbHandle(db);
   assertSnapshotId(snapshotId);
   ensureCoordinatorLog(db);
@@ -1192,7 +1196,15 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
     return sha256Hex(canonicalJson({ version: FREEZE_DRAIN_COORDINATOR_VERSION, transition: transitionId, snapshotId, gateRefs }));
   }
 
+  const t6Return = createT6SourceReturn({
+    db, authorityTable: WRITER_AUTHORITY_TABLE, snapshotId, now, readWriterAuthority, readT6Target,
+    readVerifiedLog: () => readVerifiedCoordinatorLog(db),
+    installGuard: configureT6WriterAuthority,
+    issueReceipt: input => issueCoordinatorReceipt(db, input),
+  });
+
   return {
+    ...t6Return,
     snapshotId,
     currentAuthority,
     // Live-process scheduler references supplied at construction (P-2),

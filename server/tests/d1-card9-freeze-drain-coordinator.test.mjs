@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 
-import { ensureWriterAuthority, readWriterAuthority } from "../services/platform/single-writer-authority.mjs";
+import { ensureWriterAuthority, readWriterAuthority, transitionWriterAuthority } from "../services/platform/single-writer-authority.mjs";
 import {
   ensureWriterAuthority as ensureAgentWriterAuthority,
   readWriterAuthority as readAgentWriterAuthority,
@@ -1675,4 +1675,104 @@ test("G1-T7 coordinator-first order no longer mis-reports freeze_t1_hwm_moved (D
     assert.deepEqual(result.freezeReceipt.highWaterMark, bundle.receipts.writeLock.receipt.highWaterMark, name);
     assert.equal(db2.prepare("select count(*) as n from sqlite_master where type = 'table' and name = 'd1_delta_journal'").get().n, 1, name);
   }
+});
+
+test("T6 reserves one recovery, requires independent target proof, and survives coordinator restart", async t => {
+  const { db, clock, recovery } = driveToRecovery(t);
+  let target;
+  const options = { snapshotId: SNAPSHOT, now: clock.now, readT6Target: async () => target };
+  const coordinator = createFreezeDrainCoordinator(db, options);
+  const input = {
+    intent: "s2s-t6-1",
+    targetId: "s2s-target-1",
+    targetVersion: "s2s-worker-1",
+    activationProof: "a".repeat(64),
+    returnExpiresAt: clock.now().getTime() + 60000,
+    observedRecoveryEpoch: recovery.toEpoch,
+    approvedRecoveryProof: recovery.receiptDigest,
+    recoveryAcceptedEpoch: 0,
+    yiApprovalRef: "s2s-yi-approved",
+    rejectionReceiptDigest: "b".repeat(64),
+    differenceExplanationsDigest: "c".repeat(64),
+    d1Disposition: "flip-to-bwh",
+    credentialManifestDispositionRef: "s2s-credential-disposition",
+  };
+  assert.throws(() => coordinator.prepareT6Return({ ...input, observedRecoveryEpoch: recovery.toEpoch - 1 }),
+    { code: "freeze_t6_recovery_changed" });
+  assert.throws(() => coordinator.prepareT6Return({ ...input, approvedRecoveryProof: "f".repeat(64) }),
+    { code: "freeze_t6_recovery_changed" });
+  assert.throws(() => coordinator.prepareT6Return({ ...input, recoveryAcceptedEpoch: 1 }),
+    { code: "freeze_t6_binding_invalid" });
+  const prepared = coordinator.prepareT6Return(input);
+  assert.equal(prepared.status, "pending");
+  assert.equal(prepared.recoveryProof, recovery.receiptDigest);
+  assert.deepEqual(coordinator.prepareT6Return(input), prepared);
+  assert.throws(() => coordinator.prepareT6Return({ ...input, targetId: "s2s-other-target" }),
+    { code: "freeze_t6_reservation_conflict" });
+  assert.throws(() => transitionWriterAuthority(db, { to: "BWH_ACTIVE", expectedEpoch: prepared.fromEpoch }),
+    { code: "writer_transition_blocked" });
+  assert.throws(() => transitionWriterAuthority(db, { to: "D1_ACTIVE", expectedEpoch: prepared.fromEpoch }),
+    /writer_authority_transition_denied/);
+  await assert.rejects(coordinator.finalizeT6Return(prepared.operationId), { code: "freeze_t6_target_unconfirmed" });
+
+  const targetProof = "d".repeat(64);
+  assert.equal(coordinator.claimT6ReturnAttempt(prepared.operationId, targetProof).claimed, true);
+  const restarted = createFreezeDrainCoordinator(db, options);
+  assert.equal(restarted.claimT6ReturnAttempt(prepared.operationId, targetProof).claimed, false);
+  target = {
+    intent: prepared.intent, target: prepared.targetId, version: prepared.targetVersion,
+    authority: "BWH", phase: "BWH_ACTIVE", epoch: prepared.toEpoch, acceptedEpoch: 0,
+    activationProof: prepared.activationProof, returnSourceProof: prepared.operationId, returnProof: "e".repeat(64),
+  };
+  await assert.rejects(restarted.finalizeT6Return(prepared.operationId), { code: "freeze_t6_target_unconfirmed" });
+  assert.equal(restarted.currentAuthority().phase, "RECOVERY");
+  target.returnProof = targetProof;
+  const completed = await restarted.finalizeT6Return(prepared.operationId);
+  assert.equal(completed.status, "finalized");
+  assert.equal(completed.sourceAuthority.phase, "BWH_ACTIVE");
+  assert.equal(completed.sourceAuthority.epoch, target.epoch);
+  assert.equal(completed.sourceReceiptDigest, readCoordinatorLog(db).at(-1).receiptDigest);
+  assert.deepEqual(verifyCoordinatorLog(db), { valid: true, entries: 4 });
+  target = undefined;
+  clock.advance(120000);
+  const resumedAgain = createFreezeDrainCoordinator(db, options);
+  assert.deepEqual(await resumedAgain.finalizeT6Return(prepared.operationId), completed);
+  assert.deepEqual(resumedAgain.readT6Return(prepared.operationId), completed);
+});
+
+test("T6 retains the BWH fence if approval expires during independent target readback", async t => {
+  const { db, clock, recovery } = driveToRecovery(t);
+  const coordinator = createFreezeDrainCoordinator(db, {
+    snapshotId: SNAPSHOT,
+    now: clock.now,
+    async readT6Target(operation) {
+      clock.advance(1000);
+      return {
+        intent: operation.intent, target: operation.targetId, version: operation.targetVersion,
+        authority: "BWH", phase: "BWH_ACTIVE", epoch: operation.toEpoch, acceptedEpoch: 0,
+        activationProof: operation.activationProof, returnSourceProof: operation.operationId,
+        returnProof: operation.expectedReturnProof,
+      };
+    },
+  });
+  const operation = coordinator.prepareT6Return({
+    intent: "s2s-t6-expired",
+    targetId: "s2s-target-1",
+    targetVersion: "s2s-worker-1",
+    activationProof: "a".repeat(64),
+    observedRecoveryEpoch: recovery.toEpoch,
+    approvedRecoveryProof: recovery.receiptDigest,
+    returnExpiresAt: clock.now().getTime() + 1000,
+    recoveryAcceptedEpoch: 0,
+    yiApprovalRef: "s2s-yi-approved",
+    rejectionReceiptDigest: "b".repeat(64),
+    differenceExplanationsDigest: "c".repeat(64),
+    d1Disposition: "flip-to-bwh",
+    credentialManifestDispositionRef: "s2s-credential-disposition",
+  });
+  coordinator.claimT6ReturnAttempt(operation.operationId, "d".repeat(64));
+  await assert.rejects(coordinator.finalizeT6Return(operation.operationId), { code: "freeze_t6_window_expired" });
+  assert.equal(coordinator.readT6Return(operation.operationId).status, "pending");
+  assert.equal(coordinator.currentAuthority().phase, "RECOVERY");
+  assert.deepEqual(verifyCoordinatorLog(db), { valid: true, entries: 3 });
 });

@@ -7,6 +7,7 @@ import {readFileSync,mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {createC1HostLock,createC1SignedStage} from '../services/platform/c1/c1-async-signed-stage.mjs';
 import {createC1ScopedHandoff} from '../services/platform/c1/c1-scoped-handoff.mjs';
+import {createC1BoundD1Port} from '../services/platform/c1/c1-bound-d1-port.mjs';
 import {runLocalFinalDelta,localProjectionDigest} from '../services/platform/c1/c1-final-delta-local.mjs';
 import {createC1Operator} from '../services/platform/c1/c1-cutover-operator.mjs';
 
@@ -31,22 +32,24 @@ const iso='2026-11-29T04:00:00.000Z',end='2026-11-29T04:15:00.000Z',expiresAt=Da
 const pinned={source:'bwh-synthetic',target:'d1-synthetic',scope:'agent-only',version:'worker-fixture'};
 const snapshot='s2s-card9-offline',checkpoint='s2s-checkpoint';
 const base={...pinned,intent:'first',snapshot,checkpoint,initialEpoch:1,frozenEpoch:2,expiresAt};
-function target(t){
- const db=new DB(':memory:'); t.after(()=>db.close());
+function target(t,filename=':memory:'){
+ const db=new DB(filename); t.after(()=>{if(db.open)db.close();});
  for(const name of ['0005_writer_authority_guard_slice.sql','0006_writer_authority_insert_guard_slice.sql'])
    db.exec(readFileSync(join(root,'workers/control-plane/migrations',name),'utf8'));
  db.exec(readFileSync(new URL('../services/platform/c1/c1-target-candidate.sql',import.meta.url),'utf8'));
  return db;
 }
 function transfer(db,{record,signature}) { return applyTargetReceipt(db,record,signature,{publicKey,pinned,now:()=>Date.parse(iso)}); }
-const mk=(t)=>{const db=new DB(':memory:');t.after(()=>db.close());authority.ensureWriterAuthority(db);installLocalCard9AgentScope(db);return db;};
-function sourceFixture(t,d=null,targetObservation){
- const db=mk(t);
+const mk=(t,filename=':memory:')=>{const db=new DB(filename);t.after(()=>{if(db.open)db.close();});authority.ensureWriterAuthority(db);installLocalCard9AgentScope(db);return db;};
+function sourceFixture(t,d=null,targetObservation,filename){
+ const db=mk(t,filename);
  db.exec(fixtures.SNAPSHOT_FIXTURE_DDL.platform_portal_edge_credentials);
  creds.ensureCredentialVersionTracking(db);
 
  let reports;
- const open=({readPreparedTarget})=>openScopedCard9Candidate(db,{snapshotId:snapshot,now:()=>new Date(iso),privateKey,pinned,readReports:()=>reports,readPreparedTarget});
+ const open=({readPreparedTarget,readT6Target,sourceDb=db,clock=()=>new Date(iso)})=>openScopedCard9Candidate(sourceDb,{
+   snapshotId:snapshot,now:clock,privateKey,pinned:{...pinned,intent:base.intent},readReports:()=>reports,readPreparedTarget,readT6Target,
+ });
  const scope=open({readPreparedTarget:targetObservation??((basis)=>{
   if(!d)return null;
   const row=d.prepare('SELECT phase,epoch FROM platform_writer_authority').get();
@@ -508,4 +511,150 @@ test('G1-T12 deleting a middle snapshot-gate log row still refuses verification'
  assert.equal(before.length,2);
  db.prepare('delete from d1_agent_snapshot_gate_log where seq = 1').run();
  assert.throws(()=>c.verifySnapshotGateLog(db),{code:'freeze_snapshot_gate_log_broken'});
+});
+
+function t6Fixture(t,{withD1Writes=false,beforeTargetReturn,afterTargetReturn}={}){
+ const directory=mkdtempSync(join(tmpdir(),'c1-t6-'));
+ const sourcePath=join(directory,'source.sqlite'),targetPath=join(directory,'target.sqlite');
+ let dst=target(t,targetPath);
+ const f=sourceFixture(t,dst,undefined,sourcePath);
+ f.bind();
+ transfer(dst,f.scope.signCurrent('prepare',f.basis));
+ f.switchD1();
+ transfer(dst,f.scope.signCurrent('activate',f.basis));
+ if(withD1Writes)dst.prepare('UPDATE platform_writer_gate SET accepted_epoch=3 WHERE singleton=1').run();
+ const recovery=f.co.enterRecovery({trigger:'post-switch-mismatch'});
+ dst.prepare("UPDATE platform_writer_authority SET phase='RECOVERY', epoch=4 WHERE singleton=1").run();
+ const now=Date.now();
+ const pins={...pinned,intent:f.basis.intent};
+ const returnWindow={intent:pins.intent,target:pins.target,version:pins.version,scope:pins.scope,notBefore:now-1000,expiresAt:now+300000};
+ const approval={
+   yiApprovalRef:'s2s-t6-approval',
+   approvedRecoveryProof:recovery.coordinatorReceipt.receiptDigest,
+   rejectionReceiptDigest:'2'.repeat(64),
+   differenceExplanationsDigest:'3'.repeat(64),
+   d1Disposition:'flip-to-bwh',
+   credentialManifestDispositionRef:'s2s-t6-manifest',
+ };
+ let interrupted=false,attempts=0;
+ const reopened=[];
+ function mount(sourceDb,targetDb,{readReturnApproval=()=>approval}={}){
+   const port=createC1BoundD1Port({
+     pinned:pins,publicKey,returnWindow,now:()=>now,
+     binding:{withSession(mode){
+       assert.equal(mode,'first-primary');
+       return {prepare(sql){
+         const statement=targetDb.prepare(sql);
+         return {bind(...params){return {async run(){
+           if(statement.reader){
+             if(interrupted)throw Error('independent primary read unavailable');
+             return {success:true,meta:{changes:0},results:statement.all(...params)};
+           }
+           attempts++;
+           beforeTargetReturn?.(params);
+           const {changes}=statement.run(...params);
+           afterTargetReturn?.(sourceDb,targetDb);
+           if(interrupted)throw Error('transport interrupted after commit');
+           return {success:true,meta:{changes},results:[]};
+         }}}};
+       }};
+     }},
+   });
+   return {
+     run:createC1ScopedHandoff({
+       pinned:pins,publicKey,target:port,returnWindow,readReturnApproval,now:()=>now,
+       openSource:args=>f.open({...args,sourceDb,clock:()=>new Date(now)}),
+       lockPath:join(directory,'operator.lock'),
+       readSwitchReports:()=>f.switchReports,
+       finalTableScope:['c1_rehearsal_rows'],
+       readFinalDelta:()=>{throw Error('forward-only callback');},
+     }),
+     port,
+   };
+ }
+ t.after(()=>{
+   for(const db of reopened)db.close();
+   rmSync(directory,{recursive:true,force:true});
+ });
+ return {
+   ...f,dst,pins,approval,mount,
+   reopen(){
+     const source=new DB(sourcePath),targetDb=new DB(targetPath);
+     reopened.push(source,targetDb);
+     return {source,targetDb};
+   },
+   attempts:()=>attempts,
+   setInterrupted:value=>{interrupted=value;},
+ };
+}
+
+test('T6 reads durable receipts from both ends and resumes after target-only commit',async t=>{
+ let fixture;
+ fixture=t6Fixture(t,{afterTargetReturn(sourceDb){
+   assert.equal(sourceDb.prepare('SELECT phase FROM platform_agent_writer_authority').get().phase,'RECOVERY');
+   fixture.setInterrupted(true);
+ }});
+ const first=fixture.mount(fixture.db,fixture.dst);
+ const pending=await first.run('return',fixture.basis);
+ assert.equal(pending.status,'return_pending');
+ assert.equal(fixture.scope.state().phase,'RECOVERY');
+ assert.equal(fixture.attempts(),1);
+ fixture.db.close();
+ fixture.dst.close();
+
+ // Reopen the actual SQLite and D1-shaped files, with no previous in-memory
+ // stage, acknowledgment or source observation.
+ const {source,targetDb}=fixture.reopen();
+ fixture.setInterrupted(false);
+ const second=fixture.mount(source,targetDb,{readReturnApproval:()=>{throw Error('second approval requested');}});
+ const completed=await second.run('return',fixture.basis);
+ assert.equal(completed.status,'returned');
+ assert.equal(completed.operationId,pending.operationId);
+ assert.equal(completed.epoch,5);
+ assert.match(completed.sourceReceiptDigest,/^[a-f0-9]{64}$/);
+ assert.match(completed.targetReceiptDigest,/^[a-f0-9]{64}$/);
+ assert.equal(fixture.attempts(),1);
+ const observed=await second.port.readReturn(fixture.basis.intent);
+ assert.equal(observed.returnSourceProof,completed.operationId);
+ assert.equal(observed.returnProof,completed.targetReceiptDigest);
+ assert.deepEqual(source.prepare('SELECT authority,phase,epoch FROM platform_agent_writer_authority').get(),{authority:'BWH',phase:'BWH_ACTIVE',epoch:5});
+ assert.equal(authority.readWriterAuthority(source).epoch,1);
+ assert.deepEqual(await second.run('return',fixture.basis),completed);
+ assert.equal(fixture.attempts(),1);
+});
+
+test('T6 resumes an exact attempted request when the independent primary read finds no committed return',async t=>{
+ const submissions=[];
+ const fixture=t6Fixture(t,{beforeTargetReturn(params){
+   submissions.push(params);
+   if(submissions.length===1)throw Error('transport interrupted before submission');
+ }});
+ const first=fixture.mount(fixture.db,fixture.dst);
+ const pending=await first.run('return',fixture.basis);
+ assert.equal(pending.status,'return_pending');
+ assert.equal(fixture.scope.state().phase,'RECOVERY');
+ assert.equal((await first.port.readReturn(fixture.basis.intent)).returnProof,null);
+ const resumed=fixture.mount(fixture.db,fixture.dst);
+ const completed=await resumed.run('return',fixture.basis);
+ assert.equal(completed.status,'returned');
+ assert.equal(completed.operationId,pending.operationId);
+ assert.deepEqual(submissions[1],submissions[0]);
+ assert.equal(fixture.dst.prepare('SELECT count(*) AS count FROM c1_target_return').get().count,1);
+});
+
+test('T6 keeps writes fenced for missing approval, wrong basis and D1 activity without reverse reconciliation',async t=>{
+ const fixture=t6Fixture(t);
+ const noApproval=fixture.mount(fixture.db,fixture.dst,{readReturnApproval:()=>null});
+ assert.equal((await noApproval.run('return',fixture.basis)).code,'c1_return_approval_unavailable');
+ const configured=fixture.mount(fixture.db,fixture.dst);
+ assert.equal((await configured.run('return',{...fixture.basis,target:'different-synthetic-target'})).code,'c1_return_binding_mismatch');
+ assert.equal(fixture.scope.state().phase,'RECOVERY');
+ assert.equal(fixture.attempts(),0);
+
+ const written=t6Fixture(t,{withD1Writes:true});
+ const active=written.mount(written.db,written.dst);
+ assert.equal((await active.run('return',written.basis)).code,'c1_return_reverse_reconciliation_required');
+ assert.equal(written.scope.state().phase,'RECOVERY');
+ assert.equal((await active.port.readReturn(written.basis.intent)).phase,'RECOVERY');
+ assert.equal(written.attempts(),0);
 });

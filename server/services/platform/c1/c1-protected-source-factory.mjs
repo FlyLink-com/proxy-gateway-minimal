@@ -22,5 +22,7 @@ export function protectedC1SourceFactory({credentialsDirectory,db,snapshotId,pin
  const actual=der(createPublicKey(privateKey)), expected=der(expectedPublicKey);
  if(privateKey.asymmetricKeyType!=='ed25519'||actual.length!==expected.length||!timingSafeEqual(actual,expected))
     throw Error('c1_signer_public_key_mismatch');
- return ({readPreparedTarget})=>openScopedCard9Candidate(db,{snapshotId,now,privateKey,pinned,readReports,readPreparedTarget});
+ return ({readPreparedTarget,readT6Target})=>openScopedCard9Candidate(db,{
+   snapshotId,now,privateKey,pinned,readReports,readPreparedTarget,readT6Target,
+ });
 }

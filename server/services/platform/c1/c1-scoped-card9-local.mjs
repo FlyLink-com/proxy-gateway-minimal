@@ -4,7 +4,7 @@ import {createCard9EvidenceVerifier} from './c1-card9-evidence-offline.mjs';
 import * as scopedAuthority from '../c1-agent-writer-authority.mjs';
 import * as card9 from './d1-card9-freeze-drain-coordinator.mjs';
 const deny=(code)=>{throw Object.assign(new Error(code),{code,statusCode:503});};
-export function openScopedCard9Candidate(db,{snapshotId,now,scheduler,privateKey,pinned,readReports,readPreparedTarget}){
+export function openScopedCard9Candidate(db,{snapshotId,now,scheduler,privateKey,pinned,readReports,readPreparedTarget,readT6Target}){
  if(privateKey?.asymmetricKeyType!=='ed25519'||!pinned||typeof readReports!=='function'||typeof readPreparedTarget!=='function') deny('c1_scope_unconfigured');
  db.exec(`CREATE TABLE IF NOT EXISTS c1_scoped_signed_basis(
     freeze_digest TEXT PRIMARY KEY, intent TEXT NOT NULL UNIQUE, basis_text TEXT NOT NULL
@@ -16,7 +16,8 @@ export function openScopedCard9Candidate(db,{snapshotId,now,scheduler,privateKey
    CREATE TRIGGER IF NOT EXISTS c1_scoped_basis_no_replace BEFORE INSERT ON c1_scoped_signed_basis
     WHEN EXISTS(SELECT 1 FROM c1_scoped_signed_basis WHERE freeze_digest=NEW.freeze_digest OR intent=NEW.intent)
     BEGIN SELECT RAISE(ABORT,'c1_scoped_basis_immutable'); END;`);
- const raw=card9.createFreezeDrainCoordinator(db,{snapshotId,now,scheduler});
+ pinned=Object.freeze({...pinned});
+ const raw=card9.createFreezeDrainCoordinator(db,{snapshotId,now,scheduler,readT6Target});
  function inSourceLock(fn){return db.transaction(fn).immediate();}
  const coordinator={
    freeze:(args)=>inSourceLock(()=>raw.freeze(args)),
@@ -53,6 +54,7 @@ export function openScopedCard9Candidate(db,{snapshotId,now,scheduler,privateKey
      });
    },
    unfreeze:(args)=>inSourceLock(()=>raw.unfreeze(args)),
+   enterRecovery:(args)=>inSourceLock(()=>raw.enterRecovery(args)),
  };
  const verify=createCard9EvidenceVerifier({db,card9,readReports});
  function signCurrent(kind,basis){
@@ -74,7 +76,51 @@ export function openScopedCard9Candidate(db,{snapshotId,now,scheduler,privateKey
    return {record,signature:sign(null,encode(record),privateKey)};
   });
  }
- return {coordinator,signCurrent,state:()=>scopedAuthority.readWriterAuthority(db),
+ function requireReturnBasis(basis){
+   for(const key of ['source','target','scope','version'])if(basis?.[key]!==pinned[key])deny('wrong_binding');
+   if(basis.snapshot!==snapshotId||!pinned.intent||basis.intent!==pinned.intent)deny('c1_scope_basis_mismatch');
+   const accepted=db.prepare('SELECT basis_text FROM c1_scoped_signed_basis WHERE freeze_digest=?').get(basis.t1);
+   if(accepted?.basis_text!==encode(basis).toString('utf8'))deny('c1_scope_basis_mismatch');
+ }
+ function readT6Return(operationId,basis){
+   return inSourceLock(()=>{
+     requireReturnBasis(basis);
+     const operation=raw.readT6Return(operationId);
+     if(operation&&(operation.intent!==basis.intent||operation.targetId!==basis.target||operation.targetVersion!==basis.version))
+       deny('c1_return_binding_mismatch');
+     return operation;
+   });
+ }
+ function prepareT6Return(basis,input){
+   return inSourceLock(()=>{
+     requireReturnBasis(basis);
+     raw.verifyLog();
+     const activation=raw.readLog().find(entry=>entry.transitionId==='T2'&&entry.snapshotId===snapshotId
+       &&entry.toEpoch===basis.frozenEpoch+1&&entry.gateRefs?.freezeReceiptDigest===basis.t1);
+     if(!activation)deny('c1_return_activation_unverified');
+     const activationRecord={...basis,kind:'activate',sourcePhase:'D1_ACTIVE',sourceEpoch:activation.toEpoch,sourceProof:activation.receiptDigest};
+     const expected=createHash('sha256').update(encode(activationRecord)).digest('hex');
+     if(input.activationProof!==expected)deny('c1_return_activation_unverified');
+     return raw.prepareT6Return({...input,intent:basis.intent,targetId:basis.target,targetVersion:basis.version});
+   });
+ }
+ function signT6Return(operationId,basis){
+   return inSourceLock(()=>{
+     const operation=readT6Return(operationId,basis);
+     const current=scopedAuthority.readWriterAuthority(db);
+     if(operation?.status!=='pending'||current?.phase!=='RECOVERY'||current.epoch!==operation.fromEpoch)
+       deny('c1_receipt_not_current');
+     const record={...basis,kind:'return',sourcePhase:current.phase,sourceEpoch:current.epoch,sourceProof:operation.operationId,
+       recoveryEpoch:operation.fromEpoch,recoveryProof:operation.recoveryProof,activationProof:operation.activationProof,
+       recoveryAcceptedEpoch:operation.recoveryAcceptedEpoch,returnExpiresAt:operation.returnExpiresAt};
+     return {record,signature:sign(null,encode(record),privateKey)};
+   });
+ }
+ const t6=typeof readT6Target==='function'?{prepareT6Return,readT6Return,signT6Return,
+   claimT6ReturnAttempt:(operationId,proof)=>raw.claimT6ReturnAttempt(operationId,proof),
+   finalizeT6Return:operationId=>raw.finalizeT6Return(operationId),
+ }:{};
+ return {...t6,coordinator,signCurrent,state:()=>scopedAuthority.readWriterAuthority(db),
    guarded(fn){return scopedAuthority.guardedTransaction(db,undefined,()=>{
     const result=fn();
     if(result&&typeof result.then==='function') deny('agent_scope_sync_required');
