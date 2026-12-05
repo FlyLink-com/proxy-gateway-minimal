@@ -1,24 +1,32 @@
 // D1 REST transport for the Q12(a) drill harness.
 //
 // Speaks the D1 HTTP API directly (`POST /client/v4/accounts/{account}/
-// d1/database/{db}/query`): a single `{sql, params}` object for one query,
-// an array of `{sql, params}` objects for one batch. A batch is executed
-// by D1 as a single SQLite transaction: if any statement fails, none of
-// the batch takes effect (proven for the trigger-form RAISE by D-8 §5 T4
-// through the same endpoint family).
+// d1/database/{db}/query`). The endpoint takes a single `{sql, params}`
+// object — nothing else:
 //
-// This transport is the drill harness only. The production route stays
-// Worker-internal (E9 D-2 A); the digest/apply modules above it are
-// transport-agnostic, so the same code runs over a Worker binding.
+// - An ARRAY body is rejected: http 400 "Invalid input: Expected object,
+//   received array" (proven 2026-12-05, 5/5 attempts).
+// - `params` with multiple statements is rejected: http 400 code 7400
+//   "params with multiple statements is not supported" (proven 2026-12-05).
+//
+// So a batch is sent as ONE multi-statement SQL string, with the caller's
+// bind params inlined as literals at this transport boundary (see
+// `inlineParams`). The values inlined here are the drill's own synthetic
+// fixture values; the applier above this transport still builds
+// `{sql, params}` pairs, and the production Worker path keeps real bind
+// params (E9 D-2 A) — inlining exists only in this drill harness.
+// Atomicity of the multi-statement string form is the D-8 T4 proof:
+// wrangler sends the same string form, and the trigger-form RAISE rolled
+// back the whole batch there.
 //
 // Token hygiene: the token is held only in the caller's memory and sent
 // only in the Authorization header of these HTTPS calls. It is never
 // written to any log, receipt, or error message; error messages carry the
-// HTTP status, the statement index, and the server's error text only.
-// No retries on `batch`: a failed batch call has unknown commit state
-// (E9 v2 §6.1 M-2), and only a resume that re-reads checkpoint +
-// projection may decide what landed. `query` does not retry either; the
-// caller wires reads through the D1 read client when retries are wanted.
+// HTTP status and the server's error text only. No retries on `batch`:
+// a failed batch call has unknown commit state (E9 v2 §6.1 M-2), and only
+// a resume that re-reads checkpoint + projection may decide what landed.
+// `query` does not retry either; the caller wires reads through the D1
+// read client when retries are wanted.
 const D1_API_BASE = 'https://api.cloudflare.com/client/v4';
 
 function restError(code, message) {
@@ -34,6 +42,49 @@ function serverErrorText(data) {
 }
 
 const FORBIDDEN_IN_BATCH = /\b(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|PRAGMA)\b/i;
+
+// SQLite literal for a bind value. Only the value domain the drill uses
+// is accepted (null / string / safe integer — the same gate as
+// `value()` in c1-final-delta-local.mjs). Strings are quote-doubled;
+// a NUL byte cannot appear in a SQL literal and fails closed.
+export function sqlLiteral(value) {
+  if (value === null) return 'NULL';
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value);
+  if (typeof value === 'string') {
+    if (value.includes('\0')) throw restError('d1_rest_invalid_param', 'string value contains NUL');
+    return `'${value.replaceAll("'", "''")}'`;
+  }
+  throw restError('d1_rest_invalid_param', 'batch params must be null, string, or safe integer');
+}
+
+// Substitute `?` placeholders with literals, tracking single-quote state
+// so a `?` inside a quoted literal is never mistaken for a placeholder.
+// The count must match exactly, or the call fails closed before sending.
+export function inlineParams(sql, params) {
+  if (!Array.isArray(params)) throw restError('d1_rest_invalid_params', 'params must be an array');
+  let out = '';
+  let index = 0;
+  let inQuote = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    if (ch === "'") {
+      if (inQuote && sql[i + 1] === "'") { out += "''"; i += 1; continue; }
+      inQuote = !inQuote;
+      out += ch;
+      continue;
+    }
+    if (ch === '?' && !inQuote) {
+      if (index >= params.length) throw restError('d1_rest_invalid_params', 'fewer params than placeholders');
+      out += sqlLiteral(params[index]);
+      index += 1;
+      continue;
+    }
+    out += ch;
+  }
+  if (inQuote) throw restError('d1_rest_invalid_sql', 'unterminated string literal in batch SQL');
+  if (index !== params.length) throw restError('d1_rest_invalid_params', 'more params than placeholders');
+  return out;
+}
 
 export function createD1RestTransport({accountId, databaseId, token, fetchImpl = fetch} = {}) {
   if (typeof accountId !== 'string' || !accountId.trim()) throw restError('d1_rest_invalid_config', 'accountId is required');
@@ -74,6 +125,7 @@ export function createD1RestTransport({accountId, databaseId, token, fetchImpl =
 
   async function batch(statements) {
     if (!Array.isArray(statements) || statements.length === 0) throw restError('d1_rest_invalid_batch', 'batch needs at least one statement');
+    const parts = [];
     for (const [index, statement] of statements.entries()) {
       if (!statement || typeof statement.sql !== 'string' || !statement.sql.trim()) {
         throw restError('d1_rest_invalid_sql', `batch statement ${index} has no SQL`);
@@ -82,8 +134,11 @@ export function createD1RestTransport({accountId, databaseId, token, fetchImpl =
       if (FORBIDDEN_IN_BATCH.test(statement.sql)) {
         throw restError('d1_rest_forbidden_statement', `batch statement ${index} uses transaction control or PRAGMA`);
       }
+      parts.push(inlineParams(statement.sql, statement.params));
     }
-    const results = await post(statements.map(({sql, params}) => ({sql, params})));
+    // One multi-statement string, no params key: the endpoint rejects both
+    // array bodies and params with multiple statements (see header).
+    const results = await post({sql: parts.join(';\n')});
     if (results.length !== statements.length) throw restError('d1_rest_invalid_result', 'D1 batch result count does not match the statement count');
     return results.map((entry, index) => {
       if (!entry || entry.success !== true) {
