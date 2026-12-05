@@ -44,7 +44,10 @@ const CHECKPOINT = "s2s-c1-freeze-checkpoint-001";
 
 function makeClock() {
   let nowMs = Date.parse("2026-12-01T00:00:00.000Z");
-  const now = () => new Date(nowMs);
+  // Ticking clock: each now() call advances 1ms, mirroring real time so
+  // the entry pre-check receipt and the T1 receipt built later carry
+  // different timestamps (and therefore different digests).
+  const now = () => new Date(nowMs++);
   return {
     now,
     advance(ms) { nowMs += ms; },
@@ -312,6 +315,7 @@ test("admin-route isolation: the entry source never references the admin route o
   const specifiers = [...source.matchAll(/from\s+"([^"]+)"/g)].map((match) => match[1]);
   const allowedShared = new Set([
     "../../server/services/platform/c1-agent-writer-authority.mjs",
+    "../../server/services/platform/d1-card8-delta-journal.mjs",
     "../../server/services/platform/d1-stage2-freeze-drain.mjs",
     "../../server/services/platform/d1-stage2-credential-reconciliation.mjs",
     "../../server/services/platform/d1-stage2-source-manifest.mjs",

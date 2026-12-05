@@ -102,6 +102,7 @@ import {
   ensureCredentialVersionTracking,
   verifyCredentialVersionManifest,
 } from "../../server/services/platform/d1-stage2-credential-reconciliation.mjs";
+import { ensureDeltaJournal } from "../../server/services/platform/d1-card8-delta-journal.mjs";
 import { SNAPSHOT_FIXTURE_DDL } from "../../server/services/platform/d1-stage2-source-manifest.mjs";
 
 const DEFAULT_SNAPSHOT_ID = "s2s-c1-freeze-001";
@@ -255,6 +256,13 @@ export function createC1FreezeFixture({ now = () => new Date(), withCredentialTr
   if (withCredentialTracking) {
     ensureCredentialVersionTracking(db);
   }
+  // The production executor A2 creates the delta journal tables before
+  // the freeze; the synthetic path has no A2, so create them here —
+  // before any HWM observation or bundle — so freeze()'s own
+  // ensureDeltaJournal stays a no-op and the bundle HWM and the fresh
+  // T1 receipt HWM see the same table set (FL-005 D-2: the journal
+  // tables are deliberately NOT excluded from the HWM).
+  ensureDeltaJournal(db);
   const seedCredentialRow = ({ requestId, channelRef, credentialRef }) => {
     db.prepare(`insert into platform_portal_edge_credentials (request_id, edge_channel_ref, edge_credential_ref, edge_material_digest, ordinal) values (?, ?, ?, ?, ?)`)
       .run(requestId, channelRef, credentialRef, "sha256:s2s-synthetic-material", 0);
