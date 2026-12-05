@@ -39,7 +39,12 @@ export function createD1SignedReceiptAdapter({pinned,publicKey,query,queryReturn
  async function read(intent){
    const row=await readAuthority(intent,query,select,[intent,intent,intent]);
    if(!Number.isSafeInteger(row.event_count)||row.event_count<0)fail('target_readback_invalid');
-   return {...identityAndAuthority(intent,row),eventCount:row.event_count,prepareProof:row.prepared,activationProof:row.activated,abortProof:row.aborted};
+   // D-2 (E4 v2 §3.1): `verified:true` states that this readback passed
+   // identity confirmation (assureIdentity) plus the structural checks in
+   // readAuthority and the event_count check above. It is NOT a signature
+   // verification and NOT a freshness claim; proof truth still rests on
+   // the operator's matches() comparison against the locally signed record.
+   return {...identityAndAuthority(intent,row),eventCount:row.event_count,prepareProof:row.prepared,activationProof:row.activated,abortProof:row.aborted,verified:true};
  }
  async function readReturn(intent) {
    const row=await readAuthority(intent,queryReturn,selectReturn,[intent,intent]);
@@ -49,9 +54,11 @@ export function createD1SignedReceiptAdapter({pinned,publicKey,query,queryReturn
      digest(row.returned)&&digest(row.source_proof)&&digest(row.recovery_proof)&&row.activated!==null&&
      Number.isSafeInteger(row.recovery_epoch)&&row.recovery_epoch>=1&&row.return_accepted_epoch===0;
    if(!validReturn)fail('target_readback_invalid');
+   // D-2 (E4 v2 §3.1): same `verified` meaning as read() — identity +
+   // structural checks passed, including the return-field checks above.
    return {...identityAndAuthority(intent,row),activationProof:row.activated,returnProof:row.returned,
      returnSourceProof:row.source_proof,returnRecoveryProof:row.recovery_proof,returnRecoveryEpoch:row.recovery_epoch,
-     returnAcceptedEpoch:row.return_accepted_epoch};
+     returnAcceptedEpoch:row.return_accepted_epoch,verified:true};
  }
  async function apply({record,signature}){
    record=Object.freeze({...record});
