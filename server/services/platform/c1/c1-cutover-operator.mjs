@@ -30,7 +30,13 @@ export function createC1Operator({mode,source,target,pinned,now=Date.now,withOpe
    try{return source.state();}catch{return null;}
  }
  const prepareDigest=(signed,basis)=>digest({...signed.record,kind:'prepare',sourcePhase:'FROZEN',sourceEpoch:basis.frozenEpoch,sourceProof:basis.t1});
- const report=(status,details={})=>({status,trafficOpened:false,...details});
+ // S1 (E4 v2 §2.1 point 4, direction (i)): an operator report of
+ // `stop_unknown` must carry `retainLock:true` so that `createC1HostLock`
+ // keeps the host lock instead of releasing it. Every other report is an
+ // explicit terminal state and releases the lock.
+ const report=(status,details={})=>status==='stop_unknown'
+   ? {status,retainLock:true,trafficOpened:false,...details}
+   : {status,trafficOpened:false,...details};
  function matches(x,signed,phase){
    return x?.phase===phase&&x.epoch===signed.record.sourceEpoch&&x.intent===signed.record.intent&&
      (phase==='FROZEN'?x.prepareProof:x.activationProof)===digest(signed.record);
