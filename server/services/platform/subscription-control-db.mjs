@@ -2297,6 +2297,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function enqueuePortalRegistrationWelcomeCoinGrant(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = normalizePortalRegistrationWelcomeCoinGrantEnqueue(input);
     const existing = findPortalRegistrationWelcomeCoinGrantsByImmutableUniqueFields(record);
     if (existing.length > 0) {

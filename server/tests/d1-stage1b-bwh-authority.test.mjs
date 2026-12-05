@@ -16,20 +16,13 @@ import { join } from "node:path";
 
 import {
   WRITER_PHASES,
-  assertT6ReturnEvidence,
   assertWritable,
   ensureWriterAuthority,
   guardedTransaction,
   parseWriterEpoch,
   readWriterAuthority,
   transitionWriterAuthority,
-  T6_D1_DISPOSITION_FLIP_TO_BWH,
 } from "../services/platform/single-writer-authority.mjs";
-import {
-  ensureWriterAuthority as ensureAgentWriterAuthority,
-  readWriterAuthority as readAgentWriterAuthority,
-  transitionWriterAuthority as transitionAgentWriterAuthority,
-} from "../services/platform/c1-agent-writer-authority.mjs";
 import {
   buildFreezeReceipt,
   verifyFreezeReceipt,
@@ -915,95 +908,4 @@ test("S1B-WALLET-2: a frozen authority rejects the wallet retry before any ledge
   );
   const entries = wallet.listLedgerEntries({ walletRef: first.walletRef });
   assert.equal(entries.length, 1);
-});
-
-// --- PR-7: T6 single-use return transfer (G-6 option 2), guard level ---
-// The coordinator tests prove the gates; these tests prove the guard
-// itself: bare RECOVERY -> BWH_ACTIVE is still blocked (T4), a valid T6
-// bundle opens exactly that one transition, and a malformed bundle is
-// refused without moving the phase. Both twins are covered directly.
-
-function t6GuardEvidence(overrides = {}) {
-  return {
-    snapshotId: "s2s-t6-guard-001",
-    yiApprovalRef: "s2s-yi-approval-t6-001",
-    rejectionReceiptDigest: "c".repeat(64),
-    differenceExplanationsDigest: "d".repeat(64),
-    d1Disposition: "flip-to-bwh",
-    credentialManifestDispositionRef: "s2s-credential-manifest-t6-001",
-    ...overrides,
-  };
-}
-
-function driveGuardToRecovery(db, transition = transitionWriterAuthority) {
-  transition(db, { to: "FROZEN", now: nowFn });
-  transition(db, { to: "D1_ACTIVE", now: nowFn });
-  return transition(db, { to: "RECOVERY", now: nowFn });
-}
-
-test("S1B-T6-1: RECOVERY -> BWH_ACTIVE with a valid T6 bundle lands BWH_ACTIVE epoch 5", (t) => {
-  const db = memoryDb(t);
-  ensureWriterAuthority(db, { now: nowFn });
-  driveGuardToRecovery(db);
-  assert.deepEqual([readWriterAuthority(db).phase, readWriterAuthority(db).epoch], ["RECOVERY", 4]);
-  const next = transitionWriterAuthority(db, { to: "BWH_ACTIVE", t6Evidence: t6GuardEvidence(), now: nowFn });
-  assert.equal(next.phase, "BWH_ACTIVE");
-  assert.equal(next.authority, "BWH");
-  assert.equal(next.epoch, 5);
-  assert.deepEqual([readWriterAuthority(db).phase, readWriterAuthority(db).epoch], ["BWH_ACTIVE", 5]);
-});
-
-test("S1B-T6-2: RECOVERY -> BWH_ACTIVE without a bundle is still blocked; a malformed bundle is invalid", (t) => {
-  const db = memoryDb(t);
-  ensureWriterAuthority(db, { now: nowFn });
-  driveGuardToRecovery(db);
-  assert.throws(
-    () => transitionWriterAuthority(db, { to: "BWH_ACTIVE", now: nowFn }),
-    (error) => {
-      assertWriterError(error, "writer_transition_blocked");
-      return true;
-    },
-  );
-  assert.deepEqual([readWriterAuthority(db).phase, readWriterAuthority(db).epoch], ["RECOVERY", 4]);
-  const malformed = [
-    null,
-    "s2s-not-an-object",
-    t6GuardEvidence({ snapshotId: "" }),
-    t6GuardEvidence({ yiApprovalRef: "" }),
-    t6GuardEvidence({ rejectionReceiptDigest: "c".repeat(63) }),
-    t6GuardEvidence({ differenceExplanationsDigest: "z".repeat(64) }),
-    t6GuardEvidence({ d1Disposition: "keep-recovery" }),
-    t6GuardEvidence({ credentialManifestDispositionRef: "" }),
-  ];
-  for (const evidence of malformed) {
-    assert.throws(
-      () => transitionWriterAuthority(db, { to: "BWH_ACTIVE", t6Evidence: evidence, now: nowFn }),
-      (error) => {
-        assertWriterError(error, "writer_t6_evidence_invalid");
-        return true;
-      },
-      `malformed T6 bundle must be refused: ${JSON.stringify(evidence)?.slice(0, 80)}`,
-    );
-    assert.deepEqual([readWriterAuthority(db).phase, readWriterAuthority(db).epoch], ["RECOVERY", 4]);
-  }
-  // The shape validator itself agrees with the guard.
-  assert.equal(assertT6ReturnEvidence(t6GuardEvidence()).d1Disposition, T6_D1_DISPOSITION_FLIP_TO_BWH);
-  assert.equal(T6_D1_DISPOSITION_FLIP_TO_BWH, "flip-to-bwh");
-});
-
-test("S1B-T6-3: the agent twin guard enforces the same T6 rule on its own table", (t) => {
-  const db = memoryDb(t);
-  ensureAgentWriterAuthority(db, { now: nowFn });
-  driveGuardToRecovery(db, transitionAgentWriterAuthority);
-  assert.deepEqual([readAgentWriterAuthority(db).phase, readAgentWriterAuthority(db).epoch], ["RECOVERY", 4]);
-  assert.throws(
-    () => transitionAgentWriterAuthority(db, { to: "BWH_ACTIVE", now: nowFn }),
-    (error) => {
-      assertWriterError(error, "writer_transition_blocked");
-      return true;
-    },
-  );
-  const next = transitionAgentWriterAuthority(db, { to: "BWH_ACTIVE", t6Evidence: t6GuardEvidence(), now: nowFn });
-  assert.deepEqual([next.phase, next.authority, next.epoch], ["BWH_ACTIVE", "BWH", 5]);
-  assert.deepEqual([readAgentWriterAuthority(db).phase, readAgentWriterAuthority(db).epoch], ["BWH_ACTIVE", 5]);
 });

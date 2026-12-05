@@ -24,7 +24,6 @@ const migrationPaths = [
   fileURLToPath(new URL("../migrations/0004_identity_bindings_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0005_writer_authority_guard_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0006_writer_authority_insert_guard_slice.sql", import.meta.url)),
-  fileURLToPath(new URL("../migrations/0007_t6_return_transfer_guard_slice.sql", import.meta.url)),
 ];
 
 export async function applyMigration(db) {

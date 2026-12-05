@@ -8,12 +8,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import Database from "better-sqlite3";
 
-import { ensureWriterAuthority, readWriterAuthority } from "../services/platform/single-writer-authority.mjs";
+import { ensureWriterAuthority, readWriterAuthority, transitionWriterAuthority } from "../services/platform/single-writer-authority.mjs";
 import {
   ensureWriterAuthority as ensureAgentWriterAuthority,
+  readWriterAuthority as readAgentWriterAuthority,
 } from "../services/platform/c1-agent-writer-authority.mjs";
 import {
   createFreezeDrainCoordinator as createAgentCoordinator,
@@ -35,12 +38,11 @@ import {
   CREDENTIAL_VERSION_TRIGGERS,
 } from "../services/platform/d1-stage2-credential-reconciliation.mjs";
 import { SNAPSHOT_FIXTURE_DDL } from "../services/platform/d1-stage2-source-manifest.mjs";
-import { readHighWaterMark } from "../services/platform/writer-freeze-receipt.mjs";
-import { verifyV5FreezeHwm, recomputeV5EvidenceDigest } from "../services/platform/writer-freeze-receipt.mjs";
+import { canonicalJson, readHighWaterMark } from "../services/platform/writer-freeze-receipt.mjs";
+import { verifyV5FreezeHwm, recomputeV5EvidenceDigest, verifyV5ResumeGate } from "../services/platform/writer-freeze-receipt.mjs";
 import { ensureDeltaJournal } from "../services/platform/d1-card8-delta-journal.mjs";
 import {
   FREEZE_DRAIN_COORDINATOR_VERSION,
-  FREEZE_DRAIN_TRANSITIONS,
   ROLLBACK_TRIGGERS,
   VERIFICATION_CHECK_IDS,
   buildSnapshotGateManifest,
@@ -70,8 +72,8 @@ function makeClock(t) {
   };
 }
 
-function makeDb(t) {
-  const db = new Database(":memory:");
+function makeDb(t, path = ":memory:") {
+  const db = new Database(path);
   t.after(() => { if (db.open) db.close(); });
   db.exec(`create table s2s_items (id integer primary key, value text not null, updated_at text not null);
     create table s2s_notes (id integer primary key, body text not null);`);
@@ -624,7 +626,7 @@ test("T-1 freeze refuses a readiness bundle built for a different snapshot (T)",
 // --- N5 (PR #932 r4701898636): T1 re-verifies the credential
 // manifest against the A2/A3 bundle baseline. The window under test
 // is A3 -> T1: a rotation landing after the bundle is built must
-// refuse the freeze, even though the HWM cannot see it. Assertions
+// refuse the freeze with a credential-specific error. Assertions
 // compare derived values (live manifest hash, live HWM, phase);
 // no epoch / snapshot / hash value is hardcoded as a pass criterion.
 
@@ -685,7 +687,7 @@ test("N5-c missing credential tracking at T1 refuses the freeze (fail-closed)", 
   assert.equal(coordinator.readLog().length, 0);
 });
 
-test("N5-d in-place rotation refuses even though the credential table's HWM entry does not move", (t) => {
+test("N5-d in-place rotation moves the content digest and retains the credential-specific refusal", (t) => {
   const { db, coordinator, clock } = makeCoordinator(t);
   const bundle = buildBundle(db);
   const credentialMark = (hwm) => hwm.tables.find((entry) => entry.table === "platform_portal_edge_credentials");
@@ -693,12 +695,11 @@ test("N5-d in-place rotation refuses even though the credential table's HWM entr
   db.prepare("update platform_portal_edge_credentials set edge_credential_ref = ?, edge_material_digest = ? where request_id = ? and edge_channel_ref = ?").run(
     "s2s-cred-001-rotated", "sha256:s2s-rotated-material", "s2s-request-001", "s2s-channel-a",
   );
-  // The rotation is invisible to the HWM for the credentials table
-  // itself: same row count, and the table carries no updated_at.
-  // (Only the version table's trigger timestamp can move, which is
-  // the tracking working — not the HWM seeing the rotation.)
-  assert.deepEqual(credentialMark(readHighWaterMark(db)), markBefore);
-  assert.deepEqual(credentialMark(readHighWaterMark(db)), credentialMark(bundle.receipts.writeLock.receipt.highWaterMark));
+  const markAfter = credentialMark(readHighWaterMark(db));
+  assert.deepEqual(markBefore, credentialMark(bundle.receipts.writeLock.receipt.highWaterMark));
+  assert.equal(markAfter.rowCount, markBefore.rowCount);
+  assert.equal(markAfter.maxUpdatedAt, markBefore.maxUpdatedAt);
+  assert.notEqual(markAfter.contentSha256, markBefore.contentSha256);
   assert.equal(codeOf(() => coordinator.freeze(n5FreezeArgs(db, clock, bundle))), "freeze_credential_version_moved");
   assert.equal(readWriterAuthority(db).phase, "BWH_ACTIVE");
   assert.equal(coordinator.readLog().length, 0);
@@ -723,6 +724,69 @@ test("N5-f a non-credential write between A3 and T1 refuses the freeze (HWM belt
   assert.equal(codeOf(() => coordinator.freeze(n5FreezeArgs(db, clock, bundle))), "freeze_t1_hwm_moved");
   assert.equal(readWriterAuthority(db).phase, "BWH_ACTIVE");
   assert.equal(coordinator.readLog().length, 0);
+});
+
+test("R-4b T1 refuses a same-count change to a table without updated_at", (t) => {
+  const { db, coordinator, clock } = makeCoordinator(t);
+  const bundle = buildBundle(db);
+  const result = db.prepare("update s2s_notes set body = 'changed' where id = 1").run();
+  assert.equal(result.changes, 1);
+  assert.equal(codeOf(() => coordinator.freeze(n5FreezeArgs(db, clock, bundle))), "freeze_t1_hwm_moved");
+  assert.equal(readWriterAuthority(db).phase, "BWH_ACTIVE");
+  assert.equal(coordinator.readLog().length, 0);
+});
+
+test("T1 protects the sampled HWM until phase and receipt commit", async (t) => {
+  for (const [name, createCoordinator, readAuthority] of [
+    ["global", createFreezeDrainCoordinator, readWriterAuthority],
+    ["C1", createAgentCoordinator, readAgentWriterAuthority],
+  ]) {
+    await t.test(name, (t) => {
+      const directory = mkdtempSync(join(tmpdir(), "flylink-t1-lock-"));
+      const dbPath = join(directory, "source.sqlite");
+      const db = makeDb(t, dbPath);
+      const contender = new Database(dbPath, { timeout: 0 });
+      t.after(() => {
+        contender.close();
+        if (db.open) db.close();
+        rmSync(directory, { recursive: true, force: true });
+      });
+      ensureAgentWriterAuthority(db);
+      const clock = makeClock(t);
+      const coordinator = createCoordinator(db, { snapshotId: SNAPSHOT, now: clock.now });
+      const bundle = buildBundle(db);
+      const lateWrite = contender.prepare("update s2s_notes set body = 'late' where id = 1");
+      const prepare = db.prepare.bind(db);
+      let readingHwm = false;
+      db.prepare = (sql) => {
+        if (sql.startsWith("select name from main.sqlite_master")) readingHwm = true;
+        return prepare(sql);
+      };
+      const transaction = db.transaction.bind(db);
+      let competingWrite;
+      db.transaction = (work) => {
+        // Once the HWM scan begins, the next transaction is the phase and
+        // receipt write. Probe from a separate connection at its boundary.
+        if (readingHwm && competingWrite === undefined) {
+          try {
+            lateWrite.run();
+            competingWrite = "committed";
+          } catch (error) {
+            competingWrite = error.code ?? error.message;
+          }
+        }
+        return transaction(work);
+      };
+
+      const result = coordinator.freeze(n5FreezeArgs(db, clock, bundle));
+      assert.equal(competingWrite, "SQLITE_BUSY");
+      assert.deepEqual(readHighWaterMark(contender), result.freezeReceipt.highWaterMark);
+      const { phase, epoch } = readAuthority(contender);
+      assert.deepEqual([phase, epoch], ["FROZEN", result.freezeReceipt.epoch + 1]);
+      assert.equal(result.coordinatorReceipt.gateRefs.freezeReceiptDigest, result.freezeReceipt.receiptDigest);
+      assert.equal(coordinator.readLog().length, 1);
+    });
+  }
 });
 
 // --- Coordinator state machine: S-1..S-16 ---------------------------------
@@ -1412,6 +1476,46 @@ test("PR6-R-05 a v1 receipt refuses the v5-r1 observation with freeze_v5_hwm_def
   })), "freeze_v5_hwm_definition_mismatch");
 });
 
+test("R1 requires the current round's T1 digest on the master side", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const args = resumeArgs(ctx, recovery);
+  const logLength = ctx.coordinator.readLog().length;
+  for (const expectedReceiptDigest of [undefined, "invalid", "0".repeat(64)]) {
+    assert.throws(() => verifyV5ResumeGate(ctx.db, {
+      ...args,
+      snapshotId: SNAPSHOT,
+      frozenEpoch: args.freezeReceipt.epoch + 1,
+      evidenceKind: "master",
+      expectedReceiptDigest,
+      now: ctx.clock.now,
+    }), { code: "freeze_v5_round_mismatch" });
+  }
+  assertStillInRecovery(ctx, recovery, logLength);
+});
+
+test("R1 requires a current content HWM and consistent digests on the master side", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const evidence = r1Evidence(ctx);
+  const { tables, totalRows } = evidence.freshHwm;
+  const legacyMark = {
+    tables: tables.map(({ table, rowCount, maxUpdatedAt }) => ({ table, rowCount, maxUpdatedAt })),
+    totalRows,
+  };
+  const logLength = ctx.coordinator.readLog().length;
+  for (const fields of [
+    { freshHwm: legacyMark, freshHwmDigest: createHash("sha256").update(canonicalJson(legacyMark)).digest("hex") },
+    { freshHwmDigest: "0".repeat(64) },
+    { receiptHwmDigest: "0".repeat(64) },
+  ]) {
+    const observation = { ...evidence, ...fields };
+    observation.evidenceDigest = recomputeV5EvidenceDigest(observation);
+    assert.throws(() => ctx.coordinator.resumeToD1(resumeArgsWith(ctx, recovery, observation)), {
+      code: "freeze_v5_evidence_missing",
+    });
+  }
+  assertStillInRecovery(ctx, recovery, logLength);
+});
+
 test("PR6-R-06 a T1 receipt from another round refuses with freeze_v5_round_mismatch", (t) => {
   const { recovery, ...ctx } = driveToRecovery(t);
   const evidence = r1Evidence(ctx);
@@ -1573,149 +1677,102 @@ test("G1-T7 coordinator-first order no longer mis-reports freeze_t1_hwm_moved (D
   }
 });
 
-// --- PR-7: T6 single-use return transfer (G-6 option 2) ----------------
-// H1 §10 R-14/R-15 (T6 path) + gap-fill §2.1.2 audit cases. The c1 side
-// mirrors the happy path + gate refusal in c1-v5-freeze-hwm-gate.test.mjs.
-// Acceptance ⑤'s D1 side (D1 row flips to BWH/BWH_ACTIVE/epoch+1) is
-// covered by the trigger test d1-t6-authority-trigger.test.mjs — the
-// coordinator only flips the BWH row (it never touches D1), and the D1
-// flip is an execution-time step authorized by the T6 receipt.
-
-function t6Evidence(overrides = {}) {
-  return {
-    yiApprovalRef: "s2s-yi-approval-t6-001",
-    rejectionReceiptDigest: "c".repeat(64),
-    differenceExplanationsDigest: "d".repeat(64),
+test("T6 reserves one recovery, requires independent target proof, and survives coordinator restart", async t => {
+  const { db, clock, recovery } = driveToRecovery(t);
+  let target;
+  const options = { snapshotId: SNAPSHOT, now: clock.now, readT6Target: async () => target };
+  const coordinator = createFreezeDrainCoordinator(db, options);
+  const input = {
+    intent: "s2s-t6-1",
+    targetId: "s2s-target-1",
+    targetVersion: "s2s-worker-1",
+    activationProof: "a".repeat(64),
+    returnExpiresAt: clock.now().getTime() + 60000,
+    observedRecoveryEpoch: recovery.toEpoch,
+    approvedRecoveryProof: recovery.receiptDigest,
+    recoveryAcceptedEpoch: 0,
+    yiApprovalRef: "s2s-yi-approved",
+    rejectionReceiptDigest: "b".repeat(64),
+    differenceExplanationsDigest: "c".repeat(64),
     d1Disposition: "flip-to-bwh",
-    credentialManifestDispositionRef: "s2s-credential-manifest-t6-001",
-    ...overrides,
+    credentialManifestDispositionRef: "s2s-credential-disposition",
   };
-}
+  assert.throws(() => coordinator.prepareT6Return({ ...input, observedRecoveryEpoch: recovery.toEpoch - 1 }),
+    { code: "freeze_t6_recovery_changed" });
+  assert.throws(() => coordinator.prepareT6Return({ ...input, approvedRecoveryProof: "f".repeat(64) }),
+    { code: "freeze_t6_recovery_changed" });
+  assert.throws(() => coordinator.prepareT6Return({ ...input, recoveryAcceptedEpoch: 1 }),
+    { code: "freeze_t6_binding_invalid" });
+  const prepared = coordinator.prepareT6Return(input);
+  assert.equal(prepared.status, "pending");
+  assert.equal(prepared.recoveryProof, recovery.receiptDigest);
+  assert.deepEqual(coordinator.prepareT6Return(input), prepared);
+  assert.throws(() => coordinator.prepareT6Return({ ...input, targetId: "s2s-other-target" }),
+    { code: "freeze_t6_reservation_conflict" });
+  assert.throws(() => transitionWriterAuthority(db, { to: "BWH_ACTIVE", expectedEpoch: prepared.fromEpoch }),
+    { code: "writer_transition_blocked" });
+  assert.throws(() => transitionWriterAuthority(db, { to: "D1_ACTIVE", expectedEpoch: prepared.fromEpoch }),
+    /writer_authority_transition_denied/);
+  await assert.rejects(coordinator.finalizeT6Return(prepared.operationId), { code: "freeze_t6_target_unconfirmed" });
 
-function driveSecondRoundToRecovery(t, ctx) {
-  // Post-T6 (BWH_ACTIVE, same snapshotId): re-freeze, re-bind, re-switch
-  // and re-enter recovery with the same coordinator, so the log-scan
-  // single-use rule can be exercised against a fresh rejection.
-  const again = ctx.coordinator.freeze({
-    readinessBundle: buildBundle(ctx.db),
-    coverageMatrix: closedCoverage(),
-    drainTracker: drainedTracker(ctx.clock),
-    checkpointId: CHECKPOINT,
+  const targetProof = "d".repeat(64);
+  assert.equal(coordinator.claimT6ReturnAttempt(prepared.operationId, targetProof).claimed, true);
+  const restarted = createFreezeDrainCoordinator(db, options);
+  assert.equal(restarted.claimT6ReturnAttempt(prepared.operationId, targetProof).claimed, false);
+  target = {
+    intent: prepared.intent, target: prepared.targetId, version: prepared.targetVersion,
+    authority: "BWH", phase: "BWH_ACTIVE", epoch: prepared.toEpoch, acceptedEpoch: 0,
+    activationProof: prepared.activationProof, returnSourceProof: prepared.operationId, returnProof: "e".repeat(64),
+  };
+  await assert.rejects(restarted.finalizeT6Return(prepared.operationId), { code: "freeze_t6_target_unconfirmed" });
+  assert.equal(restarted.currentAuthority().phase, "RECOVERY");
+  target.returnProof = targetProof;
+  const completed = await restarted.finalizeT6Return(prepared.operationId);
+  assert.equal(completed.status, "finalized");
+  assert.equal(completed.sourceAuthority.phase, "BWH_ACTIVE");
+  assert.equal(completed.sourceAuthority.epoch, target.epoch);
+  assert.equal(completed.sourceReceiptDigest, readCoordinatorLog(db).at(-1).receiptDigest);
+  assert.deepEqual(verifyCoordinatorLog(db), { valid: true, entries: 4 });
+  target = undefined;
+  clock.advance(120000);
+  const resumedAgain = createFreezeDrainCoordinator(db, options);
+  assert.deepEqual(await resumedAgain.finalizeT6Return(prepared.operationId), completed);
+  assert.deepEqual(resumedAgain.readT6Return(prepared.operationId), completed);
+});
+
+test("T6 retains the BWH fence if approval expires during independent target readback", async t => {
+  const { db, clock, recovery } = driveToRecovery(t);
+  const coordinator = createFreezeDrainCoordinator(db, {
+    snapshotId: SNAPSHOT,
+    now: clock.now,
+    async readT6Target(operation) {
+      clock.advance(1000);
+      return {
+        intent: operation.intent, target: operation.targetId, version: operation.targetVersion,
+        authority: "BWH", phase: "BWH_ACTIVE", epoch: operation.toEpoch, acceptedEpoch: 0,
+        activationProof: operation.activationProof, returnSourceProof: operation.operationId,
+        returnProof: operation.expectedReturnProof,
+      };
+    },
   });
-  const ctx2 = { ...ctx, result: again };
-  const { manifestDigest } = bindFrozenSnapshot(ctx2);
-  const evidence = precommitEvidence(ctx2);
-  ctx.coordinator.switchToD1({
-    deltaReport: appliedDelta(again.freezeReceipt.receiptDigest, SNAPSHOT, manifestDigest),
-    verificationReport: passingVerification(again.freezeReceipt.receiptDigest, SNAPSHOT, manifestDigest, `v5:${evidence.evidenceDigest}`),
-    c1ApprovalRef: "s2s-c1-approval-001",
-    handover: { verifiedBy: "s2s-reviewer-001", verifiedAt: "2026-11-21T00:05:00.000Z", receiptRef: "s2s-handover-001" },
-    freezeReceipt: again.freezeReceipt,
-    v5PrepareEvidence: evidence,
+  const operation = coordinator.prepareT6Return({
+    intent: "s2s-t6-expired",
+    targetId: "s2s-target-1",
+    targetVersion: "s2s-worker-1",
+    activationProof: "a".repeat(64),
+    observedRecoveryEpoch: recovery.toEpoch,
+    approvedRecoveryProof: recovery.receiptDigest,
+    returnExpiresAt: clock.now().getTime() + 1000,
+    recoveryAcceptedEpoch: 0,
+    yiApprovalRef: "s2s-yi-approved",
+    rejectionReceiptDigest: "b".repeat(64),
+    differenceExplanationsDigest: "c".repeat(64),
+    d1Disposition: "flip-to-bwh",
+    credentialManifestDispositionRef: "s2s-credential-disposition",
   });
-  const { coordinatorReceipt: recovery2 } = ctx.coordinator.enterRecovery({ trigger: "post-switch-mismatch" });
-  return { ...ctx2, recovery: recovery2 };
-}
-
-test("PR7-T6-01 return via T6: RECOVERY epoch 4 -> BWH_ACTIVE epoch 5, T6 receipt in the hash-chained log", (t) => {
-  const { recovery, ...ctx } = driveToRecovery(t);
-  const result = ctx.coordinator.returnToBwhViaT6(t6Evidence());
-  assert.equal(result.transitionId, "T6");
-  assert.deepEqual([result.authority.phase, result.authority.epoch], ["BWH_ACTIVE", 5]);
-  assert.match(result.epochNote, /4 -> 5/);
-  assert.match(result.epochNote, /BWH\/BWH_ACTIVE\/5/);
-  const receipt = result.coordinatorReceipt;
-  assert.equal(receipt.transitionId, "T6");
-  assert.deepEqual([receipt.from, receipt.to, receipt.fromEpoch, receipt.toEpoch], ["RECOVERY", "BWH_ACTIVE", 4, 5]);
-  assert.equal(receipt.snapshotId, SNAPSHOT);
-  assert.equal(receipt.gateRefs.yiApprovalRef, "s2s-yi-approval-t6-001");
-  assert.equal(receipt.gateRefs.rejectionReceiptDigest, "c".repeat(64));
-  assert.equal(receipt.gateRefs.differenceExplanationsDigest, "d".repeat(64));
-  assert.equal(receipt.gateRefs.d1Disposition, "flip-to-bwh");
-  assert.equal(receipt.gateRefs.credentialManifestDispositionRef, "s2s-credential-manifest-t6-001");
-  assert.equal(receipt.gateRefs.recoveryEpoch, 4);
-  assert.equal(receipt.gateRefs.recoveryReceiptDigest, recovery.receiptDigest);
-  assert.deepEqual(verifyCoordinatorLog(ctx.db), { valid: true, entries: 4 });
-  const entries = ctx.coordinator.readLog();
-  assert.deepEqual(entries.map((entry) => entry.transitionId), ["T1", "T2", "T3", "T6"]);
-  assert.equal(entries.at(-1).receiptDigest, receipt.receiptDigest);
-  // BWH writes are fenced open again: the new round can start here.
-  assert.equal(readWriterAuthority(ctx.db).phase, "BWH_ACTIVE");
-});
-
-test("PR7-T6-02 T6 without any §3 gate is refused and the phase does not move", (t) => {
-  const cases = [
-    [{}, "yi-approval"],
-    [t6Evidence({ yiApprovalRef: "" }), "yi-approval"],
-    [t6Evidence({ rejectionReceiptDigest: "c".repeat(63) }), "rejection-receipt"],
-    [t6Evidence({ rejectionReceiptDigest: "not-hex" }), "rejection-receipt"],
-    [t6Evidence({ differenceExplanationsDigest: "z".repeat(64) }), "difference-explanations"],
-    // The rejected C-5 option (keep the D1 row at RECOVERY) is not a
-    // valid disposition: only the decided flip-to-bwh is accepted.
-    [t6Evidence({ d1Disposition: "keep-recovery" }), "d1-disposition"],
-    [t6Evidence({ credentialManifestDispositionRef: "" }), "credential-manifest-disposition"],
-  ];
-  for (const [evidence, gate] of cases) {
-    const { db, coordinator } = driveToRecovery(t);
-    assert.equal(codeOf(() => coordinator.returnToBwhViaT6(evidence)), "freeze_t6_gate_missing", `missing ${gate} must refuse`);
-    assert.deepEqual([readWriterAuthority(db).phase, readWriterAuthority(db).epoch], ["RECOVERY", 4]);
-    assert.equal(coordinator.readLog().length, 3);
-    assert.equal(coordinator.readLog().at(-1).transitionId, "T3");
-  }
-});
-
-test("PR7-T6-03 T6 is single-use per approval bundle; a new approval bundle works in the next round", (t) => {
-  const { recovery, ...ctx } = driveToRecovery(t);
-  const first = ctx.coordinator.returnToBwhViaT6(t6Evidence());
-  assert.deepEqual([first.authority.phase, first.authority.epoch], ["BWH_ACTIVE", 5]);
-  // A repeat in the same round is refused by the phase check.
-  assert.equal(codeOf(() => ctx.coordinator.returnToBwhViaT6(t6Evidence())), "freeze_coordinator_wrong_state");
-  assert.deepEqual(verifyCoordinatorLog(ctx.db), { valid: true, entries: 4 });
-  // Drive the same snapshotId through a second full round to RECOVERY.
-  const round2 = driveSecondRoundToRecovery(t, ctx);
-  assert.deepEqual([readWriterAuthority(round2.db).phase, readWriterAuthority(round2.db).epoch], ["RECOVERY", 8]);
-  // Re-consuming the first round's approval bundle is refused by the
-  // log scan, even though the phase is RECOVERY again.
-  assert.equal(codeOf(() => round2.coordinator.returnToBwhViaT6(t6Evidence())), "freeze_t6_already_consumed");
-  assert.deepEqual([readWriterAuthority(round2.db).phase, readWriterAuthority(round2.db).epoch], ["RECOVERY", 8]);
-  // A fresh §3 approval bundle (new rejection receipt digest) works.
-  const second = round2.coordinator.returnToBwhViaT6(t6Evidence({ rejectionReceiptDigest: "e".repeat(64) }));
-  assert.equal(second.transitionId, "T6");
-  assert.deepEqual([second.authority.phase, second.authority.epoch], ["BWH_ACTIVE", 9]);
-  assert.deepEqual(verifyCoordinatorLog(round2.db).valid, true);
-});
-
-test("PR7-T6-04 T6 from the wrong state is refused; T4 stays sealed in the table and in the method", (t) => {
-  const t4 = FREEZE_DRAIN_TRANSITIONS.find((entry) => entry.id === "T4");
-  assert.equal(t4.blocked, true);
-  assert.deepEqual(t4.gates, ["reverse-reconciliation", "yi-approval"]);
-  const t6 = FREEZE_DRAIN_TRANSITIONS.find((entry) => entry.id === "T6");
-  assert.deepEqual([t6.from, t6.to], ["RECOVERY", "BWH_ACTIVE"]);
-  assert.deepEqual(t6.gates, ["yi-approval", "rejection-receipt", "difference-explanations", "d1-disposition", "credential-manifest-disposition"]);
-  assert.equal(t6.blocked, undefined);
-  // BWH_ACTIVE, FROZEN and D1_ACTIVE all refuse T6 (wrong state).
-  const fresh = makeCoordinator(t);
-  assert.equal(codeOf(() => fresh.coordinator.returnToBwhViaT6(t6Evidence())), "freeze_coordinator_wrong_state");
-  const frozen = freezeHappy(t);
-  assert.equal(codeOf(() => frozen.coordinator.returnToBwhViaT6(t6Evidence())), "freeze_coordinator_wrong_state");
-  const d1 = driveToD1(t);
-  assert.equal(codeOf(() => d1.coordinator.returnToBwhViaT6(t6Evidence())), "freeze_coordinator_wrong_state");
-  // And T4 itself still always refuses, from RECOVERY too.
-  const { coordinator } = driveToRecovery(t);
-  assert.equal(codeOf(() => coordinator.returnToBwh()), "freeze_return_blocked");
-});
-
-test("PR7-T6-05 after T6 the same snapshot can start a full new freeze round (new T1, new epoch)", (t) => {
-  const { ...ctx } = driveToRecovery(t);
-  ctx.coordinator.returnToBwhViaT6(t6Evidence());
-  const again = ctx.coordinator.freeze({
-    readinessBundle: buildBundle(ctx.db),
-    coverageMatrix: closedCoverage(),
-    drainTracker: drainedTracker(ctx.clock),
-    checkpointId: CHECKPOINT,
-  });
-  assert.equal(again.transitionId, "T1");
-  assert.deepEqual([again.authority.phase, again.authority.epoch], ["FROZEN", 6]);
-  assert.notEqual(again.freezeReceipt.receiptDigest, ctx.result.freezeReceipt.receiptDigest);
-  assert.deepEqual(verifyCoordinatorLog(ctx.db), { valid: true, entries: 5 });
+  coordinator.claimT6ReturnAttempt(operation.operationId, "d".repeat(64));
+  await assert.rejects(coordinator.finalizeT6Return(operation.operationId), { code: "freeze_t6_window_expired" });
+  assert.equal(coordinator.readT6Return(operation.operationId).status, "pending");
+  assert.equal(coordinator.currentAuthority().phase, "RECOVERY");
+  assert.deepEqual(verifyCoordinatorLog(db), { valid: true, entries: 3 });
 });

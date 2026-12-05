@@ -11,9 +11,7 @@
 //   R-2  -> T-02 (write after T1 refuses at check #1's core)
 //   R-3  -> existing A2 freeze tests (frozen write lock), not repeated here
 //   R-4a -> T-12 (journal outlet A: journal rows are NOT excluded)
-//   R-4b -> NOT TESTED: no-`updated_at` table content change is
-//           undecided in the implementation plan §5. No test asserts
-//           either outcome (content-summary vs accept-blind-spot).
+//   R-4b -> T-03 (content update without changing row count or updated_at)
 //   R-5  -> T-03 (write between prepare and T2 refuses, rolls back)
 //   R-6  -> T-10 (refusal atomicity: phase/epoch/log/tip unchanged)
 //   R-7  -> T-06 (cross-round reuse refuses round_mismatch)
@@ -43,7 +41,9 @@ import {
   buildFreezeReceipt as buildC1FreezeReceipt,
   canonicalJson,
   readHighWaterMark as readAgentHighWaterMark,
+  recomputeV5EvidenceDigest,
   verifyV5FreezeHwm,
+  verifyV5ResumeGate,
 } from "../services/platform/c1/writer-freeze-receipt.mjs";
 import {
   buildWriteLockReceipt,
@@ -62,7 +62,6 @@ import { SNAPSHOT_FIXTURE_DDL } from "../services/platform/d1-stage2-source-mani
 import { ensureDeltaJournal, appendDeltaEntries } from "../services/platform/d1-card8-delta-journal.mjs";
 import {
   FREEZE_DRAIN_COORDINATOR_VERSION,
-  FREEZE_DRAIN_TRANSITIONS,
   VERIFICATION_CHECK_IDS,
   buildSnapshotGateManifest,
   buildWriterCoverageMatrix,
@@ -309,9 +308,16 @@ test("T-03 a write between prepare and T2 refuses the switch and rolls back (R-5
   const ctx = freezeHappy(t);
   const { manifestDigest } = bindFrozenSnapshot(ctx);
   const args = switchArgs(ctx, manifestDigest);
-  ctx.db.prepare("insert into s2s_notes (id, body) values (2, 'late')").run();
+  ctx.db.prepare("update s2s_notes set body = 'late' where id = 1").run();
   const logBefore = ctx.coordinator.readLog().length;
-  assert.equal(codeOf(() => ctx.coordinator.switchToD1(args)), "freeze_v5_hwm_mismatch");
+  assert.throws(() => ctx.coordinator.switchToD1(args), (error) => {
+    assert.equal(error.code, "freeze_v5_hwm_mismatch");
+    assert.deepEqual(error.detail, {
+      tableDiffs: [{ table: "s2s_notes", receiptRowCount: 1, freshRowCount: 1, rowCountDiff: 0 }],
+      totalRowsDiff: 0,
+    });
+    return true;
+  });
   assert.deepEqual([readAgentWriterAuthority(ctx.db).phase, readAgentWriterAuthority(ctx.db).epoch], ["FROZEN", 2]);
   assert.equal(ctx.coordinator.readLog().length, logBefore);
 });
@@ -621,6 +627,50 @@ test("PR6-R-01 normal round: R1 passes on the c1 side and gateRefs cite the v5-r
   );
 });
 
+test("R1 requires the current round's T1 digest on the C1 side", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const args = resumeArgsWith(ctx, recovery, r1Evidence(ctx));
+  const authority = readAgentWriterAuthority(ctx.db);
+  const log = ctx.coordinator.readLog();
+  for (const expectedReceiptDigest of [undefined, "invalid", "0".repeat(64)]) {
+    assert.throws(() => verifyV5ResumeGate(ctx.db, {
+      ...args,
+      snapshotId: SNAPSHOT,
+      frozenEpoch: args.freezeReceipt.epoch + 1,
+      evidenceKind: "c1",
+      expectedReceiptDigest,
+      now: ctx.clock.now,
+    }), { code: "freeze_v5_round_mismatch" });
+  }
+  assert.deepEqual(readAgentWriterAuthority(ctx.db), authority);
+  assert.deepEqual(ctx.coordinator.readLog(), log);
+});
+
+test("R1 requires a current content HWM and consistent digests on the C1 side", (t) => {
+  const { recovery, ...ctx } = driveToRecovery(t);
+  const evidence = r1Evidence(ctx);
+  const { tables, totalRows } = evidence.freshHwm;
+  const legacyMark = {
+    tables: tables.map(({ table, rowCount, maxUpdatedAt }) => ({ table, rowCount, maxUpdatedAt })),
+    totalRows,
+  };
+  const authority = readAgentWriterAuthority(ctx.db);
+  const log = ctx.coordinator.readLog();
+  for (const fields of [
+    { freshHwm: legacyMark, freshHwmDigest: sha256Hex(canonicalJson(legacyMark)) },
+    { freshHwmDigest: "0".repeat(64) },
+    { receiptHwmDigest: "0".repeat(64) },
+  ]) {
+    const observation = { ...evidence, ...fields };
+    observation.evidenceDigest = recomputeV5EvidenceDigest(observation);
+    assert.throws(() => ctx.coordinator.resumeToD1(resumeArgsWith(ctx, recovery, observation)), {
+      code: "freeze_v5_evidence_missing",
+    });
+  }
+  assert.deepEqual(readAgentWriterAuthority(ctx.db), authority);
+  assert.deepEqual(ctx.coordinator.readLog(), log);
+});
+
 test("PR6-R-02/R-03 c1: a business write after T2, or during RECOVERY, makes check #3 refuse", (t) => {
   // D1_ACTIVE window (after T2, before T3).
   const first = driveToD1(t);
@@ -678,77 +728,4 @@ test("PR6-R-14 c1: after a check #3 refusal, T4 and T5 stay unreachable; a repai
   assert.deepEqual([readAgentWriterAuthority(ctx.db).phase, readAgentWriterAuthority(ctx.db).epoch], ["RECOVERY", 4]);
   ctx.db.prepare("delete from s2s_notes where id = 2").run();
   assert.equal(ctx.coordinator.resumeToD1({ ...resumeArgsWith(ctx, recovery, r1Evidence(ctx)) }).authority.phase, "D1_ACTIVE");
-});
-
-// --- PR-7: T6 single-use return transfer (G-6 option 2), c1 mirror ----
-// Mirrors PR7-T6-01/02/04 on the c1 coordinator (agent authority table,
-// agent coordinator log). The log-scan single-use rule across a second
-// round is covered once, on the master side, in
-// d1-card9-freeze-drain-coordinator.test.mjs (identical method body,
-// verified by the twin diff); the D1 side of acceptance ⑤ is covered
-// by d1-t6-authority-trigger.test.mjs.
-
-function t6Evidence(overrides = {}) {
-  return {
-    yiApprovalRef: "s2s-yi-approval-t6-001",
-    rejectionReceiptDigest: "c".repeat(64),
-    differenceExplanationsDigest: "d".repeat(64),
-    d1Disposition: "flip-to-bwh",
-    credentialManifestDispositionRef: "s2s-credential-manifest-t6-001",
-    ...overrides,
-  };
-}
-
-test("PR7-T6-01 c1: return via T6 lands BWH_ACTIVE epoch 5 with the five gates in the log", (t) => {
-  const { recovery, ...ctx } = driveToRecovery(t);
-  const result = ctx.coordinator.returnToBwhViaT6(t6Evidence());
-  assert.equal(result.transitionId, "T6");
-  assert.deepEqual([result.authority.phase, result.authority.epoch], ["BWH_ACTIVE", 5]);
-  const receipt = result.coordinatorReceipt;
-  assert.equal(receipt.transitionId, "T6");
-  assert.deepEqual([receipt.from, receipt.to, receipt.fromEpoch, receipt.toEpoch], ["RECOVERY", "BWH_ACTIVE", 4, 5]);
-  assert.equal(receipt.gateRefs.yiApprovalRef, "s2s-yi-approval-t6-001");
-  assert.equal(receipt.gateRefs.rejectionReceiptDigest, "c".repeat(64));
-  assert.equal(receipt.gateRefs.differenceExplanationsDigest, "d".repeat(64));
-  assert.equal(receipt.gateRefs.d1Disposition, "flip-to-bwh");
-  assert.equal(receipt.gateRefs.credentialManifestDispositionRef, "s2s-credential-manifest-t6-001");
-  assert.equal(receipt.gateRefs.recoveryEpoch, 4);
-  assert.equal(receipt.gateRefs.recoveryReceiptDigest, recovery.receiptDigest);
-  assert.deepEqual(ctx.coordinator.verifyLog(), { valid: true, entries: 4 });
-  assert.deepEqual(ctx.coordinator.readLog().map((entry) => entry.transitionId), ["T1", "T2", "T3", "T6"]);
-  assert.deepEqual([readAgentWriterAuthority(ctx.db).phase, readAgentWriterAuthority(ctx.db).epoch], ["BWH_ACTIVE", 5]);
-});
-
-test("PR7-T6-02 c1: T6 without any §3 gate is refused and the phase does not move", (t) => {
-  const cases = [
-    [{}, "yi-approval"],
-    [t6Evidence({ yiApprovalRef: "" }), "yi-approval"],
-    [t6Evidence({ rejectionReceiptDigest: "c".repeat(63) }), "rejection-receipt"],
-    [t6Evidence({ differenceExplanationsDigest: "z".repeat(64) }), "difference-explanations"],
-    [t6Evidence({ d1Disposition: "keep-recovery" }), "d1-disposition"],
-    [t6Evidence({ credentialManifestDispositionRef: "" }), "credential-manifest-disposition"],
-  ];
-  for (const [evidence, gate] of cases) {
-    const { db, coordinator } = driveToRecovery(t);
-    assert.equal(codeOf(() => coordinator.returnToBwhViaT6(evidence)), "freeze_t6_gate_missing", `missing ${gate} must refuse`);
-    assert.deepEqual([readAgentWriterAuthority(db).phase, readAgentWriterAuthority(db).epoch], ["RECOVERY", 4]);
-    assert.equal(coordinator.readLog().length, 3);
-    assert.equal(coordinator.readLog().at(-1).transitionId, "T3");
-  }
-});
-
-test("PR7-T6-04 c1: a repeat T6 is refused by the phase check; T4 stays sealed in the table and in the method", (t) => {
-  const t4 = FREEZE_DRAIN_TRANSITIONS.find((entry) => entry.id === "T4");
-  assert.equal(t4.blocked, true);
-  assert.deepEqual(t4.gates, ["reverse-reconciliation", "yi-approval"]);
-  const t6 = FREEZE_DRAIN_TRANSITIONS.find((entry) => entry.id === "T6");
-  assert.deepEqual([t6.from, t6.to], ["RECOVERY", "BWH_ACTIVE"]);
-  assert.deepEqual(t6.gates, ["yi-approval", "rejection-receipt", "difference-explanations", "d1-disposition", "credential-manifest-disposition"]);
-  const { db, coordinator } = driveToRecovery(t);
-  assert.equal(codeOf(() => coordinator.returnToBwh()), "freeze_return_blocked");
-  coordinator.returnToBwhViaT6(t6Evidence());
-  assert.deepEqual([readAgentWriterAuthority(db).phase, readAgentWriterAuthority(db).epoch], ["BWH_ACTIVE", 5]);
-  assert.equal(codeOf(() => coordinator.returnToBwhViaT6(t6Evidence())), "freeze_coordinator_wrong_state");
-  assert.equal(codeOf(() => coordinator.returnToBwh()), "freeze_return_blocked");
-  assert.deepEqual(coordinator.verifyLog(), { valid: true, entries: 4 });
 });
