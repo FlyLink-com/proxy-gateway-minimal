@@ -1,7 +1,8 @@
 import {createHash, verify} from 'node:crypto';
 import {encode} from './c1-target-offline.mjs';
 import {createC1ScopedHandoff} from './c1-scoped-handoff.mjs';
-import {DRAIN_COLLECTOR_SCHEMA_VERSION, DRAIN_EVIDENCE_TYPE} from './c1-drain-collector.mjs';
+import {DRAIN_COLLECTOR_SCHEMA_VERSION, DRAIN_EVIDENCE_TYPE, verifyDrainHwmObservations} from './c1-drain-collector.mjs';
+import {verifyV5FreezeHwm} from './writer-freeze-receipt.mjs';
 
 const fields=['intent','source','target','scope','version','snapshot','t1','manifest','frozenEpoch'];
 const sha=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
@@ -57,20 +58,48 @@ export function requireC1Drain({evidence,basis,collectorKey,expectedDigest,now})
     d.inventories.nodeInventory!==r.nodeInventory||!d.inflight||!d.inflight.counts||
     d.inflight.counts.inflight!==r.inflight||d.inflight.counts.completed!==r.completed||
     d.inflight.counts.stopped!==r.stopped||d.inflight.counts.unresolved!==r.unresolved)fail('c1_drain_detail_binding_mismatch');
+ verifyDrainHwmObservations(d.hwm);
  return digest;
 }
 
-export function createDrainBoundC1Handoff({openSource,readSwitchReports,readDrain,collectorKey,expectedDrainDigest,now=Date.now,...opts}){
+export function createDrainBoundC1Handoff({openSource,readSwitchReports,readDrain,collectorKey,expectedDrainDigest,readFreezeReceipt,readSourceHighWaterMark,now=Date.now,...opts}){
  if(typeof readDrain!=='function'||!sha(expectedDrainDigest)||typeof openSource!=='function'||
     typeof readSwitchReports!=='function'||collectorKey?.asymmetricKeyType!=='ed25519'||
-    collectorKey.type!=='public'||collectorKey.equals(opts.publicKey))fail('c1_drain_gate_unconfigured');
+    collectorKey.type!=='public'||collectorKey.equals(opts.publicKey)
+    ||typeof readFreezeReceipt!=='function'||typeof readSourceHighWaterMark!=='function')fail('c1_drain_gate_unconfigured');
  const check=basis=>requireC1Drain({evidence:readDrain(basis),basis,collectorKey,expectedDigest:expectedDrainDigest,now:now()});
+ // G2 check #1 (PR-5): prepare-time early stop. After the drain gate
+ // passes and before any prepare signature is issued, the frozen HWM
+ // is re-verified against the T1 receipt with the shared
+ // verifyV5FreezeHwm. The receipt and the fresh HWM come from the
+ // caller-bound callbacks (same pattern as readDrain): the caller
+ // binds them to the real source database and the real T1 receipt, so
+ // this layer never invents a receipt or a read. Any mismatch refuses
+ // prepare here, before signCurrent writes the basis row. The
+ // evidence object is the early-stop observation; the evidence cited
+ // by the two-sided report and passed to switchToD1 is produced by
+ // the report builder through the same verifyV5FreezeHwm (see the
+ // integration fixture), and check #2 re-reads independently — so a
+ // drift between prepare and T2 is still caught at commit time.
+ const checkV5=(basis,drainDigest)=>{
+   let freezeReceipt;
+   try { freezeReceipt=readFreezeReceipt(basis); } catch { fail('freeze_v5_read_failed'); }
+   let freshHwm;
+   try { freshHwm=readSourceHighWaterMark(); } catch { fail('freeze_v5_read_failed'); }
+   return verifyV5FreezeHwm(null,{snapshotId:basis.snapshot,freezeReceipt,frozenEpoch:basis.frozenEpoch,
+     intent:basis.intent,drainDigest,observedBy:'v5-prepare',evidenceKind:'c1',freshHwm,
+     now:()=>new Date(now()),expiresAt:basis.expiresAt,expectedReceiptDigest:basis.t1}).evidence;
+ };
  return createC1ScopedHandoff({...opts,now,
    openSource:config=>{
      const source=openSource(config);
      return {...source,signCurrent(kind,basis){
        // Abort remains available before activation; a failed drain must not prevent T5.
-       if(kind==='prepare'||kind==='activate')check(basis);
+       let drainDigest;
+       if(kind==='prepare'||kind==='activate')drainDigest=check(basis);
+       // Check #1 runs only for prepare: activate is signed after T2,
+       // when the HWM invariant is already established by check #2.
+       if(kind==='prepare')checkV5(basis,drainDigest);
        return source.signCurrent(kind,basis);
      }};
    },
@@ -78,6 +107,7 @@ export function createDrainBoundC1Handoff({openSource,readSwitchReports,readDrai
      const digest=check(basis);
      const reports=readSwitchReports(basis);
      if(typeof reports?.handover?.receiptRef!=='string'||!reports.handover.receiptRef)fail('c1_drain_handover_ref_missing');
+     if(reports.v5PrepareEvidence?.drainDigest!==digest)fail('c1_drain_context_mismatch');
      return {...reports,handover:{...reports.handover,receiptRef:reports.handover.receiptRef+'#drain-sha256:'+digest}};
    }
  });

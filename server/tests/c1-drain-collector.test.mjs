@@ -9,12 +9,14 @@
 // records a moved HWM faithfully instead of judging it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {generateKeyPairSync, sign as ed25519Sign} from 'node:crypto';
+import {createHash, generateKeyPairSync, sign as ed25519Sign} from 'node:crypto';
 import Database from 'better-sqlite3';
 
 import {SCHEDULER_JOBS} from '../services/platform/d1-stage2-freeze-drain.mjs';
 import {createDrainTracker} from '../services/platform/d1-card9-freeze-drain-coordinator.mjs';
 import {requireC1Drain} from '../services/platform/c1/c1-drain-bound-handoff.mjs';
+import {encode} from '../services/platform/c1/c1-target-offline.mjs';
+import {readHighWaterMark} from '../services/platform/c1/writer-freeze-receipt.mjs';
 import {
   DRAIN_COLLECTOR_RECORD_KIND,
   collectDrainEvidence,
@@ -236,15 +238,7 @@ test('a write landing between the two HWM observations is recorded, not judged',
           if (hwmReads === 2) {
             handle.exec(`INSERT INTO t_orders (id, updated_at) VALUES (2, '2026-12-01T00:01:00.000Z')`);
           }
-          const tables = handle.prepare(
-            `select name from sqlite_master where type = 'table' and name not like 'sqlite_%' and name not in ('platform_writer_authority','platform_agent_writer_authority') order by name asc`,
-          ).all().map((row) => row.name);
-          const marks = tables.map((table) => ({
-            table,
-            rowCount: Number(handle.prepare(`select count(*) as n from ${table}`).get().n),
-            maxUpdatedAt: String(handle.prepare(`select max(updated_at) as m from ${table}`).get().m ?? ''),
-          }));
-          return {tables: marks, totalRows: marks.reduce((sum, m) => sum + m.rowCount, 0)};
+          return readHighWaterMark(handle);
         },
       },
     }));
@@ -257,6 +251,33 @@ test('a write landing between the two HWM observations is recorded, not judged',
     // Completeness still holds: a moved HWM is complete evidence of an
     // unstable drain, and only the A2 verifier judges stability.
     assert.deepEqual(verifyDrainEvidenceCompleteness(evidence), {valid: true, digest: evidence.digest});
+  } finally {
+    db.close();
+  }
+});
+
+test('a correctly signed drain detail without content digests is refused', async () => {
+  const clock = makeClock();
+  const keys = makeKeys();
+  const db = makeDb();
+  try {
+    const evidence = structuredClone(await collectDrainEvidence(collectDefaults({clock, keys, db})));
+    for (const {mark} of evidence.detail.hwm.observations) {
+      delete mark.contentDefinition;
+      for (const entry of mark.tables) delete entry.contentSha256;
+    }
+    const bytes = encode(evidence.detail);
+    evidence.detailDigest = createHash('sha256').update(bytes).digest('hex');
+    evidence.detailSignature = ed25519Sign(null, bytes, keys.privateKey);
+    const invalidHwm = {code: 'c1_drain_collector_hwm_invalid'};
+    assert.throws(() => verifyDrainEvidenceCompleteness(evidence, keys.publicKey), invalidHwm);
+    assert.throws(() => requireC1Drain({
+      evidence,
+      basis: makeBasis(clock),
+      collectorKey: keys.publicKey,
+      expectedDigest: evidence.digest,
+      now: clock.nowMs(),
+    }), invalidHwm);
   } finally {
     db.close();
   }

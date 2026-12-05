@@ -22,6 +22,8 @@
 // durable coordinator receipt: this module never generates, defaults, or
 // guesses an epoch.
 
+import { configureT6WriterGuard } from "./t6-source-return.mjs";
+
 export const WRITER_EPOCH_MIN = 1;
 export const WRITER_EPOCH_MAX = 2147483647;
 export const WRITER_AUTHORITY_TABLE = "platform_agent_writer_authority";
@@ -223,6 +225,12 @@ function installAuthorityGuards(db) {
            not coalesce((${TRANSITION_PREDICATE}), 0)
       begin select raise(abort, 'writer_authority_transition_denied'); end;
   `).run();
+}
+
+// Upgrade the durable guard when the coordinator reserves its first T6.
+// Generic transition callers still cannot request this phase pair.
+export function configureT6WriterAuthority(db) {
+  configureT6WriterGuard(db, WRITER_AUTHORITY_TABLE, TRANSITION_PREDICATE);
 }
 
 // Install a fresh authority record only on legacy databases. Bootstrap,

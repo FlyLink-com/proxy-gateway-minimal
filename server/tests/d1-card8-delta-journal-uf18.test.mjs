@@ -59,6 +59,7 @@ import {
   credentialPk,
   verifyCredentialVersionManifest,
 } from "../services/platform/d1-stage2-credential-reconciliation.mjs";
+import { readHighWaterMark } from "../services/platform/writer-freeze-receipt.mjs";
 import {
   buildSyntheticSourceSnapshot,
   SNAPSHOT_FIXTURE_DDL,
@@ -667,4 +668,40 @@ test("V-C3 fingerprintRow includes the material digest but excludes the credenti
   assert.notEqual(fingerprintRow({ ...row, ordinal: 1 }), base, "ordinal is included");
   assert.notEqual(fingerprintRow({ ...row, request_id: "s2s-request-002" }), base, "request_id is included");
   assert.notEqual(fingerprintRow({ ...row, edge_channel_ref: "s2s-channel-b" }), base, "edge_channel_ref is included");
+});
+
+// --- G1 hwm-v2 (PR-4): T6 -----------------------------------------------
+//
+// The journal tables stay in the v2 scan (FL-005 D-2): appending an
+// entry and replaying (which advances appliedSeq and refreshes the
+// checkpoint updated_at) must both move the HWM, so a post-T1 journal
+// write can never slip past V-5.
+test("G1-T6 the journal stays in the scan: appending an entry and replaying both move the HWM", async (t) => {
+  const source = makeItemsDb(t);
+  const target = makeItemsDb(t);
+  const journal = makeJournalDb(t);
+  const tables = [{ table: "items", pk: "id" }];
+  const checkpoint = buildCheckpointManifest(source, { tables, snapshotId: SNAPSHOT_A });
+  mutateItemsForDelta(source);
+  const delta = enumerateSourceDeltas(source, { tables, checkpoint });
+
+  const beforeAppend = readHighWaterMark(journal);
+  assert.equal(beforeAppend.tables.some((entry) => entry.table === "d1_delta_journal"), false);
+  // Append with a fixed old clock so the replay below (real clock)
+  // necessarily refreshes the checkpoint updated_at afterwards.
+  appendSourceDelta(journal, { snapshotId: SNAPSHOT_A, delta, now: () => new Date("2026-11-20T00:00:00.000Z") });
+  const afterAppend = readHighWaterMark(journal);
+  assert.notEqual(JSON.stringify(afterAppend), JSON.stringify(beforeAppend));
+  assert.equal(afterAppend.tables.find((entry) => entry.table === "d1_delta_journal").rowCount, 3);
+  assert.equal(readCheckpoint(journal, { snapshotId: SNAPSHOT_A }).appliedSeq, 0);
+
+  const replayed = await replayDeltaJournal(journal, { snapshotId: SNAPSHOT_A, apply: makeItemsApplier(source, target) });
+  assert.equal(replayed.completed, true);
+  assert.equal(readCheckpoint(journal, { snapshotId: SNAPSHOT_A }).appliedSeq, 3);
+  const afterReplay = readHighWaterMark(journal);
+  assert.notEqual(JSON.stringify(afterReplay), JSON.stringify(afterAppend));
+  assert.equal(
+    afterReplay.tables.find((entry) => entry.table === "d1_delta_checkpoint").maxUpdatedAt,
+    readCheckpoint(journal, { snapshotId: SNAPSHOT_A }).updatedAt,
+  );
 });

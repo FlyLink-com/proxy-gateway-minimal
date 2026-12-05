@@ -82,6 +82,7 @@ import {createHash, sign as ed25519Sign, verify as ed25519Verify} from 'node:cry
 
 import {SCHEDULER_JOBS} from '../d1-stage2-freeze-drain.mjs';
 import {readHighWaterMark as readAgentHighWaterMark} from './writer-freeze-receipt.mjs';
+import {hasHwmContent} from '../freeze-hwm-content.mjs';
 import {encode} from './c1-target-offline.mjs';
 
 export const DRAIN_COLLECTOR_SCHEMA_VERSION = 2;
@@ -265,11 +266,11 @@ function validateInventoryDigests(digests) {
 }
 
 // The HWM observation is a stability fingerprint, not a verdict: the
-// collector records the mark verbatim (row counts + max updated_at per
-// table) and never compares two observations.
+// collector records the complete content mark and never compares two
+// observations.
 function validateHwmObservation(mark, label) {
   if (!mark || typeof mark !== 'object' || Array.isArray(mark)
-    || !Array.isArray(mark.tables) || !Number.isSafeInteger(mark.totalRows) || mark.totalRows < 0) {
+    || !hasHwmContent(mark) || !Number.isSafeInteger(mark.totalRows) || mark.totalRows < 0) {
     fail('c1_drain_collector_hwm_invalid', `${label} high-water mark is malformed`);
   }
   let summed = 0;
@@ -284,7 +285,23 @@ function validateHwmObservation(mark, label) {
   if (summed !== mark.totalRows) {
     fail('c1_drain_collector_hwm_invalid', `${label} high-water mark total does not match its tables`);
   }
-  return {tables: mark.tables.map((e) => ({...e})), totalRows: mark.totalRows};
+  return {
+    contentDefinition: mark.contentDefinition,
+    tables: mark.tables.map((entry) => ({...entry})),
+    totalRows: mark.totalRows,
+  };
+}
+
+export function verifyDrainHwmObservations(hwm) {
+  if (!Array.isArray(hwm?.observations) || hwm.observations.length !== 2) {
+    fail('c1_drain_collector_incomplete', 'drain evidence must carry exactly two high-water-mark observations');
+  }
+  for (const [index, observation] of hwm.observations.entries()) {
+    if (!Number.isSafeInteger(observation?.at)) {
+      fail('c1_drain_collector_incomplete', `high-water-mark observation ${index + 1} has no timestamp`);
+    }
+    validateHwmObservation(observation.mark, `observation ${index + 1}`);
+  }
 }
 
 // One in-flight poll read. `writes` is the per-item inventory the
@@ -640,15 +657,7 @@ export function verifyDrainEvidenceCompleteness(evidence, collectorKey = null) {
     || counts.stopped !== record.stopped || counts.unresolved !== record.unresolved) {
     fail('c1_drain_collector_counts_mismatch', 'drain evidence detail counts do not match its signed record');
   }
-  if (!detail.hwm || !Array.isArray(detail.hwm.observations) || detail.hwm.observations.length !== 2) {
-    fail('c1_drain_collector_incomplete', 'drain evidence must carry exactly two high-water-mark observations');
-  }
-  for (const [index, observation] of detail.hwm.observations.entries()) {
-    if (!Number.isSafeInteger(observation.at)) {
-      fail('c1_drain_collector_incomplete', `high-water-mark observation ${index + 1} has no timestamp`);
-    }
-    validateHwmObservation(observation.mark, `observation ${index + 1}`);
-  }
+  verifyDrainHwmObservations(detail.hwm);
   // Detail binding: the detail must be exactly what the collector
   // signed. A value changed after collection — a scheduler flag, a
   // HWM mark, an outstanding job — changes the canonical bytes and
