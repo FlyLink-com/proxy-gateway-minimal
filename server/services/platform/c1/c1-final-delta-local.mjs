@@ -1,9 +1,15 @@
-// Local execution candidate. Only synthetic rehearsal tables are allowed.
+// Local execution candidate. Synthetic rehearsal tables by default;
+// the real profile is gated by the pinned 30-table allowlist
+// (c1-real-table-scope.mjs, derived from ops/v03-reconcile/reconcile.mjs
+// MAPPING). The agent profile stays gated by publishMap.
 // BWH snapshots are read in a consistent SQLite transaction; D1 is a separate SQLite fixture.
 import {createHash} from 'node:crypto';
 import {checkFinalDelta} from './c1-final-delta-evidence.mjs';
 import {publishMap,verifyAgentPublicationSchema} from './c1-agent-table-scope.mjs';
+import {realAllowlist,realShape,verifyRealAllowlistDigest} from './c1-real-table-scope.mjs';
+export {realShape};
 const agentShape=Symbol('synthetic-agent-schema');
+export {agentShape};
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const fail=code=>{throw Object.assign(new Error(code),{code});};
 const safe=/^[a-z][a-z0-9_]{0,62}$/;
@@ -12,7 +18,8 @@ const own=(x,k)=>Object.hasOwn(x,k);
 const quote=x=>{if(!safe.test(x))fail('delta_identifier_invalid');return '"'+x+'"';};
 function normalizeMap(mapping,profile){
  const names=Object.keys(mapping??{}).sort();
- if(!names.length||names.some(n=>!safe.test(n)||!(profile===agentShape?Object.hasOwn(publishMap,n):n.startsWith('c1_rehearsal_'))))fail('delta_synthetic_scope_required');
+ const inScope=n=>profile===agentShape?Object.hasOwn(publishMap,n):profile===realShape?Object.hasOwn(realAllowlist,n):n.startsWith('c1_rehearsal_');
+ if(!names.length||names.some(n=>!safe.test(n)||!inScope(n)))fail('delta_synthetic_scope_required');
  return names.map(name=>{
   const {pk,columns}=mapping[name];
   if(!Array.isArray(pk)||!pk.length||!Array.isArray(columns)||!columns.length||
@@ -54,6 +61,7 @@ function applyExpected(base,ops){
 export function runLocalFinalDelta({baseline,frozenSource,target,mapping,expected,readFrozenSource,readTarget,now=()=>new Date(),afterCommit,profile}){
  if(typeof readFrozenSource!=='function'||typeof readTarget!=='function'||baseline===frozenSource||baseline===target||frozenSource===target)
   fail('delta_fixture_handles_required');
+ if(profile===realShape)verifyRealAllowlistDigest();
  const map=normalizeMap(mapping,profile); const tableScope=map.map(x=>x.name);
  const byName=new Map(map.map(x=>[x.name,x]));
  const {snapshotId,manifestDigest,freezeDigest,cutoff,targetUuid,workerVersion}=expected;
@@ -142,9 +150,14 @@ export function runLocalFinalDelta({baseline,frozenSource,target,mapping,expecte
  };
  return {gate:checkFinalDelta(delta),delta};
 }
-export function localProjectionDigest(db,mapping){
- const map=normalizeMap(mapping);
+export function localProjectionDigest(db,mapping,profile){
+ const map=normalizeMap(mapping,profile);
  return db.transaction(()=>hash(projection(db,map)))();
+}
+
+export function runRealFinalDelta({baseline,frozenSource,target,...options}){
+ verifyRealAllowlistDigest();
+ return runLocalFinalDelta({...options,baseline,frozenSource,target,mapping:realAllowlist,profile:realShape});
 }
 
 
