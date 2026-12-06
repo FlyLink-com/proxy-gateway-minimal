@@ -89,9 +89,18 @@ export function createD1SignedReceiptAdapter({pinned,publicKey,query,queryReturn
    const params=returning
      ?[record.intent,basis,proof,record.sourceProof,record.recoveryProof,record.activationProof,previous,nextEpoch,record.recoveryAcceptedEpoch,expiresAt]
      :[record.intent,record.kind,basis,proof,record.sourceProof,previous,nextEpoch,expiresAt];
+   // ACK: D1's meta.changes counts every row the statement changed,
+   // INCLUDING rows changed by triggers. The c1_apply_event /
+   // c1_apply_return AFTER INSERT triggers each UPDATE one authority row,
+   // so a landed write reports changes=2 on a real D1, not 1 (probe-ack
+   // receipt 2026-12-06: 2 with the trigger, 1 without). A strict ===1
+   // check is therefore false for every landed write. >=1 is exact
+   // here: the INSERT targets a single event/return row, and triggers
+   // fire only per-row of that INSERT, so changes>=1 holds iff the row
+   // landed; a 0-row insert (deadline predicate false) still reports 0.
    let ack=true;
    const transport=returning?queryReturn:query;
-   try{const x=await transport(returning?insertReturn:insert,params);ack=x?.length===1&&x[0]?.success===true&&x[0]?.meta?.changes===1;}catch{ack=false;}
+   try{const x=await transport(returning?insertReturn:insert,params);ack=x?.length===1&&x[0]?.success===true&&Number.isSafeInteger(x[0]?.meta?.changes)&&x[0].meta.changes>=1;}catch{ack=false;}
    let seen;
    try{seen=await readBack(record.intent);}catch{return {status:'unknown',writesAttempted:1,ack};}
    if(matches(seen))return {status:'confirmed',writesAttempted:1,ack,readback:seen};
