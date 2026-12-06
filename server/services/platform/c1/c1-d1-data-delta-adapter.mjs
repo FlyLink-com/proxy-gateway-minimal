@@ -561,6 +561,16 @@ async function resolveProjection(source) {
 //     非幂等回调不得传入；传入方须保证幂等性已按 D-7 确认流程确认。"
 //     G1 OPEN: no production callback exists today and its idempotency is
 //     therefore unconfirmed; this entry only accepts and awaits it.
+//     Boundary (G1 step 1 — the definition, landed 2026-12-06; settled
+//     by Muse, accepted by Yi): the production callback defaults to
+//     absent — no per-op production side effect is required (the
+//     checkpoint advance happens inside the batch and progress lands
+//     in the target D1's `c1_delta_progress` table; neither goes
+//     through the callback). An absent callback is skipped (`if
+//     (afterCommit)` below), exactly like the local runner. If a
+//     caller supplies a callback, that caller owns its side effects
+//     and the §8.3 contract above applies to it. With no side
+//     effects, plan §8.4 steps 2-4 converge on "no side effects".
 //   maxOps (optional): per-invocation op cap, default
 //     Q12_DIGEST_PARAMETERS.MAX_OPS_PER_INVOCATION (385, frozen).
 //   guard (optional): overrides for the guard table names only; the guard

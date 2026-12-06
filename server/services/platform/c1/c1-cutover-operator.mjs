@@ -1,6 +1,24 @@
 // The release-side operator accepts the local rehearsal target and the
 // verified remote D1 adapter (mode remote-d1); the verification evidence
 // itself is external to this module (E4 v2 §7).
+//
+// Production `afterCommit` — definition (G1 step 1, landed 2026-12-06;
+// boundary settled by Muse, accepted by Yi):
+//   - The production callback is optional and defaults to absent: no
+//     per-op production side effect is required. The checkpoint advance
+//     happens inside the D1 batch and progress lands in the target D1's
+//     `c1_delta_progress` table; neither goes through the callback.
+//   - No design (E9 v2, E4 v2, D-7 ruling, three-batch ruling) requires
+//     any per-op production side effect.
+//   - If a caller ever supplies a callback, that caller (this operator /
+//     wiring layer) owns its side effects; the adapter only accepts and
+//     awaits it, and the plan §8.3 idempotency contract applies to it.
+//   - With no side effects, plan §8.4 steps 2-4 have nothing to
+//     enumerate or confirm and converge on "no side effects".
+//   - Wiring note: `commit` still calls the injected `readFinalDelta`
+//     below; connecting it to `runD1FinalDelta` needs the four O-3
+//     fields and is blocked on G3 (E5 written confirmation still
+//     missing) — not done here.
 import {createHash} from 'node:crypto';
 import {encode} from './c1-target-offline.mjs';
 import {checkFinalDelta} from './c1-final-delta-evidence.mjs';
