@@ -242,9 +242,18 @@ function makeReceiptTarget(transport) {
   });
 }
 
+// A projection row is a [key, values] pair: row[0] is the JSON-stringified
+// primary key (e.g. '["a"]'), row[1] is the values array in [pk..., columns...]
+// order (['a', 'before', 1]), so the `value` column sits at values[1].
+// Comparing row[0] to the bare id never matches and find() returns
+// undefined — that was the C-2/C-4 CI failure (TypeError setting '1'
+// on undefined). A missing row throws loudly here instead of silently
+// passing: a fixture drift must fail the test, not empty it.
 function changeRow(frozenSource, id, value) {
   const entry = frozenSource.find(([name]) => name === 'c1_rehearsal_rows');
-  entry[1].find(row => row[0] === id)[1] = value;
+  const row = entry[1].find(([key]) => key === JSON.stringify([id]));
+  if (!row) throw new Error(`changeRow: no such row: ${id}`);
+  row[1][1] = value;
   return frozenSource;
 }
 
