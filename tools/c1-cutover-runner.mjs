@@ -216,7 +216,7 @@ async function main() {
   // a failed read must never be treated as "target looks fine".
   const tokenEnv = args['api-token-env'] ?? 'CLOUDFLARE_API_TOKEN';
   const token = process.env[tokenEnv];
-  if (!token) { console.error(`environment variable ${tokenEnv} is not set`); fail(1, 'd1 read token is not set'); }
+  if (!token) { console.error('CUTOVER_REFUSED'); fail(1, 'd1 read token is not set'); }
   let preparedSnapshot;
   try {
     const readClient = createD1ReadClient({accountId: args['d1-account'], databaseId: args['d1-database'], token});

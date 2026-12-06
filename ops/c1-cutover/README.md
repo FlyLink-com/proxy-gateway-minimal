@@ -1,5 +1,15 @@
 # C1 one-shot cutover runner (ops)
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: c1_cutover_runner
+  superseded_by: null
+  last_verified_at: 2026-12-06
+  production_authority: false
+```
+
 Production entry for the C1 cutover: a BWH one-shot runner that assembles
 the host lock + the operator + the final-delta factory from one handover
 file and calls `operator.commit` exactly once. Design (workspace):
