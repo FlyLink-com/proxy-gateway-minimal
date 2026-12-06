@@ -24,7 +24,22 @@ const migrationPaths = [
   fileURLToPath(new URL("../migrations/0004_identity_bindings_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0005_writer_authority_guard_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0006_writer_authority_insert_guard_slice.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0007_c1_delta_progress_guard_slice.sql", import.meta.url)),
 ];
+
+// Split a migration file into statements the same way applyMigration does.
+// Exported so the G2 test can re-apply one migration file verbatim and
+// prove re-running it is a no-op, without re-running the whole list
+// (0001-0006 use plain CREATE TABLE and are not re-runnable raw).
+export function splitMigrationStatements(sql) {
+  return sql
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("--"))
+    .join("\n")
+    .split(/;\s*(?:\n|$)/)
+    .map((statement) => statement.trim())
+    .filter((statement) => statement.length > 0);
+}
 
 export async function applyMigration(db) {
   for (const migrationPath of migrationPaths) {
@@ -32,13 +47,7 @@ export async function applyMigration(db) {
     // Apply statement-by-statement through prepared statements: the local
     // Miniflare D1 exec() path mishandles these multi-statement files,
     // while batch() applies the identical statements atomically.
-    const statements = sql
-      .split("\n")
-      .filter((line) => !line.trimStart().startsWith("--"))
-      .join("\n")
-      .split(/;\s*(?:\n|$)/)
-      .map((statement) => statement.trim())
-      .filter((statement) => statement.length > 0);
+    const statements = splitMigrationStatements(sql);
     if (statements.length === 0) throw new Error("migration file has no statements");
     await db.batch(statements.map((statement) => db.prepare(statement)));
   }
