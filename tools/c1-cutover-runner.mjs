@@ -13,10 +13,13 @@
 //     --signer-public-key-file <path> [--api-token-env <NAME>] [--yes]
 //
 // Without --yes this is a dry run: the pre-gates are evaluated and the
-// plan is printed; nothing is locked, constructed, or committed. The D1
-// write transport is not bound today (design §7): a real run stops at the
-// library's transport gate with `c1_cutover_transport_unbound`, exit 2,
-// before any lock is taken.
+// plan is printed; nothing is locked or committed. The D1 write transport
+// is bound by route A (implementation 2026-12-06): the REST write
+// transport below speaks the D1 HTTP API, and the signed-receipt adapter
+// is built on top of it. The transport is constructed (no I/O) before the
+// dry run so the plan reports it as bound; the transport gate still
+// exists — an unbound run stops there with
+// `c1_cutover_transport_unbound`, exit 2, before any lock is taken.
 //
 // Logging discipline (CodeQL lesson, #984): stderr carries fixed strings
 // only (`CUTOVER_REFUSED` / usage). Error objects are never printed and
@@ -30,6 +33,8 @@ import {dirname} from 'node:path';
 import {createHash, createPublicKey} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {createD1ReadClient} from '../server/services/platform/d1-read-client.mjs';
+import {createD1RestWriteTransport} from '../server/services/platform/c1/c1-d1-rest-write-transport.mjs';
+import {createD1SignedReceiptAdapter} from '../server/services/platform/c1/c1-d1-signed-receipt.mjs';
 import {readWriterAuthority} from '../server/services/platform/c1-agent-writer-authority.mjs';
 import {protectedC1SourceFactory} from '../server/services/platform/c1/c1-protected-source-factory.mjs';
 import {encode} from '../server/services/platform/c1/c1-target-offline.mjs';
@@ -242,10 +247,41 @@ async function main() {
   }
   gates.push('target');
 
-  // Dry run: the plan is the deliverable. The write transport is reported
-  // as unbound (design §7); no lock is taken, nothing is constructed.
+  // Write transport (route A): bound after the target pre-gate proves the
+  // database holds the expected prepare row. Construction performs no I/O
+  // (a config + fetch handle), so the dry run below can truthfully report
+  // the transport as bound. The gate itself is still evaluated inside
+  // runC1Cutover (gate 2), after the source is constructed. The target
+  // UUID must equal the handoff's: a mismatch is a refusal, not a
+  // fallback to another database.
+  if (args['d1-database'] !== valid.destination.targetUuid) {
+    return refuse(CUTOVER_CODES.targetNotFrozenOrWrong, valid, gates, handoffSha256);
+  }
+  const writeTransport = createD1RestWriteTransport({accountId: args['d1-account'], databaseId: args['d1-database'], token});
+  // The receipt adapter is the target the runner's gate 6 reads and the
+  // operator's commit writes through. Its `pinned` needs `intent`, which
+  // the handoff's `pinned` does not carry; the runner's gate 8 builds the
+  // same shape for the delta factory. A handoff whose intent cannot be a
+  // receipt-adapter ref is refused as an invalid handoff.
+  let target;
+  try {
+    target = createD1SignedReceiptAdapter({
+      pinned: Object.freeze({...valid.pinned, intent: basis.intent}),
+      publicKey,
+      query: writeTransport.queryRaw,
+      queryReturn: writeTransport.queryRaw,
+      now: Date.now,
+      assureIdentity: async id => id === valid.destination.targetUuid,
+    });
+  } catch {
+    return refuse(CUTOVER_CODES.handoffInvalid, valid, gates, handoffSha256);
+  }
+
+  // Dry run: the plan is the deliverable. The write transport is
+  // constructed above (no I/O) and reported as bound; no lock is taken,
+  // nothing is committed.
   if (!args.yes) {
-    console.log(JSON.stringify({dryRun: true, gates, transport: 'unbound', intent: basis.intent, target: basis.target, frozenEpoch: basis.frozenEpoch}));
+    console.log(JSON.stringify({dryRun: true, gates, transport: 'bound', intent: basis.intent, target: basis.target, frozenEpoch: basis.frozenEpoch}));
     return 0;
   }
 
@@ -269,13 +305,13 @@ async function main() {
     return refuse(CUTOVER_CODES.sourceUnbound, valid, gates, handoffSha256);
   }
 
-  // Hand over to the library. The write transport is not bound today, so
-  // the library stops at its transport gate (`c1_cutover_transport_unbound`)
-  // with a record; when a transport is bound, the same call carries it.
+  // Hand over to the library. The write transport (route A) is bound
+  // above, so the library passes its transport gate (gate 2) and the run
+  // proceeds; an unbound call would still stop there with a record.
   let result;
   try {
     result = await runC1Cutover({
-      handoff: valid, source, target: null, session: null, lockPath,
+      handoff: valid, source, target, session: writeTransport, lockPath,
       nowMs: Date.now, diagnose: createOperatorDiagnose(), pid: process.pid,
       handoffSha256, confirm: true,
     });
