@@ -243,15 +243,10 @@ async function main() {
 }
 
 main().then(code => { process.exitCode = code; }).catch(e => {
-  // The error message may embed the API token (e.g. a failed D1 call
-  // echoing it); never print the token value itself.
-  let tokenValue = '';
-  try {
-    const tokenEnv = parseArgs(process.argv.slice(2))['api-token-env'] ?? 'CLOUDFLARE_API_TOKEN';
-    tokenValue = process.env[tokenEnv] ?? '';
-  } catch { tokenValue = process.env.CLOUDFLARE_API_TOKEN ?? ''; }
-  const text = String(e?.message ?? e);
-  const safe = tokenValue ? text.split(tokenValue).join('[REDACTED]') : text;
-  console.error(`REFUSED: ${safe}`);
+  // Fixed-text refusal only: never print the error message, which may
+  // embed the API token. CodeQL does not recognise split/join redaction
+  // as a sanitizer, so the message is not printed at all; the exit code
+  // classifies the refusal.
+  console.error(`REFUSED: exit=${e?.exitCode ?? 1}`);
   process.exitCode = e?.exitCode ?? 1;
 });
