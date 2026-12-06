@@ -31,7 +31,8 @@ file and calls `operator.commit` exactly once. Design (workspace):
 #    handover channel. Archive any previous record of the same run-id:
 #    the CLI never overwrites a record file.
 # 2. Dry run first (no --yes): evaluates the read-side gates and prints
-#    the plan. Nothing is locked, constructed, or committed.
+#    the plan. Nothing is locked or committed. The write transport is
+#    constructed (no I/O) and reported as bound in the plan.
 node tools/c1-cutover-runner.mjs run --handoff /opt/proxy-gateway-minimal-candidate/protected/c1-cutover-handoff-<run-id>.json \
   --out /opt/proxy-gateway-minimal-candidate/protected/c1-cutover-run-<run-id>.json \
   --source-db <BWH-SOURCE-DB> --d1-account <D1-ACCOUNT> --d1-database <D1-DATABASE> \
@@ -64,5 +65,8 @@ systemctl start flylink-c1-cutover@<run-id>
 
 No `prepare` / `activate` / `abort` / `resume` verb, no timer, no Worker
 route, no server endpoint, no DDL, no checkpoint rebuild, no automatic
-retry. The D1 write transport is not bound in this PR (design §7): a real
-run stops at the transport gate until Yi decides how to bind it.
+retry. The D1 write transport is bound by route A (implementation
+2026-12-06): the CLI builds the REST write transport
+(`server/services/platform/c1/c1-d1-rest-write-transport.mjs`) and the
+signed-receipt adapter on top of it, and passes both to the runner. The
+transport gate still exists: an unbound call stops there, exit 2.
