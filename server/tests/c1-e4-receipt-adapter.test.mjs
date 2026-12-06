@@ -15,8 +15,9 @@ import {createC1Operator} from '../services/platform/c1/c1-cutover-operator.mjs'
 import {createC1OperatorWithHostLock, CUTOVER_OPERATOR_LOCK_PATH} from '../services/platform/c1/c1-cutover-operator-host.mjs';
 import {createC1HostLock} from '../services/platform/c1/c1-async-signed-stage.mjs';
 import {createC1BoundD1Port} from '../services/platform/c1/c1-bound-d1-port.mjs';
+import {createD1SignedReceiptAdapter} from '../services/platform/c1/c1-d1-signed-receipt.mjs';
 import {encode} from '../services/platform/c1/c1-target-offline.mjs';
-import {generateKeyPairSync} from 'node:crypto';
+import {generateKeyPairSync, sign} from 'node:crypto';
 
 const digest = x => createHash('sha256').update(encode(x)).digest('hex');
 const pinned = {source: 'bwh-synthetic', target: 'd1-synthetic', scope: 'agent-only', version: 'worker-fixture'};
@@ -289,6 +290,137 @@ test('D-2: adapter read and readReturn carry verified:true', async t => {
   assert.equal(readReturn.verified, true);
   assert.equal(readReturn.returnProof, null);
   assert.equal(readReturn.phase, 'BWH_ACTIVE');
+});
+
+// --- ACK: D1 meta.changes counts trigger effects --------------------------
+// The receipt adapter's ack proves the transport saw the write land. It
+// is diagnostic: the operator classifies by apply status + independent
+// readback and never branches on ack (applied.ack has no repo consumer),
+// so this fix changes the recorded ack value only, never a
+// classification outcome. D1's meta.changes counts rows changed by the
+// statement INCLUDING triggers (probe-ack receipt 2026-12-06: an INSERT
+// with the c1_apply_event trigger reports changes=2, without it 1).
+// better-sqlite3's run().changes uses sqlite3_changes(), which EXCLUDES
+// trigger effects, so the test transport below measures the
+// total_changes() delta to reproduce D1's counting faithfully; the
+// real-D1 probe is the ground truth for the numbers.
+const ackKeys = generateKeyPairSync('ed25519');
+
+function d1QueryFor(db) {
+  // D1-faithful transport over a better-sqlite3 DB: meta.changes is the
+  // total_changes() delta of the statement, i.e. base row + trigger rows.
+  return async (sql, params) => {
+    const statement = db.prepare(sql);
+    if (statement.reader) return [{success: true, meta: {changes: 0}, results: statement.all(...params)}];
+    const before = db.prepare('SELECT total_changes() AS n').get().n;
+    statement.run(...params);
+    const after = db.prepare('SELECT total_changes() AS n').get().n;
+    return [{success: true, meta: {changes: after - before}, results: []}];
+  };
+}
+
+function ackAdapter(db, query) {
+  return createD1SignedReceiptAdapter({
+    pinned: {...pinned, intent: basis.intent}, publicKey: ackKeys.publicKey,
+    query: query ?? d1QueryFor(db), assureIdentity: async id => id === pinned.target,
+  });
+}
+
+function signedPrepare(expiresAt = Date.now() + 300000) {
+  const record = {
+    kind: 'prepare', intent: basis.intent, source: pinned.source, target: pinned.target,
+    scope: pinned.scope, version: pinned.version, snapshot: basis.snapshot,
+    checkpoint: basis.checkpoint, t1: basis.t1, manifest: basis.manifest, delta: basis.delta,
+    verification: basis.verification, frozenEpoch: basis.frozenEpoch, initialEpoch: basis.initialEpoch,
+    expiresAt, sourceEpoch: basis.frozenEpoch, sourcePhase: 'FROZEN', sourceProof: basis.t1,
+  };
+  return {record, signature: sign(null, encode(record), ackKeys.privateKey)};
+}
+
+test('ACK: prepare apply with the c1_apply_event trigger reports ack:true (D1 counts the trigger UPDATE)', async t => {
+  const db = sqliteTarget(t);
+  const out = await ackAdapter(db).apply(signedPrepare());
+  assert.equal(out.status, 'confirmed');
+  assert.equal(out.writesAttempted, 1);
+  assert.equal(out.ack, true);
+});
+
+test('ACK: prepare apply without the trigger reports ack:true (changes=1)', async t => {
+  const db = sqliteTarget(t);
+  db.exec('DROP TRIGGER IF EXISTS c1_apply_event');
+  const out = await ackAdapter(db).apply(signedPrepare());
+  // No trigger means the authority row never flips to FROZEN, so the
+  // readback cannot match and the status is unknown — that is the
+  // trigger-as-state-machine consequence, not the ack criterion: the
+  // event row did land, so ack is true.
+  assert.equal(out.status, 'unknown');
+  assert.equal(out.ack, true);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM c1_target_event').get().n, 1);
+});
+
+test('ACK: a transport that reports 0 rows changed reports ack:false and status unknown', async t => {
+  const db = sqliteTarget(t);
+  const realQuery = d1QueryFor(db);
+  const query = async (sql, params) => {
+    if (sql.startsWith('INSERT ')) return [{success: true, meta: {changes: 0}, results: []}];
+    return realQuery(sql, params);
+  };
+  const out = await ackAdapter(db, query).apply(signedPrepare());
+  assert.equal(out.status, 'unknown');
+  assert.equal(out.ack, false);
+  assert.equal(out.writesAttempted, 1);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM c1_target_event').get().n, 0);
+});
+
+test('ACK: a transport that throws before submission reports ack:false and status unknown (R-11 shape)', async t => {
+  const db = sqliteTarget(t);
+  const realQuery = d1QueryFor(db);
+  const query = async (sql, params) => {
+    if (sql.startsWith('INSERT ')) throw new Error('transport failed before submission');
+    return realQuery(sql, params);
+  };
+  const out = await ackAdapter(db, query).apply(signedPrepare());
+  assert.equal(out.status, 'unknown');
+  assert.equal(out.ack, false);
+  assert.equal(out.writesAttempted, 1);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM c1_target_event').get().n, 0);
+});
+
+test('ACK: write lands, response lost, readback fails → unknown with ack:false (R-10 shape)', async t => {
+  const db = sqliteTarget(t);
+  const realQuery = d1QueryFor(db);
+  let inserted = false;
+  const query = async (sql, params) => {
+    if (sql.startsWith('INSERT ')) {
+      const out = await realQuery(sql, params);
+      inserted = true;
+      throw Object.assign(new Error('drill fault: response lost after commit'), {code: 'drill_r10'});
+    }
+    if (inserted) throw Object.assign(new Error('drill fault: post-write readback failed'), {code: 'drill_r10'});
+    return realQuery(sql, params);
+  };
+  const out = await ackAdapter(db, query).apply(signedPrepare());
+  assert.equal(out.status, 'unknown');
+  assert.equal(out.ack, false);
+  assert.equal(out.writesAttempted, 1);
+  // The write did land despite the lost ACK — that is the R-10 shape.
+  assert.equal(db.prepare('SELECT count(*) AS n FROM c1_target_event').get().n, 1);
+});
+
+test('ACK: write lands, response lost, readback matches → confirmed with ack:false', async t => {
+  const db = sqliteTarget(t);
+  const realQuery = d1QueryFor(db);
+  const query = async (sql, params) => {
+    if (sql.startsWith('INSERT ')) {
+      await realQuery(sql, params);
+      throw Object.assign(new Error('drill fault: response lost after commit'), {code: 'drill_r10'});
+    }
+    return realQuery(sql, params);
+  };
+  const out = await ackAdapter(db, query).apply(signedPrepare());
+  assert.equal(out.status, 'confirmed');
+  assert.equal(out.ack, false);
+  assert.equal(out.writesAttempted, 1);
 });
 
 // --- D-7: host-lock wiring and contention ---------------------------------
