@@ -695,11 +695,11 @@ test("source test runner uses a bounded relative inventory, isolated temp, and n
     .reduce((total, value) => total + value.length + 1, 0);
   // The spawned `node --test` command line must stay safely under the
   // tightest OS limit (Windows CreateProcess: 32,767 characters). The
-  // inventory grows as tests are added; 30,000 leaves 2,767 characters of
-  // margin. At this head the inventory is 510 files / 28,103 characters
-  // (the new portal-authority-login test file adds 45 characters to the
-  // 509-file / 28,058-character master inventory).
-  assert.ok(commandCharacters < 30_000, commandCharacters);
+  // inventory grows as tests are added; 31,000 leaves 1,767 characters of
+  // margin. At this head the inventory is 554 files / 29,461 characters
+  // (commandCharacters 30,090 on CI; 30,057 locally — the difference is the
+  // runtime-measured process.execPath length).
+  assert.ok(commandCharacters < 31_000, commandCharacters);
 
   let invocation;
   let stderr = "";
