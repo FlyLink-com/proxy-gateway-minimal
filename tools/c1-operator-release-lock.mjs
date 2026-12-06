@@ -243,6 +243,15 @@ async function main() {
 }
 
 main().then(code => { process.exitCode = code; }).catch(e => {
-  console.error(`REFUSED: ${e?.message ?? e}`);
+  // The error message may embed the API token (e.g. a failed D1 call
+  // echoing it); never print the token value itself.
+  let tokenValue = '';
+  try {
+    const tokenEnv = parseArgs(process.argv.slice(2))['api-token-env'] ?? 'CLOUDFLARE_API_TOKEN';
+    tokenValue = process.env[tokenEnv] ?? '';
+  } catch { tokenValue = process.env.CLOUDFLARE_API_TOKEN ?? ''; }
+  const text = String(e?.message ?? e);
+  const safe = tokenValue ? text.split(tokenValue).join('[REDACTED]') : text;
+  console.error(`REFUSED: ${safe}`);
   process.exitCode = e?.exitCode ?? 1;
 });
