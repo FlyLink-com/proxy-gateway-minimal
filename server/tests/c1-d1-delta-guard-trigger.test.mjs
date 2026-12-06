@@ -225,9 +225,23 @@ test('guard epoch mismatch (epoch = frozenEpoch + 1): same whole-batch rollback'
 test('guard trigger missing (DROP TRIGGER): guard-fire matches a row -> delta_guard_missing, run stops', async () => {
   const {baseline, frozen, target} = fixtureDbs();
   target.exec(`DROP TRIGGER c1_delta_guard_fail;`);
-  const shim = makeShim(target);
+  const hooks = {};
+  const shim = makeShim(target, hooks);
   const adapter = createD1DataDeltaAdapter({session: shim, pinned: PINNED, now: FIXED_NOW});
   const {base, final} = await projections(baseline, frozen, shim);
+  // The guard-fire only matches a row once the authority leaves
+  // (FROZEN, epoch 1). Batch 1 is initCheckpoint and batch 2 is op 0
+  // (multi x/2 -> 'TWO', checkpoint advances to 1), so flip the epoch
+  // before batch 3 (op 1): the exposing batch commits, the adapter stops
+  // on results[0].changes === 1, and the checkpoint stays at 1.
+  let batchCalls = 0;
+  hooks.beforeBatch = async () => {
+    batchCalls += 1;
+    if (batchCalls === 3) {
+      target.prepare(`UPDATE platform_writer_authority SET epoch=2 WHERE singleton=1`).run();
+      hooks.beforeBatch = null;
+    }
+  };
   await assert.rejects(() => runD1FinalDelta({
     adapter, map: MAP, destination: DESTINATION, baseExportDigest: hash(base),
     baseline: base, frozenSource: final, ...BASIS_INPUT,
@@ -240,7 +254,14 @@ test('guard trigger missing (DROP TRIGGER): guard-fire matches a row -> delta_gu
   // the checkpoint stays consistent with the projection prefix.
   assert.equal(checkpointSeq(target), 1);
   assert.equal(target.prepare(`SELECT v AS v FROM c1_rehearsal_multi WHERE a='x' AND b=2`).get().v, 'TWO');
-  // Restore the trigger: the resume re-verifies and completes.
+  // Restore the trigger and the epoch, and repair the one uncovered write:
+  // detection is post-commit by design, so op 1's write landed in the
+  // exposing batch without checkpoint cover. Removing it restores the
+  // target to exactly the checkpoint prefix (baseline + op 0); without
+  // this the resume refuses with delta_checkpoint_rows_mismatch. The
+  // resume then re-verifies and completes.
+  target.prepare(`UPDATE platform_writer_authority SET epoch=1 WHERE singleton=1`).run();
+  target.prepare(`DELETE FROM c1_rehearsal_multi WHERE a='y' AND b=1`).run();
   target.exec(`CREATE TRIGGER c1_delta_guard_fail BEFORE UPDATE ON c1_delta_guard BEGIN SELECT RAISE(ABORT, 'delta_target_not_frozen'); END;`);
   const resumed = await runD1FinalDelta({
     adapter, map: MAP, destination: DESTINATION, baseExportDigest: hash(base),

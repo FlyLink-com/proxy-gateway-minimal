@@ -169,10 +169,13 @@ test('V-7 authority flips to D1_ACTIVE after setup: batch aborts whole, op uncom
   const shim = makeShim(db, hooks);
   const adapter = makeAdapter(shim);
   // The direct check names the cutover: a D1_ACTIVE target must never run.
-  db.prepare(`UPDATE platform_writer_authority SET phase='D1_ACTIVE' WHERE singleton=1`).run();
+  // The phase flip must carry the matching authority (D1): the readback
+  // shape check pairs authority/phase first, and BWH/D1_ACTIVE is rejected
+  // as target_readback_invalid before the frozen check is reached.
+  db.prepare(`UPDATE platform_writer_authority SET phase='D1_ACTIVE', authority='D1' WHERE singleton=1`).run();
   await assert.rejects(() => verify(adapter),
     e => e.code === 'delta_target_not_frozen_or_wrong' && /切流已发生/.test(e.message));
-  db.prepare(`UPDATE platform_writer_authority SET phase='FROZEN' WHERE singleton=1`).run();
+  db.prepare(`UPDATE platform_writer_authority SET phase='FROZEN', authority='BWH' WHERE singleton=1`).run();
   // Full-run variant: flip the authority after setup, before op 0's batch.
   const baseline = new DB(':memory:');
   const frozen = new DB(':memory:');

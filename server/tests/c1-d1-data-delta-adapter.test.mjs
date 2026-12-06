@@ -90,10 +90,13 @@ function fixtureDbs() {
   const baseline = new DB(':memory:');
   const frozen = new DB(':memory:');
   const target = new DB(':memory:');
-  for (const db of [baseline, frozen]) {
-    db.exec(`CREATE TABLE c1_rehearsal_rows (id TEXT PRIMARY KEY, value TEXT, n INTEGER CHECK (n >= 0));
-      CREATE TABLE c1_rehearsal_multi (a TEXT NOT NULL, b INTEGER NOT NULL, v TEXT, PRIMARY KEY (a, b));`);
-  }
+  baseline.exec(`CREATE TABLE c1_rehearsal_rows (id TEXT PRIMARY KEY, value TEXT, n INTEGER CHECK (n >= 0));
+    CREATE TABLE c1_rehearsal_multi (a TEXT NOT NULL, b INTEGER NOT NULL, v TEXT, PRIMARY KEY (a, b));`);
+  // The frozen source must be able to hold a CHECK-violating row (R-5):
+  // the batch aborts on the TARGET-side CHECK when the op lands, so the
+  // frozen table carries no CHECK. All other frozen rows stay valid.
+  frozen.exec(`CREATE TABLE c1_rehearsal_rows (id TEXT PRIMARY KEY, value TEXT, n INTEGER);
+    CREATE TABLE c1_rehearsal_multi (a TEXT NOT NULL, b INTEGER NOT NULL, v TEXT, PRIMARY KEY (a, b));`);
   const r = baseline.prepare('INSERT INTO c1_rehearsal_rows VALUES (?, ?, ?)');
   for (const row of BASE_ROWS) r.run(...row);
   const m = baseline.prepare('INSERT INTO c1_rehearsal_multi VALUES (?, ?, ?)');
@@ -590,7 +593,10 @@ test('R-14 final check: readFinalProjection re-verifies, digests match, observed
   assert.equal(digestProjection(rows), hash(final));
   // After the authority moves out of FROZEN, the final check refuses: no
   // completed result, no export digest, no PASS evidence from this call.
-  target.prepare(`UPDATE platform_writer_authority SET phase='D1_ACTIVE' WHERE singleton=1`).run();
+  // The phase flip must carry the matching authority (D1): the readback
+  // shape check pairs authority/phase first, and BWH/D1_ACTIVE is rejected
+  // as target_readback_invalid before the frozen check is reached.
+  target.prepare(`UPDATE platform_writer_authority SET phase='D1_ACTIVE', authority='D1' WHERE singleton=1`).run();
   await assert.rejects(() => adapter.readFinalProjection(MAP, DESTINATION, BASIS_INPUT),
     e => e.code === 'delta_target_not_frozen_or_wrong');
 });
