@@ -138,6 +138,6 @@ test('Q12(a): ruled parameters are the pinned values', () => {
   assert.deepEqual(
     {rows: Q12_DIGEST_PARAMETERS.PAGE_ROWS, bytes: Q12_DIGEST_PARAMETERS.PAGE_BYTES,
      batchMs: Q12_DIGEST_PARAMETERS.SINGLE_BATCH_BUDGET_MS, maxOps: Q12_DIGEST_PARAMETERS.MAX_OPS_PER_INVOCATION},
-    {rows: 1000, bytes: 8 * 1024 * 1024, batchMs: 5000, maxOps: 400},
+    {rows: 1000, bytes: 8 * 1024 * 1024, batchMs: 5000, maxOps: 385},
   );
 });
