@@ -411,7 +411,7 @@ export function createD1DataDeltaAdapter({session, pinned, now = () => new Date(
     if (!Number.isSafeInteger(frozenEpoch) || !Number.isSafeInteger(initialEpoch) ||
       typeof basisHash !== 'string' || !HEX64.test(basisHash) ||
       typeof prepareProof !== 'string' || !HEX64.test(prepareProof)) {
-      fail('delta_missing_basis_input', {detail: 'O-3 basis input missing or malformed (draft code, pending Yi approval; E5 written confirmation still missing, G3 open)'});
+      fail('delta_missing_basis_input', {detail: 'O-3 basis input missing or malformed (draft code, pending O-5 table approval; G3 closed 2026-12-06)'});
     }
     const freezeDigest = destination?.freezeDigest;
     if (typeof freezeDigest !== 'string' || !HEX64.test(freezeDigest)) fail('delta_context_invalid');
@@ -553,8 +553,9 @@ async function resolveProjection(source) {
 //   baseline: baseline projection array, or a thunk returning one.
 //   frozenSource: frozen-source projection array, or a thunk returning one.
 //   frozenEpoch, initialEpoch, basisHash, prepareProof: the O-3 four
-//     fields (G3 open — E5 written confirmation still missing; missing or
-//     malformed stops the run with `delta_missing_basis_input`, draft code).
+//     fields (G3 closed 2026-12-06 — Yi confirmed the four fields are
+//     supplied by the handover channel; missing or malformed stops the
+//     run with `delta_missing_basis_input`, draft code).
 //   afterCommit (optional): `async (appliedSeq) => void`, awaited after
 //     every committed op. Contract (plan §8.3, verbatim): "`afterCommit`
 //     须为幂等回调：同一 `appliedSeq` 重复调用时，副作用恰好生效一次。
@@ -609,7 +610,7 @@ export async function runD1FinalDelta(input = {}) {
   if (!Number.isSafeInteger(frozenEpoch) || !Number.isSafeInteger(initialEpoch) ||
     typeof basisHash !== 'string' || !HEX64.test(basisHash) ||
     typeof prepareProof !== 'string' || !HEX64.test(prepareProof)) {
-    fail('delta_missing_basis_input', {detail: 'O-3 basis input missing or malformed (draft code, pending Yi approval; E5 written confirmation still missing, G3 open)'});
+    fail('delta_missing_basis_input', {detail: 'O-3 basis input missing or malformed (draft code, pending O-5 table approval; G3 closed 2026-12-06)'});
   }
   const basis = {frozenEpoch, initialEpoch, basisHash, prepareProof};
   const map = validateMap(rawMap);
@@ -712,4 +713,41 @@ export async function runD1FinalDelta(input = {}) {
     comparison: {...dest, sourceExportDigest: sourceDigest, targetExportDigest: targetDigest, verdict: failures ? 'FAIL' : 'PASS', unsanctioned: failures, tables: comparisonRows},
   };
   return {completed: true, appliedSeq: ops.length, opsTotal: ops.length, plan, gate: checkFinalDelta(delta), delta, verified: true};
+}
+
+// G1 wiring (landed 2026-12-06): the operator's `readFinalDelta` backed
+// by `runD1FinalDelta`. The operator passes the basis plus the four O-3
+// fields (plan §9.1; G3 closed by Yi 2026-12-06 — the four fields are
+// supplied by the handover channel). This factory never derives the four
+// fields from `destination` or from the basis: a missing or malformed
+// field stops the run with `delta_missing_basis_input` inside
+// `runD1FinalDelta`. `destination`, `map`, `baseline` and `frozenSource`
+// are deployment inputs supplied here (the operator's basis carries no
+// `cutoff`, so the destination cannot be built from the basis).
+// `afterCommit` defaults to absent (G1 boundary: no per-op production
+// side effect is required); a caller-supplied callback is passed through
+// and the §8.3 contract applies to it. The five-segment delta is
+// returned (the operator's commit checks `final.expected` and runs
+// `checkFinalDelta(final)` on it). A run that stops at MAX_OPS is
+// resumed here until complete — never silently truncated; a resume that
+// makes no progress stops the run.
+export function createD1ReadFinalDelta({destination, map, baseline, frozenSource, adapter, session, pinned, maxOps, afterCommit, now} = {}) {
+  return async (basis, basisInput = {}) => {
+    const {frozenEpoch, initialEpoch, basisHash, prepareProof} = basisInput ?? {};
+    const input = {adapter, session, pinned, map, destination, baseline, frozenSource,
+      frozenEpoch, initialEpoch, basisHash, prepareProof,
+      ...(afterCommit !== undefined ? {afterCommit} : {}),
+      ...(maxOps !== undefined ? {maxOps} : {}),
+      ...(now !== undefined ? {now} : {})};
+    let result = await runD1FinalDelta(input);
+    let lastApplied = result.appliedSeq ?? 0;
+    while (!result.completed) {
+      result = await runD1FinalDelta(input);
+      if (!result.completed && (result.appliedSeq ?? 0) <= lastApplied) {
+        fail('delta_checkpoint_mismatch', {detail: 'resume made no progress'});
+      }
+      lastApplied = result.appliedSeq ?? lastApplied;
+    }
+    return result.delta;
+  };
 }
