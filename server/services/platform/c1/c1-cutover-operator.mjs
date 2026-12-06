@@ -15,10 +15,12 @@
 //     awaits it, and the plan §8.3 idempotency contract applies to it.
 //   - With no side effects, plan §8.4 steps 2-4 have nothing to
 //     enumerate or confirm and converge on "no side effects".
-//   - Wiring note: `commit` still calls the injected `readFinalDelta`
-//     below; connecting it to `runD1FinalDelta` needs the four O-3
-//     fields and is blocked on G3 (E5 written confirmation still
-//     missing) — not done here.
+//   - Wiring (G1 step 1, landed 2026-12-06; G3 closed by Yi 2026-12-06:
+//     the four O-3 fields are supplied by the handover channel):
+//     `commit` passes the four fields to the injected `readFinalDelta`
+//     (plan §9.1); the production implementation is
+//     `createD1ReadFinalDelta` in `c1-d1-data-delta-adapter.mjs`, which
+//     calls `runD1FinalDelta` and returns the five-segment delta.
 import {createHash} from 'node:crypto';
 import {encode} from './c1-target-offline.mjs';
 import {checkFinalDelta} from './c1-final-delta-evidence.mjs';
@@ -126,7 +128,20 @@ export function createC1Operator({mode,source,target,pinned,now=Date.now,withOpe
      const prepare=source.signCurrent('prepare',basis);
      if(!matches(x,prepare,'FROZEN'))return report('stop_target_mismatch');
      let final;
-     try { final=await readFinalDelta?.(basis); } catch(e){return report('stop_final_delta',{code:e?.code??'delta_evidence_unavailable'});}
+     // G1 wiring (plan §9.1; G3 closed by Yi 2026-12-06): the four O-3
+     // fields travel with the basis to the execution entry. `basisHash`
+     // is `digest(basis)` and `prepareProof` is the `prepareDigest`
+     // recomputation over the signed prepare record — both equal what
+     // the receipt path stored in the prepare event row (verified
+     // against `checkSignedTargetReceipt`); the entry never derives
+     // them from `destination`. `afterCommit` stays absent (G1
+     // boundary: no per-op production side effect is required).
+     try { final=await readFinalDelta?.(basis,{
+       frozenEpoch:basis.frozenEpoch,
+       initialEpoch:basis.initialEpoch,
+       basisHash:digest(basis),
+       prepareProof:prepareDigest(prepare,basis),
+     }); } catch(e){return report('stop_final_delta',{code:e?.code??'delta_evidence_unavailable'});}
      if(!final?.expected||final.expected.snapshotId!==basis.snapshot||final.expected.freezeDigest!==basis.t1||
         final.expected.manifestDigest!==basis.manifest||final.expected.targetUuid!==basis.target||
         final.expected.workerVersion!==basis.version) return report('stop_final_delta',{code:'delta_context_mismatch'});
