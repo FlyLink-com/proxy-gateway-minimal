@@ -243,10 +243,12 @@ async function main() {
 }
 
 main().then(code => { process.exitCode = code; }).catch(e => {
-  // Fixed-text refusal only: never print the error message, which may
-  // embed the API token. CodeQL does not recognise split/join redaction
-  // as a sanitizer, so the message is not printed at all; the exit code
-  // classifies the refusal.
-  console.error(`REFUSED: exit=${e?.exitCode ?? 1}`);
+  // Pure-constant refusal line: nothing derived from the caught error
+  // object is logged. CodeQL treats the error object as tainted at the
+  // object level (its message may embed the API token, and any property
+  // read on it propagates the taint), so even a numeric exitCode read
+  // in the log line triggers the alert. The exit code is set on the
+  // next line, which does not log.
+  console.error('REFUSED');
   process.exitCode = e?.exitCode ?? 1;
 });
