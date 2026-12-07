@@ -4,6 +4,7 @@ import {
   appendFileSync,
   chmodSync,
   existsSync,
+  lstatSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -610,7 +611,15 @@ test("verify fails closed when snapshot bytes no longer match its manifest", asy
   assertNoSqliteSidecars(snapshotPath);
 });
 
-test("snapshot clears stale zero-length WAL/SHM only inside the stopped quiesce boundary", async (t) => {
+// F-2 (FL-ENGINEERING-CLOSURE-002, E2): stale zero-length companions
+// beside a stopped source do not break the snapshot, and the snapshot
+// publishes a clean artifact. Note the companions disappear here
+// through SQLite's own last-close cleanup (the snapshot connection is
+// the only connection open), not through any snapshot deletion: the
+// snapshot code itself never removes source companions. The held-
+// companion case below is the regression test that distinguishes the
+// old explicit deletion from the fix.
+test("snapshot tolerates stale zero-length WAL/SHM and still publishes a clean snapshot", async (t) => {
   const state = fixture(t);
   const source = createDatabase(state.dbPath, ["stale-zero-sidecars"]);
   source.close();
@@ -621,8 +630,59 @@ test("snapshot clears stale zero-length WAL/SHM only inside the stopped quiesce 
   const pair = snapshotPair(state.snapshotDirectory);
 
   assert.equal(result.databaseQuiesced, true);
-  assertNoSqliteSidecars(state.dbPath);
   assertNoSqliteSidecars(pair.snapshotPath);
+});
+
+// F-4 (FL-ENGINEERING-CLOSURE-002, E2): the 2026-11-28 defect,
+// reproduced. A service-like holder keeps the WAL database open with
+// no active transaction. The checkpoint succeeds (an idle holder does
+// not block TRUNCATE), so the old code deleted the live companions
+// under it and fresh readers failed with SQLITE_IOERR_SHORT_READ.
+// The fixed snapshot must succeed, leave the companions byte-identical
+// (same inodes), keep the holder writable, and keep fresh readers able
+// to see both pre- and post-snapshot rows.
+test("snapshot never deletes source WAL/SHM held by an open connection", async (t) => {
+  const state = fixture(t);
+  const holder = createDatabase(state.dbPath, ["held-before-snapshot"]);
+  t.after(() => { if (holder.open) holder.close(); });
+  assert.equal(existsSync(`${state.dbPath}-wal`), true, "holder WAL exists before snapshot");
+  assert.equal(existsSync(`${state.dbPath}-shm`), true, "holder SHM exists before snapshot");
+  const identity = (path) => {
+    const metadata = lstatSync(path, { bigint: true });
+    return `${metadata.dev}:${metadata.ino}`;
+  };
+  const walIdentity = identity(`${state.dbPath}-wal`);
+  const shmIdentity = identity(`${state.dbPath}-shm`);
+
+  const result = await makeSnapshot(state);
+  const pair = snapshotPair(state.snapshotDirectory);
+
+  assert.equal(result.databaseQuiesced, true);
+  assert.equal(existsSync(`${state.dbPath}-wal`), true, "held WAL survives the snapshot");
+  assert.equal(existsSync(`${state.dbPath}-shm`), true, "held SHM survives the snapshot");
+  assert.equal(identity(`${state.dbPath}-wal`), walIdentity, "held WAL inode unchanged");
+  assert.equal(identity(`${state.dbPath}-shm`), shmIdentity, "held SHM inode unchanged");
+  assertNoSqliteSidecars(pair.snapshotPath);
+
+  holder.prepare("insert into snapshot_gate_fixture (value) values (?)").run("held-after-snapshot");
+  const reader = new Database(state.dbPath, { readonly: true, fileMustExist: true });
+  try {
+    assert.deepEqual(
+      reader.prepare("select value from snapshot_gate_fixture order by rowid").all(),
+      [{ value: "held-before-snapshot" }, { value: "held-after-snapshot" }]
+    );
+  } finally {
+    reader.close();
+  }
+  const snapshot = new Database(pair.snapshotPath, { readonly: true, fileMustExist: true });
+  try {
+    assert.deepEqual(
+      snapshot.prepare("select value from snapshot_gate_fixture order by rowid").all(),
+      [{ value: "held-before-snapshot" }]
+    );
+  } finally {
+    snapshot.close();
+  }
 });
 
 test("snapshot fails closed when an unrelated SQLite reader prevents checkpoint quiesce", async (t) => {
@@ -648,6 +708,51 @@ test("snapshot fails closed when an unrelated SQLite reader prevents checkpoint 
     readerDatabase.exec("ROLLBACK");
     readerDatabase.close();
   }
+});
+
+test("snapshot recovers after a blocked quiesce: failed run leaves the source untouched, retry succeeds", async (t) => {
+  const state = fixture(t);
+  const source = createDatabase(state.dbPath, ["checkpoint-blocked-then-retry"]);
+  source.close();
+  const readerDatabase = new Database(state.dbPath);
+  readerDatabase.exec("BEGIN");
+  readerDatabase.prepare("select count(*) as count from snapshot_gate_fixture").get();
+  const writerDatabase = new Database(state.dbPath);
+  writerDatabase.prepare("insert into snapshot_gate_fixture (value) values (?)").run("new-wal-write");
+  writerDatabase.close();
+  const identity = (path) => {
+    const metadata = lstatSync(path, { bigint: true });
+    return `${metadata.dev}:${metadata.ino}`;
+  };
+  const walIdentity = identity(`${state.dbPath}-wal`);
+  const shmIdentity = identity(`${state.dbPath}-shm`);
+  try {
+    await assert.rejects(
+      makeSnapshot(state),
+      (error) => error?.condition === "database_quiesce_failed"
+    );
+    assert.equal(readdirSync(state.snapshotDirectory).length, 0, "failed run publishes nothing");
+    assert.equal(identity(`${state.dbPath}-wal`), walIdentity, "blocked WAL inode unchanged");
+    assert.equal(identity(`${state.dbPath}-shm`), shmIdentity, "blocked SHM inode unchanged");
+  } finally {
+    readerDatabase.exec("ROLLBACK");
+    readerDatabase.close();
+  }
+
+  const result = await makeSnapshot(state);
+  const pair = snapshotPair(state.snapshotDirectory);
+  assert.equal(result.state, "snapshotted");
+  assert.equal(result.databaseQuiesced, true);
+  const snapshot = new Database(pair.snapshotPath, { readonly: true, fileMustExist: true });
+  try {
+    assert.deepEqual(
+      snapshot.prepare("select value from snapshot_gate_fixture order by rowid").all(),
+      [{ value: "checkpoint-blocked-then-retry" }, { value: "new-wal-write" }]
+    );
+  } finally {
+    snapshot.close();
+  }
+  assertNoSqliteSidecars(pair.snapshotPath);
 });
 
 test("restore refuses to write unless the independently read service state is inactive", async (t) => {

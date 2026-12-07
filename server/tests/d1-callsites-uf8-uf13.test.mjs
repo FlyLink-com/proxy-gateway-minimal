@@ -185,6 +185,8 @@ const CONTROL_DB_METHODS = [
   "recordCoinCommerceDataPackMeteringResetReceipt",
   "deliverPlanSwitchDowngrade", "recordAuditEvent",
   // U-F8 W-112 (welcome-bonus coordinator callsites) + W-111 (fulfillment)
+  // N-3 (PR-2): enqueuePortalRegistrationWelcomeCoinGrant fenced first (fence-first).
+  "enqueuePortalRegistrationWelcomeCoinGrant",
   "deferPortalRegistrationWelcomeCoinGrant",
   "markPortalRegistrationWelcomeCoinGrantReconciliationRequired",
   "expireDuePortalRegistrationWelcomeCoinGrants",
@@ -764,6 +766,147 @@ test("U-F8 W-112: welcome-grant claim/expire/defer/complete/mark refuse in FROZE
       })),
       "writer_authority_not_bwh"
     );
+  });
+});
+
+// --- Behavioral: N-3 enqueue fence (PR-2, fence-first) ----------------------
+// N3-7 is covered by the W-112 test above (claim/expire/defer/complete/mark
+// refuse in FROZEN) plus the static completeness list, which now also pins
+// enqueuePortalRegistrationWelcomeCoinGrant.
+const WELCOME_GRANT = {
+  grantRef: "grant_1", accountId: "acct_1", coinType: "bonus_coins",
+  amountUnits: 10, expiresAt: "2026-10-05T00:00:00.000Z",
+  sourceType: "portal_registration_welcome_bonus",
+  sourceRef: "portal_registration_welcome_acct_1",
+  sourceDigest: "a".repeat(64),
+  actorScope: "account:acct_1", idempotencyKey: "grant_1", now: NOW
+};
+
+function withWelcomeGrantDb(fn) {
+  return withControlStore(({ database, store }) => {
+    applyCoinWalletMigrations({
+      database,
+      expectedMigrationId: REQUIRED_COIN_WALLET_MIGRATION_ID,
+      expectedDdlChecksum: COIN_WALLET_MIGRATIONS[0].ddlChecksum,
+      nowFn: () => new Date(NOW)
+    });
+    applyPortalRegistrationWelcomeBonusMigrations({
+      database,
+      expectedMigrationId: REQUIRED_PORTAL_REGISTRATION_WELCOME_BONUS_MIGRATION_ID,
+      expectedDdlChecksum: PORTAL_REGISTRATION_WELCOME_BONUS_MIGRATIONS.at(-1).ddlChecksum,
+      nowFn: () => new Date(NOW)
+    });
+    ensureWriterAuthority(database);
+    return fn({ database, store });
+  });
+}
+
+function grantRowCount(database) {
+  return database.prepare(
+    "select count(*) as count from platform_portal_registration_welcome_coin_grants"
+  ).get().count;
+}
+
+function accountRowCount(database) {
+  return database.prepare(
+    "select count(*) as count from platform_accounts"
+  ).get().count;
+}
+
+function toD1Active(database) {
+  freezeDb(database);
+  transitionWriterAuthority(database, { to: "D1_ACTIVE", expectedEpoch: 2 });
+}
+
+function toRecovery(database) {
+  toD1Active(database);
+  transitionWriterAuthority(database, { to: "RECOVERY", expectedEpoch: 3 });
+}
+
+test("N-3 N3-1: enqueuePortalRegistrationWelcomeCoinGrant refuses a new grant in FROZEN", () => {
+  withWelcomeGrantDb(({ database, store }) => {
+    makeAccount(store);
+    freezeDb(database);
+    assert.equal(
+      codeOf(() => store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT })),
+      "writer_authority_not_bwh"
+    );
+    assert.equal(grantRowCount(database), 0);
+  });
+});
+
+test("N-3 N3-2: enqueuePortalRegistrationWelcomeCoinGrant refuses a new grant in D1_ACTIVE and RECOVERY", () => {
+  for (const phase of ["D1_ACTIVE", "RECOVERY"]) {
+    withWelcomeGrantDb(({ database, store }) => {
+      makeAccount(store);
+      if (phase === "D1_ACTIVE") toD1Active(database);
+      else toRecovery(database);
+      assert.equal(
+        codeOf(() => store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT })),
+        "writer_authority_not_bwh"
+      );
+      assert.equal(grantRowCount(database), 0);
+    });
+  }
+});
+
+test("N-3 N3-3: repeat enqueue of an existing grant in FROZEN throws instead of returning the row", () => {
+  withWelcomeGrantDb(({ database, store }) => {
+    makeAccount(store);
+    const created = store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT });
+    assert.equal(created.grantRef, "grant_1");
+    assert.equal(grantRowCount(database), 1);
+    freezeDb(database);
+    assert.equal(
+      codeOf(() => store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT, now: LATER })),
+      "writer_authority_not_bwh"
+    );
+    assert.equal(grantRowCount(database), 1);
+  });
+});
+
+test("N-3 N3-4: BWH_ACTIVE enqueue inserts once and repeat returns the existing row", () => {
+  withWelcomeGrantDb(({ database, store }) => {
+    makeAccount(store);
+    const first = store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT });
+    assert.equal(first.status, "pending");
+    assert.equal(grantRowCount(database), 1);
+    const replay = store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT, now: LATER });
+    assert.deepEqual(replay, first);
+    assert.equal(grantRowCount(database), 1);
+  });
+});
+
+test("N-3 N3-5: BWH_ACTIVE runInTransaction with createAccount + enqueue passes all three fences", () => {
+  withWelcomeGrantDb(({ database, store }) => {
+    const created = store.runInTransaction(() => {
+      store.createAccount({
+        id: "acct_1", ownerRef: "owner_acct_1", status: "active",
+        createdAt: NOW, updatedAt: NOW
+      });
+      return store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT });
+    });
+    assert.equal(created.grantRef, "grant_1");
+    assert.equal(accountRowCount(database), 1);
+    assert.equal(grantRowCount(database), 1);
+  });
+});
+
+test("N-3 N3-6: FROZEN runInTransaction refuses before createAccount, enqueue unreachable", () => {
+  withWelcomeGrantDb(({ database, store }) => {
+    freezeDb(database);
+    assert.equal(
+      codeOf(() => store.runInTransaction(() => {
+        store.createAccount({
+          id: "acct_1", ownerRef: "owner_acct_1", status: "active",
+          createdAt: NOW, updatedAt: NOW
+        });
+        return store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT });
+      })),
+      "writer_authority_not_bwh"
+    );
+    assert.equal(accountRowCount(database), 0);
+    assert.equal(grantRowCount(database), 0);
   });
 });
 

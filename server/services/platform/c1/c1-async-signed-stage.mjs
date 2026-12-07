@@ -72,7 +72,16 @@ export function createC1SignedStage({pinned,publicKey,signFromSource,target,with
        try{before=await target.read(basis.intent);}catch{return stopped('c1_stage_precheck_unavailable');}
        if(!prepared(before))return stopped('c1_stage_target_mismatch');
        let final;
-       try{final=structuredClone(await readFinalDelta(basis));}
+       // G1 wiring (plan §9.1; G3 closed by Yi 2026-12-06): the same
+       // four O-3 fields travel with the basis to the execution entry.
+       // `prepareProof` is `prepareExpected` above — the same digest
+       // the receipt path stored in the prepare event row.
+       try{final=structuredClone(await readFinalDelta(basis,{
+         frozenEpoch:basis.frozenEpoch,
+         initialEpoch:basis.initialEpoch,
+         basisHash:createHash('sha256').update(encode(basis)).digest('hex'),
+         prepareProof:prepareExpected,
+       }));}
        catch{return stopped('c1_stage_final_delta_unavailable');}
        const e=final?.expected;
        if(e?.snapshotId!==basis.snapshot||e?.freezeDigest!==basis.t1||e?.manifestDigest!==basis.manifest||

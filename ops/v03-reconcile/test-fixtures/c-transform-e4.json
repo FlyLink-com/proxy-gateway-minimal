@@ -1,0 +1,73 @@
+{
+  "cutoff": "2026-11-27T00:00:00.000Z",
+  "tables": [
+    {
+      "table": "platform_audit_events",
+      "rows": [
+        {
+          "pk": {
+            "id": "SYNTH-EVT-001"
+          },
+          "fields": {
+            "entity_type": "SYNTH-ENTITY",
+            "entity_ref": "SYNTH-REF-001",
+            "action": "SYNTH-ACTION",
+            "actor_ref": "SYNTH-ACTOR-001",
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "metadata_json": "{\"a\": 1, \"b\": 2}"
+          }
+        },
+        {
+          "pk": {
+            "id": "SYNTH-EVT-002"
+          },
+          "fields": {
+            "entity_type": "SYNTH-ENTITY",
+            "entity_ref": "SYNTH-REF-001",
+            "action": "SYNTH-ACTION",
+            "actor_ref": "SYNTH-ACTOR-001",
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "metadata_json": "{\"a\": 2}"
+          }
+        },
+        {
+          "pk": {
+            "id": "SYNTH-EVT-003"
+          },
+          "fields": {
+            "entity_type": "SYNTH-ENTITY",
+            "entity_ref": "SYNTH-REF-001",
+            "action": "SYNTH-ACTION",
+            "actor_ref": "SYNTH-ACTOR-001",
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "metadata_json": "{\"x\": \"y\"}"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_edge_registered_nodes",
+      "rows": [
+        {
+          "pk": {
+            "node_ref": "SYNTH-NODE-001"
+          },
+          "fields": {
+            "provider_ref": "SYNTH-PROV",
+            "region_ref": "SYNTH-REG",
+            "role_ref": "SYNTH-ROLE",
+            "channel_refs_json": "[]",
+            "image_manifest_ref": "SYNTH-IMG",
+            "release_ref": "SYNTH-REL",
+            "lifecycle": "SYNTH-LC",
+            "status": "active",
+            "first_boot_packet_ref": "SYNTH-FB",
+            "registered_at": "2026-11-27T00:00:00.000Z",
+            "updated_at": "2026-11-27T00:00:00.000Z",
+            "metadata_json": "{\"registrationMode\": \"synthetic\", \"source\": \"synthetic\"}"
+          }
+        }
+      ]
+    }
+  ]
+}
