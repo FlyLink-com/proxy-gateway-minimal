@@ -1149,6 +1149,22 @@ function describeSchedulerWiring(schedulerRefs) {
 export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new Date(), scheduler = null, readT6Target } = {}) {
   assertDbHandle(db);
   assertSnapshotId(snapshotId);
+  // C1 now-shape fix (2026-12-08): the CLI once passed `Date.now`
+  // (a millisecond number) as `now`; every consumer below calls
+  // `now().toISOString()` / `now().getTime()`, so a numeric clock threw
+  // `TypeError: now(...).toISOString is not a function` at activation
+  // (commit re-run 20261209, c1-agent-writer-authority.mjs:382).
+  // Normalize once at entry so a numeric clock can never again reach
+  // those call sites: a function returning a non-Date is wrapped via
+  // `new Date(value)`; a non-function falls back to the default clock.
+  // The default `now` above already returns a Date and passes through
+  // unchanged.
+  const suppliedNow = now;
+  now = (...args) => {
+    if (typeof suppliedNow !== "function") return new Date();
+    const value = suppliedNow(...args);
+    return value instanceof Date ? value : new Date(value);
+  };
   ensureCoordinatorLog(db);
   ensureSnapshotGateLog(db);
   // Scheduler wiring (P-2, scheduler-quiescence wiring, 2026-11-23):

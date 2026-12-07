@@ -297,7 +297,12 @@ async function main() {
     db = new DB(args['source-db'], {fileMustExist: true});
     const makeSource = protectedC1SourceFactory({
       credentialsDirectory: process.env.CREDENTIALS_DIRECTORY, db, snapshotId: basis.snapshot,
-      pinned, expectedPublicKey: publicKey, readReports: () => valid.reports, now: Date.now,
+      // C1 now-shape fix (2026-12-08): the factory's `now` must return
+      // a Date — the coordinator and transitionWriterAuthority call
+      // `now().toISOString()`. `Date.now` (a millisecond number) threw
+      // at activation (commit re-run 20261209). The receipt adapter's
+      // `now` above stays `Date.now`: it needs a millisecond number.
+      pinned, expectedPublicKey: publicKey, readReports: () => valid.reports, now: () => new Date(),
     });
     source = makeSource({readPreparedTarget: () => ({...preparedSnapshot})});
   } catch {

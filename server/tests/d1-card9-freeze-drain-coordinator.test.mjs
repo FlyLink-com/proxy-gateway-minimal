@@ -20,6 +20,11 @@ import {
 } from "../services/platform/c1-agent-writer-authority.mjs";
 import {
   createFreezeDrainCoordinator as createAgentCoordinator,
+  buildDeltaCatchupReport as buildAgentDeltaCatchupReport,
+  buildTwoSidedVerificationReport as buildAgentTwoSidedVerificationReport,
+  buildSnapshotGateManifest as buildAgentSnapshotGateManifest,
+  verifyCoordinatorLog as verifyAgentCoordinatorLog,
+  verifyCoordinatorReceipt as verifyAgentCoordinatorReceipt,
 } from "../services/platform/c1/d1-card9-freeze-drain-coordinator.mjs";
 import { buildFreezeReceipt as buildC1FreezeReceipt } from "../services/platform/c1/writer-freeze-receipt.mjs";
 import {
@@ -891,6 +896,143 @@ test("S-7 full path freeze -> switch: FROZEN epoch 2 -> D1_ACTIVE epoch 3, log c
   assert.deepEqual(verifyCoordinatorLog(db), { valid: true, entries: 2 });
   assert.deepEqual(verifyCoordinatorReceipt(db, switched.coordinatorReceipt), { valid: true, seq: 2 });
   assert.equal(coordinator.readLog()[1].transitionId, "T2");
+});
+
+// --- C1 now-shape fix (2026-12-08) ----------------------------------------
+// The production CLI passed `now: Date.now` (a millisecond number) into
+// the C1 factory; the AGENT coordinator calls `now().toISOString()` at
+// every receipt site. These tests drive the AGENT coordinator
+// (platform_agent_writer_authority) — the copy the factory actually
+// opens — with the exact CLI `now` shape. The S-1..S-16 tests above
+// drive the master copy (platform_writer_authority) and cannot see it.
+
+// Mirror of makeCoordinator/freezeHappy/driveToD1 for the agent copy.
+// makeDb already installs the global authority; the agent table is
+// installed here, exactly as the T1 "C1" case does.
+function makeAgentCoordinator(t, now) {
+  const clock = makeClock(t);
+  const db = makeDb(t);
+  ensureAgentWriterAuthority(db);
+  const coordinator = createAgentCoordinator(db, { snapshotId: SNAPSHOT, now: now ?? clock.now });
+  return { db, coordinator, clock };
+}
+
+function freezeAgentHappy(t, now) {
+  const { db, coordinator, clock } = makeAgentCoordinator(t, now);
+  const result = coordinator.freeze({
+    readinessBundle: buildBundle(db),
+    coverageMatrix: closedCoverage(),
+    drainTracker: drainedTracker(clock),
+    checkpointId: CHECKPOINT,
+  });
+  return { db, coordinator, clock, result };
+}
+
+// Mirror of bindFrozenSnapshot for the agent coordinator.
+function bindAgentFrozenSnapshot(ctx) {
+  const { db, coordinator, result } = ctx;
+  const schedulerQuiescence = buildSchedulerQuiescenceReceipt({
+    snapshotId: SNAPSHOT,
+    evidence: Object.fromEntries(SCHEDULER_JOBS.map((job) => [job.id, true])),
+  });
+  const callbackDrain = buildCallbackDrainReceipt({ snapshotId: SNAPSHOT, callbacks: [] });
+  const instruction = coordinator.issueSnapshotGateInstruction({
+    freezeReceipt: result.freezeReceipt,
+    schedulerQuiescence,
+    callbackDrain,
+    operator: "s2s-operator-001",
+    windowStart: "2026-11-21T00:05:00.000Z",
+    windowEnd: "2026-11-21T00:10:00.000Z",
+  });
+  const manifest = buildAgentSnapshotGateManifest({
+    snapshotId: SNAPSHOT,
+    checkpointId: CHECKPOINT,
+    freezeReceiptDigest: result.freezeReceipt.receiptDigest,
+    basename: "s2s-snapshot.sqlite",
+    sha256: "a".repeat(64),
+    byteCount: 4096,
+    createdAt: "2026-11-21T00:05:00.000Z",
+    quickCheck: true,
+    foreignKeys: true,
+    schemaVersion: 1,
+    journalMode: "delete",
+  });
+  return coordinator.bindSnapshotManifest({
+    instruction,
+    manifest,
+    acceptance: { quickCheck: true, foreignKeys: true },
+  });
+}
+
+// Mirror of precommitEvidence for the agent copy: frozenEpoch is the
+// live FROZEN epoch on the AGENT table (2), not the global table (which
+// the agent freeze never moves).
+function precommitAgentEvidence(ctx) {
+  const { evidence } = verifyV5FreezeHwm(ctx.db, {
+    snapshotId: SNAPSHOT,
+    freezeReceipt: ctx.result.freezeReceipt,
+    frozenEpoch: readAgentWriterAuthority(ctx.db).epoch,
+    observedBy: "v5-prepare",
+    evidenceKind: "c1",
+    now: ctx.clock.now,
+  });
+  return evidence;
+}
+
+function appliedAgentDelta(freezeReceiptDigest, snapshotId = SNAPSHOT, manifestDigest) {
+  return buildAgentDeltaCatchupReport({
+    snapshotId,
+    freezeReceiptDigest,
+    manifestDigest,
+    items: [{ table: "s2s_items", pk: "2", disposition: "applied" }],
+  });
+}
+
+function passingAgentVerification(freezeReceiptDigest, snapshotId = SNAPSHOT, manifestDigest, v5Detail) {
+  return buildAgentTwoSidedVerificationReport({
+    snapshotId,
+    context: freezeReceiptDigest ? { kind: "freeze-switch", freezeReceiptDigest, manifestDigest } : null,
+    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: id === "V-5" && v5Detail ? v5Detail : `synthetic ${id}` }])),
+  });
+}
+
+test("C1-NOW-1 switchToD1 with the CLI's now shape (now: Date.now) lands T2", (t) => {
+  // Production shape (commit re-run 20261209): freeze happened earlier
+  // with a Date clock; the CLI opens a fresh coordinator on the same
+  // database with `now: Date.now` and calls switchToD1. On master this
+  // throws `TypeError: now(...).toISOString is not a function` from
+  // transitionWriterAuthority; after the fix the coordinator normalizes
+  // the clock at entry and T2 lands.
+  const ctx = freezeAgentHappy(t);
+  const { manifestDigest } = bindAgentFrozenSnapshot(ctx);
+  const evidence = precommitAgentEvidence(ctx);
+  const switching = createAgentCoordinator(ctx.db, { snapshotId: SNAPSHOT, now: Date.now });
+  const switched = switching.switchToD1({
+    deltaReport: appliedAgentDelta(ctx.result.freezeReceipt.receiptDigest, SNAPSHOT, manifestDigest),
+    verificationReport: passingAgentVerification(ctx.result.freezeReceipt.receiptDigest, SNAPSHOT, manifestDigest, `v5:${evidence.evidenceDigest}`),
+    c1ApprovalRef: "s2s-c1-approval-001",
+    handover: { verifiedBy: "s2s-reviewer-001", verifiedAt: "2026-11-21T00:05:00.000Z", receiptRef: "s2s-handover-001" },
+    freezeReceipt: ctx.result.freezeReceipt,
+    v5PrepareEvidence: evidence,
+  });
+  assert.equal(switched.transitionId, "T2");
+  assert.deepEqual([switched.authority.phase, switched.authority.epoch], ["D1_ACTIVE", 3]);
+  assert.deepEqual([readAgentWriterAuthority(ctx.db).phase, readAgentWriterAuthority(ctx.db).epoch], ["D1_ACTIVE", 3]);
+  assert.equal(switched.coordinatorReceipt.seq, 2);
+  assert.deepEqual(verifyAgentCoordinatorLog(ctx.db), { valid: true, entries: 2 });
+  assert.deepEqual(verifyAgentCoordinatorReceipt(ctx.db, switched.coordinatorReceipt), { valid: true, seq: 2 });
+  assert.equal(switching.readLog()[1].transitionId, "T2");
+});
+
+test("C1-NOW-2 freeze with the CLI's now shape (now: Date.now) lands T1", (t) => {
+  // Same numeric-clock shape through the freeze path: on master this
+  // throws at buildFreezeReceipt (`now().toISOString()`); after the
+  // fix the coordinator normalizes the clock at entry and T1 lands.
+  const { db, coordinator, result } = freezeAgentHappy(t, Date.now);
+  assert.equal(result.transitionId, "T1");
+  assert.deepEqual([result.authority.phase, result.authority.epoch], ["FROZEN", 2]);
+  assert.deepEqual([readAgentWriterAuthority(db).phase, readAgentWriterAuthority(db).epoch], ["FROZEN", 2]);
+  assert.equal(coordinator.readLog().length, 1);
 });
 
 test("S-8 switch with a failed verification check stays in FROZEN", (t) => {
