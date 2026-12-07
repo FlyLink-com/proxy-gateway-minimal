@@ -58,6 +58,25 @@ function invalidCoordinator() {
   throw coordinatorError("coin_commerce_coordinator_invalid");
 }
 
+// FROZEN cold-start tolerance: the writer fence refuses a pass step with
+// writer_authority_not_bwh when the database is not BWH_ACTIVE (frozen /
+// D1-active). That step is deferred to a later pass instead of failing
+// the whole pass — otherwise a cold start under FROZEN can never complete
+// when the database holds any order the recovery probe returns, including
+// healthy audit-only rows. Only the fence's phase refusal is deferred: a
+// missing or malformed authority record (writer_authority_unavailable)
+// and every other error still fail the pass, and the fence itself is
+// untouched — the write is still refused, it is simply not retried
+// inside this pass.
+function deferOnFenceRefusal(action, fallback) {
+  try {
+    return action();
+  } catch (error) {
+    if (error?.code === "writer_authority_not_bwh") return fallback;
+    throw error;
+  }
+}
+
 function snapshotPlainOptions(input) {
   try {
     if (
@@ -456,10 +475,16 @@ export function createCoinCommerceCoordinator(options = {}) {
     let commandClaimAttempts = 0;
     const maxCommandClaimAttempts = captureBatchSize * 2;
     try {
-      storeMethods.recoverNonTerminalOrders({ limit: captureBatchSize });
-      summary.recoveryPasses = 1;
+      const recoveryResult = deferOnFenceRefusal(
+        () => storeMethods.recoverNonTerminalOrders({ limit: captureBatchSize }),
+        null
+      );
+      if (recoveryResult !== null) summary.recoveryPasses = 1;
       const captures = normalizeClaimList(
-        storeMethods.claimDueCaptures({ limit: captureBatchSize }),
+        deferOnFenceRefusal(
+          () => storeMethods.claimDueCaptures({ limit: captureBatchSize }),
+          []
+        ),
         captureBatchSize
       );
       for (const capture of captures) {
@@ -477,9 +502,12 @@ export function createCoinCommerceCoordinator(options = {}) {
         && lifecycle !== "stopping"
         && lifecycle !== "stopped"
       ) {
-        const command = storeMethods.claimNextFulfillmentCommand({
-          leaseMs: commandLeaseMs
-        });
+        const command = deferOnFenceRefusal(
+          () => storeMethods.claimNextFulfillmentCommand({
+            leaseMs: commandLeaseMs
+          }),
+          null
+        );
         if (command === null) break;
         commandClaimAttempts += 1;
         const normalizedCommand = normalizeCommand(command);
