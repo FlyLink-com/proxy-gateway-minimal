@@ -1065,7 +1065,51 @@ export function createSqliteCoinCommerceStore(options = {}) {
     });
   }
 
+  // FROZEN cold-start read: a bootstrap whose catalog is already published
+  // verbatim performs no write, so it must not take the writer fence.
+  // The fence guards writes; a satisfied bootstrap writes nothing and
+  // returns the already-published rows. Anything else (missing, drifted,
+  // or extra published offers) returns false and falls through to the
+  // original path, which fences first exactly as before. This is a pure
+  // read-only check: it never throws offer_unavailable and never writes.
+  function bootstrapAlreadySatisfied(normalizedOffers) {
+    const expectedPublished = new Map(normalizedOffers.map(
+      (normalizedOffer) => [
+        normalizedOffer.offerVersionRef,
+        normalizedOffer.offerRef
+      ]
+    ));
+    for (const normalizedOffer of normalizedOffers) {
+      const existing = findOfferVersion(normalizedOffer.offerVersionRef);
+      if (!existing) return false;
+      if (
+        existing.status !== "published"
+        || !offersEquivalent(offerFromRow(existing), normalizedOffer)
+      ) {
+        return false;
+      }
+      const published = findPublishedOffer(normalizedOffer.offerRef);
+      if (published?.offer_version_ref !== normalizedOffer.offerVersionRef) {
+        return false;
+      }
+    }
+    const publishedRows = db.prepare(`
+      select offer_version_ref, offer_ref
+        from platform_coin_commerce_offer_versions
+       where status = 'published'
+    `).all();
+    return publishedRows.length === expectedPublished.size
+      && publishedRows.every((row) => (
+        expectedPublished.get(row.offer_version_ref) === row.offer_ref
+      ));
+  }
+
   const bootstrapTransaction = db.transaction((normalizedOffers) => {
+    if (bootstrapAlreadySatisfied(normalizedOffers)) {
+      return normalizedOffers.map((normalizedOffer) => (
+        offerFromRow(findOfferVersion(normalizedOffer.offerVersionRef))
+      ));
+    }
     assertCommerceWritable();
     const pending = [];
     for (const normalizedOffer of normalizedOffers) {
@@ -2947,7 +2991,6 @@ export function createSqliteCoinCommerceStore(options = {}) {
 
   const planSwitchCapture = planSwitchEnabled ? createPlanSwitchCaptureParticipant(db) : null;
   const claimCapturesTransaction = db.transaction((limit) => {
-    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     const rows = db.prepare(`
       select order_ref
@@ -2956,6 +2999,11 @@ export function createSqliteCoinCommerceStore(options = {}) {
        order by cancel_until, order_ref
        limit ?
     `).all(occurredAt, limit);
+    // FROZEN cold-start read: claiming nothing performs no write, so a
+    // pass with no due captures must not take the writer fence. The fence
+    // still runs before any claim, cancel, or capture write below.
+    if (rows.length === 0) return [];
+    assertCommerceWritable();
     const claimed = [];
     for (const row of rows) {
       const annual = planSwitchCapture?.inspect(row.order_ref, occurredAt);
@@ -3887,7 +3935,6 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const recoverTransaction = db.transaction((request) => {
-    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     let auditRows = [];
     let actionRows = [];
@@ -3920,6 +3967,29 @@ export function createSqliteCoinCommerceStore(options = {}) {
       }
     }
     const rows = [...actionRows, ...auditRows];
+    // FROZEN cold-start read: a recovery scan that finds nothing performs
+    // no write, so a pass with no recoverable orders must not take the
+    // writer fence. The fence still runs before any recovery write below.
+    // nextCursor / nextAuditDue match the original formulas for the empty
+    // set (cursor unchanged, audit not due: limit is always >= 1).
+    if (rows.length === 0) {
+      return {
+        result: {
+          scanned: 0,
+          readyForCapture: 0,
+          captureRecovered: 0,
+          outboxRecovered: 0,
+          expiredHoldReleased: 0,
+          expiredLeaseObserved: 0,
+          reconciliationRequired: 0,
+          unchanged: 0
+        },
+        nextCursor: request.auditCursor,
+        nextAuditDue: false,
+        wrapped
+      };
+    }
+    assertCommerceWritable();
     const result = {
       scanned: rows.length,
       readyForCapture: 0,
@@ -4136,7 +4206,6 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const claimCommandTransaction = db.transaction((leaseMs) => {
-    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     const command = db.prepare(`
       select c.*
@@ -4166,7 +4235,11 @@ export function createSqliteCoinCommerceStore(options = {}) {
          c.command_ref
        limit 1
     `).get(occurredAt);
+    // FROZEN cold-start read: no claimable command performs no write, so
+    // a pass with nothing to claim must not take the writer fence. The
+    // fence still runs before any lease, isolation, or failure write below.
     if (!command) return null;
+    assertCommerceWritable();
     const { order, payload: commandPayload } = validateCommandAndReceipt(command);
     if (!isOrderAuthorityActionable(order, commandPayload)) {
       isolateCapturedOrder(order, occurredAt);
@@ -4513,7 +4586,12 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const nextWakeTransaction = db.transaction(() => {
-    assertCommerceWritable();
+    // Read-only wake-time computation: every statement below is a SELECT
+    // (validateCommandAndReceipt / readOrderHoldInvariant are pure reads).
+    // This transaction never writes, so it takes no writer fence. The fence
+    // guards writes; keeping it here only breaks the coordinator's idle
+    // timer under FROZEN (strictWakeDelay calls nextWakeAt after every
+    // successful pass), which fails cold start with nothing to wake for.
     const occurredAt = readDatabaseUtc(db);
     const candidates = [];
     for (const command of db.prepare(`
