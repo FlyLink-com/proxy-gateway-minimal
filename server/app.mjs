@@ -22,6 +22,7 @@ import { adminUserCommerceRoutes } from "./routes/admin-user-commerce.mjs";
 import { adminOrderStatusSummaryRoutes } from "./routes/admin-order-status-summary.mjs";
 import { adminD1FreezeRoutes } from "./routes/admin-d1-freeze.mjs";
 import { adminD1FreezeLocalRoutes } from "./routes/admin-d1-freeze-local.mjs";
+import { adminC1FreezeLocalRoutes } from "./routes/admin-c1-freeze-local.mjs";
 import { adminRechargeConfirmationGrossRoutes } from "./routes/admin-recharge-confirmation-gross.mjs";
 import { adminThirdPartySubscriptionRoutes } from "./routes/admin-third-party-subscriptions.mjs";
 import { adminSubscriptionDistributionRoutes } from "./routes/admin-subscription-distribution.mjs";
@@ -58,7 +59,12 @@ const ADMIN_CAPABILITY_PROTECTED_PATHS = [
   // must be public to the console-token gate, or a session-less
   // loopback request is 401 before it reaches the router.
   "/api/admin/platform/d1-freeze-local",
-  "/api/admin/platform/d1-freeze-local/status"
+  "/api/admin/platform/d1-freeze-local/status",
+  // Loopback-only C1 freeze entry (C1 cutover supplement): same
+  // loopback authorization as d1-freeze-local, freezing the Agent
+  // row instead of the global row.
+  "/api/admin/platform/c1-freeze-local",
+  "/api/admin/platform/c1-freeze-local/status"
 ];
 const PORTAL_SUBSCRIPTION_LINK_RESET_PATH = "/api/portal/access-requests/reset-link";
 const USER_PORTAL_PUBLIC_PATHS = [
@@ -589,6 +595,7 @@ export function createApp(state, options = {}) {
     app.use(adminRechargeConfirmationGrossRoutes(state));
     app.use(adminD1FreezeRoutes(state));
     app.use(adminD1FreezeLocalRoutes(state));
+    app.use(adminC1FreezeLocalRoutes(state));
   }
   app.use(adminSubscriptionDistributionRoutes(state));
   app.use(adminThirdPartySubscriptionRoutes(state));
