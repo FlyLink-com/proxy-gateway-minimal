@@ -1,6 +1,8 @@
-// First-stage D1 delta apply (E9 v2 §4): one op per batch, over injected
-// transports. This is the execution side of Q12(a)'s drill items (b) and
-// (c); the read side is `c1-d1-projection-digest.mjs`.
+// First-stage D1 delta apply (E9 v2 §4): one GROUP per batch over injected
+// transports — a singleton group is the old one-op batch; a mutually
+// referencing group (planOpExecution) lands in one atomic batch. This is
+// the execution side of Q12(a)'s drill items (b) and (c); the read side
+// is `c1-d1-projection-digest.mjs`.
 //
 // Transports (injected by the caller, never constructed here):
 //   query(sql, params) -> rows[]            (point checks, checkpoint reads)
@@ -10,12 +12,16 @@
 // better-sqlite3 shim, which proves the logic without any network.
 //
 // Semantics (E9 v2 §4.2 approach A, D-3; §7.1 resume; D-7 async afterCommit):
-//   per op: batch-external point check (JS hash compare against op.before)
-//   + batch [guard-fire, guarded op write, checkpoint advance].
-//   The batch is atomic: op write and checkpoint advance live or die
+//   per group: batch-external point check per op (JS hash compare against
+//   op.before) + batch [guard-fire, one guarded op write per op,
+//   one checkpoint advance per op, chained through the group's
+//   consecutive positions].
+//   The batch is atomic: op writes and checkpoint advances live or die
 //   together. A failed batch call is never auto-retried (M-2): resume
 //   re-reads checkpoint + projection and lets the read state decide whether
-//   the op landed (M-2a/M-2b).
+//   the op landed (M-2a/M-2b). applied_seq is a position index into the
+//   execution-ordered sequence (planOpExecution), not into computeOps'
+//   enumeration order.
 //
 // Guard (D-5c, Yi 2026-12-05 ruling: trigger form):
 //   Batch statement 1 fires a BEFORE UPDATE trigger on a guarded row:
@@ -76,6 +82,142 @@ const safe = /^[a-z][a-z0-9_]{0,62}$/;
 const quote = x => { if (!safe.test(x)) fail('delta_identifier_invalid'); return '"' + x + '"'; };
 
 export const CHECKPOINT_TABLE = 'c1_delta_progress';
+
+// Execution order + grouping, derived from the ops' own foreign-key
+// references (C1 commit stop 2026-12-07, diag §4).
+//
+// Derivation rule (no op numbers, no table names, no hardcoded pairs):
+// a column whose name is exactly another table's single-column primary
+// key names a foreign-key reference to that table — the schema's own
+// naming convention (wallet_ref, lot_ref, credit_origin_ref, ...). An
+// op whose `after` row carries such a value depends on the INSERT op
+// that produces the referenced row (if any); a reference to a row that
+// no op in this run produces is already in the target and needs no
+// edge. DELETEs have no outgoing edges (removing a row needs no
+// parent) and are never producers; UPDATEs are never producers either
+// (their row pre-exists).
+//
+// The dependency graph's strongly connected components are the groups:
+// mutually referencing ops (the credit_origins <-> lots pair, whose two
+// edges are DEFERRABLE INITIALLY DEFERRED) must land in ONE batch /
+// one transaction, so the deferred checks see both rows at commit.
+// Anything else is a singleton group. Groups are ordered topologically
+// (Kahn), ties broken by the smallest original op index, so ops with no
+// dependency keep their original relative order and the order is a pure
+// deterministic function of (ops, map) — every invocation, including a
+// resume, recomputes the identical sequence.
+//
+// Known limit: a reference whose column name differs from the
+// referenced pk column name is not inferred (e.g. account_id ->
+// platform_accounts(id), reward_lot_ref -> lots(lot_ref)); in this run
+// those parents are already in the target, so no edge is needed. If a
+// future delta needed one, the batch would fail closed on the FK error
+// and the run would stop — never silently mis-order.
+//
+// Checkpoint semantics: applied_seq is a POSITION INDEX into this
+// execution-ordered sequence (equivalently, the count of applied ops in
+// that sequence), not a position in computeOps' enumeration order.
+// Resume verifies target == applyExpected(baseline,
+// executionOps.slice(0, applied_seq)), so the reorder's determinism is
+// what keeps a checkpoint valid across invocations. For the live C1 run
+// the reorder moves only ops within 39..46 (wallets before their
+// consumers), so the existing checkpoint-33 prefix is untouched: no op
+// in 1..33 depends on an op in 34..60, and Kahn over a
+// dependency-closed prefix never moves an outside op before an inside
+// one. A checkpoint written by the old one-op-per-batch code therefore
+// still resumes correctly — provided no group straddles it, which the
+// runners below fail closed on.
+export function planOpExecution(ops, map) {
+  if (!Array.isArray(ops)) fail('delta_mapping_invalid');
+  const byName = new Map((map ?? []).map(x => [x?.name, x]));
+  // Unambiguous pk-column-name -> owning table. A name claimed by two
+  // tables is ambiguous and yields no edge (fail closed, never guess).
+  const pkOwners = new Map();
+  for (const tableDef of map ?? []) {
+    if (!Array.isArray(tableDef?.pk) || tableDef.pk.length !== 1 || typeof tableDef.pk[0] !== 'string') continue;
+    const owners = pkOwners.get(tableDef.pk[0]) ?? new Set();
+    owners.add(tableDef.name);
+    pkOwners.set(tableDef.pk[0], owners);
+  }
+  const pkOwner = new Map();
+  for (const [column, owners] of pkOwners) {
+    if (owners.size === 1) pkOwner.set(column, [...owners][0]);
+  }
+  // (table, key) -> producing INSERT op index.
+  const producer = new Map();
+  ops.forEach((op, i) => {
+    if (op?.before === null) {
+      const key = op.table + '\n' + op.key;
+      if (!producer.has(key)) producer.set(key, i);
+    }
+  });
+  // Consumer -> set of producers.
+  const edges = new Map();
+  ops.forEach((op, i) => {
+    if (op?.after === null || op?.after === undefined) return;
+    const tableDef = byName.get(op.table);
+    if (!tableDef) fail('delta_mapping_invalid');
+    const all = [...tableDef.pk, ...tableDef.columns];
+    all.forEach((column, ci) => {
+      if (tableDef.pk.includes(column)) return; // own pk value, not a reference
+      const targetTable = pkOwner.get(column);
+      if (!targetTable || targetTable === op.table) return;
+      const value = op.after[ci];
+      if (value === null || value === undefined) return;
+      const j = producer.get(targetTable + '\n' + JSON.stringify([value]));
+      if (j !== undefined && j !== i) {
+        if (!edges.has(i)) edges.set(i, new Set());
+        edges.get(i).add(j);
+      }
+    });
+  });
+  // Tarjan SCCs (recursive; n <= MAX_OPS_PER_INVOCATION, 385).
+  const n = ops.length;
+  const index = new Array(n).fill(-1), low = new Array(n).fill(0), onStack = new Array(n).fill(false);
+  const stack = [];
+  let counter = 0;
+  const sccs = [];
+  const strongconnect = v => {
+    index[v] = low[v] = counter++;
+    stack.push(v);
+    onStack[v] = true;
+    for (const w of edges.get(v) ?? []) {
+      if (index[w] === -1) { strongconnect(w); low[v] = Math.min(low[v], low[w]); }
+      else if (onStack[w]) low[v] = Math.min(low[v], index[w]);
+    }
+    if (low[v] === index[v]) {
+      const component = [];
+      let w;
+      do { w = stack.pop(); onStack[w] = false; component.push(w); } while (w !== v);
+      component.sort((a, b) => a - b);
+      sccs.push(component);
+    }
+  };
+  for (let v = 0; v < n; v++) if (index[v] === -1) strongconnect(v);
+  // Kahn over the condensation DAG; ties by smallest original op index.
+  const compOf = new Array(n);
+  sccs.forEach((component, ci) => component.forEach(v => { compOf[v] = ci; }));
+  const indegree = new Array(sccs.length).fill(0);
+  const compEdges = sccs.map(() => new Set());
+  for (const [i, producers] of edges) {
+    for (const j of producers) {
+      const ci = compOf[i], cj = compOf[j];
+      if (ci !== cj && !compEdges[cj].has(ci)) { compEdges[cj].add(ci); indegree[ci]++; }
+    }
+  }
+  const minIndex = c => sccs[c][0];
+  const ready = [];
+  for (let c = 0; c < sccs.length; c++) if (indegree[c] === 0) ready.push(c);
+  const groups = [];
+  while (ready.length) {
+    ready.sort((a, b) => minIndex(a) - minIndex(b));
+    const c = ready.shift();
+    groups.push(sccs[c].map(v => ops[v]));
+    for (const d of compEdges[c]) if (--indegree[d] === 0) ready.push(d);
+  }
+  if (groups.flat().length !== n) fail('delta_mapping_invalid');
+  return groups;
+}
 
 export function computeOps(base, final) {
   const ops = [];
@@ -227,6 +369,13 @@ export function createD1DeltaApplier({query, batch, now = () => new Date()} = {}
     const destination = {...context, targetUuid, workerVersion};
     const byName = new Map(map.map(x => [x.name, x]));
     const ops = computeOps(baselineProjection, finalProjection);
+    // Execution order: FK-derived reorder + grouping. The checkpoint is
+    // a position index into this sequence (see planOpExecution), so the
+    // resume check and the loop below both use it, never the enumerated
+    // order. plan/journalDigest above still use `ops`, so the plan id is
+    // unchanged by the reorder.
+    const groups = planOpExecution(ops, map);
+    const executionOps = groups.flat();
     const sourceDigest = hash(finalProjection);
     const journalDigest = hash([destination, expected.baseExportDigest, sourceDigest, map, ops]);
     const plan = hash([destination, journalDigest]);
@@ -250,39 +399,54 @@ export function createD1DeltaApplier({query, batch, now = () => new Date()} = {}
         fail('delta_checkpoint_mismatch');
       }
       const targetProjection = await readTargetProjection();
-      if (hash(targetProjection) !== hash(applyExpectedProjection(baselineProjection, ops.slice(0, existing.applied_seq)))) {
+      if (hash(targetProjection) !== hash(applyExpectedProjection(baselineProjection, executionOps.slice(0, existing.applied_seq)))) {
         fail('delta_checkpoint_rows_mismatch');
       }
       applied = existing.applied_seq;
     }
 
-    // First stage: one op per batch, at most maxOps per invocation.
-    const budgetEnd = applied + Math.min(maxOps, ops.length - applied);
-    for (let i = applied; i < budgetEnd; i++) {
-      const op = ops[i];
-      const tableDef = byName.get(op.table);
-      if (!tableDef) fail('delta_mapping_invalid');
-      const current = await readTargetRow(tableDef, JSON.parse(op.key));
-      if (hash(current) !== hash(op.before)) fail('delta_unexpected_target_row');
-      const statements = [
-        guardFireStatement(guard),
-        opWriteStatement(op, tableDef),
-        checkpointStatement(op, tableDef, plan, i, guard),
-      ];
+    // Apply in execution order, one GROUP per batch (a singleton group
+    // is exactly the old one-op batch). A group's checkpoint statements
+    // chain applied_seq through the group's consecutive positions, so
+    // the whole group lands or none of it does. A group never splits
+    // across the maxOps budget: if it does not fit, stop before it.
+    let appliedSeq = applied;
+    let pos = 0;
+    for (const group of groups) {
+      const groupStart = pos;
+      pos += group.length;
+      if (pos <= applied) continue; // whole group already applied
+      if (groupStart < applied) fail('delta_checkpoint_mismatch'); // group straddles the checkpoint: fail closed, never half-apply
+      if (group.length > Math.min(maxOps, executionOps.length - applied) - (appliedSeq - applied)) {
+        break;
+      }
+      for (const op of group) {
+        const tableDef = byName.get(op.table);
+        if (!tableDef) fail('delta_mapping_invalid');
+        const current = await readTargetRow(tableDef, JSON.parse(op.key));
+        if (hash(current) !== hash(op.before)) fail('delta_unexpected_target_row');
+      }
+      const statements = [guardFireStatement(guard)];
+      for (const op of group) statements.push(opWriteStatement(op, byName.get(op.table)));
+      for (let k = 0; k < group.length; k++) {
+        statements.push(checkpointStatement(group[k], byName.get(group[k].table), plan, groupStart + k, guard));
+      }
       for (const statement of statements) assertStatementLimits(statement);
       const startedAt = Date.now();
       const results = await batch(statements);
       const batchMs = Date.now() - startedAt;
-      if (!Array.isArray(results) || results.length !== 3) fail('delta_d1_invalid_result');
+      if (!Array.isArray(results) || results.length !== 1 + 2 * group.length) fail('delta_d1_invalid_result');
       if (results[0].changes !== 0) fail('delta_target_not_frozen_or_wrong');
-      if (results[1].changes !== 1) fail('delta_unexpected_target_row');
-      if (results[2].changes !== 1) fail('delta_checkpoint_mismatch');
+      for (let k = 1; k <= group.length; k++) if (results[k].changes !== 1) fail('delta_unexpected_target_row');
+      for (let k = group.length + 1; k <= 2 * group.length; k++) if (results[k].changes !== 1) fail('delta_checkpoint_mismatch');
       if (batchMs > Q12_DIGEST_PARAMETERS.SINGLE_BATCH_BUDGET_MS) {
         fail('delta_d1_limit_exceeded');
       }
-      if (afterCommit) await afterCommit(i + 1);
+      appliedSeq = groupStart + group.length;
+      if (afterCommit) {
+        for (let k = 0; k < group.length; k++) await afterCommit(groupStart + k + 1);
+      }
     }
-    const appliedSeq = budgetEnd;
     if (appliedSeq < ops.length) {
       return {completed: false, reason: 'max_ops_per_invocation', appliedSeq, opsTotal: ops.length, plan};
     }

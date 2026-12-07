@@ -121,6 +121,15 @@ function fakeAdapter() {
       checkpoint = {plan_id: checkpointIn.plan_id, applied_seq: checkpointIn.applied_seq + 1};
       return {appliedSeq: checkpointIn.applied_seq + 1};
     },
+    // Group apply: the fake's ops never form a multi-op group (single
+    // table, no references), so per-member application is exact.
+    async applyOpGroup(groupOps, _tableDefs, checkpointIn) {
+      for (const op of groupOps) {
+        if (op.after === null) rows.delete(op.key); else rows.set(op.key, [...op.after]);
+      }
+      checkpoint = {plan_id: checkpointIn.plan_id, applied_seq: checkpointIn.applied_seq + groupOps.length};
+      return {appliedSeq: checkpointIn.applied_seq + groupOps.length};
+    },
     async readFinalProjection() {
       const rowsOut = projection();
       return {rows: rowsOut, digest: digestProjection(rowsOut)};
