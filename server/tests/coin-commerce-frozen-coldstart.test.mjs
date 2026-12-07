@@ -19,6 +19,11 @@ import {
   applyCoinWalletMigrations
 } from "../services/platform/coin-wallet-migrations.mjs";
 import {
+  PORTAL_REGISTRATION_WELCOME_BONUS_MIGRATIONS,
+  REQUIRED_PORTAL_REGISTRATION_WELCOME_BONUS_MIGRATION_ID,
+  applyPortalRegistrationWelcomeBonusMigrations
+} from "../services/platform/portal-registration-welcome-bonus-migrations.mjs";
+import {
   createSqliteCoinCommerceStore
 } from "../services/platform/coin-commerce-store.mjs";
 import {
@@ -355,6 +360,17 @@ function prepareRuntime(directory) {
     expectedDdlChecksum: COIN_COMMERCE_MIGRATIONS[0].ddlChecksum,
     nowFn: () => new Date("2026-07-29T00:00:00.000Z")
   });
+  // Startup-chain sweep (2026-12-07): the welcome-bonus migrations make
+  // the registration-welcome-coins schema ready, so the production cold
+  // start below also constructs the welcome-bonus coordinator — the
+  // coordinator that crashed production on 75844002 before its initial
+  // pass learned to defer the FROZEN fence refusal.
+  applyPortalRegistrationWelcomeBonusMigrations({
+    dbPath: controlDbPath,
+    expectedMigrationId: REQUIRED_PORTAL_REGISTRATION_WELCOME_BONUS_MIGRATION_ID,
+    expectedDdlChecksum: PORTAL_REGISTRATION_WELCOME_BONUS_MIGRATIONS.at(-1).ddlChecksum,
+    nowFn: () => new Date("2026-07-29T00:00:00.000Z")
+  });
   return {
     controlDbPath,
     subscriptionDbPath,
@@ -427,6 +443,15 @@ test("production cold start succeeds under FROZEN with the catalog already publi
       logger: false
     });
     assert.equal(handle.server.listening, true);
+    // The welcome-bonus coordinator is part of the production startup
+    // chain (schema ready via prepareRuntime) and must be running, not
+    // silently absent: on the unfixed build this start throws
+    // welcome_bonus_coordinator_unavailable.
+    assert.equal(
+      handle.state.platform.portalRegistrationWelcomeBonusCoordinator
+        .getStatus().lifecycle,
+      "running"
+    );
     assert.deepEqual(
       handle.state.platform.coinCommerceStore
         .listPublishedOffers({ accountId: activeAccountId })
