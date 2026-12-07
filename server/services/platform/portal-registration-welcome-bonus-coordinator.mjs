@@ -391,28 +391,55 @@ export function createPortalRegistrationWelcomeBonusCoordinator(options = {}) {
     }
   }
 
+  // FROZEN cold-start tolerance (startup-chain sweep, 2026-12-07): the
+  // writer fence refuses a pass step with writer_authority_not_bwh when
+  // the database is not BWH_ACTIVE (frozen / D1-active). That step is
+  // deferred to a later pass instead of failing the whole pass — otherwise
+  // a cold start under FROZEN can never complete, because the store's
+  // phase fence is its literal first statement and fires unconditionally,
+  // even when there is nothing to do. Only the fence's phase refusal is
+  // deferred; any other error still fails the pass, and the store fence
+  // itself is untouched (a FROZEN runtime write is still refused).
+  function deferOnFenceRefusal(action, fallback) {
+    try {
+      return action();
+    } catch (error) {
+      if (error?.code === "writer_authority_not_bwh") return fallback;
+      throw error;
+    }
+  }
+
   function performPass() {
     const totals = summary();
     const occurredAt = nowIso();
     try {
-      const expired = controlStore.expireDuePortalRegistrationWelcomeCoinGrants({
-        now: occurredAt
-      });
+      const expired = deferOnFenceRefusal(
+        () => controlStore.expireDuePortalRegistrationWelcomeCoinGrants({
+          now: occurredAt
+        }),
+        0
+      );
       if (!Number.isSafeInteger(expired) || expired < 0) {
         throw coordinatorError("welcome_bonus_coordinator_unavailable");
       }
       totals.expired += expired;
-      const expiredLots = walletStore
-        .expireDuePortalRegistrationWelcomeBonusCoinLots({ limit: batchSize });
+      const expiredLots = deferOnFenceRefusal(
+        () => walletStore
+          .expireDuePortalRegistrationWelcomeBonusCoinLots({ limit: batchSize }),
+        0
+      );
       if (!Number.isSafeInteger(expiredLots) || expiredLots < 0) {
         throw coordinatorError("welcome_bonus_coordinator_unavailable");
       }
       totals.expiredLots += expiredLots;
       for (let index = 0; index < batchSize; index += 1) {
-        const rawClaim = controlStore.claimNextPortalRegistrationWelcomeCoinGrant({
-          now: occurredAt,
-          leaseMs
-        });
+        const rawClaim = deferOnFenceRefusal(
+          () => controlStore.claimNextPortalRegistrationWelcomeCoinGrant({
+            now: occurredAt,
+            leaseMs
+          }),
+          null
+        );
         if (rawClaim === null) break;
         const claim = normalizeClaim(rawClaim);
         totals.claimed += 1;
