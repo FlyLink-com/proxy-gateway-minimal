@@ -22,6 +22,9 @@ import {
   createSqliteCoinCommerceStore
 } from "../services/platform/coin-commerce-store.mjs";
 import {
+  createCoinCommerceCoordinator
+} from "../services/platform/coin-commerce-coordinator.mjs";
+import {
   COIN_COMMERCE_PRODUCTION_OFFERS
 } from "../services/platform/coin-commerce-production-catalog.mjs";
 import {
@@ -672,5 +675,191 @@ test("frozen nextWakeAt returns null when idle and the due time when work is pen
     assert.equal(busy.store.nextWakeAt(), order.cancelUntil);
   } finally {
     busy.close();
+  }
+});
+
+// --- Coordinator initial pass under FROZEN ---------------------------------
+// Production shape (2026-12-07): the frozen database holds only healthy
+// captured orders with delivered commands. Those rows are audit-only for
+// recovery, but the recovery probe still returns them, so the store's write
+// transaction hits the fence and the coordinator's initial pass used to
+// fail the whole cold start. The store keeps refusing (see the tests
+// above); the coordinator must defer the step instead of dying.
+
+function makeScheduler() {
+  let nextId = 1;
+  const tasks = [];
+  const active = new Set();
+  return {
+    tasks,
+    active,
+    scheduleFn(callback, delay) {
+      const task = { id: nextId, callback, delay, cleared: false };
+      nextId += 1;
+      tasks.push(task);
+      active.add(task);
+      return task;
+    },
+    clearScheduleFn(task) {
+      task.cleared = true;
+      active.delete(task);
+    }
+  };
+}
+
+function deliveringHandler(effectRef = "synthetic_effect_frozen_1") {
+  return {
+    idempotencyContract: "deduplicate_by_command_ref",
+    async execute() {
+      return { status: "delivered", effectRef };
+    }
+  };
+}
+
+function coordinatorFor(state, handler = deliveringHandler()) {
+  const scheduler = makeScheduler();
+  const coordinator = createCoinCommerceCoordinator({
+    store: state.store,
+    fulfillmentHandler: handler,
+    scheduleFn: scheduler.scheduleFn,
+    clearScheduleFn: scheduler.clearScheduleFn
+  });
+  return { coordinator, scheduler };
+}
+
+function unfreezeAuthority(database) {
+  const current = readWriterAuthority(database);
+  assert.equal(current.phase, "FROZEN");
+  const active = transitionWriterAuthority(database, {
+    to: "BWH_ACTIVE",
+    expectedEpoch: current.epoch,
+    receiptRef: "frozen-coldstart-test-unfreeze"
+  });
+  assert.equal(active.phase, "BWH_ACTIVE");
+  assert.equal(active.epoch, current.epoch + 1);
+  return active;
+}
+
+function orderPaymentStatus(database, orderRef) {
+  return database.prepare(`
+    select payment_status from platform_coin_commerce_orders where order_ref = ?
+  `).get(orderRef).payment_status;
+}
+
+test("frozen coordinator start succeeds when only audit rows are present", async () => {
+  const state = fixture({ cancelWindowMs: 0 });
+  let coordinator;
+  try {
+    const { order, command } = captureToOutbox(state);
+    assert.equal(command.status, "pending");
+    // Finish the command first: the production shape is captured orders
+    // with delivered commands, which are audit-only rows for recovery.
+    // (A fresh pending command carries no lease yet; claim it first.)
+    const claimed = state.store.claimNextFulfillmentCommand({ leaseMs: 30000 });
+    assert.equal(claimed.commandRef, command.command_ref);
+    state.store.completeFulfillmentCommand({
+      commandRef: claimed.commandRef,
+      leaseGeneration: claimed.leaseGeneration,
+      leaseToken: claimed.leaseToken,
+      effectRef: "synthetic_effect_frozen_1",
+      status: "delivered"
+    });
+    assert.equal(orderPaymentStatus(state.database, order.orderRef), "captured");
+    assert.equal(
+      state.database.prepare(`
+        select status from platform_coin_commerce_fulfillment_commands
+         where order_ref = ?
+      `).get(order.orderRef).status,
+      "delivered"
+    );
+    freezeAuthority(state.database);
+    // The store itself still refuses: the audit rows make the probe
+    // non-empty, so the write transaction hits the fence.
+    expectWriterAuthorityNotBwh(
+      () => state.store.recoverNonTerminalOrders({ limit: 25 })
+    );
+    const before = snapshotTables(state.database, COMMERCE_TABLES);
+    const built = coordinatorFor(state);
+    coordinator = built.coordinator;
+    const summary = await coordinator.start();
+    assert.equal(coordinator.getStatus().lifecycle, "running");
+    assert.equal(summary.recoveryPasses, 0);
+    assert.equal(summary.capturesClaimed, 0);
+    assert.equal(summary.commandsClaimed, 0);
+    assert.deepEqual(snapshotTables(state.database, COMMERCE_TABLES), before);
+    assert.equal(readWriterAuthority(state.database).phase, "FROZEN");
+    assert.equal(readWriterAuthority(state.database).epoch, 2);
+  } finally {
+    await coordinator?.stop();
+    state.close();
+  }
+});
+
+test("frozen coordinator start succeeds when actionable work is pending", async () => {
+  const state = fixture({ cancelWindowMs: 0 });
+  let coordinator;
+  try {
+    seedWallet(state.store);
+    const order = confirmOrder(state, publishAndQuote(state));
+    assert.equal(order.paymentStatus, "held");
+    freezeAuthority(state.database);
+    // The store itself still refuses both steps.
+    expectWriterAuthorityNotBwh(
+      () => state.store.claimDueCaptures({ limit: 25 })
+    );
+    expectWriterAuthorityNotBwh(
+      () => state.store.recoverNonTerminalOrders({ limit: 25 })
+    );
+    const before = snapshotTables(state.database, COMMERCE_TABLES);
+    const built = coordinatorFor(state);
+    coordinator = built.coordinator;
+    const summary = await coordinator.start();
+    assert.equal(coordinator.getStatus().lifecycle, "running");
+    assert.equal(summary.recoveryPasses, 0);
+    assert.equal(summary.capturesClaimed, 0);
+    assert.equal(summary.commandsClaimed, 0);
+    assert.deepEqual(snapshotTables(state.database, COMMERCE_TABLES), before);
+    assert.equal(readWriterAuthority(state.database).phase, "FROZEN");
+    assert.equal(readWriterAuthority(state.database).epoch, 2);
+  } finally {
+    await coordinator?.stop();
+    state.close();
+  }
+});
+
+test("deferred work resumes after unfreeze without restart", async () => {
+  const state = fixture({ cancelWindowMs: 0 });
+  let coordinator;
+  try {
+    seedWallet(state.store);
+    const order = confirmOrder(state, publishAndQuote(state));
+    assert.equal(order.paymentStatus, "held");
+    freezeAuthority(state.database);
+    const built = coordinatorFor(state);
+    coordinator = built.coordinator;
+    const startSummary = await coordinator.start();
+    assert.equal(coordinator.getStatus().lifecycle, "running");
+    assert.equal(startSummary.recoveryPasses, 0);
+    // Nothing moved while frozen.
+    assert.equal(orderPaymentStatus(state.database, order.orderRef), "held");
+    // Unfreeze in place; the same running coordinator picks the work up.
+    const active = unfreezeAuthority(state.database);
+    assert.equal(active.epoch, 3);
+    const resumeSummary = await coordinator.runOnce();
+    assert.equal(resumeSummary.recoveryPasses, 1);
+    assert.equal(resumeSummary.capturesClaimed, 1);
+    assert.equal(resumeSummary.commandsDelivered, 1);
+    assert.equal(orderPaymentStatus(state.database, order.orderRef), "captured");
+    assert.equal(
+      state.database.prepare(`
+        select status from platform_coin_commerce_fulfillment_commands
+         where order_ref = ?
+      `).get(order.orderRef).status,
+      "delivered"
+    );
+    assert.equal(coordinator.getStatus().lifecycle, "running");
+  } finally {
+    await coordinator?.stop();
+    state.close();
   }
 });
