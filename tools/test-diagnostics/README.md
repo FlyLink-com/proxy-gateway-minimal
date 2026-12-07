@@ -38,6 +38,39 @@ runs only the Agent contract, a focused check. Each Node test command uses TAP;
 the tool never runs a shell command supplied by the caller. Migration and
 integration remain pinned runbook work, not executable modules.
 
+### Live terminal (`--live`)
+
+On an interactive terminal, `--live` renders the same run as a full-screen
+live panel while it executes, then prints the same report, receipt, and exit
+code as the plain run:
+
+```text
+node tools/test-diagnostics/diagnose.mjs --module server --live
+node tools/test-diagnostics/diagnose.mjs --module worker --live
+node tools/test-diagnostics/diagnose.mjs --module agent --live
+```
+
+The panel is driven only by real TAP events from the child process: a row
+opens when TAP announces a test, closes on its result line, and only gains
+duration and failure detail from the YAML block Node prints after the
+result. Progress uses the TAP plan (`1..N`) as its only denominator; before
+the plan arrives progress is shown as indeterminate, never estimated. The
+five module tabs show the running module live; Worker and Agent stay
+Pending until actually run, Migration stays Manual, and Integration stays
+Not Run — a module with no execution evidence is never shown as passed or
+failed, and nothing is counted twice.
+
+Keys: Up/Down select a test, Enter expands its detail, Tab switches the
+viewed module, L toggles the raw log tail, Ctrl+C interrupts the run
+(status Interrupted, exit code and signal preserved). The panel uses the
+alternate screen and restores the terminal on exit. On a non-TTY, or when
+`CI` is set, `--live` falls back to the plain run automatically: no ANSI
+output, same steps, same receipt, same exit-code rule. The CLI exit code,
+the child exit code, and the report-read result are three different numbers
+and are never mixed: a nonzero child exit is preserved, an interrupted run
+exits 1, and a run whose TAP is incomplete exits 1 even when the child
+exited 0.
+
 The terminal shows only the result, counters, first failed TAP line, and
 paths to the local receipt and complete stdout/stderr log. Each run gets its
 own OS temp directory. The receipt records the intended command(s), attempted

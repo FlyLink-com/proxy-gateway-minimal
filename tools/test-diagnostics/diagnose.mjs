@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { execFileSync, spawn } from "node:child_process";
 import { SOURCE_VALIDATION_EMPTY_ENV_RELATIVE_PATH, sanitizeSourceValidationChildEnvironment } from "../../scripts/source-validation-test-runner.mjs";
 
-const MODULES = {
+export const MODULES = {
   server: { label: "Server / SQLite", command: "npm test", tapSections: 2 },
   worker: { label: "Worker / D1 (local Miniflare)", command: "npm --prefix workers/control-plane test", tapSections: 1 },
   agent: { label: "Agent protocol", command: "node --test server/tests/agent-g4-contract.test.mjs", tapSections: 1 },
@@ -14,7 +14,7 @@ const MODULES = {
 
 // These fixed Node invocations mirror the existing npm test scripts, with TAP explicit.
 const TAP = ["--test", "--test-reporter=tap"];
-const PROFILES = {
+export const PROFILES = {
   server: { full: { sections: 2, steps: [
     [".", "scripts/source-validation-test-runner.mjs", "--test-reporter=tap"],
     [".", ...TAP, "tools/c2-worker-config-policy/check.test.mjs"],
@@ -29,7 +29,7 @@ const PROFILES = {
   migration: {},
   integration: {},
 };
-const DEFAULT_PROFILE = { server: "full", worker: "full", agent: "focused" };
+export const DEFAULT_PROFILE = { server: "full", worker: "full", agent: "focused" };
 const commandReceipt = (steps) => steps.map(([cwd, ...argv]) => ({ cwd, argv: ["node", ...argv] }));
 function matchesCommand(command, steps) {
   return Array.isArray(command) && command.length === steps.length && steps.every(([cwd, ...args], index) => {
@@ -426,14 +426,19 @@ async function main(args) {
     console.log(JSON.stringify(MODULES, null, 2));
     return;
   }
-  if (args[0] === "--module" && args.length === 2) {
+  if (args[0] === "--module" && (args.length === 2 || args.length === 3 && args[2] === "--live")) {
     if (!itemOf(args[1], DEFAULT_PROFILE)) {
       console.error("Module not runnable here. Use server, worker, or agent; migration and integration require a pinned runbook.");
       process.exitCode = 2;
       return;
     }
     try {
-      const { dir, receipt: r } = await runModule(args[1]);
+      // --live renders the same run on the alternate screen while it runs.
+      // Without a TTY (or under CI) it falls back to the plain run below:
+      // same steps, same receipt, same exit-code rule, no ANSI output.
+      const { dir, receipt: r } = args[2] === "--live"
+        ? await (await import("./live-run.mjs")).runModuleLive(args[1])
+        : await runModule(args[1]);
       console.log(formatReport({
         label: MODULES[r.module].label, environment: "local", sha: r.sha, tests: [r], ci: [], services: [],
       }));
@@ -447,7 +452,7 @@ async function main(args) {
     return;
   }
   if (args[0] !== "--bundle" || !(args.length === 2 || args.length === 3 && args[2] === "--json")) {
-    console.error("Usage: node tools/test-diagnostics/diagnose.mjs --list | --module <server|worker|agent> | --bundle <bundle.json> [--json]");
+    console.error("Usage: node tools/test-diagnostics/diagnose.mjs --list | --module <server|worker|agent> [--live] | --bundle <bundle.json> [--json]");
     process.exitCode = 2;
     return;
   }
@@ -462,4 +467,15 @@ async function main(args) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) await main(process.argv.slice(2));
+if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
+  // Deliberately not `await main(...)`: the live runner (live-run.mjs)
+  // imports this module's tables, and a top-level await here would
+  // deadlock that circular import — this module's evaluation could never
+  // finish while main() waits for the live runner, and the live runner
+  // waits for this module. main() keeps the loop alive through its child
+  // processes and file I/O, and sets process.exitCode itself on every path.
+  main(process.argv.slice(2)).catch((error) => {
+    console.error(error?.message ?? error);
+    process.exitCode = 2;
+  });
+}
