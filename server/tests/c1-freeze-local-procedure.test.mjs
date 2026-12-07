@@ -1,15 +1,20 @@
 // C1 Stage 2 — C1 freeze procedure unit tests (no HTTP layer).
 //
 // Synthetic-only: in-memory control database, fake schedulers
-// (already stopped), fake clock, injected (immediate) sleeps and
-// stubbed CLI runners. No production data, no live BWH/E4, no
-// network.
+// (stopped, running, and un-stoppable variants), fake clock,
+// injected (immediate) sleeps and stubbed CLI runners. No
+// production data, no live BWH/E4, no network.
 //
 // These tests cover the refusal paths the HTTP test cannot reach
 // without a mid-freeze write: drain pending, HWM moved, scheduler
-// not stopped, credential manifest moved, snapshot gate not idle.
-// The happy path is covered here at the procedure level and again
-// over HTTP in admin-c1-freeze-local-http.test.mjs.
+// that will not stop, credential manifest moved, snapshot gate
+// not idle. The happy path is covered here at the procedure level
+// and again over HTTP in admin-c1-freeze-local-http.test.mjs.
+//
+// A1 is stop-first-then-verify (mirroring executor A1): a running
+// scheduler is stopped here and the freeze proceeds; only a
+// scheduler that stays armed after stop() — or whose stop()
+// throws — refuses the freeze.
 import assert from "node:assert/strict";
 import test from "node:test";
 import Database from "better-sqlite3";
@@ -29,13 +34,19 @@ function makeClock() {
   return { now, advance(ms) { nowMs += ms; } };
 }
 
-function makeStoppedCommerceCoordinator({ running = false } = {}) {
+function makeStoppedCommerceCoordinator({ running = false, stopBehavior = "stops" } = {}) {
   const state = running
     ? { lifecycle: "running", timerArmed: true, inFlightSettled: false }
     : { lifecycle: "stopped", timerArmed: false, inFlightSettled: true };
   return {
     start() {},
     async stop() {
+      if (stopBehavior === "throws") {
+        const error = new Error("test commerce stop failed");
+        error.code = "test_coordinator_stop_failed";
+        throw error;
+      }
+      if (stopBehavior === "noop") return;
       state.lifecycle = "stopped";
       state.timerArmed = false;
       state.inFlightSettled = true;
@@ -46,11 +57,19 @@ function makeStoppedCommerceCoordinator({ running = false } = {}) {
   };
 }
 
-function makeStoppedWelcomeCoordinator() {
-  const state = { lifecycle: "stopped", timerArmed: false, activePassSettled: true };
+function makeStoppedWelcomeCoordinator({ running = false, stopBehavior = "stops" } = {}) {
+  const state = running
+    ? { lifecycle: "running", timerArmed: true, activePassSettled: false }
+    : { lifecycle: "stopped", timerArmed: false, activePassSettled: true };
   return {
     start() {},
     async stop() {
+      if (stopBehavior === "throws") {
+        const error = new Error("test welcome stop failed");
+        error.code = "test_coordinator_stop_failed";
+        throw error;
+      }
+      if (stopBehavior === "noop") return;
       state.lifecycle = "stopped";
       state.timerArmed = false;
       state.activePassSettled = true;
@@ -61,11 +80,21 @@ function makeStoppedWelcomeCoordinator() {
   };
 }
 
-function makeStoppedRotationCoordinator() {
-  const state = { running: false, completedBatches: 3, failedBatches: 0, failedIntents: 0, timerArmed: false };
+function makeStoppedRotationCoordinator({ running = false, stopBehavior = "stops" } = {}) {
+  const state = running
+    ? { running: true, completedBatches: 3, failedBatches: 0, failedIntents: 0, timerArmed: true }
+    : { running: false, completedBatches: 3, failedBatches: 0, failedIntents: 0, timerArmed: false };
   return {
     start() {},
-    stop() { state.running = false; state.timerArmed = false; },
+    stop() {
+      if (stopBehavior === "throws") {
+        const error = new Error("test rotation stop failed");
+        error.code = "test_coordinator_stop_failed";
+        throw error;
+      }
+      if (stopBehavior === "noop") return;
+      state.running = false; state.timerArmed = false;
+    },
     getStatus() {
       return Object.freeze({ running: state.running, completedBatches: state.completedBatches, failedBatches: state.failedBatches, failedIntents: state.failedIntents, timerArmed: state.timerArmed });
     }
@@ -76,10 +105,20 @@ function makeDeferredCoordinator() {
   return { start() {}, async stop() {} };
 }
 
-function makeStoppedPortalReferrals() {
-  const state = { timerArmed: false, tickInFlight: false, lastTickEndedAt: "2026-11-24T11:00:00.000Z" };
+function makeStoppedPortalReferrals({ armed = false, stopBehavior = "stops" } = {}) {
+  const state = armed
+    ? { timerArmed: true, tickInFlight: false, lastTickEndedAt: "2026-11-24T11:00:00.000Z" }
+    : { timerArmed: false, tickInFlight: false, lastTickEndedAt: "2026-11-24T11:00:00.000Z" };
   return {
     async stopTick() {
+      if (stopBehavior === "throws") {
+        const error = new Error("test portal stop failed");
+        error.code = "test_coordinator_stop_failed";
+        throw error;
+      }
+      if (stopBehavior === "noop") {
+        return Object.freeze({ timerClearedAt: null, lastTickEndedAt: state.lastTickEndedAt, tickInFlight: state.tickInFlight });
+      }
       state.timerArmed = false;
       state.tickInFlight = false;
       return Object.freeze({ timerClearedAt: "2026-11-24T12:00:00.000Z", lastTickEndedAt: state.lastTickEndedAt, tickInFlight: false });
@@ -116,6 +155,13 @@ function seedCredentials(database) {
 
 function setup({
   commerceRunning = false,
+  commerceStopBehavior = "stops",
+  welcomeRunning = false,
+  welcomeStopBehavior = "stops",
+  rotationRunning = false,
+  rotationStopBehavior = "stops",
+  portalArmed = false,
+  portalStopBehavior = "stops",
   inflight = { inFlightObservations: 0, inFlightDeltaSampleWrites: 0, inFlightCumulativeSampleWrites: 0, quiesced: true },
   onSleep = null,
 } = {}) {
@@ -130,10 +176,10 @@ function setup({
   // non-excluded table moves the HWM.
   database.exec("create table c1_test_probe (id integer primary key, v text not null)");
   const scheduler = {
-    coinCommerceCoordinator: makeStoppedCommerceCoordinator({ running: commerceRunning }),
-    welcomeBonusCoordinator: makeStoppedWelcomeCoordinator(),
-    rotationCoordinator: makeStoppedRotationCoordinator(),
-    portalReferrals: makeStoppedPortalReferrals(),
+    coinCommerceCoordinator: makeStoppedCommerceCoordinator({ running: commerceRunning, stopBehavior: commerceStopBehavior }),
+    welcomeBonusCoordinator: makeStoppedWelcomeCoordinator({ running: welcomeRunning, stopBehavior: welcomeStopBehavior }),
+    rotationCoordinator: makeStoppedRotationCoordinator({ running: rotationRunning, stopBehavior: rotationStopBehavior }),
+    portalReferrals: makeStoppedPortalReferrals({ armed: portalArmed, stopBehavior: portalStopBehavior }),
   };
   const coordinator = createFreezeDrainCoordinator(database, { snapshotId: SNAPSHOT, now: clock.now, scheduler });
   const sleep = async (ms) => {
@@ -234,13 +280,79 @@ test("c1 procedure: a write landing in the drain window refuses with freeze_writ
   }
 });
 
-test("c1 procedure: a scheduler reporting running refuses with freeze_scheduler_not_quiesced", async () => {
+test("c1 procedure: a running coin-commerce coordinator is stopped first and the freeze proceeds", async () => {
   const { database, controlStore, procedure } = setup({ commerceRunning: true });
+  try {
+    const result = await procedure.executeFreeze({ snapshotId: SNAPSHOT });
+    assert.equal(result.transitionId, "T1");
+    assert.equal(result.authority.phase, "FROZEN");
+    assert.equal(result.authority.epoch, 2);
+    // A1 stopped it first: the job carries the stop timestamps
+    // and the post-stop state, not a verify-only observation.
+    const job = result.executionEvidence.steps.a1SchedulerJobs["W-111"];
+    assert.equal(job.pre.timerArmed, true);
+    assert.equal(typeof job.stopCalledAt, "string");
+    assert.equal(typeof job.stopResolvedAt, "string");
+    assert.equal(job.post.timerArmed, false);
+    assert.equal(job.post.inFlightSettled, true);
+    assert.equal(readAgentWriterAuthority(database).phase, "FROZEN");
+  } finally {
+    controlStore.close();
+    database.close();
+  }
+});
+
+test("c1 procedure: running welcome-bonus, rotation and portal schedulers are stopped first and the freeze proceeds", async () => {
+  const { database, controlStore, procedure } = setup({
+    welcomeRunning: true,
+    rotationRunning: true,
+    portalArmed: true,
+  });
+  try {
+    const result = await procedure.executeFreeze({ snapshotId: SNAPSHOT });
+    assert.equal(result.transitionId, "T1");
+    assert.equal(result.authority.phase, "FROZEN");
+    assert.equal(result.authority.epoch, 2);
+    const jobs = result.executionEvidence.steps.a1SchedulerJobs;
+    assert.equal(jobs["W-112"].pre.timerArmed, true);
+    assert.equal(jobs["W-112"].post.timerArmed, false);
+    assert.equal(jobs["W-114"].pre.running, true);
+    assert.equal(jobs["W-114"].post.running, false);
+    assert.equal(jobs["W-115"].pre.timerArmed, true);
+    assert.equal(jobs["W-115"].post.timerArmed, false);
+    assert.equal(readAgentWriterAuthority(database).phase, "FROZEN");
+  } finally {
+    controlStore.close();
+    database.close();
+  }
+});
+
+test("c1 procedure: a scheduler that stays armed after stop() refuses with freeze_scheduler_not_quiesced", async () => {
+  const { database, controlStore, procedure } = setup({ commerceRunning: true, commerceStopBehavior: "noop" });
   try {
     await assert.rejects(
       () => procedure.executeFreeze({ snapshotId: SNAPSHOT }),
       (error) => {
         assert.equal(error.code, "freeze_scheduler_not_quiesced");
+        return true;
+      },
+    );
+    assert.equal(readAgentWriterAuthority(database).phase, "BWH_ACTIVE");
+  } finally {
+    controlStore.close();
+    database.close();
+  }
+});
+
+test("c1 procedure: a scheduler whose stop() throws still refuses the freeze", async () => {
+  const { database, controlStore, procedure } = setup({ commerceRunning: true, commerceStopBehavior: "throws" });
+  try {
+    await assert.rejects(
+      () => procedure.executeFreeze({ snapshotId: SNAPSHOT }),
+      (error) => {
+        // The stop() error propagates (same as the PLATFORM
+        // executor: no wrapping) — the freeze does not proceed.
+        assert.equal(error.code, "test_coordinator_stop_failed");
         return true;
       },
     );

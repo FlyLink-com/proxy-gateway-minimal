@@ -1,19 +1,18 @@
 // D1 Stage 2 — loopback-only C1 freeze route HTTP tests.
 //
 // Synthetic-only: in-memory control database, fake schedulers
-// (already stopped, modelling production 12 h after the PLATFORM
-// freeze), fake clock, injected (immediate) sleeps and stubbed CLI
+// (stopped by default, running in the stop-first test below),
+// fake clock, injected (immediate) sleeps and stubbed CLI
 // runners. No production data, no live BWH/E4, no network.
 //
 // The fixture mirrors server/tests/admin-d1-freeze-local-http.test.mjs:
 // the C1 route must behave like the loopback route once the
 // loopback check passes, and must refuse anything else before any
 // freeze logic runs. Differences from the #992 fixture are the
-// point of this entry: the scheduler fakes start STOPPED (the C1
-// entry verifies the stopped state live instead of re-stopping),
-// the Agent authority row is installed alongside the global one,
-// and two credential rows are seeded so the credential manifest is
-// non-empty.
+// point of this entry: A1 is stop-first-then-verify (mirroring
+// executor A1), the Agent authority row is installed alongside
+// the global one, and two credential rows are seeded so the
+// credential manifest is non-empty.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -47,11 +46,14 @@ function makeClock() {
   return { now, advance(ms) { nowMs += ms; } };
 }
 
-// Stopped-state fakes: the PLATFORM freeze already stopped these
-// schedulers, so the C1 entry verifies the stopped state live
-// instead of calling stop() again.
-function makeStoppedCommerceCoordinator() {
-  const state = { lifecycle: "stopped", timerArmed: false, inFlightSettled: true };
+// Scheduler fakes: A1 stops them first (mirroring executor
+// A1), so each fake's stop() transitions it to stopped; the
+// running variant below proves a live scheduler no longer
+// refuses the freeze.
+function makeStoppedCommerceCoordinator({ running = false } = {}) {
+  const state = running
+    ? { lifecycle: "running", timerArmed: true, inFlightSettled: false }
+    : { lifecycle: "stopped", timerArmed: false, inFlightSettled: true };
   return {
     start() {},
     async stop() {
@@ -138,7 +140,7 @@ function seedCredentials(database) {
   }
 }
 
-function freezeState({ installWiring = true } = {}) {
+function freezeState({ installWiring = true, commerceRunning = false } = {}) {
   const clock = makeClock();
   const database = new Database(":memory:");
   const controlStore = createSqliteSubscriptionControlStore({ database });
@@ -181,7 +183,7 @@ function freezeState({ installWiring = true } = {}) {
       },
       controlStore,
       coinsCommerceEnabled: true,
-      coinCommerceCoordinator: makeStoppedCommerceCoordinator(),
+      coinCommerceCoordinator: makeStoppedCommerceCoordinator({ running: commerceRunning }),
       coinCommerceDataPackRotationCoordinator: makeStoppedRotationCoordinator(),
       registrationWelcomeCoinsWorkerEnabled: true,
       portalRegistrationWelcomeBonusCoordinator: makeStoppedWelcomeCoordinator(),
@@ -306,6 +308,24 @@ test("c1 loopback freeze POST: no session executes the C1 freeze", async () => {
     });
     assert.equal(second.status, 409);
     assert.equal((await second.json()).error, "freeze_authority_mismatch");
+  });
+});
+
+test("c1 loopback freeze POST: a running coin-commerce coordinator is stopped first and the freeze succeeds", async () => {
+  await withApp({ commerceRunning: true }, async ({ database, baseUrl }) => {
+    const res = await fetch(`${baseUrl}${ROOT}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshotId: SNAPSHOT })
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.transitionId, "T1");
+    assert.equal(body.authority.phase, "FROZEN");
+    assert.equal(body.authority.epoch, 2);
+    assert.equal(body.executionEvidence.steps.a1SchedulerJobs["W-111"].pre.timerArmed, true);
+    assert.equal(body.executionEvidence.steps.a1SchedulerJobs["W-111"].post.timerArmed, false);
+    assert.equal(readAgentWriterAuthority(database).phase, "FROZEN");
   });
 });
 

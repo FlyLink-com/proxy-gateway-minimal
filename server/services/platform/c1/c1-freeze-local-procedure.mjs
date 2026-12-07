@@ -29,11 +29,15 @@
 // coordinator's T1 receipt — built by the same module — must match
 // the bundle's write-lock HWM field for field.
 //
-// Scheduler observation is verify-only for W-111/W-112/W-114/W-115:
-// the PLATFORM freeze already stopped these schedulers and stops
-// are terminal in-process, so this procedure observes the stopped
-// state live (getStatus / getTickStatus against the executor's
-// post-stop criteria) instead of re-stopping. W-113 has no status
+// Scheduler stops are stop-first-then-verify for W-111/W-112/
+// W-114/W-115 (mirroring executor A1): each scheduler's stop()
+// is called here and the post-stop state is checked live against
+// the executor's post-stop criteria. The earlier verify-only
+// design assumed the PLATFORM freeze had already stopped these
+// schedulers in this process, but the process has restarted since
+// the PLATFORM freeze (deployment restarts), so a fresh process
+// starts with live schedulers and verify-only refuses every C1
+// freeze with freeze_scheduler_not_quiesced. W-113 has no status
 // API, so its stop() is called again (mirroring executor A1) and
 // the call timestamps are the evidence. W-116/W-117/W-118/METERING
 // are proven by the live traffic-accounting reads. W-119 is proven
@@ -423,35 +427,46 @@ export function createC1FreezeLocalProcedure({
       return null;
     }
 
-    // ---- A1 (T-2): verify the schedulers are stopped ----
-    // The PLATFORM freeze already stopped these schedulers and
-    // stops are terminal in-process, so this step VERIFIES the
-    // stopped state live instead of re-stopping: each getStatus /
-    // getTickStatus read is a direct observation of the live
-    // process, checked against the executor's post-stop criteria.
-    // A scheduler that reports running is a refusal, not a cue to
-    // re-stop it here — something re-armed it after the PLATFORM
-    // freeze, and the operator must see that before any freeze.
+    // ---- A1 (T-2): stop the schedulers, then verify stopped ----
+    // Mirrors executor A1: each scheduler is stopped here (its own
+    // stop() / stopTick()) and the post-stop state is checked live
+    // against the executor's post-stop criteria. A scheduler that
+    // stays armed after stop() — or whose stop() throws — is a
+    // refusal (freeze_scheduler_not_quiesced / the thrown error);
+    // nothing proceeds past A1. The post-HWM re-reads below are
+    // the 60 s observation window for these ticks, reusing the HWM
+    // sleep instead of a second 60 s sleep (W-115 included).
     // W-113 has no status API; its stop() is called again
     // (mirroring executor A1) and the call timestamps are the
     // evidence.
-    // W-111 coin-commerce coordinator.
+    // W-111 coin-commerce coordinator. stop() first (mirroring
+    // executor A1), then verify the post-stop state.
     const commerceRef = requireRef("W-111", wiring.coinCommerceCoordinator ?? null, "coinCommerce");
     if (commerceRef) {
-      const observed = commerceRef.getStatus();
-      schedulerJobs["W-111"] = { created: true, observed, alreadyStopped: "verified live, not re-stopped (PLATFORM freeze stopped it; stops are terminal)", at: timestamp() };
-      if (observed.timerArmed !== false || observed.inFlightSettled !== true) {
-        throw c1FreezeError("freeze_scheduler_not_quiesced", `W-111 coin-commerce coordinator is not stopped: ${JSON.stringify(observed)}`, evidence);
+      const pre = commerceRef.getStatus();
+      const stopCalledAt = timestamp();
+      await commerceRef.stop();
+      const stopResolvedAt = timestamp();
+      const post = commerceRef.getStatus();
+      schedulerJobs["W-111"] = { created: true, pre, stopCalledAt, stopResolvedAt, post };
+      if (post.timerArmed !== false || post.inFlightSettled !== true) {
+        throw c1FreezeError("freeze_scheduler_not_quiesced", `W-111 coin-commerce coordinator did not settle after stop(): ${JSON.stringify(post)}`, evidence);
       }
       schedulerEvidence["W-111"] = true;
     } else {
       absentJob("W-111", "coin-commerce coordinator was not created in this process (coinsCommerceEnabled is false)");
     }
 
-    // W-112 welcome-bonus coordinator. Poll getStatus() until
-    // activePassSettled, bounded by the drain timeout.
+    // W-112 welcome-bonus coordinator. stop() first (mirroring
+    // executor A1); stop() alone does not wait for the pass in
+    // flight, so poll getStatus() until activePassSettled,
+    // bounded by the drain timeout.
     const welcomeRef = requireRef("W-112", wiring.welcomeBonusCoordinator ?? null, "welcomeBonus");
     if (welcomeRef) {
+      const pre = welcomeRef.getStatus();
+      const stopCalledAt = timestamp();
+      await welcomeRef.stop();
+      const stopResolvedAt = timestamp();
       let post = welcomeRef.getStatus();
       let polls = 0;
       while (post.activePassSettled !== true) {
@@ -462,9 +477,9 @@ export function createC1FreezeLocalProcedure({
         polls += 1;
         post = welcomeRef.getStatus();
       }
-      schedulerJobs["W-112"] = { created: true, observed: post, settlePolls: polls, alreadyStopped: "verified live, not re-stopped (PLATFORM freeze stopped it; stops are terminal)", at: timestamp() };
+      schedulerJobs["W-112"] = { created: true, pre, stopCalledAt, stopResolvedAt, post, settlePolls: polls };
       if (post.timerArmed !== false) {
-        throw c1FreezeError("freeze_scheduler_not_quiesced", `W-112 welcome-bonus timer still armed: ${JSON.stringify(post)}`, evidence);
+        throw c1FreezeError("freeze_scheduler_not_quiesced", `W-112 welcome-bonus timer still armed after stop(): ${JSON.stringify(post)}`, evidence);
       }
       schedulerEvidence["W-112"] = true;
     } else {
@@ -490,18 +505,23 @@ export function createC1FreezeLocalProcedure({
       absentJob("W-113", "deferred-transition coordinator was not created in this process (walletFirstDeferredRuntimeEnabled is false)");
     }
 
-    // W-114 data-pack rotation coordinator. The quiescence
-    // conclusion is an inference (post-stop getStatus() +
-    // completedBatches unchanged over the observation window,
+    // W-114 data-pack rotation coordinator. stop() first
+    // (mirroring executor A1); stop() is synchronous. The
+    // quiescence conclusion is an inference (post-stop getStatus()
+    // + completedBatches unchanged over the observation window,
     // checked after the HWM sleep below).
     const rotationRef = requireRef("W-114", wiring.rotationCoordinator ?? null, "rotation");
     let rotationPreBatches = null;
     if (rotationRef) {
       const pre = rotationRef.getStatus();
       rotationPreBatches = pre.completedBatches;
-      schedulerJobs["W-114"] = { created: true, observed: pre, alreadyStopped: "verified live, not re-stopped (PLATFORM freeze stopped it; stops are terminal)", inference: "stop() clears the timer and sets running=false; no wake can fire afterwards (schedule() is only re-armed from start() or the recover completion callback, guarded by running)", at: timestamp() };
-      if (pre.running !== false || pre.timerArmed !== false) {
-        throw c1FreezeError("freeze_scheduler_not_quiesced", `W-114 rotation coordinator is not stopped: ${JSON.stringify(pre)}`, evidence);
+      const stopCalledAt = timestamp();
+      await rotationRef.stop();
+      const stopResolvedAt = timestamp();
+      const post = rotationRef.getStatus();
+      schedulerJobs["W-114"] = { created: true, pre, stopCalledAt, stopResolvedAt, post, inference: "stop() clears the timer and sets running=false; no wake can fire afterwards (schedule() is only re-armed from start() or the recover completion callback, guarded by running)" };
+      if (post.running !== false || post.timerArmed !== false) {
+        throw c1FreezeError("freeze_scheduler_not_quiesced", `W-114 rotation coordinator did not stop: ${JSON.stringify(post)}`, evidence);
       }
       schedulerEvidence["W-114"] = true;
     } else {
@@ -515,17 +535,21 @@ export function createC1FreezeLocalProcedure({
       schedulerEvidence["W-114"] = true;
     }
 
-    // W-115 portal referrals 30 s tick. The tick timer was already
-    // cleared by the PLATFORM freeze; verify it is still cleared
-    // now, and re-read it after the HWM observation window below
-    // (the two reads 60 s apart are the observation window for this
-    // tick, reusing the HWM sleep instead of a second 60 s sleep).
+    // W-115 portal referrals 30 s tick. stopTick() first
+    // (mirroring executor A1); it awaits the tick in flight, so
+    // the post-stop read is the stopped state. The tick is re-read
+    // after the HWM observation window below (the two reads 60 s
+    // apart are the observation window for this tick, reusing the
+    // HWM sleep instead of a second 60 s sleep).
     const portalRef = requireRef("W-115", wiring.portalReferrals ?? null, "portalReferrals");
     if (portalRef) {
       const pre = portalRef.getTickStatus();
-      schedulerJobs["W-115"] = { created: true, observed: pre, alreadyStopped: "verified live, not re-stopped (PLATFORM freeze stopped it; stops are terminal)", at: timestamp() };
-      if (pre.timerArmed !== false || pre.tickInFlight !== false) {
-        throw c1FreezeError("freeze_scheduler_not_quiesced", `W-115 referral tick is not stopped: ${JSON.stringify(pre)}`, evidence);
+      const stopTickCalledAt = timestamp();
+      const stopTickResult = await portalRef.stopTick();
+      const post = portalRef.getTickStatus();
+      schedulerJobs["W-115"] = { created: true, pre, stopTickCalledAt, stopTickResult, post };
+      if (post.timerArmed !== false || post.tickInFlight !== false) {
+        throw c1FreezeError("freeze_scheduler_not_quiesced", `W-115 referral tick did not stop: ${JSON.stringify(post)}`, evidence);
       }
       schedulerEvidence["W-115"] = true;
     } else {
