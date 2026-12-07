@@ -1,0 +1,7 @@
+# C1 Hysteria2 Agent release candidate
+
+Basis: a35f3ff4. This package pins the previously verified Agent startup and runtime code. The service in this package is a manual preflight, not a running Agent or installer. It has no network, private material access, timer, or application dispatch. The example profile intentionally fails until an operator supplies an exact authorized HTTPS origin, BWH node, channel and independently recorded release-manifest digest. Keep the actual profile under the root-owned /etc/flylink-c1 directory and do not make the release or profile writable by the service. A successful preflight is only evidence of local profile and artifact integrity, not HTTPS connectivity.
+
+The verified runtime implementation remains limited to numeric loopback. Do not use the legacy run-once as a substitute: its apply path only writes files. A separate production launcher must verify fresh writer authority for the pinned node and channel, use the approved HTTPS origin without redirects, verify the signed material handoff, and invoke the scoped runtime with verified local backup, restart and authenticated application probes. Do not run an Agent claim as a health check. Do not enable a timer or let BWH stop writing as part of installing or checking this package.
+
+No automatic database failback is provided. After a possible publish or apply, inspect authoritative receipts and durable pending intent; do not overwrite a configuration with unverified ownership, blindly retry, or discard D1 writes.
