@@ -2,10 +2,12 @@
 //
 // Production entry for the C1 terminal increment: applies the diff between
 // the baseline projection and the frozen-source projection to the target D1,
-// one op per atomic batch, under the D-5 target verification (seven steps)
-// and the D-5c trigger-form guard. The local synthetic runner
-// (`c1-final-delta-local.mjs`) is untouched; this file only shares its pure
-// helpers through the #982 modules below.
+// one GROUP per atomic batch (planOpExecution: a singleton group is the old
+// one-op batch; a mutually referencing group lands in one batch so its
+// deferred foreign keys see all rows at commit), under the D-5 target
+// verification (seven steps) and the D-5c trigger-form guard. The local
+// synthetic runner (`c1-final-delta-local.mjs`) is untouched; this file only
+// shares its pure helpers through the #982 modules below.
 //
 // Base: master 923aaa8f (#983 squash merge; single parent 61a44fdc).
 // Rulings: D-1–D-9 (Yi 2026-12-04 21:13), D-5a–f (Yi 2026-12-04 23:12),
@@ -81,6 +83,7 @@ import {
   CHECKPOINT_TABLE,
   applyExpectedProjection,
   computeOps,
+  planOpExecution,
 } from './c1-d1-delta-apply.mjs';
 
 const hash = x => createHash('sha256').update(JSON.stringify(x)).digest('hex');
@@ -297,36 +300,49 @@ export function createD1DataDeltaAdapter({session, pinned, now = () => new Date(
     return all.map(c => rows[0][c]);
   }
 
-  // One op + checkpoint advance, one atomic batch. Never auto-retries the
-  // batch: a failed call is M-2 (unknown), and the resume re-reads the
+  // One GROUP + checkpoint advances, one atomic batch. Never auto-retries
+  // the batch: a failed call is M-2 (unknown), and the resume re-reads the
   // checkpoint and the projection to decide whether the op landed.
-  async function applyOp(op, tableDef, checkpoint, guard) {
-    const {table, key, before, after} = op ?? {};
-    validateTableDef(tableDef);
-    if (table !== tableDef.name) fail('delta_mapping_invalid');
-    if (FORBIDDEN_WRITE_TABLES.includes(table)) {
-      fail('delta_status_table_write_forbidden', {table, detail: 'adapter must never write authority/event tables'});
-    }
-    let keyArray;
-    try {
-      keyArray = JSON.parse(key);
-    } catch {
+  // `checkpoint.applied_seq` is the execution position of groupOps[0]
+  // (planOpExecution: applied_seq is a position index into the
+  // execution-ordered sequence); the group's checkpoint statements chain
+  // through its consecutive positions. A singleton group is exactly the
+  // old applyOp batch.
+  async function applyOpGroup(groupOps, tableDefs, checkpoint, guard) {
+    if (!Array.isArray(groupOps) || !groupOps.length || !Array.isArray(tableDefs) ||
+      tableDefs.length !== groupOps.length) {
       fail('delta_mapping_invalid');
     }
-    if (!Array.isArray(keyArray) || keyArray.length !== tableDef.pk.length) fail('delta_mapping_invalid');
     if (!checkpoint || typeof checkpoint.plan_id !== 'string' || !Number.isSafeInteger(checkpoint.applied_seq)) {
       fail('delta_checkpoint_mismatch');
     }
-    const i = checkpoint.applied_seq;
+    const start = checkpoint.applied_seq;
     validateGuard(guard);
-    // D-3 A: batch-external point check; JS hash compare against op.before.
-    const current = await readRowsByKey(tableDef, keyArray);
-    if (hash(current) !== hash(before)) fail('delta_unexpected_target_row', {table, op: i});
-    const statements = [
-      guardFireStatement(guard),
-      opWriteStatement(op, tableDef),
-      checkpointStatement(op, tableDef, checkpoint.plan_id, i, guard),
-    ];
+    for (let k = 0; k < groupOps.length; k++) {
+      const op = groupOps[k];
+      const tableDef = tableDefs[k];
+      const {table, key, before} = op ?? {};
+      validateTableDef(tableDef);
+      if (table !== tableDef.name) fail('delta_mapping_invalid');
+      if (FORBIDDEN_WRITE_TABLES.includes(table)) {
+        fail('delta_status_table_write_forbidden', {table, detail: 'adapter must never write authority/event tables'});
+      }
+      let keyArray;
+      try {
+        keyArray = JSON.parse(key);
+      } catch {
+        fail('delta_mapping_invalid');
+      }
+      if (!Array.isArray(keyArray) || keyArray.length !== tableDef.pk.length) fail('delta_mapping_invalid');
+      // D-3 A: batch-external point check; JS hash compare against op.before.
+      const current = await readRowsByKey(tableDef, keyArray);
+      if (hash(current) !== hash(before)) fail('delta_unexpected_target_row', {table, op: start + k});
+    }
+    const statements = [guardFireStatement(guard)];
+    for (let k = 0; k < groupOps.length; k++) statements.push(opWriteStatement(groupOps[k], tableDefs[k]));
+    for (let k = 0; k < groupOps.length; k++) {
+      statements.push(checkpointStatement(groupOps[k], tableDefs[k], checkpoint.plan_id, start + k, guard));
+    }
     for (const statement of statements) assertStatementLimits(statement);
     const startedAt = Date.now();
     let results;
@@ -338,21 +354,33 @@ export function createD1DataDeltaAdapter({session, pinned, now = () => new Date(
       // Any other batch failure propagates unchanged (M-2: unknown — the
       // resume, not this catch, decides whether the op landed).
       if (typeof e?.message === 'string' && e.message.includes('delta_target_not_frozen')) {
-        fail('delta_target_not_frozen_or_wrong', {table, op: i, detail: 'guard trigger aborted the batch'});
+        fail('delta_target_not_frozen_or_wrong', {table: groupOps[0]?.table, op: start, detail: 'guard trigger aborted the batch'});
       }
       throw e;
     }
     const batchMs = Date.now() - startedAt;
-    if (!Array.isArray(results) || results.length !== 3) fail('delta_d1_invalid_result', {table, op: i});
+    if (!Array.isArray(results) || results.length !== 1 + 2 * groupOps.length) {
+      fail('delta_d1_invalid_result', {table: groupOps[0]?.table, op: start});
+    }
     // Guard-fire must match 0 rows. A value of 1 means the UPDATE actually
     // landed, i.e. the fail-batch trigger is absent: stop at once.
-    if (results[0].changes !== 0) fail('delta_guard_missing', {table, op: i, detail: 'guard-fire matched a row; fail-batch trigger absent (draft code, pending Yi approval)'});
-    if (results[1].changes !== 1) fail('delta_unexpected_target_row', {table, op: i});
-    if (results[2].changes !== 1) fail('delta_checkpoint_mismatch', {table, op: i});
+    if (results[0].changes !== 0) fail('delta_guard_missing', {table: groupOps[0]?.table, op: start, detail: 'guard-fire matched a row; fail-batch trigger absent (draft code, pending Yi approval)'});
+    for (let k = 0; k < groupOps.length; k++) {
+      if (results[1 + k].changes !== 1) fail('delta_unexpected_target_row', {table: groupOps[k]?.table, op: start + k});
+    }
+    for (let k = 0; k < groupOps.length; k++) {
+      if (results[1 + groupOps.length + k].changes !== 1) fail('delta_checkpoint_mismatch', {table: groupOps[k]?.table, op: start + k});
+    }
     if (batchMs > Q12_DIGEST_PARAMETERS.SINGLE_BATCH_BUDGET_MS) {
       fail('delta_d1_limit_exceeded', {limit: 'SINGLE_BATCH_BUDGET_MS', measured: batchMs});
     }
-    return {appliedSeq: i + 1};
+    return {appliedSeq: start + groupOps.length};
+  }
+
+  // Single-op apply: a singleton group. Kept for direct callers and the
+  // existing tests; runD1FinalDelta below uses applyOpGroup.
+  async function applyOp(op, tableDef, checkpoint, guard) {
+    return applyOpGroup([op], [tableDef], checkpoint, guard);
   }
 
   // Read the checkpoint row; absent row is null (never auto-rebuilt).
@@ -518,6 +546,7 @@ export function createD1DataDeltaAdapter({session, pinned, now = () => new Date(
     readProjection,
     readRowsByKey,
     applyOp,
+    applyOpGroup,
     readCheckpoint,
     initCheckpoint,
     verifyTarget,
@@ -592,7 +621,7 @@ export async function runD1FinalDelta(input = {}) {
     (session && pinned
       ? createD1DataDeltaAdapter({session, pinned, ...(inputNow ? {now: inputNow} : {})})
       : null);
-  if (!adapter || typeof adapter.verifyTarget !== 'function' || typeof adapter.applyOp !== 'function') {
+  if (!adapter || typeof adapter.verifyTarget !== 'function' || typeof adapter.applyOpGroup !== 'function') {
     fail('delta_transport_required');
   }
   const now = typeof adapter.now === 'function'
@@ -643,6 +672,14 @@ export async function runD1FinalDelta(input = {}) {
     if (digestProjection(baselineProjection) !== baseExportDigest) fail('delta_loaded_base_mismatch');
   }
   const ops = computeOps(baselineProjection, finalProjection);
+  // Execution order: FK-derived reorder + grouping. The checkpoint is a
+  // position index into this sequence (see planOpExecution), so the
+  // resume check and the loop below both use it, never the enumerated
+  // order. journalDigest/plan above still use `ops`, so the plan id is
+  // unchanged by the reorder and a checkpoint written by the old
+  // one-op-per-batch code still resumes.
+  const groups = planOpExecution(ops, map);
+  const executionOps = groups.flat();
   const sourceDigest = digestProjection(finalProjection);
   const journalDigest = hash([dest, baseExportDigest ?? null, sourceDigest, map, ops]);
   const plan = hash([dest, journalDigest]);
@@ -666,24 +703,38 @@ export async function runD1FinalDelta(input = {}) {
     }
     const targetProjection = await adapter.readProjection(map);
     if (digestProjection(targetProjection) !==
-      digestProjection(applyExpectedProjection(baselineProjection, ops.slice(0, existing.applied_seq)))) {
+      digestProjection(applyExpectedProjection(baselineProjection, executionOps.slice(0, existing.applied_seq)))) {
       fail('delta_checkpoint_rows_mismatch');
     }
     applied = existing.applied_seq;
   }
 
-  // Step 3: one op per batch, at most maxOps per invocation. Over the cap
-  // the call stops and the resume continues it — never silently truncated.
-  const budgetEnd = applied + Math.min(maxOps, ops.length - applied);
-  for (let i = applied; i < budgetEnd; i++) {
-    const op = ops[i];
-    const tableDef = byName.get(op.table);
-    if (!tableDef) fail('delta_mapping_invalid');
-    const {appliedSeq} = await adapter.applyOp(op, tableDef, {plan_id: plan, applied_seq: i}, guard);
-    if (appliedSeq !== i + 1) fail('delta_checkpoint_mismatch');
-    if (afterCommit) await afterCommit(i + 1);
+  // Step 3: one GROUP per batch, at most maxOps per invocation. A group
+  // never splits across the budget: if it does not fit, stop before it.
+  // Over the cap the call stops and the resume continues it — never
+  // silently truncated.
+  let appliedSeq = applied;
+  let pos = 0;
+  for (const group of groups) {
+    const groupStart = pos;
+    pos += group.length;
+    if (pos <= applied) continue; // whole group already applied
+    if (groupStart < applied) fail('delta_checkpoint_mismatch'); // group straddles the checkpoint: fail closed, never half-apply
+    if (group.length > Math.min(maxOps, executionOps.length - applied) - (appliedSeq - applied)) {
+      break;
+    }
+    const tableDefs = group.map(op => {
+      const tableDef = byName.get(op.table);
+      if (!tableDef) fail('delta_mapping_invalid');
+      return tableDef;
+    });
+    const {appliedSeq: next} = await adapter.applyOpGroup(group, tableDefs, {plan_id: plan, applied_seq: groupStart}, guard);
+    if (next !== groupStart + group.length) fail('delta_checkpoint_mismatch');
+    appliedSeq = next;
+    if (afterCommit) {
+      for (let k = 0; k < group.length; k++) await afterCommit(groupStart + k + 1);
+    }
   }
-  const appliedSeq = budgetEnd;
   if (appliedSeq < ops.length) {
     return {completed: false, reason: 'max_ops_per_invocation', appliedSeq, opsTotal: ops.length, plan};
   }
