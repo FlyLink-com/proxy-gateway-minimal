@@ -98,10 +98,19 @@ export function inspectTap(log, exitCode, expected) {
   let observed;
   let lastResult;
   const getLevel = (depth) => {
-    if (!levels.has(depth)) levels.set(depth, { results: 0, plan: null });
+    if (!levels.has(depth)) levels.set(depth, { results: 0, plan: null, seen: new Set() });
     return levels.get(depth);
   };
-  const matchesPlan = (level) => level != null && level.plan !== null && level.plan === level.results;
+  // Result numbers need not arrive in order: concurrent TAP emitters may
+  // report them out of order, so a level matches its plan when {1..plan}
+  // each appears exactly once, regardless of arrival order. A duplicate,
+  // a missing number, or a number outside 1..plan still fails the match.
+  const matchesPlan = (level) => {
+    if (level == null || level.plan === null || level.plan !== level.results) return false;
+    if (level.seen.size !== level.plan) return false;
+    for (let n = 1; n <= level.plan; n++) if (!level.seen.has(n)) return false;
+    return true;
+  };
   const lines = log.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].replace(/\x1b\[[0-9;]*m/g, "");
@@ -135,9 +144,12 @@ export function inspectTap(log, exitCode, expected) {
         if (!matchesPlan(child)) incomplete = true;
         levels.delete(depth + 4);
       }
+      const number = Number(result[3]);
+      if (level.seen.has(number)) incomplete = true;
+      level.seen.add(number);
+      level.results++;
       if (depth % 4 !== 0 || level.plan !== null ||
-          [...levels.keys()].some((indent) => indent > depth) ||
-          Number(result[3]) !== ++level.results) incomplete = true;
+          [...levels.keys()].some((indent) => indent > depth)) incomplete = true;
       const directive = /\s+#\s+(TODO|SKIP)\b/i.exec(line)?.[1]?.toUpperCase();
       const outcome = directive === "SKIP" ? "skipped" : directive === "TODO" ? "todo" :
         result[2] === "not ok" ? "fail" : "pass";
