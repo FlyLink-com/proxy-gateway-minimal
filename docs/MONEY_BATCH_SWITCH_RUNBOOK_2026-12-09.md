@@ -67,32 +67,38 @@ whitelist, XSD callback ingress).
    probe both stopped, drain in-flight work, recount at freeze
    (last count: 708 unmoved rows; recount governs), load unmoved
    rows, refresh wallets/lots alignment after expiry drift.
-6. Load mapping: five plaintext-key to digest/hash column mappings
-   with synthetic-vector validation of the digest algorithm before
-   load; preserve NULL payment-receipt keys (118/133 NULL); lease
+6. Load mapping: five plaintext-key to digest column mappings
+   (Appendix A). Synthetic-vector validation ran 2026-12-09 and
+   found the importer construction and the Worker runtime
+   construction differ, and neither is the production algorithm;
+   the production digest construction and key must be fixed and
+   aligned between load transform and runtime read/write before
+   load. Preserve NULL payment-receipt keys (118/133 NULL); lease
    columns are all NULL and load directly; D1 coin-receipt 2 rows
    stay isolated, BWH rows are source of truth, key overlap is 0.
-7. Decisions in the next section.
+7. Decisions: all four decided by Yi 2026-12-09 (next section);
+   no decision blocker remains.
 
-## Decisions for Yi (with recommendation)
+## Decisions (Yi, 2026-12-09, all four as recommended)
 
-- `legacy_archive` `checkout_url` (28/33 rows have a value; L1 has
-  no such column): recommend load the 33 rows without
-  `checkout_url`/`checkout_qr_code`, register the discarded column
-  in reconciliation. Alternative is adding columns to L1 to retain
-  expired payment links.
-- Refunds: no refunds table on BWH or L1, no stock, no BWH
-  precedent. Recommend refunds stay fail-closed in the first money
-  switch; table creation and production semantics get a separate
-  ruling and authorization. If Yi wants a refund acceptance case in
-  the switch, that ruling must come first.
-- Registration reopening: recommend keep registration closed during
-  the money switch and reopen as a separate step after acceptance,
-  so welcome-coin and referral-binding timing are not entangled
-  with the money cutover.
-- Acceptance execution: recommend Yi personally makes one real
-  payment at the smallest catalog amount; Muse verifies counts and
-  reconciliation only and does not log into a real account.
+- `legacy_archive` `checkout_url`/`checkout_qr_code`: load the 33
+  rows without those columns; register the discarded columns
+  (28/33 rows had `checkout_url`) in reconciliation. No L1 DDL
+  change to retain expired payment links.
+- Refunds: stay fail-closed in the first money switch. No refunds
+  table is created and no refund semantics are authorized by this
+  switch; table creation and production semantics need a separate
+  ruling and authorization. Acceptance contains no refund case.
+- Registration: stays closed during the money switch; reopening is
+  a separate step after acceptance, so welcome-coin and
+  referral-binding timing are not entangled with the cutover.
+- Acceptance: Yi personally makes one real payment at the smallest
+  catalog amount, with true provider callback crediting once,
+  idempotent replay crediting no second time, referral
+  accrual/settle checked, BWH write probe still refused, and
+  three-way amount reconciliation (provider, Worker/D1, wallet
+  ledger). Muse verifies counts/reconciliation only and does not
+  log into a real account.
 
 ## Switch sequence (manual, Yi present, one go per step)
 
@@ -119,3 +125,96 @@ Admin money writes, subscription distribution/runtime, metering,
 capture entitlement commands (stay pending to the subscription
 batch), credential_versions content reconciliation (subscription
 batch).
+
+## Appendix A: key-digest mappings and synthetic vectors
+
+Five mappings (`RAW_TO_DIGEST_COLUMN` in
+`server/services/platform/d1-card7-70-table-importer.mjs`):
+
+| Table | Source column | Target column |
+|---|---|---|
+| `platform_coin_commerce_operation_receipts` | `idempotency_key` | `idempotency_key_digest` |
+| `platform_coin_operation_receipts` | `idempotency_key` | `idempotency_key_digest` |
+| `platform_payment_orders` | `create_idempotency_key` | `create_idempotency_key_digest` |
+| `platform_payment_receipts` | `event_dedupe_key` | `event_dedupe_key_digest` |
+| `platform_portal_registration_welcome_coin_grants` | `idempotency_key` | `idempotency_key_digest` |
+
+Synthetic vector run 2026-12-09, raw value `synthetic-key-0001`
+(synthetic only, no production key read):
+
+- Importer construction `SHA-256("d1-card7-synthetic-digest:" +
+  table + ":" + column + ":" + raw)`, lowercase hex: commerce
+  receipts `cff6e67a...d276`, coin receipts `40229adb...2cb6`,
+  payment orders `bf027809...a3`, payment receipts
+  `99e82a93...0fd5`, welcome grants `9f790763...79d7`.
+  Deterministic, 64 lowercase hex, table/column-labelled so the
+  same raw key differs per table. NULL raw stays NULL (importer
+  skips null/undefined and leaves the digest column null).
+- Worker runtime construction today is HMAC-SHA-256 with the
+  fixture key `isolated fixtures only: not a migration key` over
+  `kind + "\0" + key` unless a `receiptCodec` is injected; no
+  production receipt codec/key is wired. Its vectors differ from
+  the importer vectors for every mapping.
+- The importer code states its construction is a synthetic
+  stand-in and the production digest algorithm/input are fixed by
+  DDL finalisation, not by that card. Conclusion: synthetic
+  validation proves determinism, labelling, hex shape and NULL
+  preservation, and proves load/runtime mismatch. Before load,
+  fix one production construction (algorithm, preimage labelling,
+  key custody, dual-read list for rotation) and use it in both
+  the load transform and Worker runtime; never load plaintext
+  into a digest column and never load with the synthetic stand-in
+  expecting runtime replay to hit.
+
+## Appendix B: recharge offer catalog template
+
+Inject as Worker env `RECHARGE_OFFER_CATALOG_JSON` (non-secret
+price book) only at switch preparation with separate go; absent
+or malformed catalog fails closed 503
+(`workers/control-plane/src/recharge-offer-projection.mjs`).
+Shape: JSON array, 1-50 items, each item exactly projected to
+`offerRef` (unique, `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`),
+`coinUnits` (positive safe integer), `currency` (`"CNY"` only),
+`amountMinor` (positive safe integer), `provider` (`"xsd"`
+only). Extra fields are dropped by projection; do not put
+provider credentials or checkout URLs in the catalog.
+
+```json
+[
+  {"offerRef":"<from-bwh-price-book>","coinUnits":0,"currency":"CNY","amountMinor":0,"provider":"xsd"}
+]
+```
+
+Template values above are placeholders and are rejected by
+validation (zero amounts); fill from the BWH price book read-only
+and verify offerRef/coinUnits/amountMinor one by one before
+injection. Smallest `amountMinor` item is the acceptance payment
+amount.
+
+## Appendix C: key placement checklist (names/presence only)
+
+No key is created, rotated, read or placed by this preparation.
+At switch, with separate go per step, verify presence and length
+only; values never enter chat, files, logs or receipts.
+
+- [ ] Relay ingress key: Vercel relay env + BWH server env file
+      (mode 600) agree; rotation updates both sides together.
+- [ ] Cloudflare Access service token: Vercel relay env only.
+- [ ] Worker read/write token: Worker secret, connector-token
+      reuse per Yi ruling (known tradeoff: read leak = write
+      leak).
+- [ ] `XSD_MERCHANT_ID` / `XSD_CALLBACK_SECRET`: Worker secrets,
+      sourced from 1Password `gccltd.co` by pipe only; 1Password
+      service account is read-only, new entries are created by Yi
+      interactively.
+- [ ] Receipt HMAC key: production key generated and custodied
+      per `docs/MONEY_BATCH_KEY_CUSTODY_2026-12-08.md`, wired as
+      the Worker receipt codec with dual-read list (write new,
+      read old+new); aligned with Appendix A production digest
+      construction before load.
+- [ ] `RECHARGE_OFFER_CATALOG_JSON`: Worker env per Appendix B;
+      absent catalog must keep failing closed 503.
+- [ ] Freeze key: intentionally not created (Yi ruling); freeze
+      stays manual.
+- [ ] Suspected leak: rotate first, then reconcile money writes
+      in the exposure window; do not switch on a leaked key.
