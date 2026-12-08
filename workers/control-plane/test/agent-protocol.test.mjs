@@ -632,7 +632,9 @@ test("G4 Agent client completes the Worker/D1 loop and recovers a lost receipt r
   const afterThird = await db.prepare("SELECT COUNT(*) AS n FROM agent_apply_receipts").first();
   assert.equal(afterThird.n, 2);
   const thirdClaimCount = await db.prepare("SELECT COUNT(*) AS n FROM agent_manifest_claims").first();
-  assert.equal(thirdClaimCount.n, 2);
+  // S8: the unchanged third poll replays the same claim; it must not
+  // lease a duplicate claim for the already-applied generation.
+  assert.equal(thirdClaimCount.n, 1);
   const completedClaim = await db.prepare(
     "SELECT status FROM agent_manifest_claims WHERE status = ? LIMIT 1",
   ).bind("completed").first();
