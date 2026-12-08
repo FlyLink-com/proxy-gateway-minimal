@@ -1,4 +1,5 @@
-// Same-origin BFF read proxy (identity sync-cut, Draft, not wired).
+// Same-origin BFF read proxy (identity sync-cut). Mounted by app.mjs
+// only when PORTAL_READ_RELAY_INGRESS_KEY is configured.
 //
 // Browser -> /api/read/v1/* (Bearer access token only)
 // Server  -> relay /api/read/v1/* (+ x-flylink-ingress-key from env)
