@@ -60,6 +60,7 @@ import {
   handleMyPlanSwitches, handleMyDeferredTransitions,
   handleMyDeferredTransition, handleMyUsage,
 } from "./business-read-routes.mjs";
+import { handleRechargeOffers } from "./recharge-offer-projection.mjs";
 import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
@@ -353,6 +354,7 @@ export default {
       if (pathname === "/v1/me/checkout/cancel") return await handleCancelCheckout(request, env);
       if (pathname === "/v1/internal/checkout/scheduler/tick") return await handleSchedulerTick(request, env);
       if (pathname === "/v1/me/recharge/orders") return await handleCreateRechargeOrder(request, env);
+      if (pathname === "/v1/recharge/offers") return handleRechargeOffers(request, env);
       if (pathname === "/v1/me/checkout/refund") return await handleRefundCheckout(request, env);
       if (pathname === "/v1/internal/recharge/callback") return await handleRechargeCallback(request, env);
       if (pathname === "/v1/internal/recharge/callback/xsd") return await handleXsdRechargeCallback(request, env);
