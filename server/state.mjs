@@ -1620,6 +1620,10 @@ export function createRuntimeState(options = {}) {
   const adminBrowserOrigin = env.ADMIN_BROWSER_ORIGIN || undefined;
   validateAdminPublicLogin({ enabled: adminPublicLoginEnabled, authEnabled: adminAuthRoutesEnabled, origin: adminBrowserOrigin });
   const adminAuthorizationEnabled = envFlag(env.ADMIN_AUTHORIZATION_ENABLED);
+  // Dedicated local key for the loopback freeze entries. Unset/short
+  // means those entries refuse every request (default closed); the
+  // value itself is never logged or returned.
+  const freezeLocalKey = optionalEnvText(env.FREEZE_LOCAL_KEY);
   const coinsWalletEnabled = envFlag(env.COINS_WALLET_ENABLED);
   const coinsCommerceEnabled = envFlag(env.COINS_COMMERCE_ENABLED);
   const dataPackRuntimeEnabled = envFlag(env.COINS_COMMERCE_DATA_PACK_RUNTIME_ENABLED);
@@ -3550,6 +3554,7 @@ export function createRuntimeState(options = {}) {
       adminPublicLoginEnabled,
       adminBrowserOrigin,
       adminAuthorizationEnabled,
+      freezeLocalKey,
       adminAuth: platformAdminAuth,
       userPortalRoutesEnabled,
       // Explicit Portal origin only; do not infer from subscription delivery.

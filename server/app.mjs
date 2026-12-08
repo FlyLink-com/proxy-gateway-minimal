@@ -54,15 +54,16 @@ const ADMIN_CAPABILITY_PROTECTED_PATHS = [
   "/api/admin/operations/dashboard-summary",
   "/api/admin/operations/order-status-summary",
   "/api/admin/operations/recharge-confirmation-gross",
-  // Loopback-only freeze entry (C1 cutover): authorized by the
-  // route's own loopback check, not by a console token. These paths
-  // must be public to the console-token gate, or a session-less
-  // loopback request is 401 before it reaches the router.
+  // Loopback + local-key freeze entry (C1 cutover): authorized by
+  // the route's own guard (freeze-local-auth.mjs), not by a console
+  // token. These paths must be public to the console-token gate, or
+  // a session-less loopback request is 401 before it reaches the
+  // router.
   "/api/admin/platform/d1-freeze-local",
   "/api/admin/platform/d1-freeze-local/status",
-  // Loopback-only C1 freeze entry (C1 cutover supplement): same
-  // loopback authorization as d1-freeze-local, freezing the Agent
-  // row instead of the global row.
+  // Loopback + local-key C1 freeze entry (C1 cutover supplement):
+  // same authorization as d1-freeze-local, freezing the Agent row
+  // instead of the global row.
   "/api/admin/platform/c1-freeze-local",
   "/api/admin/platform/c1-freeze-local/status"
 ];

@@ -7,17 +7,18 @@
 // /api/admin/platform/d1-freeze-local/status reports the held wiring
 // the same way, so the operator can verify P2 before freezing.
 //
-// Authorization is loopback only: the caller must connect from the
-// local machine (127.0.0.1 or ::1). No admin session is required and
-// no admin capability is checked. Anything else is refused 403 with
-// `loopback_required` before any freeze logic runs.
-//
-// The loopback check reads req.socket.remoteAddress directly and
-// never reads X-Forwarded-For: a forwarded header can never confer
-// loopback identity, whatever the trusted-proxy configuration says.
-// The check reuses createIpAllowlist(DEFAULT_ADMIN_ALLOWED_CIDRS)
-// (127.0.0.1 and ::1, exact match after normalization, so
-// ::ffff:127.0.0.1 is loopback and 127.0.0.2 is not).
+// Authorization is loopback PLUS the dedicated local key
+// (server/routes/freeze-local-auth.mjs): a loopback socket peer, no
+// proxy-forwarding headers, and the `x-freeze-local-key` header
+// matching state.platform.freezeLocalKey (env FREEZE_LOCAL_KEY,
+// >= 32 chars). Loopback alone is not proof of a local caller — a
+// public Admin HTTPS reverse proxy connecting via loopback would
+// otherwise let anonymous external callers in. No admin session is
+// required and no admin capability is checked. Non-loopback is
+// refused 403 `loopback_required`; a missing/wrong key or any
+// forwarded header is refused 403 `freeze_local_key_required`,
+// before any freeze logic runs. With no key configured the entry
+// refuses everything (default closed).
 //
 // These paths must stay listed in ADMIN_CAPABILITY_PROTECTED_PATHS
 // (server/app.mjs): they are public to the console-token gate, so a
@@ -35,10 +36,10 @@
 
 import { Router } from "express";
 import {
-  DEFAULT_ADMIN_ALLOWED_CIDRS,
-  createIpAllowlist,
-  normalizeIpAddress
-} from "../services/ip-address.mjs";
+  isLoopbackAddress,
+  isLoopbackRequest,
+  requireFreezeLocal
+} from "./freeze-local-auth.mjs";
 import { createFreezeDrainCoordinator } from "../services/platform/d1-card9-freeze-drain-coordinator.mjs";
 import {
   createD1FreezeExecutor,
@@ -52,19 +53,7 @@ import {
 
 const PATH = "/api/admin/platform/d1-freeze-local";
 
-export const isLoopbackAddress = createIpAllowlist(DEFAULT_ADMIN_ALLOWED_CIDRS);
-
-export function isLoopbackRequest(req) {
-  return isLoopbackAddress(normalizeIpAddress(req.socket?.remoteAddress || ""));
-}
-
-function requireLoopback(req, res, next) {
-  if (isLoopbackRequest(req)) {
-    next();
-    return;
-  }
-  res.status(403).json({ error: "loopback_required" });
-}
+export { isLoopbackAddress, isLoopbackRequest };
 
 export function adminD1FreezeLocalRoutes(state) {
   const router = Router();
@@ -75,7 +64,7 @@ export function adminD1FreezeLocalRoutes(state) {
     next();
   });
 
-  router.get(`${PATH}/status`, requireLoopback, (_req, res) => {
+  router.get(`${PATH}/status`, requireFreezeLocal(state), (_req, res) => {
     res.set("Cache-Control", "no-store");
     const coordinator = state.platform?.d1FreezeCoordinator;
     const wiring = state.platform?.d1FreezeWiring;
@@ -106,7 +95,7 @@ export function adminD1FreezeLocalRoutes(state) {
     });
   });
 
-  router.post(PATH, requireLoopback, async (req, res) => {
+  router.post(PATH, requireFreezeLocal(state), async (req, res) => {
     res.set("Cache-Control", "no-store");
     const coordinator = state.platform?.d1FreezeCoordinator;
     const wiring = state.platform?.d1FreezeWiring;
