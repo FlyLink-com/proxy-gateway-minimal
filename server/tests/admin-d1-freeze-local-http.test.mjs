@@ -29,6 +29,7 @@ import { listen } from "./helpers/listen.mjs";
 
 const ROOT_DIR = fileURLToPath(new URL("../../", import.meta.url));
 const COOKIE = { Cookie: "gcc_admin_session=valid" };
+const LOCAL_KEY = { "x-freeze-local-key": "synthetic-freeze-local-key-0123456789" };
 const ROOT = "/api/admin/platform/d1-freeze-local";
 const ADMIN_ROOT = "/api/admin/platform/d1-freeze";
 const SNAPSHOT = "s2s-d1-freeze-20261124";
@@ -140,6 +141,7 @@ function freezeState({ installWiring = true } = {}) {
     platform: {
       adminAuthRoutesEnabled: true,
       adminAuthorizationEnabled: true,
+      freezeLocalKey: "synthetic-freeze-local-key-0123456789",
       adminAuth: {
         sessionStatus: () => ({ authenticated: false }),
         authenticateCookie: ({ cookieHeader }) => (
@@ -202,7 +204,7 @@ async function withApp(setup, fn) {
 
 test("loopback status: no session returns 200 and reports the held wiring", async () => {
   await withApp({}, async ({ baseUrl }) => {
-    const res = await fetch(`${baseUrl}${ROOT}/status`);
+    const res = await fetch(`${baseUrl}${ROOT}/status`, { headers: LOCAL_KEY });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("cache-control"), "no-store");
     const body = await res.json();
@@ -217,7 +219,7 @@ test("loopback status: no session returns 200 and reports the held wiring", asyn
     assert.equal(body.checkpointIdDefault, "chk-d1-freeze-20261124");
     // An admin cookie must not change anything: the loopback route
     // does not read the session at all.
-    const withCookie = await fetch(`${baseUrl}${ROOT}/status`, { headers: COOKIE });
+    const withCookie = await fetch(`${baseUrl}${ROOT}/status`, { headers: { ...COOKIE, ...LOCAL_KEY } });
     assert.equal(withCookie.status, 200);
     assert.equal((await withCookie.json()).snapshotId, SNAPSHOT);
   });
@@ -227,7 +229,7 @@ test("loopback freeze POST: no session executes the freeze", async () => {
   await withApp({}, async ({ database, baseUrl }) => {
     const res = await fetch(`${baseUrl}${ROOT}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...LOCAL_KEY },
       body: "{}"
     });
     assert.equal(res.status, 200);
@@ -246,7 +248,7 @@ test("loopback freeze POST: no session executes the freeze", async () => {
     // touched again.
     const second = await fetch(`${baseUrl}${ROOT}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...LOCAL_KEY },
       body: "{}"
     });
     assert.equal(second.status, 409);
@@ -258,7 +260,7 @@ test("loopback freeze POST: bad snapshotId is a 400 validation error", async () 
   await withApp({}, async ({ baseUrl }) => {
     const res = await fetch(`${baseUrl}${ROOT}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...LOCAL_KEY },
       body: JSON.stringify({ snapshotId: "not-a-snapshot" })
     });
     assert.equal(res.status, 400);
@@ -270,7 +272,7 @@ test("loopback freeze POST without installed wiring is a 503", async () => {
   await withApp({ installWiring: false }, async ({ baseUrl }) => {
     const res = await fetch(`${baseUrl}${ROOT}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...LOCAL_KEY },
       body: "{}"
     });
     assert.equal(res.status, 503);
@@ -320,12 +322,12 @@ test("non-loopback is a 403 and nothing executes", async () => {
   try {
     const frozen = await fetch(`${baseUrl}${ROOT}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...LOCAL_KEY },
       body: "{}"
     });
     assert.equal(frozen.status, 403);
     assert.equal((await frozen.json()).error, "loopback_required");
-    const status = await fetch(`${baseUrl}${ROOT}/status`);
+    const status = await fetch(`${baseUrl}${ROOT}/status`, { headers: LOCAL_KEY });
     assert.equal(status.status, 403);
     assert.equal((await status.json()).error, "loopback_required");
     assert.equal(readWriterAuthority(database).phase, "BWH_ACTIVE");
@@ -345,7 +347,7 @@ test("direct mount without a rewrite executes the freeze (control)", async () =>
   try {
     const res = await fetch(`${baseUrl}${ROOT}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...LOCAL_KEY },
       body: "{}"
     });
     assert.equal(res.status, 200);
@@ -372,4 +374,62 @@ test("admin route without session is still 401", async () => {
     assert.equal(res.status, 200);
     assert.equal((await res.json()).wiringInstalled, true);
   });
+});
+
+test("loopback without the local key is refused (reverse-proxy anonymous case)", async () => {
+  await withApp({}, async ({ database, baseUrl }) => {
+    const status = await fetch(`${baseUrl}${ROOT}/status`);
+    assert.equal(status.status, 403);
+    assert.equal((await status.json()).error, "freeze_local_key_required");
+    const frozen = await fetch(`${baseUrl}${ROOT}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    assert.equal(frozen.status, 403);
+    assert.equal((await frozen.json()).error, "freeze_local_key_required");
+    assert.equal(readWriterAuthority(database).phase, "BWH_ACTIVE");
+  });
+});
+
+test("loopback with a wrong key or forwarded headers is refused", async () => {
+  await withApp({}, async ({ database, baseUrl }) => {
+    const wrong = await fetch(`${baseUrl}${ROOT}/status`, {
+      headers: { "x-freeze-local-key": "wrong-key-wrong-key-wrong-key-0000" }
+    });
+    assert.equal(wrong.status, 403);
+    assert.equal((await wrong.json()).error, "freeze_local_key_required");
+    // Even the correct key must not work through a reverse proxy.
+    const proxied = await fetch(`${baseUrl}${ROOT}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...LOCAL_KEY,
+        "X-Forwarded-For": "203.0.113.7"
+      },
+      body: "{}"
+    });
+    assert.equal(proxied.status, 403);
+    assert.equal((await proxied.json()).error, "freeze_local_key_required");
+    assert.equal(readWriterAuthority(database).phase, "BWH_ACTIVE");
+  });
+});
+
+test("no configured local key: entry is default-closed", async () => {
+  const { database, controlStore, state } = freezeState({});
+  delete state.platform.freezeLocalKey;
+  const app = express();
+  app.use(express.json());
+  app.use(adminD1FreezeLocalRoutes(state));
+  const { server, baseUrl } = await listen(app);
+  try {
+    const res = await fetch(`${baseUrl}${ROOT}/status`, { headers: LOCAL_KEY });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error, "freeze_local_key_required");
+    assert.equal(readWriterAuthority(database).phase, "BWH_ACTIVE");
+  } finally {
+    server.close();
+    controlStore.close();
+    database.close();
+  }
 });

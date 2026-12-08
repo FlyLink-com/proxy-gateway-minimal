@@ -16,23 +16,20 @@
 // already ran; this entry supplies the missing C1 freeze (Agent
 // 1 → FROZEN/2) with its own C1 receipt and C1 T1 log entry.
 //
-// Authorization is loopback only: the caller must connect from the
-// local machine (127.0.0.1 or ::1). No admin session is required and
-// no admin capability is checked. Anything else is refused 403 with
-// `loopback_required` before any freeze logic runs.
-//
-// The loopback check reads req.socket.remoteAddress directly and
-// never reads X-Forwarded-For: a forwarded header can never confer
-// loopback identity, whatever the trusted-proxy configuration says.
-// The check reuses createIpAllowlist(DEFAULT_ADMIN_ALLOWED_CIDRS)
-// (127.0.0.1 and ::1, exact match after normalization, so
-// ::ffff:127.0.0.1 is loopback and 127.0.0.2 is not).
-//
-// Known limitation, inherited from #992 and NOT fixed here (separate
-// P1 fix line): if a public Admin HTTPS reverse proxy connects to
-// the app via loopback, external requests also arrive with
-// remoteAddress 127.0.0.1 and pass this check. Do not rely on this
-// route while the app is reachable through such a proxy.
+// Authorization is loopback PLUS the dedicated local key
+// (server/routes/freeze-local-auth.mjs), the same guard as the #992
+// entry: a loopback socket peer, no proxy-forwarding headers, and
+// the `x-freeze-local-key` header matching
+// state.platform.freezeLocalKey (env FREEZE_LOCAL_KEY, >= 32
+// chars). This closes the inherited #992 reverse-proxy exposure:
+// external requests arriving via a public Admin HTTPS proxy that
+// connects over loopback have no key (and carry forwarded headers),
+// so they are refused. No admin session is required and no admin
+// capability is checked. Non-loopback is refused 403
+// `loopback_required`; a missing/wrong key or any forwarded header
+// is refused 403 `freeze_local_key_required`, before any freeze
+// logic runs. With no key configured the entry refuses everything
+// (default closed).
 //
 // These paths must stay listed in ADMIN_CAPABILITY_PROTECTED_PATHS
 // (server/app.mjs): they are public to the console-token gate, so a
@@ -55,10 +52,10 @@
 
 import { Router } from "express";
 import {
-  DEFAULT_ADMIN_ALLOWED_CIDRS,
-  createIpAllowlist,
-  normalizeIpAddress
-} from "../services/ip-address.mjs";
+  isLoopbackAddress,
+  isLoopbackRequest,
+  requireFreezeLocal
+} from "./freeze-local-auth.mjs";
 import { createFreezeDrainCoordinator } from "../services/platform/c1/d1-card9-freeze-drain-coordinator.mjs";
 import { createC1FreezeLocalProcedure } from "../services/platform/c1/c1-freeze-local-procedure.mjs";
 import { readWriterAuthority } from "../services/platform/c1-agent-writer-authority.mjs";
@@ -69,19 +66,7 @@ import {
 
 const PATH = "/api/admin/platform/c1-freeze-local";
 
-export const isLoopbackAddress = createIpAllowlist(DEFAULT_ADMIN_ALLOWED_CIDRS);
-
-export function isLoopbackRequest(req) {
-  return isLoopbackAddress(normalizeIpAddress(req.socket?.remoteAddress || ""));
-}
-
-function requireLoopback(req, res, next) {
-  if (isLoopbackRequest(req)) {
-    next();
-    return;
-  }
-  res.status(403).json({ error: "loopback_required" });
-}
+export { isLoopbackAddress, isLoopbackRequest };
 
 function tableExists(db, table) {
   try {
@@ -106,7 +91,7 @@ export function adminC1FreezeLocalRoutes(state) {
   // construction would create the C1 log tables as a side effect).
   // It reports the held wiring, the live Agent authority row, and
   // whether the C1 log tables exist yet.
-  router.get(`${PATH}/status`, requireLoopback, (_req, res) => {
+  router.get(`${PATH}/status`, requireFreezeLocal(state), (_req, res) => {
     res.set("Cache-Control", "no-store");
     const wiring = state.platform?.d1FreezeWiring;
     if (!wiring?.db) {
@@ -148,7 +133,7 @@ export function adminC1FreezeLocalRoutes(state) {
     });
   });
 
-  router.post(PATH, requireLoopback, async (req, res) => {
+  router.post(PATH, requireFreezeLocal(state), async (req, res) => {
     res.set("Cache-Control", "no-store");
     const wiring = state.platform?.d1FreezeWiring;
     if (!wiring?.db) {

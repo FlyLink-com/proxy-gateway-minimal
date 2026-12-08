@@ -562,7 +562,9 @@ test("the local test launcher recovers receipts after T2 and keeps old-epoch wor
       const crashStatePath = join(crashDir, "applied-state.json");
       const before = await readFile(crashStatePath);
       const stranded = JSON.parse(before);
-      assert.equal(stranded.pendingClaim, null);
+      // S8: the claim stays pending until the apply settles; it is
+      // the same claim the pendingApply intent carries.
+      assert.equal(stranded.pendingClaim?.idempotencyKey, stranded.pendingApply.claimIdempotencyKey);
       assert.equal(stranded.pendingReceipts?.length ?? 0, 0);
       assert.equal(stranded.generation ?? null, null);
       assert.equal(stranded.pendingApply.writerEpoch, String(resumed.toEpoch));

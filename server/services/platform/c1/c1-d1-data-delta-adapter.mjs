@@ -318,6 +318,33 @@ export function createD1DataDeltaAdapter({session, pinned, now = () => new Date(
     }
     const start = checkpoint.applied_seq;
     validateGuard(guard);
+    // Guard-trigger preflight (before any write in this group): the
+    // guard-fire UPDATE matches 0 rows while the authority is FROZEN
+    // whether or not the fail-batch trigger exists, so a missing
+    // trigger was previously only detected post-commit, in the batch
+    // that exposed it. Prove the trigger is installed, on the guarded
+    // table, with the abort form, before the batch is built; absent
+    // or malformed is delta_guard_missing with nothing written.
+    {
+      let triggerRows;
+      try {
+        triggerRows = await query(
+          "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?",
+          [guard.guardedTable],
+        );
+      } catch {
+        fail('delta_guard_missing', {table: groupOps[0]?.table, op: start, detail: 'guard trigger could not be verified before write'});
+      }
+      const normalized = (Array.isArray(triggerRows) ? triggerRows : [])
+        .map(row => String(row?.sql ?? '').toLowerCase().replace(/\s+/g, ' '));
+      const installed = normalized.some(sql =>
+        sql.includes('before update on') &&
+        sql.includes(guard.guardedTable) &&
+        sql.includes("raise(abort, 'delta_target_not_frozen')"));
+      if (!installed) {
+        fail('delta_guard_missing', {table: groupOps[0]?.table, op: start, detail: 'fail-batch guard trigger absent or malformed; refused before write'});
+      }
+    }
     for (let k = 0; k < groupOps.length; k++) {
       const op = groupOps[k];
       const tableDef = tableDefs[k];

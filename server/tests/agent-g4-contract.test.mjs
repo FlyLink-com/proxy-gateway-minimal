@@ -232,6 +232,57 @@ test("AGT-POLL-4: the same generation and digest never triggers a second apply",
   assert.equal(calls.submitted[0].redacted, true);
 });
 
+test("S8: applied then unchanged reuses one claim; no duplicate leased claim", async () => {
+  // Simulate the server claim store: a fetch with a known claim key
+  // replays the exact leased envelope; only a new key leases a new
+  // claim (fresh anti-replay id).
+  const claims = new Map();
+  const transport = {
+    async fetchDesiredState({ idempotencyKey }) {
+      if (!claims.has(idempotencyKey)) {
+        claims.set(idempotencyKey, makeDesired({ generation: "gen-1" }));
+      }
+      return claims.get(idempotencyKey);
+    },
+    async submitReceipt() {},
+  };
+  const { client, calls } = makeClient({ transport });
+  assert.equal((await client.runOnce()).status, "applied");
+  assert.equal((await client.runOnce()).status, "unchanged");
+  assert.equal((await client.runOnce()).status, "unchanged");
+  assert.equal(claims.size, 1, "two unchanged polls must not lease new claims");
+  assert.equal(calls.apply, 1);
+});
+
+test("S8: after claim_expired the next cycle leases a fresh claim and applies the new generation", async () => {
+  const claims = new Map();
+  let generation = "gen-1";
+  let expireNextReplay = false;
+  const transport = {
+    async fetchDesiredState({ idempotencyKey }) {
+      if (claims.has(idempotencyKey) && expireNextReplay) {
+        expireNextReplay = false;
+        throw Object.assign(new Error("claim lease expired"), { code: "claim_expired", statusCode: 410 });
+      }
+      if (!claims.has(idempotencyKey)) {
+        claims.set(idempotencyKey, makeDesired({ generation }));
+      }
+      return claims.get(idempotencyKey);
+    },
+    async submitReceipt() {},
+  };
+  const { client, calls } = makeClient({ transport });
+  assert.equal((await client.runOnce()).status, "applied");
+  generation = "gen-2";
+  expireNextReplay = true;
+  const expired = await client.runOnce();
+  assert.equal(expired.status, "retry_later");
+  assert.equal(expired.code, "claim_expired");
+  assert.equal((await client.runOnce()).status, "applied");
+  assert.equal(claims.size, 2);
+  assert.equal(calls.apply, 2);
+});
+
 // --- AGT-POLL-5: idempotent receipts ---
 
 test("AGT-POLL-5: the receipt ledger records a key exactly once and conflicts on a different outcome", () => {
