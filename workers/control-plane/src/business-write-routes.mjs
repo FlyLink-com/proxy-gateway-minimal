@@ -159,9 +159,13 @@ function domainError(error) {
   return jsonError(503, "business_write_unavailable", "business write source is unavailable");
 }
 
-// Resolve the money write gate or a fail-closed response. Money
-// routes allow the production gate; subscription/refund/referral
-// surfaces stay synthetic-only (outside the money batch).
+// Resolve the money write gate or a fail-closed response. Only the
+// XSD recharge callback allows the production gate for now:
+// checkout quote/confirm/cancel, scheduler capture and recharge
+// order creation still read synthetic fixture access/catalog/grant
+// tables (no production account-resource authority ported yet), so
+// they stay synthetic-only rather than reading a second data truth
+// in production. Subscription/refund/referral likewise.
 async function gateOrResponse(env, allowProduction) {
   try {
     return { gate: await resolveMoneyWriteGate(env, { allowProduction }) };
@@ -178,7 +182,7 @@ export async function handleConfirmCheckout(request, env, options) {
   if (request.method !== "POST") {
     return jsonError(405, "method_not_allowed", "method not allowed");
   }
-  const gated = await gateOrResponse(env, true);
+  const gated = await gateOrResponse(env, false);
   if (gated.response) return gated.response;
   const epoch = gated.gate.epoch;
   const idempotencyKey = request.headers.get("idempotency-key");
@@ -233,7 +237,7 @@ export async function handleConfirmCheckout(request, env, options) {
 // Shared gate for the generic segments: same isolation mode,
 // idempotency-key and epoch requirements as confirm, single-field
 // JSON body, account only from the verified token binding.
-async function gatedWrite(request, env, options, field, allowProduction = true) {
+async function gatedWrite(request, env, options, field, allowProduction = false) {
   if (request.method !== "POST") {
     return { response: jsonError(405, "method_not_allowed", "method not allowed") };
   }
@@ -332,7 +336,7 @@ export async function handleSchedulerTick(request, env, options) {
   if (request.method !== "POST") {
     return jsonError(405, "method_not_allowed", "method not allowed");
   }
-  const gated = await gateOrResponse(env, true);
+  const gated = await gateOrResponse(env, false);
   if (gated.response) return gated.response;
   if (!(await isWriteAuthorized(request, env))) {
     return jsonError(401, "unauthorized", "a valid write token is required");
