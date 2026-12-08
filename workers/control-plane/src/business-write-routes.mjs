@@ -7,13 +7,17 @@
 // resolves the D1 identity binding to the internal account, and only
 // then runs the money-domain write for that account.
 //
-// Scope honesty: this is the first money-domain write segment —
-// quote confirmation creating the order, wallet hold, lot allocations,
-// ledger entries and both operation receipts in one epoch-fenced D1
-// batch (commerce/checkout-confirm-isolated.mjs). Capture/fulfillment,
-// recharge crediting and referral accrual are NOT mounted here and
-// business writes have NOT taken over: production writes remain on BWH
-// until their own batch switches.
+// Scope honesty: isolated money-domain write segments — generic
+// data_pack quote issuance, quote confirmation (order, wallet hold,
+// lot allocations, ledger entries, both operation receipts in one
+// epoch-fenced D1 batch) and user cancel inside the cancel window
+// (commerce/checkout-generic-isolated.mjs +
+// checkout-confirm-isolated.mjs). Capture/claim exist as scheduler-side
+// functions only (no scheduler installed, no user route); capture
+// creates the pending fulfillment command but entitlement effect,
+// recharge crediting and referral accrual are NOT in the Worker and
+// business writes have NOT taken over: production writes remain on
+// BWH until their own batch switches.
 //
 // Isolation gate: the route only runs when the deployment explicitly
 // sets BUSINESS_WRITE_ISOLATION_MODE=synthetic_only AND the bound D1
@@ -71,6 +75,13 @@ const DOMAIN_STATUS = new Map([
   ["checkout_reconciliation_required", 409],
   ["checkout_isolation_required", 503],
   ["receipt_codec_invalid", 503],
+  ["invalid_quote_request", 400],
+  ["order_not_found", 404],
+  ["order_scope_denied", 403],
+  ["cancel_not_allowed", 409],
+  ["cancel_window_closed", 409],
+  ["quote_not_issued", 503],
+  ["cancel_not_confirmed", 503],
 ]);
 
 function domainError(error) {
@@ -81,7 +92,7 @@ function domainError(error) {
   }
   const code = typeof error?.code === "string" ? error.code : null;
   if (code && DOMAIN_STATUS.has(code)) {
-    return jsonError(DOMAIN_STATUS.get(code), code, "checkout confirmation was not accepted");
+    return jsonError(DOMAIN_STATUS.get(code), code, "checkout write was not accepted");
   }
   return jsonError(503, "business_write_unavailable", "business write source is unavailable");
 }
@@ -147,6 +158,103 @@ export async function handleConfirmCheckout(request, env, options) {
       { order: { ref: result.orderRef, paymentStatus: "held" } },
       result.replayed ? { "idempotency-replayed": "true" } : {},
     );
+  } catch (error) {
+    return domainError(error);
+  }
+}
+
+// Shared gate for the generic segments: same isolation mode,
+// idempotency-key and epoch requirements as confirm, single-field
+// JSON body, account only from the verified token binding.
+async function gatedWrite(request, env, options, field) {
+  if (request.method !== "POST") {
+    return { response: jsonError(405, "method_not_allowed", "method not allowed") };
+  }
+  if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only") {
+    return { response: jsonError(503, "business_write_not_enabled", "business write path is not enabled") };
+  }
+  const idempotencyKey = request.headers.get("idempotency-key");
+  if (typeof idempotencyKey !== "string" || !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
+    return { response: jsonError(400, "invalid_idempotency_key", "Idempotency-Key header is required (16-128 characters)") };
+  }
+  let epoch;
+  try {
+    epoch = parseWriterEpoch(request.headers.get("x-writer-epoch"));
+  } catch (error) {
+    return { response: domainError(error) };
+  }
+  const rawBody = await request.text();
+  if (rawBody.length > MAX_BODY_BYTES) {
+    return { response: jsonError(400, "invalid_body", "request body is too large") };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    return { response: jsonError(400, "invalid_body", "request body must be a JSON object") };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+      || Object.keys(parsed).length !== 1 || typeof parsed[field] !== "string"
+      || parsed[field].length < 1 || parsed[field].length > 128) {
+    return { response: jsonError(400, "invalid_body", `request body must contain exactly: ${field}`) };
+  }
+  const auth = await authenticatePortalAccount(request, env, options);
+  if (auth.response) return { response: auth.response };
+  return {
+    epoch, idempotencyKey, value: parsed[field],
+    accountId: auth.account.id,
+    actor: { type: "portal_user", accountId: auth.account.id },
+    identity: {
+      bindingId: auth.bindingId,
+      issuerRef: "cognito-portal",
+      subjectRef: auth.actor.subject,
+      expiresAtMs: auth.actor.expiresAt * 1000,
+    },
+  };
+}
+
+// POST /v1/me/checkout/quote { offerRef } — generic data_pack quote
+// issuance. Discount is not taken from the body (no discount reader
+// ported; isolated slice issues at base price).
+export async function handleIssueQuote(request, env, options) {
+  const gate = await gatedWrite(request, env, options, "offerRef");
+  if (gate.response) return gate.response;
+  try {
+    const { issueQuoteIsolated } = await import("./commerce/checkout-generic-isolated.mjs");
+    const result = await issueQuoteIsolated({
+      db: env.CONTROL_DB, epoch: gate.epoch, accountId: gate.accountId,
+      offerRef: gate.value, idempotencyKey: gate.idempotencyKey,
+      actor: gate.actor, identity: gate.identity,
+    });
+    return jsonResponse(result.replayed ? 200 : 201, {
+      quote: {
+        ref: result.quoteRef, offerVersionRef: result.offerVersionRef,
+        amountUnits: result.amountUnits,
+        appliedDiscountBasisPoints: result.appliedDiscountBasisPoints,
+        purchaseAvailability: result.purchaseAvailability,
+        shortfallUnits: result.shortfallUnits, allocation: result.allocation,
+        balances: result.balances, expiresAt: result.expiresAt,
+      },
+    }, result.replayed ? { "idempotency-replayed": "true" } : {});
+  } catch (error) {
+    return domainError(error);
+  }
+}
+
+// POST /v1/me/checkout/cancel { orderRef } — release the hold inside
+// the cancel window; replaying the same key returns the same result.
+export async function handleCancelCheckout(request, env, options) {
+  const gate = await gatedWrite(request, env, options, "orderRef");
+  if (gate.response) return gate.response;
+  try {
+    const { cancelOrderIsolated } = await import("./commerce/checkout-generic-isolated.mjs");
+    const result = await cancelOrderIsolated({
+      db: env.CONTROL_DB, epoch: gate.epoch, accountId: gate.accountId,
+      orderRef: gate.value, idempotencyKey: gate.idempotencyKey,
+      actor: gate.actor, identity: gate.identity,
+    });
+    return jsonResponse(200, { order: { ref: result.orderRef, paymentStatus: result.status } },
+      result.replayed ? { "idempotency-replayed": "true" } : {});
   } catch (error) {
     return domainError(error);
   }

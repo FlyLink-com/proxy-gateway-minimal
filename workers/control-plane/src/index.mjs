@@ -48,7 +48,7 @@ import { AdminAuthState } from "./admin-auth-state.mjs";
 import { PortalAuthState } from "./portal-auth-state.mjs";
 import { startAdminLogin, completeAdminLogin, getAdminSession, logoutAdminSession } from "./admin-auth.mjs";
 import { handleMe, handleMyWallet, handleMyEntitlements } from "./business-read-routes.mjs";
-import { handleConfirmCheckout } from "./business-write-routes.mjs";
+import { handleCancelCheckout, handleConfirmCheckout, handleIssueQuote } from "./business-write-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -312,7 +312,9 @@ export default {
       // Isolated money write: fails closed unless the deployment sets
       // BUSINESS_WRITE_ISOLATION_MODE=synthetic_only and the D1 carries
       // the synthetic marker. Not a production write takeover.
+      if (pathname === "/v1/me/checkout/quote") return await handleIssueQuote(request, env);
       if (pathname === "/v1/me/checkout/confirm") return await handleConfirmCheckout(request, env);
+      if (pathname === "/v1/me/checkout/cancel") return await handleCancelCheckout(request, env);
       if (pathname === "/v1/agent/desired-state") {
         if (request.method !== "GET") {
           return jsonError(405, "method_not_allowed", "method not allowed");
