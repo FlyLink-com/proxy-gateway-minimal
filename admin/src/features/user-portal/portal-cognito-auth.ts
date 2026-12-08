@@ -201,18 +201,21 @@ export function clearPortalCognitoSession(): void {
   }
 }
 
-/** Same-origin BFF read proxy call; Bearer only, no ingress key. */
+/** Same-origin BFF read proxy call; Bearer token only, no ingress key.
+ *  Credentials are omitted on purpose: flag-on reads must not depend on
+ *  (or be recognized by) any BWH cookie session -- no dual recognition. */
 export async function portalReadFetch(
   path: string,
   accessToken: string,
   fetchImpl: FetchLike = fetch,
 ): Promise<Response> {
-  if (!/^\/api\/read\/v1\/[a-z0-9/_-]+$/i.test(path)) {
+  if (!/^\/api\/read\/v1\/[a-z0-9/_\-.:]+(\?limit=[1-9]\d{0,2})?$/i.test(path)) {
     throw new Error("read_path_not_allowed");
   }
   return fetchImpl(path, {
     method: "GET",
-    credentials: "same-origin",
+    credentials: "omit",
+    cache: "no-store",
     headers: { authorization: `Bearer ${accessToken}` },
   });
 }

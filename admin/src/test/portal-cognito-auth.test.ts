@@ -49,6 +49,7 @@ describe("portal-cognito-auth", () => {
     const fetchImpl = vi.fn(async () => jsonResponse({ ok: true }));
     await portalReadFetch("/api/read/v1/me", "tok.en", fetchImpl as never);
     const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(init.credentials).toBe("omit");
     expect((init.headers as Record<string, string>).authorization).toBe(
       "Bearer tok.en",
     );

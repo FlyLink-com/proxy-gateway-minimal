@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createPortalReadProxyHandler } from "../routes/portal-read-proxy.mjs";
+import {
+  createPortalReadProxyHandler,
+  isPortalReadProxyPath,
+  PORTAL_READ_PROXY_PATHS,
+} from "../routes/portal-read-proxy.mjs";
 
 function mockRes() {
   return {
@@ -121,4 +125,66 @@ test("app without ingress key does not mount BFF (auth gate answers)", async () 
   } finally {
     server.close();
   }
+});
+
+test("whitelist mirrors the full Worker read surface (13 fixed + 4 ref routes)", async () => {
+  assert.equal(PORTAL_READ_PROXY_PATHS.length, 13);
+  for (const path of [
+    "/api/read/v1/me/wallet/ledger",
+    "/api/read/v1/catalog/offers",
+    "/api/read/v1/me/commerce/orders",
+    "/api/read/v1/me/recharge/orders",
+    "/api/read/v1/me/referral/profile",
+    "/api/read/v1/me/referral/performance",
+    "/api/read/v1/me/ads-consent",
+    "/api/read/v1/me/plan-switches",
+    "/api/read/v1/me/deferred/transitions",
+    "/api/read/v1/me/usage",
+    "/api/read/v1/catalog/offers/offer-1",
+    "/api/read/v1/me/commerce/orders/order-1",
+    "/api/read/v1/me/recharge/orders/order-1",
+    "/api/read/v1/me/deferred/transitions/transition-1",
+  ]) {
+    assert.equal(isPortalReadProxyPath(path), true, path);
+  }
+  for (const path of [
+    "/api/read/v1/me/checkout/confirm",
+    "/api/read/v1/me/commerce/orders/order-1/subscription",
+    "/api/read/v1/accounts",
+    "/api/read/v1/me/security/current",
+  ]) {
+    assert.equal(isPortalReadProxyPath(path), false, path);
+  }
+  // Expanded route forwards with limit; unknown query is rejected.
+  const seen = [];
+  const handler = createPortalReadProxyHandler({
+    env,
+    fetchImpl: async (url) => {
+      seen.push(url);
+      return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+    },
+  });
+  const ok = mockRes();
+  await handler(
+    { url: "/api/read/v1/me/wallet/ledger?limit=20", method: "GET", headers: { authorization: "Bearer tok" } },
+    ok,
+  );
+  assert.equal(ok.status, 200);
+  assert.match(seen[0], /\/api\/read\/v1\/me\/wallet\/ledger\?limit=20$/);
+  for (const url of [
+    "/api/read/v1/me/wallet/ledger?limit=0",
+    "/api/read/v1/me/wallet/ledger?limit=101",
+    "/api/read/v1/me/wallet/ledger?afterEntryRef=x",
+    "/api/read/v1/me?accountId=other",
+  ]) {
+    const res = mockRes();
+    await handler({ url, method: "GET", headers: { authorization: "Bearer tok" } }, res);
+    assert.equal(res.status, 404, url);
+  }
+  const post = mockRes();
+  await handler(
+    { url: "/api/read/v1/me/commerce/orders", method: "POST", headers: { authorization: "Bearer tok" } },
+    post,
+  );
+  assert.equal(post.status, 405);
 });

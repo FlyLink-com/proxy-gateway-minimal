@@ -34,7 +34,7 @@ import {
 import { subscriptionRoutes } from "./routes/subscription.mjs";
 import { publicLeadRoutes } from "./routes/public-leads.mjs";
 import { userPortalRoutes } from "./routes/user-portal.mjs";
-import { createPortalReadProxyHandler, PORTAL_READ_PROXY_PATHS } from "./routes/portal-read-proxy.mjs";
+import { createPortalReadProxyHandler, isPortalReadProxyPath } from "./routes/portal-read-proxy.mjs";
 import { createPortalBrowserSessionTransport } from "./services/platform/portal-browser-session-transport.mjs";
 import { portalCoinCommerceRoutes } from "./routes/portal-coin-commerce.mjs";
 import { createPortalCoinWalletRouter } from "./routes/portal-coin-wallet.mjs";
@@ -568,7 +568,7 @@ export function createApp(state, options = {}) {
       fetchImpl: options.portalReadProxyFetch,
     });
     app.use((req, res, next) => {
-      if (PORTAL_READ_PROXY_PATHS.includes(req.path)) {
+      if (isPortalReadProxyPath(req.path)) {
         void portalReadProxy(req, res);
         return;
       }
