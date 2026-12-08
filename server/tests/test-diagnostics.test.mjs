@@ -75,9 +75,10 @@ test("a TAP section with no top-level result lines is unverified, not passed", (
   assert.equal(withResult.logComplete, true);
 });
 
-test("top-level TAP result numbers must be consecutive within each section", () => {
+test("top-level TAP result numbers must cover the plan exactly once within each section", () => {
   const valid = tap(2);
-  for (const numbers of [[1, 1], [1, 3], [2, 1]]) {
+  // A duplicate number or a number outside 1..plan is still damaged.
+  for (const numbers of [[1, 1], [1, 3], [2, 3]]) {
     let i = 0;
     const invalid = valid.replace(/^ok \d+(?= )/gm, () => "ok " + numbers[i++]);
     assert.equal(i, numbers.length);
@@ -85,7 +86,50 @@ test("top-level TAP result numbers must be consecutive within each section", () 
     assert.equal(result.status, "unverified", numbers.join(","));
     assert.equal(result.logComplete, false);
   }
+  // Arrival order no longer matters: concurrent TAP emitters may report
+  // the same complete set out of order (CI run 47894614696, not ok 7018).
+  let reorderedIndex = 0;
+  const reordered = valid.replace(/^ok \d+(?= )/gm, () => "ok " + [2, 1][reorderedIndex++]);
+  assert.equal(inspectTap(reordered, 0, 1).status, "passed");
+  assert.equal(inspectTap(reordered, 0, 1).logComplete, true);
   assert.equal(inspectTap(valid + tap(1), 0, 2).status, "passed");
+});
+
+test("out-of-order TAP results pass when {1..plan} each appears exactly once; damaged TAP stays unverified", () => {
+  const summary = (total, pass) => [
+    `1..${total}`, `# tests ${total}`, "# suites 0", `# pass ${pass}`, "# fail 0",
+    "# cancelled 0", "# skipped 0", "# todo 0", "# duration_ms 10", "",
+  ].join("\n");
+  // Top level, fully reversed arrival order.
+  const reversed = ["TAP version 13", "ok 3 - fixture", "ok 2 - fixture", "ok 1 - fixture", summary(3, 3)].join("\n");
+  assert.equal(inspectTap(reversed, 0, 1).status, "passed");
+  assert.equal(inspectTap(reversed, 0, 1).logComplete, true);
+  // Nested level, subtests reported out of order. The top-level plan
+  // counts only top-level results (1); the summary counts every depth (3).
+  const nested = [
+    "TAP version 13",
+    "# Subtest: outer",
+    "    ok 2 - B",
+    "    ok 1 - A",
+    "    1..2",
+    "ok 1 - outer",
+    "1..1",
+    "# tests 3", "# suites 0", "# pass 3", "# fail 0",
+    "# cancelled 0", "# skipped 0", "# todo 0", "# duration_ms 10", "",
+  ].join("\n");
+  const nestedResult = inspectTap(nested, 0, 1);
+  assert.equal(nestedResult.status, "passed");
+  assert.equal(nestedResult.logComplete, true);
+  // Damaged: a missing number (2 of 1..3 never arrives).
+  const missing = ["TAP version 13", "ok 1 - fixture", "ok 3 - fixture", summary(3, 3)].join("\n");
+  const missingResult = inspectTap(missing, 0, 1);
+  assert.equal(missingResult.status, "unverified");
+  assert.equal(missingResult.logComplete, false);
+  // Damaged: a duplicate number with the summary otherwise consistent.
+  const duplicate = ["TAP version 13", "ok 1 - fixture", "ok 1 - fixture", summary(2, 2)].join("\n");
+  const duplicateResult = inspectTap(duplicate, 0, 1);
+  assert.equal(duplicateResult.status, "unverified");
+  assert.equal(duplicateResult.logComplete, false);
 });
 
 test("a zero TAP plan cannot claim nonzero test totals", () => {
