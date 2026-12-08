@@ -49,6 +49,7 @@ import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { isWriteAuthorized } from "./auth.mjs";
 import { WriterAuthorityError } from "./writer-authority.mjs";
 import { BusinessWriteGateError, resolveMoneyWriteGate } from "./business-write-gate.mjs";
+import { projectOfferRow, projectOrderRow, projectQuoteResponse } from "./write-response-projection.mjs";
 
 // The commerce confirm module (and the shared server domain modules it
 // imports) uses node:crypto, which the Worker runtime cannot evaluate
@@ -174,6 +175,16 @@ async function gateOrResponse(env, allowProduction) {
   }
 }
 
+async function readOrderProjection(env, orderRef) {
+  const row = await env.CONTROL_DB.prepare(
+    `SELECT order_ref, amount_units, offer_snapshot_json,
+            allocation_snapshot_json, payment_status, cancel_until,
+            created_at, updated_at
+       FROM platform_coin_commerce_orders WHERE order_ref = ?`,
+  ).bind(orderRef).first();
+  return projectOrderRow(row);
+}
+
 // POST /v1/me/checkout/confirm { quoteRef }
 // Headers: Authorization: Bearer <Cognito access token>,
 // Idempotency-Key. Epoch is server-injected. The account always comes from the
@@ -224,9 +235,10 @@ export async function handleConfirmCheckout(request, env, options) {
         expiresAtMs: auth.actor.expiresAt * 1000,
       },
     });
+    const projected = await readOrderProjection(env, result.orderRef);
+    if (!projected) return jsonError(503, "business_write_unavailable", "order projection is unavailable");
     return jsonResponse(
-      result.replayed ? 200 : 201,
-      { order: { ref: result.orderRef, paymentStatus: "held" } },
+      result.replayed ? 200 : 201, projected,
       result.replayed ? { "idempotency-replayed": "true" } : {},
     );
   } catch (error) {
@@ -291,16 +303,13 @@ export async function handleIssueQuote(request, env, options) {
       offerRef: gate.value, idempotencyKey: gate.idempotencyKey,
       actor: gate.actor, identity: gate.identity,
     });
-    return jsonResponse(result.replayed ? 200 : 201, {
-      quote: {
-        ref: result.quoteRef, offerVersionRef: result.offerVersionRef,
-        amountUnits: result.amountUnits,
-        appliedDiscountBasisPoints: result.appliedDiscountBasisPoints,
-        purchaseAvailability: result.purchaseAvailability,
-        shortfallUnits: result.shortfallUnits, allocation: result.allocation,
-        balances: result.balances, expiresAt: result.expiresAt,
-      },
-    }, result.replayed ? { "idempotency-replayed": "true" } : {});
+    const offerRow = await env.CONTROL_DB.prepare(
+      `SELECT * FROM platform_coin_commerce_offer_versions WHERE offer_version_ref = ?`,
+    ).bind(result.offerVersionRef).first();
+    const projected = projectQuoteResponse(result, projectOfferRow(offerRow));
+    if (!projected) return jsonError(503, "business_write_unavailable", "quote projection is unavailable");
+    return jsonResponse(result.replayed ? 200 : 201, projected,
+      result.replayed ? { "idempotency-replayed": "true" } : {});
   } catch (error) {
     return domainError(error);
   }
@@ -318,7 +327,9 @@ export async function handleCancelCheckout(request, env, options) {
       orderRef: gate.value, idempotencyKey: gate.idempotencyKey,
       actor: gate.actor, identity: gate.identity,
     });
-    return jsonResponse(200, { order: { ref: result.orderRef, paymentStatus: result.status } },
+    const projected = await readOrderProjection(env, result.orderRef);
+    if (!projected) return jsonError(503, "business_write_unavailable", "order projection is unavailable");
+    return jsonResponse(200, projected,
       result.replayed ? { "idempotency-replayed": "true" } : {});
   } catch (error) {
     return domainError(error);

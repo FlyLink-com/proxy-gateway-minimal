@@ -94,7 +94,7 @@ async function quoteAndConfirm(env) {
   const q = await handleIssueQuote(quoteReq(), env, options);
   assert.equal(q.status, 201);
   const { quote } = await q.json();
-  const c = await handleConfirmCheckout(confirmReq(quote.ref), env, options);
+  const c = await handleConfirmCheckout(confirmReq(quote.quoteRef), env, options);
   assert.equal(c.status, 201);
   const { order } = await c.json();
   return { quote, order };
@@ -105,7 +105,7 @@ test("Worker issues a generic quote; replay mints no second quote, key reuse con
   const res = await handleIssueQuote(quoteReq(), env, options);
   assert.equal(res.status, 201);
   const { quote } = await res.json();
-  assert.match(quote.ref, /^quote_[a-f0-9]{32}$/);
+  assert.match(quote.quoteRef, /^quote_[a-f0-9]{32}$/);
   assert.equal(quote.amountUnits, 55);
   assert.equal(quote.purchaseAvailability, "available");
   assert.deepEqual(quote.allocation, [
@@ -119,7 +119,7 @@ test("Worker issues a generic quote; replay mints no second quote, key reuse con
   const replay = await handleIssueQuote(quoteReq(), env, options);
   assert.equal(replay.status, 200);
   assert.equal(replay.headers.get("idempotency-replayed"), "true");
-  assert.equal((await replay.json()).quote.ref, quote.ref);
+  assert.equal((await replay.json()).quote.quoteRef, quote.quoteRef);
   const count = await db.prepare(
     "SELECT count(*) AS n FROM platform_coin_commerce_operation_receipts WHERE operation_type='create_quote'").first();
   assert.equal(count.n, 1);
@@ -134,7 +134,7 @@ test("quote -> confirm -> cancel releases the hold exactly once", async (t) => {
   const { order } = await quoteAndConfirm(env);
   assert.equal((await state()).held, 55);
 
-  const cancel = await handleCancelCheckout(cancelReq(order.ref), env, options);
+  const cancel = await handleCancelCheckout(cancelReq(order.orderRef), env, options);
   assert.equal(cancel.status, 200, await cancel.clone().text());
   assert.equal((await cancel.json()).order.paymentStatus, "cancelled");
   const after = await state();
@@ -144,10 +144,10 @@ test("quote -> confirm -> cancel releases the hold exactly once", async (t) => {
     "SELECT coalesce(sum(available_units),0) AS available FROM platform_coin_lots WHERE lot_ref IN ('bonus_a','bonus_b','paid','reward')").first();
   assert.equal(lots.available, 60);
 
-  const replay = await handleCancelCheckout(cancelReq(order.ref), env, options);
+  const replay = await handleCancelCheckout(cancelReq(order.orderRef), env, options);
   assert.equal(replay.status, 200);
   assert.equal(replay.headers.get("idempotency-replayed"), "true");
-  const again = await handleCancelCheckout(cancelReq(order.ref, "cancel-key-00002"), env, options);
+  const again = await handleCancelCheckout(cancelReq(order.orderRef, "cancel-key-00002"), env, options);
   assert.equal(again.status, 409);
   assert.equal((await state()).held, 0);
   assert.deepEqual(await claimDueCapturesIsolated({ db, epoch: 3 }), []);
@@ -159,19 +159,19 @@ test("quote -> confirm -> claim -> capture creates one pending fulfillment comma
   // Not due yet: cancel window still open.
   assert.deepEqual(await claimDueCapturesIsolated({ db, epoch: 3 }), []);
   await assert.rejects(
-    captureClaimedIsolated({ db, epoch: 3, orderRef: order.ref }),
+    captureClaimedIsolated({ db, epoch: 3, orderRef: order.orderRef }),
     /capture_not_claimed_or_expired/);
 
   // Cancel window is 3s and order rows are immutable; wait it out.
   await new Promise((resolve) => setTimeout(resolve, 3200));
-  assert.deepEqual(await claimDueCapturesIsolated({ db, epoch: 3 }), [order.ref]);
+  assert.deepEqual(await claimDueCapturesIsolated({ db, epoch: 3 }), [order.orderRef]);
   assert.deepEqual(await claimDueCapturesIsolated({ db, epoch: 3 }), []);
 
-  const captured = await captureClaimedIsolated({ db, epoch: 3, orderRef: order.ref });
+  const captured = await captureClaimedIsolated({ db, epoch: 3, orderRef: order.orderRef });
   assert.equal(captured.replayed, false);
   const command = await db.prepare(
     "SELECT status,payload_json FROM platform_coin_commerce_fulfillment_commands WHERE order_ref=?")
-    .bind(order.ref).first();
+    .bind(order.orderRef).first();
   assert.equal(command.status, "pending");
   assert.equal(JSON.parse(command.payload_json).offerVersionRef, "offerv2");
   const consumed = await db.prepare(
@@ -180,14 +180,14 @@ test("quote -> confirm -> claim -> capture creates one pending fulfillment comma
   assert.equal(consumed.held, 0);
   assert.equal((await state()).orders, 1);
 
-  const replay = await captureClaimedIsolated({ db, epoch: 3, orderRef: order.ref });
+  const replay = await captureClaimedIsolated({ db, epoch: 3, orderRef: order.orderRef });
   assert.equal(replay.replayed, true);
   assert.equal(replay.commandRef, captured.commandRef);
   const commands = await db.prepare(
     "SELECT count(*) AS n FROM platform_coin_commerce_fulfillment_commands").first();
   assert.equal(commands.n, 1);
 
-  const cancel = await handleCancelCheckout(cancelReq(order.ref), env, options);
+  const cancel = await handleCancelCheckout(cancelReq(order.orderRef), env, options);
   assert.equal(cancel.status, 409);
 });
 
@@ -199,7 +199,7 @@ test("insufficient balance issues an unavailable quote; confirm rejects it", asy
   assert.equal(quote.purchaseAvailability, "insufficient_balance");
   assert.equal(quote.shortfallUnits, 1);
   assert.deepEqual(quote.allocation, []);
-  const confirm = await handleConfirmCheckout(confirmReq(quote.ref), env, options);
+  const confirm = await handleConfirmCheckout(confirmReq(quote.quoteRef), env, options);
   assert.equal(confirm.status, 409);
   assert.equal((await confirm.json()).error.code, "insufficient_coins");
 });
@@ -215,8 +215,7 @@ test("expired Worker-issued quote cannot confirm", async (t) => {
   // Keep the fixture grant alive so confirm reaches the expiry check.
   await db.prepare("UPDATE checkout_fixture_quote_grants SET expires_at=? WHERE quote_ref=?")
     .bind(new Date(Date.now() + 3600000).toISOString(), quote.quoteRef).run();
-  quote.ref = quote.quoteRef;
-  const confirm = await handleConfirmCheckout(confirmReq(quote.ref), env, options);
+  const confirm = await handleConfirmCheckout(confirmReq(quote.quoteRef), env, options);
   assert.equal(confirm.status, 409);
   assert.equal((await confirm.json()).error.code, "quote_expired");
   assert.equal((await state()).orders, 0);
