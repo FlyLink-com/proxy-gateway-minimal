@@ -1,5 +1,15 @@
 # 剩余裁定按推荐推进：逐项方案与停点（2026-12-08）
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: recommended_path_decisions
+  superseded_by: null
+  last_verified_at: 2026-12-08
+  production_authority: false
+```
+
 基线 master `01acb78c`。Yi 已定全部按推荐推进。本文只记方案与停点：
 不合并、不部署、不切写权、不改生产配置/D1/BWH/Access/Vercel/AWS，
 不含任何凭证值。业务写仍关闭，写入仍在 BWH。
