@@ -133,16 +133,16 @@ async function paymentFixture(t) {
   for (const sql of [
     `CREATE TABLE platform_payment_orders (
       payment_order_ref TEXT PRIMARY KEY, account_id TEXT NOT NULL, offer_ref TEXT NOT NULL,
-      create_idempotency_key TEXT NOT NULL, create_request_digest TEXT NOT NULL,
+      create_idempotency_key_digest TEXT NOT NULL, create_request_digest TEXT NOT NULL,
       expected_paid_coin_units INTEGER NOT NULL, amount_minor INTEGER NOT NULL,
       currency TEXT NOT NULL, status TEXT NOT NULL, latest_receipt_ref TEXT,
       wallet_operation_ref TEXT, wallet_lot_ref TEXT,
       expires_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-      UNIQUE(account_id, create_idempotency_key))`,
+      UNIQUE(account_id, create_idempotency_key_digest))`,
     `CREATE TABLE platform_payment_receipts (
       receipt_ref TEXT PRIMARY KEY, payment_order_ref TEXT NOT NULL,
       receipt_type TEXT NOT NULL, canonical_state TEXT NOT NULL,
-      provider_event_ref TEXT, event_dedupe_key TEXT UNIQUE,
+      provider_event_ref TEXT, event_dedupe_key_digest TEXT UNIQUE,
       amount_minor INTEGER NOT NULL, currency TEXT NOT NULL, accepted_at TEXT NOT NULL)`,
   ]) await f.db.prepare(sql).run();
   await f.db.prepare(

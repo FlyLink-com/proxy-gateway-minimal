@@ -30,6 +30,25 @@ const digest = (kind, value) => createHmac("sha256", "isolated fixtures only: no
 const ref = (prefix) => prefix + "_" + crypto.randomUUID().replaceAll("-", "");
 function reject(code) { throw Object.assign(new Error(code), { code }); }
 
+// Digest-column keys (runbook Appendix E): D1 holds only
+// create_idempotency_key_digest / event_dedupe_key_digest. With a
+// production receiptCodec, write the runtime digest and read
+// [runtime, legacy] so pre-switch loaded rows replay-hit once.
+// Without a codec (synthetic rehearsal, gate closed) fall back to
+// the fixture digest; plaintext keys never enter a digest column.
+async function digestKeys(codec, method, scope, raw, fallbackKind) {
+  const keys = codec ? await codec[method](scope, raw)
+    : { write: digest(fallbackKind, raw), read: [digest(fallbackKind, raw)] };
+  if (!keys || typeof keys.write !== "string" || !Array.isArray(keys.read)
+      || keys.read.length < 1 || keys.read.length > 8
+      || new Set(keys.read).size !== keys.read.length
+      || !keys.read.includes(keys.write)
+      || keys.read.some((x) => typeof x !== "string" || !x || x.length > 120)) {
+    reject("receipt_codec_invalid");
+  }
+  return { write: keys.write, readJson: JSON.stringify(keys.read) };
+}
+
 async function assertIsolated(db, epoch, gateMode = "synthetic") {
   try { await assertGateMarker(db, gateMode); }
   catch (error) { reject(error?.code ?? "checkout_isolation_required"); }
@@ -117,6 +136,7 @@ function creditStatements(f, {
 // offer catalog. Amounts never come from the request body.
 export async function createRechargeOrderIsolated({
   db, epoch, accountId, offerRef, idempotencyKey, identity = null, gateMode = "synthetic",
+  receiptCodec = null,
 }) {
   await assertIsolated(db, epoch, gateMode);
   if (typeof idempotencyKey !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey)) {
@@ -127,9 +147,12 @@ export async function createRechargeOrderIsolated({
     .bind(offerRef).first().catch(() => null);
   if (!offer) reject("offer_unavailable");
   const requestDigest = digest("create_recharge_order", accountId + "\0" + offerRef);
+  const keys = await digestKeys(receiptCodec, "paymentOrder",
+    "portal:" + accountId, idempotencyKey, "create_recharge_order_key");
   const existing = await db.prepare(
-    "SELECT * FROM platform_payment_orders WHERE account_id=? AND create_idempotency_key=?")
-    .bind(accountId, idempotencyKey).first();
+    `SELECT * FROM platform_payment_orders WHERE account_id=?
+       AND create_idempotency_key_digest IN (SELECT value FROM json_each(?))`)
+    .bind(accountId, keys.readJson).first();
   if (existing) {
     if (existing.create_request_digest !== requestDigest) reject("idempotency_key_reused");
     return { paymentOrderRef: existing.payment_order_ref, status: existing.status, replayed: true };
@@ -143,7 +166,7 @@ export async function createRechargeOrderIsolated({
   try {
     await f.batch([
       s(`INSERT INTO platform_payment_orders(payment_order_ref,account_id,offer_ref,
-        create_idempotency_key,create_request_digest,expected_paid_coin_units,
+        create_idempotency_key_digest,create_request_digest,expected_paid_coin_units,
         amount_minor,currency,status,expires_at,created_at,updated_at)
         SELECT ?,?,?,?,?,?,?,?,CASE WHEN ${markerGuard(gateMode)}
         AND EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')
@@ -152,7 +175,7 @@ export async function createRechargeOrderIsolated({
           WHERE offer_ref=? AND status='published'
             AND paid_coin_units=? AND amount_minor=? AND currency=?)
         THEN 'created' ELSE NULL END,?,?,?`,
-        paymentOrderRef, accountId, offerRef, idempotencyKey, requestDigest,
+        paymentOrderRef, accountId, offerRef, keys.write, requestDigest,
         offer.paid_coin_units, offer.amount_minor, offer.currency,
         accountId, ...ident.args, offerRef, offer.paid_coin_units,
         offer.amount_minor, offer.currency, expiresAt, at, at),
@@ -160,8 +183,9 @@ export async function createRechargeOrderIsolated({
   } catch (error) {
     if (error instanceof WriterAuthorityError) throw error;
     const replay = await db.prepare(
-      "SELECT * FROM platform_payment_orders WHERE account_id=? AND create_idempotency_key=?")
-      .bind(accountId, idempotencyKey).first();
+      `SELECT * FROM platform_payment_orders WHERE account_id=?
+         AND create_idempotency_key_digest IN (SELECT value FROM json_each(?))`)
+      .bind(accountId, keys.readJson).first();
     if (replay && replay.create_request_digest === requestDigest) {
       return { paymentOrderRef: replay.payment_order_ref, status: replay.status, replayed: true };
     }
@@ -184,6 +208,7 @@ export function syntheticCallbackSignature(secret, fields) {
 export async function acceptRechargeCallbackIsolated({
   db, epoch, paymentOrderRef, providerEventRef, amountMinor, currency,
   signature, secret, gateMode = "synthetic", verifiedBy = null,
+  receiptCodec = null,
 }) {
   await assertIsolated(db, epoch, gateMode);
   // verifiedBy="xsd": the route already verified the XSD MD5 form
@@ -204,9 +229,12 @@ export async function acceptRechargeCallbackIsolated({
     "SELECT * FROM platform_payment_orders WHERE payment_order_ref=?")
     .bind(paymentOrderRef).first();
   if (!order) reject("payment_order_not_found");
+  const keys = await digestKeys(receiptCodec, "paymentReceipt",
+    "provider-event", providerEventRef, "payment_event");
   const prior = await db.prepare(
-    "SELECT * FROM platform_payment_receipts WHERE event_dedupe_key=?")
-    .bind(providerEventRef).first();
+    `SELECT * FROM platform_payment_receipts
+       WHERE event_dedupe_key_digest IN (SELECT value FROM json_each(?))`)
+    .bind(keys.readJson).first();
   if (prior) {
     if (prior.payment_order_ref !== paymentOrderRef
         || prior.amount_minor !== amountMinor || prior.currency !== currency) {
@@ -237,9 +265,10 @@ export async function acceptRechargeCallbackIsolated({
     guardSql: `EXISTS(SELECT 1 FROM platform_payment_orders
       WHERE payment_order_ref=? AND status IN ('created','entry_ready','pending','payment_verified')
         AND amount_minor=? AND currency=? AND expected_paid_coin_units=?)
-      AND NOT EXISTS(SELECT 1 FROM platform_payment_receipts WHERE event_dedupe_key=?)`,
+      AND NOT EXISTS(SELECT 1 FROM platform_payment_receipts
+        WHERE event_dedupe_key_digest IN (SELECT value FROM json_each(?)))`,
     guardArgs: [paymentOrderRef, amountMinor, currency,
-      order.expected_paid_coin_units, providerEventRef],
+      order.expected_paid_coin_units, keys.readJson],
     at,
   });
   const receiptRef = ref("payreceipt");
@@ -247,10 +276,10 @@ export async function acceptRechargeCallbackIsolated({
     await f.batch([
       ...credit.statements,
       s(`INSERT INTO platform_payment_receipts(receipt_ref,payment_order_ref,
-        receipt_type,canonical_state,provider_event_ref,event_dedupe_key,
+        receipt_type,canonical_state,provider_event_ref,event_dedupe_key_digest,
         amount_minor,currency,accepted_at)
         VALUES(?,?,'callback','payment_succeeded',?,?,?,?,?)`,
-        receiptRef, paymentOrderRef, providerEventRef, providerEventRef,
+        receiptRef, paymentOrderRef, providerEventRef, keys.write,
         amountMinor, currency, at),
       s(`UPDATE platform_payment_orders SET status='credited',latest_receipt_ref=?,
         wallet_operation_ref=?,wallet_lot_ref=?,updated_at=?
@@ -260,8 +289,9 @@ export async function acceptRechargeCallbackIsolated({
   } catch (error) {
     if (error instanceof WriterAuthorityError) throw error;
     const replay = await db.prepare(
-      "SELECT * FROM platform_payment_receipts WHERE event_dedupe_key=?")
-      .bind(providerEventRef).first();
+      `SELECT * FROM platform_payment_receipts
+         WHERE event_dedupe_key_digest IN (SELECT value FROM json_each(?))`)
+      .bind(keys.readJson).first();
     if (replay && replay.payment_order_ref === paymentOrderRef
         && replay.amount_minor === amountMinor && replay.currency === currency) {
       const current = await db.prepare(
