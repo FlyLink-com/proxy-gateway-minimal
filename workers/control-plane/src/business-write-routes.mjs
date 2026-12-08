@@ -50,6 +50,7 @@ import { isWriteAuthorized } from "./auth.mjs";
 import { WriterAuthorityError } from "./writer-authority.mjs";
 import { BusinessWriteGateError, resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { projectOfferRow, projectOrderRow, projectQuoteResponse } from "./write-response-projection.mjs";
+import { moneyReceiptCodecFromEnv } from "./money-digest-construction.mjs";
 
 // The commerce confirm module (and the shared server domain modules it
 // imports) uses node:crypto, which the Worker runtime cannot evaluate
@@ -227,6 +228,7 @@ export async function handleConfirmCheckout(request, env, options) {
       accountId: auth.account.id,
       quoteRef: parsed.quoteRef,
       idempotencyKey,
+      receiptCodec: moneyReceiptCodecFromEnv(env),
       actor: { type: "portal_user", accountId: auth.account.id },
       identity: {
         bindingId: auth.bindingId,
@@ -302,6 +304,7 @@ export async function handleIssueQuote(request, env, options) {
       db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.gateMode, accountId: gate.accountId,
       offerRef: gate.value, idempotencyKey: gate.idempotencyKey,
       actor: gate.actor, identity: gate.identity,
+      receiptCodec: moneyReceiptCodecFromEnv(env),
     });
     const offerRow = await env.CONTROL_DB.prepare(
       `SELECT * FROM platform_coin_commerce_offer_versions WHERE offer_version_ref = ?`,
@@ -326,6 +329,7 @@ export async function handleCancelCheckout(request, env, options) {
       db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.gateMode, accountId: gate.accountId,
       orderRef: gate.value, idempotencyKey: gate.idempotencyKey,
       actor: gate.actor, identity: gate.identity,
+      receiptCodec: moneyReceiptCodecFromEnv(env),
     });
     const projected = await readOrderProjection(env, result.orderRef);
     if (!projected) return jsonError(503, "business_write_unavailable", "order projection is unavailable");
@@ -359,6 +363,7 @@ export async function handleSchedulerTick(request, env, options) {
       db: env.CONTROL_DB, epoch: gated.gate.epoch, gateMode: gated.gate.mode,
       // Production money batch: entitlement commands stay pending.
       notifier: gated.gate.mode === "production" ? null : (options?.notifier ?? null),
+      receiptCodec: moneyReceiptCodecFromEnv(env),
     });
     return jsonResponse(200, { scheduler: summary });
   } catch (error) {
