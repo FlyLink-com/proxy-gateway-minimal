@@ -15,10 +15,10 @@ enabling business writes, production data changes, or real payment.
 Money switch remains NO-GO until every blocker below is cleared and Yi
 gives a separate explicit go for the switch step itself.
 
-Baseline: master `8f30dc39` (#1013 merged, not deployed). Production
-still runs master `bd18380b` (#1012) with business writes closed at
-every layer (Worker production gate, BFF write proxy, relay write
-whitelist, XSD callback ingress).
+Baseline: master `8f30dc39` (#1013) deployed 2026-12-09 (Worker
+version 13; BWH/frontends had no file diff). Business writes remain
+closed at every layer (Worker production gate, BFF write proxy,
+relay write whitelist, XSD callback ingress).
 
 ## Already prepared (merged, default-off)
 
@@ -45,8 +45,9 @@ whitelist, XSD callback ingress).
 
 ## Blockers before switch
 
-1. Deploy master `8f30dc39` (Worker/BWH/frontends) with writes still
-   closed, and probe closed state. Separate Yi go required.
+1. Deploy master `8f30dc39` with writes still closed: DONE
+   2026-12-09 (Worker version 13, bindings preserved, probes
+   closed). No longer a blocker.
 2. Relay deployment implements the money-entry contract verbatim
    (write + callback ingress). Today relay write path returns 404.
    Deploying it still does not open writes while the Worker gate and
@@ -181,15 +182,23 @@ provider credentials or checkout URLs in the catalog.
 
 ```json
 [
-  {"offerRef":"<from-bwh-price-book>","coinUnits":0,"currency":"CNY","amountMinor":0,"provider":"xsd"}
+  {"offerRef":"coins_10","coinUnits":10,"currency":"CNY","amountMinor":1000,"provider":"xsd"},
+  {"offerRef":"coins_30","coinUnits":30,"currency":"CNY","amountMinor":3000,"provider":"xsd"},
+  {"offerRef":"coins_50","coinUnits":50,"currency":"CNY","amountMinor":5000,"provider":"xsd"},
+  {"offerRef":"coins_100","coinUnits":100,"currency":"CNY","amountMinor":10000,"provider":"xsd"},
+  {"offerRef":"coins_200","coinUnits":200,"currency":"CNY","amountMinor":20000,"provider":"xsd"},
+  {"offerRef":"coins_300","coinUnits":300,"currency":"CNY","amountMinor":30000,"provider":"xsd"}
 ]
 ```
 
-Template values above are placeholders and are rejected by
-validation (zero amounts); fill from the BWH price book read-only
-and verify offerRef/coinUnits/amountMinor one by one before
-injection. Smallest `amountMinor` item is the acceptance payment
-amount.
+Filled 2026-12-09 from the in-repo production price book
+(`server/services/platform/production-cny-payment-recharge-price-book.mjs`,
+`paidCoinUnits` mapped to `coinUnits`) and validated against
+`projectRechargeOffers`: 6 offers pass, smallest `amountMinor`
+1000 (CNY 10) is the acceptance payment amount. This catalog is
+prepared, not injected; injection is a separate go, and at
+injection re-verify each item against the live BWH price book
+read-only in case tiers changed after this preparation.
 
 ## Appendix C: key placement checklist (names/presence only)
 
@@ -218,3 +227,62 @@ only; values never enter chat, files, logs or receipts.
       stays manual.
 - [ ] Suspected leak: rotate first, then reconcile money writes
       in the exposure window; do not switch on a leaked key.
+
+## Appendix D: relay deployment package (prepared, not deployed)
+
+Draft PR #1015 adds `workers/control-plane/src/relay-money-handler.mjs`
+(framework-agnostic fetch handler, tests 5/5 local synthetic) implementing
+the merged contract verbatim. Relay deployment step, separate Yi go:
+adopt the handler in the Vercel relay project, set env names
+`AGENT_FRONT_SECRET` / `CF_ACCESS_CLIENT_ID` /
+`CF_ACCESS_CLIENT_SECRET` / `WORKER_ORIGIN` (https Worker origin),
+deploy, then probe closed state before any switch: non-whitelist
+404, query string 404, GET 404, bad ingress key 401, whitelisted
+POST reaches Worker and is refused by the still-closed production
+gate, callback path reaches Worker and credits nothing without a
+valid provider signature. Deploying the relay opens no write while
+the Worker gate and BFF proxy stay off. Rollback is the previous
+relay deployment; write path returns to 404.
+
+## Appendix E: production digest construction (proposed, needs ruling)
+
+Draft PR #1015 adds `workers/control-plane/src/money-digest-construction.mjs`
+(not wired into load transform or runtime). Proposed single
+construction for Yi ruling before load: legacy load digest =
+HMAC-SHA-256(key, `flylink-money-digest-v1\0legacy\0` + table +
+`\0` + column + `\0` + raw), NULL raw stays NULL; runtime digest =
+HMAC-SHA-256(key, `flylink-money-digest-v1\0runtime\0` + kind +
+`\0` + scope + `\0` + raw); receipt read list [runtime, legacy] so
+replay of a pre-switch idempotency key hits the loaded historical
+row once. Key at least 32 characters, generated and custodied per
+Appendix C, same key feeds load transform (by pipe, never in files
+or logs) and Worker receipt codec. Rotation: write new key, read
+old+new; historical digest columns are never rewritten. Until Yi
+rules this construction (or another), load stays blocked: never
+load plaintext into a digest column, never load the synthetic
+stand-in expecting runtime replay to hit.
+
+## Appendix F: freeze and load rehearsal checklist (not executed)
+
+Separate Yi go per step, manual, Yi present. Counts only; no cell
+contents read or copied.
+
+- [ ] Preflight recount (read-only): unmoved money rows by table,
+      wallets/lots totals, ledger balance, order/accrual states;
+      record freeze baseline. Last count 708 unmoved; recount
+      governs.
+- [ ] Backup/recovery points: D1 Time Travel point recorded, BWH
+      snapshot taken, relay/Worker previous versions identified.
+- [ ] Freeze: stop BWH money writes and coin-wallet expiry
+      scheduler; probe write refusal and scheduler stopped; drain
+      in-flight orders/callbacks to terminal or itemized pending.
+- [ ] Load: unmoved rows with Appendix E digests (NULL keys stay
+      NULL, `legacy_archive` two columns discarded per decision,
+      D1 coin-receipt 2 rows isolated, BWH source of truth),
+      wallets/lots alignment refreshed after expiry drift.
+- [ ] Reconcile: row counts, wallet lot totals, ledger balance,
+      order states, accrual states; differences zero or itemized
+      with the discarded-column register.
+- [ ] Abort boundary: any mismatch before cut-over unfreezes BWH
+      and discards the load; after D1 money writes, forward repair
+      only.
