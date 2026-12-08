@@ -12,12 +12,14 @@
 // lot allocations, ledger entries, both operation receipts in one
 // epoch-fenced D1 batch) and user cancel inside the cancel window
 // (commerce/checkout-generic-isolated.mjs +
-// checkout-confirm-isolated.mjs). Capture/claim exist as scheduler-side
-// functions only (no scheduler installed, no user route); capture
-// creates the pending fulfillment command but entitlement effect,
-// recharge crediting and referral accrual are NOT in the Worker and
-// business writes have NOT taken over: production writes remain on
-// BWH until their own batch switches.
+// checkout-confirm-isolated.mjs), plus the scheduler tick
+// (commerce/checkout-entitlement-scheduler-isolated.mjs: expired-hold
+// recovery, due claim/capture, entitlement generation, desired-state
+// notification via an injected notifier, delivered receipt). The
+// real edge desired-state chain, recharge crediting and referral
+// accrual are NOT in the Worker and business writes have NOT taken
+// over: production writes remain on BWH until their own batch
+// switches.
 //
 // Isolation gate: the route only runs when the deployment explicitly
 // sets BUSINESS_WRITE_ISOLATION_MODE=synthetic_only AND the bound D1
@@ -31,6 +33,7 @@
 // production enablement of this route.
 
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
+import { isWriteAuthorized } from "./auth.mjs";
 import { parseWriterEpoch, WriterAuthorityError } from "./writer-authority.mjs";
 
 // The commerce confirm module (and the shared server domain modules it
@@ -255,6 +258,41 @@ export async function handleCancelCheckout(request, env, options) {
     });
     return jsonResponse(200, { order: { ref: result.orderRef, paymentStatus: result.status } },
       result.replayed ? { "idempotency-replayed": "true" } : {});
+  } catch (error) {
+    return domainError(error);
+  }
+}
+
+// POST /v1/internal/checkout/scheduler/tick — manual scheduler
+// trigger (internal write token, synthetic isolation gate, epoch
+// header). Runs one tick: expired-hold recovery, due claim/capture,
+// and fulfillment delivery. The desired-state notifier is injected
+// by the composition root (options.notifier); the mounted route has
+// none, so fulfillment commands stay pending and are never faked as
+// delivered. The Worker's scheduled handler calls the same tick.
+export async function handleSchedulerTick(request, env, options) {
+  if (request.method !== "POST") {
+    return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only") {
+    return jsonError(503, "business_write_not_enabled", "business write path is not enabled");
+  }
+  if (!(await isWriteAuthorized(request, env))) {
+    return jsonError(401, "unauthorized", "a valid write token is required");
+  }
+  let epoch;
+  try {
+    epoch = parseWriterEpoch(request.headers.get("x-writer-epoch"));
+  } catch (error) {
+    return domainError(error);
+  }
+  try {
+    const { runSchedulerTickIsolated } = await import(
+      "./commerce/checkout-entitlement-scheduler-isolated.mjs");
+    const summary = await runSchedulerTickIsolated({
+      db: env.CONTROL_DB, epoch, notifier: options?.notifier ?? null,
+    });
+    return jsonResponse(200, { scheduler: summary });
   } catch (error) {
     return domainError(error);
   }

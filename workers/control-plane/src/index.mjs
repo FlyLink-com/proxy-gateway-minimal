@@ -48,7 +48,7 @@ import { AdminAuthState } from "./admin-auth-state.mjs";
 import { PortalAuthState } from "./portal-auth-state.mjs";
 import { startAdminLogin, completeAdminLogin, getAdminSession, logoutAdminSession } from "./admin-auth.mjs";
 import { handleMe, handleMyWallet, handleMyEntitlements } from "./business-read-routes.mjs";
-import { handleCancelCheckout, handleConfirmCheckout, handleIssueQuote } from "./business-write-routes.mjs";
+import { handleCancelCheckout, handleConfirmCheckout, handleIssueQuote, handleSchedulerTick } from "./business-write-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -315,6 +315,7 @@ export default {
       if (pathname === "/v1/me/checkout/quote") return await handleIssueQuote(request, env);
       if (pathname === "/v1/me/checkout/confirm") return await handleConfirmCheckout(request, env);
       if (pathname === "/v1/me/checkout/cancel") return await handleCancelCheckout(request, env);
+      if (pathname === "/v1/internal/checkout/scheduler/tick") return await handleSchedulerTick(request, env);
       if (pathname === "/v1/agent/desired-state") {
         if (request.method !== "GET") {
           return jsonError(405, "method_not_allowed", "method not allowed");
@@ -363,6 +364,25 @@ export default {
       if (denied) return denied;
       return jsonError(500, "internal_error", "internal error");
     }
+  },
+  // Isolated scheduler tick (expired-hold recovery, due claim/capture,
+  // fulfillment delivery). Fail-closed no-op unless the deployment
+  // explicitly sets the synthetic isolation mode and a scheduler
+  // epoch; no cron trigger is configured in any Wrangler config, and
+  // with no desired-state notifier composed, fulfillment commands
+  // stay pending. Not a production scheduler takeover.
+  async scheduled(event, env, ctx) {
+    if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only"
+        || !env.CONTROL_DB) return;
+    let epoch;
+    try {
+      epoch = parseWriterEpoch(env.BUSINESS_SCHEDULER_EPOCH);
+    } catch {
+      return;
+    }
+    const { runSchedulerTickIsolated } = await import(
+      "./commerce/checkout-entitlement-scheduler-isolated.mjs");
+    ctx.waitUntil(runSchedulerTickIsolated({ db: env.CONTROL_DB, epoch }));
   },
 };
 
