@@ -699,7 +699,14 @@ test("CLI --live runs the agent module end to end and keeps the standard report"
   const r = spawnSync(process.execPath, [CLI, "--module", "agent", "--live"], { encoding: "utf8", env });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /Agent protocol \| local \|/);
-  assert.match(r.stdout, /^Test: passed \(focused; Node v24.22.1; exit 0; pass 26, fail 0, skipped 0\)$/m);
+  // Pin the exact standard-report line, but derive the Node version and
+  // pass count from the actual runtime and agent suite instead of
+  // hardcoding the authoring machine's values.
+  const agentSuite = await readFile(new URL("./agent-g4-contract.test.mjs", import.meta.url), "utf8");
+  const agentTestCount = agentSuite.match(/^test\(/gm).length;
+  const nodeVersion = process.version.replaceAll(".", "\\.");
+  assert.match(r.stdout, new RegExp(
+    `^Test: passed \\(focused; Node ${nodeVersion}; exit 0; pass ${agentTestCount}, fail 0, skipped 0\\)$`, "m"));
   assert.match(r.stdout, /^Log: /m);
   assert.match(r.stdout, /^Receipt: /m);
   assert.doesNotMatch(r.stdout, /\x1b\[\?1049/);
