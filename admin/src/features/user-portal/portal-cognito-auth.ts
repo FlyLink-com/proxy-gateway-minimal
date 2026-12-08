@@ -1,0 +1,197 @@
+// Portal Cognito authentication client (identity sync-cut, Draft).
+//
+// Target chain (see identity-prep-frontend-2026-12-08.md):
+//   1. bootstrap client USER_PASSWORD_AUTH first login (hash-imported
+//      users only, first time); bootstrap tokens are discarded.
+//   2. main client SRP login in the same interaction.
+//   3. access token (5 min) held in memory only; refresh token kept in
+//      sessionStorage for renewal; logout revokes + clears.
+//   4. business reads go same-origin to the BFF read proxy
+//      (/api/read/v1/*) with the access token as Bearer; the browser
+//      never holds the relay ingress key or Access credentials.
+//
+// This module is NOT wired into the login page yet. Wiring happens at
+// the identity switch, together with registration closure (option A).
+import {
+  AuthenticationDetails,
+  CognitoRefreshToken,
+  CognitoUser,
+  CognitoUserPool,
+} from "amazon-cognito-identity-js";
+
+export const PORTAL_COGNITO_CONFIG = Object.freeze({
+  region: "ap-northeast-1",
+  userPoolId: "ap-northeast-1_k52Oj4Qhc",
+  mainClientId: "bdajqt4ifjkb5cfmlsn9emtv4",
+  bootstrapClientId: "2tpmd7u9phuh5bgddibtumeaps",
+});
+
+const REFRESH_STORAGE_KEY = "portal-cognito-refresh-v1";
+
+export class PortalCognitoChallengeError extends Error {
+  readonly challengeName: string;
+  constructor(challengeName: string) {
+    super(`cognito_challenge:${challengeName}`);
+    this.challengeName = challengeName;
+  }
+}
+
+export interface PortalCognitoSession {
+  accessToken: string;
+  expiresAtMs: number;
+}
+
+type FetchLike = typeof fetch;
+
+function cognitoEndpoint(region: string): string {
+  return `https://cognito-idp.${region}.amazonaws.com/`;
+}
+
+/** Bootstrap first login; returns nothing usable by design. */
+export async function bootstrapFirstLogin(
+  email: string,
+  password: string,
+  fetchImpl: FetchLike = fetch,
+  config = PORTAL_COGNITO_CONFIG,
+): Promise<void> {
+  const response = await fetchImpl(cognitoEndpoint(config.region), {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-amz-json-1.1",
+      "x-amz-target": "AWSCognitoIdentityProviderService.InitiateAuth",
+    },
+    body: JSON.stringify({
+      AuthFlow: "USER_PASSWORD_AUTH",
+      ClientId: config.bootstrapClientId,
+      AuthParameters: { USERNAME: email, PASSWORD: password },
+    }),
+  });
+  const payload = (await response.json().catch(() => ({}))) as {
+    ChallengeName?: string;
+    __type?: string;
+  };
+  if (!response.ok) {
+    throw new Error(`bootstrap_login_failed:${payload.__type ?? response.status}`);
+  }
+  if (payload.ChallengeName) {
+    throw new PortalCognitoChallengeError(payload.ChallengeName);
+  }
+  // AuthenticationResult intentionally discarded: the bootstrap client
+  // is not in the Worker allowlist; SRP on the main client follows.
+}
+
+function mainPool(config = PORTAL_COGNITO_CONFIG): CognitoUserPool {
+  return new CognitoUserPool({
+    UserPoolId: config.userPoolId,
+    ClientId: config.mainClientId,
+  });
+}
+
+/** SRP login on the main client. */
+export function srpLogin(
+  email: string,
+  password: string,
+  config = PORTAL_COGNITO_CONFIG,
+): Promise<PortalCognitoSession> {
+  const user = new CognitoUser({ Username: email, Pool: mainPool(config) });
+  const details = new AuthenticationDetails({
+    Username: email,
+    Password: password,
+  });
+  return new Promise((resolve, reject) => {
+    user.authenticateUser(details, {
+      onSuccess(session) {
+        const refresh = session.getRefreshToken().getToken();
+        try {
+          sessionStorage.setItem(REFRESH_STORAGE_KEY, refresh);
+        } catch {
+          // Storage unavailable: session lives in memory only.
+        }
+        resolve({
+          accessToken: session.getAccessToken().getJwtToken(),
+          expiresAtMs: session.getAccessToken().getExpiration() * 1000,
+        });
+      },
+      onFailure(error) {
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+      totpRequired() {
+        reject(new PortalCognitoChallengeError("SOFTWARE_TOKEN_MFA"));
+      },
+      newPasswordRequired() {
+        reject(new PortalCognitoChallengeError("NEW_PASSWORD_REQUIRED"));
+      },
+      mfaRequired() {
+        reject(new PortalCognitoChallengeError("SMS_MFA"));
+      },
+    });
+  });
+}
+
+/**
+ * Full login: bootstrap first-login attempt, then SRP. Bootstrap is
+ * only needed once for hash-imported users; if it fails because the
+ * user already completed first login, SRP still proceeds.
+ */
+export async function portalCognitoLogin(
+  email: string,
+  password: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<PortalCognitoSession> {
+  try {
+    await bootstrapFirstLogin(email, password, fetchImpl);
+  } catch (error) {
+    if (error instanceof PortalCognitoChallengeError) throw error;
+    // Fall through to SRP; SRP result is authoritative.
+  }
+  return srpLogin(email, password);
+}
+
+/** Renew the access token from the stored refresh token. */
+export function refreshPortalSession(
+  email: string,
+  config = PORTAL_COGNITO_CONFIG,
+): Promise<PortalCognitoSession> {
+  const stored = sessionStorage.getItem(REFRESH_STORAGE_KEY);
+  if (!stored) return Promise.reject(new Error("no_refresh_token"));
+  const user = new CognitoUser({ Username: email, Pool: mainPool(config) });
+  return new Promise((resolve, reject) => {
+    user.refreshSession(
+      new CognitoRefreshToken({ RefreshToken: stored }),
+      (error, session) => {
+        if (error || !session) {
+          reject(error instanceof Error ? error : new Error("refresh_failed"));
+          return;
+        }
+        resolve({
+          accessToken: session.getAccessToken().getJwtToken(),
+          expiresAtMs: session.getAccessToken().getExpiration() * 1000,
+        });
+      },
+    );
+  });
+}
+
+export function clearPortalCognitoSession(): void {
+  try {
+    sessionStorage.removeItem(REFRESH_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+/** Same-origin BFF read proxy call; Bearer only, no ingress key. */
+export async function portalReadFetch(
+  path: string,
+  accessToken: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<Response> {
+  if (!/^\/api\/read\/v1\/[a-z0-9/_-]+$/i.test(path)) {
+    throw new Error("read_path_not_allowed");
+  }
+  return fetchImpl(path, {
+    method: "GET",
+    credentials: "same-origin",
+    headers: { authorization: `Bearer ${accessToken}` },
+  });
+}
