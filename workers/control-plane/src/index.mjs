@@ -48,7 +48,7 @@ import { AdminAuthState } from "./admin-auth-state.mjs";
 import { PortalAuthState } from "./portal-auth-state.mjs";
 import { startAdminLogin, completeAdminLogin, getAdminSession, logoutAdminSession } from "./admin-auth.mjs";
 import { handleMe, handleMyWallet, handleMyEntitlements } from "./business-read-routes.mjs";
-import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleRefundCheckout, handleSchedulerTick } from "./business-write-routes.mjs";
+import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleRefundCheckout, handleSchedulerTick, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -322,6 +322,10 @@ export default {
       if (pathname === "/v1/internal/referral/accrue") return await handleReferralStep(request, env, "accrue");
       if (pathname === "/v1/internal/referral/settle") return await handleReferralStep(request, env, "settle");
       if (pathname === "/v1/internal/referral/reverse") return await handleReferralStep(request, env, "reverse");
+      if (pathname === "/v1/internal/subscription/distribute") return await handleSubscriptionDistribute(request, env);
+      if (pathname === "/v1/internal/subscription/lease") return await handleSubscriptionLease(request, env);
+      if (pathname === "/v1/internal/subscription/receipt") return await handleSubscriptionReceipt(request, env);
+      if (pathname === "/v1/internal/metering/cumulative") return await handleMeteringCumulative(request, env);
       if (pathname === "/v1/agent/desired-state") {
         if (request.method !== "GET") {
           return jsonError(405, "method_not_allowed", "method not allowed");

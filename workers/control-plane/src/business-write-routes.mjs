@@ -18,8 +18,12 @@
 // notification via an injected notifier, delivered receipt), plus
 // recharge crediting via synthetic callback, first-recharge
 // referral accrual/settle/reversal and capture-after refund
-// (commerce/recharge-referral-refund-isolated.mjs). The real edge
-// desired-state chain and real payment traffic are NOT in the
+// (commerce/recharge-referral-refund-isolated.mjs), plus isolated
+// subscription distribution (issuance/link/desired-state/
+// notification/lease/receipt) and cumulative usage metering
+// (sample/rollup/cursor) in
+// commerce/subscription-metering-isolated.mjs. Real node delivery,
+// subscription rendering and real payment traffic are NOT in the
 // Worker and business writes have NOT taken over: production
 // writes remain on BWH until their own batch switches.
 //
@@ -106,6 +110,23 @@ const DOMAIN_STATUS = new Map([
   ["order_already_refunded", 409],
   ["refund_reconciliation_required", 409],
   ["refund_not_completed", 503],
+  ["invalid_ref", 400],
+  ["invalid_material_digest", 400],
+  ["invalid_lease", 400],
+  ["invalid_receipt_status", 400],
+  ["invalid_receipt_counts", 400],
+  ["invalid_usage_counter", 400],
+  ["invalid_observed_at", 400],
+  ["entitlement_unavailable", 409],
+  ["node_unavailable", 409],
+  ["distribution_not_completed", 503],
+  ["distribution_lease_conflict", 409],
+  ["distribution_lease_expired", 410],
+  ["distribution_lease_not_claimed", 503],
+  ["desired_state_not_found", 404],
+  ["distribution_receipt_not_recorded", 503],
+  ["metering_scope_denied", 403],
+  ["metering_not_recorded", 503],
 ]);
 
 function domainError(error) {
@@ -458,6 +479,134 @@ export async function handleReferralStep(request, env, step) {
           observationRef: parsed.observationRef,
         });
     return jsonResponse(200, { referral: result });
+  } catch (error) {
+    return domainError(error);
+  }
+}
+
+// Internal subscription/metering surface: write token + synthetic
+// isolation gate + epoch. Distribution is a system command (the
+// entitlement already exists); metering is a collector observation.
+// Neither accepts production traffic while the gate is synthetic.
+async function internalJson(request, env) {
+  if (request.method !== "POST") {
+    return { response: jsonError(405, "method_not_allowed", "method not allowed") };
+  }
+  if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only") {
+    return { response: jsonError(503, "business_write_not_enabled", "business write path is not enabled") };
+  }
+  if (!(await isWriteAuthorized(request, env))) {
+    return { response: jsonError(401, "unauthorized", "a valid write token is required") };
+  }
+  let epoch;
+  try {
+    epoch = parseWriterEpoch(request.headers.get("x-writer-epoch"));
+  } catch (error) {
+    return { response: domainError(error) };
+  }
+  const idempotencyKey = request.headers.get("idempotency-key");
+  if (typeof idempotencyKey !== "string" || !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
+    return { response: jsonError(400, "invalid_idempotency_key", "Idempotency-Key header is required (16-128 characters)") };
+  }
+  const rawBody = await request.text();
+  if (rawBody.length > MAX_BODY_BYTES) {
+    return { response: jsonError(400, "invalid_body", "request body is too large") };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    return { response: jsonError(400, "invalid_body", "request body must be a JSON object") };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { response: jsonError(400, "invalid_body", "request body must be a JSON object") };
+  }
+  return { epoch, idempotencyKey, parsed };
+}
+
+export async function handleSubscriptionDistribute(request, env) {
+  const gate = await internalJson(request, env);
+  if (gate.response) return gate.response;
+  try {
+    const { distributeSubscriptionIsolated } = await import(
+      "./commerce/subscription-metering-isolated.mjs");
+    const result = await distributeSubscriptionIsolated({
+      db: env.CONTROL_DB, epoch: gate.epoch, idempotencyKey: gate.idempotencyKey,
+      accountId: gate.parsed.accountId, entitlementId: gate.parsed.entitlementId,
+      nodeRef: gate.parsed.nodeRef, channelRef: gate.parsed.channelRef,
+      edgeCredentialRef: gate.parsed.edgeCredentialRef,
+      materialDigest: gate.parsed.materialDigest,
+    });
+    return jsonResponse(result.replayed ? 200 : 201, { distribution: result },
+      result.replayed ? { "idempotency-replayed": "true" } : {});
+  } catch (error) {
+    return domainError(error);
+  }
+}
+
+export async function handleSubscriptionLease(request, env) {
+  const gate = await internalJson(request, env);
+  if (gate.response) return gate.response;
+  try {
+    const { claimDistributionLeaseIsolated } = await import(
+      "./commerce/subscription-metering-isolated.mjs");
+    const result = await claimDistributionLeaseIsolated({
+      db: env.CONTROL_DB, epoch: gate.epoch, idempotencyKey: gate.idempotencyKey,
+      agentRef: gate.parsed.agentRef, nodeRef: gate.parsed.nodeRef,
+      channelRef: gate.parsed.channelRef,
+      desiredStateRef: gate.parsed.desiredStateRef,
+      ...(gate.parsed.leaseMs === undefined ? {} : { leaseMs: gate.parsed.leaseMs }),
+    });
+    return jsonResponse(result.replayed ? 200 : 201, { lease: result },
+      result.replayed ? { "idempotency-replayed": "true" } : {});
+  } catch (error) {
+    return domainError(error);
+  }
+}
+
+export async function handleSubscriptionReceipt(request, env) {
+  const gate = await internalJson(request, env);
+  if (gate.response) return gate.response;
+  try {
+    const { recordDistributionReceiptIsolated } = await import(
+      "./commerce/subscription-metering-isolated.mjs");
+    const result = await recordDistributionReceiptIsolated({
+      db: env.CONTROL_DB, epoch: gate.epoch, idempotencyKey: gate.idempotencyKey,
+      channelRef: gate.parsed.channelRef,
+      desiredStateRef: gate.parsed.desiredStateRef,
+      status: gate.parsed.status,
+      configTestOk: gate.parsed.configTestOk,
+      serviceActive: gate.parsed.serviceActive,
+      listenerUdp443: gate.parsed.listenerUdp443,
+      addCount: gate.parsed.addCount ?? 0,
+      revokeCount: gate.parsed.revokeCount ?? 0,
+      rotateCount: gate.parsed.rotateCount ?? 0,
+      unchangedCount: gate.parsed.unchangedCount ?? 0,
+      leaseRef: gate.parsed.leaseRef ?? null,
+    });
+    return jsonResponse(200, { receipt: result },
+      result.replayed ? { "idempotency-replayed": "true" } : {});
+  } catch (error) {
+    return domainError(error);
+  }
+}
+
+export async function handleMeteringCumulative(request, env) {
+  const gate = await internalJson(request, env);
+  if (gate.response) return gate.response;
+  try {
+    const { recordCumulativeUsageIsolated } = await import(
+      "./commerce/subscription-metering-isolated.mjs");
+    const result = await recordCumulativeUsageIsolated({
+      db: env.CONTROL_DB, epoch: gate.epoch,
+      sourceRef: gate.parsed.sourceRef, channelRef: gate.parsed.channelRef,
+      edgeCredentialRef: gate.parsed.edgeCredentialRef,
+      accountId: gate.parsed.accountId, entitlementId: gate.parsed.entitlementId,
+      requestId: gate.parsed.requestId, observedAt: gate.parsed.observedAt,
+      cumulativeUploadBytes: gate.parsed.cumulativeUploadBytes,
+      cumulativeDownloadBytes: gate.parsed.cumulativeDownloadBytes,
+    });
+    return jsonResponse(200, { metering: result });
   } catch (error) {
     return domainError(error);
   }
