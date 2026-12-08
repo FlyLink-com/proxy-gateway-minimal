@@ -225,7 +225,7 @@ const EXPECTED_VITE_CONFIG_SHA256 = {
   "admin/vite.config.ts":
     "0e01c02bc34d25324e9432a36118097c98e6e28c74d9a25baddfab9e3273b5f7",
   "admin/vite.portal.config.ts":
-    "7d6dbf17c270a47c84573f39a4d125cbe86a270503c5cc3a9b4b3d894add47ef",
+    "550e9d966a4444462042b7f6d1fbb6adadc1880ef9a73789d0bbc38d1be82b27",
   "admin/vite.portal-web.config.ts":
     "c5ea089e70a4bf1af9519e3ad2299d283edf4ba152ce58a10b272beebd517a3b",
   "admin/vite.portal.local-api-validation.config.ts":
