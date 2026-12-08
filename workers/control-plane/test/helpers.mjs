@@ -17,6 +17,11 @@ export const AGENT_NODE_REF = "node-synth-01";
 export const AGENT_CHANNEL_REFS = ["chan-synth-hy2", "chan-synth-vless"];
 
 const workerEntrypoint = fileURLToPath(new URL("../src/index.mjs", import.meta.url));
+// The business write route lazily imports the commerce confirm module,
+// whose graph reaches server/services/platform via relative paths.
+// Pin the module root to the repository root (same precedent as
+// crypto-service-binding.test.mjs) so Workerd accepts the graph.
+const repoModulesRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const migrationPaths = [
   fileURLToPath(new URL("../migrations/0001_accounts_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0002_write_idempotency.sql", import.meta.url)),
@@ -25,6 +30,8 @@ const migrationPaths = [
   fileURLToPath(new URL("../migrations/0005_writer_authority_guard_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0006_writer_authority_insert_guard_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0007_c1_delta_progress_guard_slice.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0008_cognito_identity_bindings_slice.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0009_subscription_metering_slice.sql", import.meta.url)),
 ];
 
 // Split a migration file into statements the same way applyMigration does.
@@ -192,7 +199,9 @@ export async function createWorker({
   const mf = new Miniflare({
     modules: true,
     scriptPath: workerEntrypoint,
+    modulesRoot: repoModulesRoot,
     compatibilityDate: "2025-06-01",
+    compatibilityFlags: ["nodejs_compat"],
     d1Databases: { CONTROL_DB: "flylink-control-dev-test" },
     bindings,
   });

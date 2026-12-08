@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 
 const workerEntrypoint = fileURLToPath(new URL("../src/index.mjs", import.meta.url));
+const repoModulesRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const issuer = "https://admin.example.test/";
 const appOrigin = "https://admin.example.test";
 const clientId = "adminClient123";
@@ -105,7 +106,9 @@ async function createRuntime() {
         name: "control-plane",
         modules: true,
         scriptPath: workerEntrypoint,
+        modulesRoot: repoModulesRoot,
         compatibilityDate: "2025-06-01",
+        compatibilityFlags: ["nodejs_compat"],
         durableObjects: { ADMIN_AUTH_STATE: "AdminAuthState" },
         outboundService: "idp",
         bindings: {

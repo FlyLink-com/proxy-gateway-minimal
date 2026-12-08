@@ -1,4 +1,6 @@
-// Local-synthetic D1 repository for opaque Auth0 subject-to-account bindings.
+// Local-synthetic D1 repository for opaque external subject-to-account
+// bindings (Auth0 'portal'/'admin' and AWS Cognito
+// 'cognito-portal'/'cognito-admin').
 // This slice stores no email, display name, password, provider token or digest.
 //
 // F-6 fencing (option A): on the Worker/D1 side this repository must be
@@ -30,7 +32,7 @@ import {
 
 const PROJECTION = "id, account_id, issuer_ref, subject_ref, status, created_at_ms, updated_at_ms, revoked_at_ms";
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
-const ALLOWED_ISSUER_REFS = new Set(["portal", "admin"]);
+const ALLOWED_ISSUER_REFS = new Set(["portal", "admin", "cognito-portal", "cognito-admin"]);
 
 function assertIssuerRef(issuerRef) {
   if (!ALLOWED_ISSUER_REFS.has(issuerRef)) {

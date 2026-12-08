@@ -1,0 +1,487 @@
+// Subscription distribution + metering isolated slice (synthetic
+// only). Mirrors BWH semantics where they exist:
+//
+// - Distribution command -> issuance request + issued link (opaque
+//   artifact ref only; no subscription URL or credential material)
+//   -> agent desired-state + material digest -> pending desired-
+//   state notification, in one epoch-fenced batch. Quota comes
+//   from the entitlement traffic limit, never from the request.
+// - Distribution lease claim: one active lease per node+channel
+//   (unique partial index + guarded insert). A duplicate claim
+//   under a different key conflicts instead of double-claiming.
+//   Scope honesty: this guards the isolated distribution lease
+//   only. The Agent manifest claim loop (S8 duplicate claim) is
+//   untouched and remains NOT PASS; nothing here claims otherwise.
+// - Applied receipt -> notification advances to applied only when
+//   status=applied AND config test, service and listener flags are
+//   all true (BWH sync rule); failed advances to failed; anything
+//   else leaves the notification pending.
+// - Cumulative metering mirrors BWH recordCumulativeUsageSample:
+//   first observation initializes the cursor (no sample), stale
+//   observations are ignored, a counter decrease is a reset
+//   (cursor epoch + 1, no sample), zero delta advances the cursor,
+//   otherwise the delta sample (BWH sample-digest formula), the
+//   rollup increment and the cursor advance land in one batch.
+//   Sample retention / load policy for the production
+//   usage_samples table is undecided and not set here.
+//
+// Isolation: synthetic marker + epoch-fenced batch on every write,
+// fail-closed on missing tables/bindings. Real node delivery, real
+// subscription rendering and production metering stay on BWH.
+
+import { createHash } from "node:crypto";
+import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
+import { WriterAuthorityRepository, WriterAuthorityError } from "../writer-authority.mjs";
+
+const REF = /^[A-Za-z0-9._:-]{1,128}$/;
+const DIGEST = /^[0-9a-f]{64}$/;
+const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+const digestRef = (prefix, value) => prefix + "_" + sha256(value).slice(0, 24);
+function reject(code) { throw Object.assign(new Error(code), { code }); }
+function assertRef(value, code = "invalid_ref") {
+  if (typeof value !== "string" || !REF.test(value)) reject(code);
+  return value;
+}
+function assertKey(value) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9._:-]{16,128}$/.test(value)) {
+    reject("invalid_idempotency_key");
+  }
+  return value;
+}
+
+const markerGuard = `EXISTS(SELECT 1 FROM checkout_candidate_marker
+  WHERE singleton=1 AND mode='synthetic_only')`;
+
+async function assertIsolated(db, epoch) {
+  const marker = await db.prepare("SELECT mode FROM checkout_candidate_marker WHERE singleton=1")
+    .first().catch(() => null);
+  if (marker?.mode !== "synthetic_only") reject("checkout_isolation_required");
+  await new WriterAuthorityRepository(db).assertWritable(epoch);
+}
+
+// Distribution command: entitlement -> issuance + link + desired
+// state + material + pending notification, atomically. Replay of
+// the same key with the same payload returns the existing rows;
+// the same key with a different payload conflicts.
+export async function distributeSubscriptionIsolated({
+  db, epoch, accountId, entitlementId, nodeRef, channelRef,
+  edgeCredentialRef, materialDigest, idempotencyKey,
+}) {
+  await assertIsolated(db, epoch);
+  assertKey(idempotencyKey);
+  for (const value of [accountId, entitlementId, nodeRef, channelRef, edgeCredentialRef]) {
+    assertRef(value);
+  }
+  if (typeof materialDigest !== "string" || !DIGEST.test(materialDigest)) {
+    reject("invalid_material_digest");
+  }
+  const payloadDigest = sha256(["distribute", accountId, entitlementId, nodeRef,
+    channelRef, edgeCredentialRef, materialDigest].join("\0"));
+  const requestId = digestRef("issreq", "distribution\0" + idempotencyKey);
+  const existing = await db.prepare(
+    "SELECT * FROM platform_issuance_requests WHERE id=?").bind(requestId)
+    .first().catch(() => null);
+  if (existing) {
+    const meta = JSON.parse(existing.metadata_json || "{}");
+    if (meta.distributionDigest !== payloadDigest) reject("idempotency_key_reused");
+    const notification = await db.prepare(
+      `SELECT status FROM platform_edge_desired_state_notifications
+       WHERE node_ref=? AND channel_ref=? AND desired_state_ref=?`)
+      .bind(nodeRef, channelRef, meta.desiredStateRef).first();
+    return {
+      requestId, linkId: meta.linkId, desiredStateRef: meta.desiredStateRef,
+      generation: meta.generation, quotaBytes: meta.quotaBytes,
+      notificationStatus: notification?.status ?? null, replayed: true,
+    };
+  }
+  const entitlement = await db.prepare(
+    "SELECT * FROM platform_entitlements WHERE id=?").bind(entitlementId)
+    .first().catch(() => null);
+  const now = new Date();
+  if (!entitlement || entitlement.account_id !== accountId
+      || entitlement.status !== "active"
+      || Date.parse(entitlement.valid_from) > now.getTime()
+      || Date.parse(entitlement.valid_until) <= now.getTime()
+      || !Number.isSafeInteger(entitlement.traffic_limit_bytes)
+      || entitlement.traffic_limit_bytes < 0) {
+    reject("entitlement_unavailable");
+  }
+  const node = await db.prepare(
+    "SELECT * FROM platform_edge_registered_nodes WHERE node_ref=?")
+    .bind(nodeRef).first().catch(() => null);
+  let channels = [];
+  try { channels = JSON.parse(node?.channel_refs_json || "[]"); } catch { channels = []; }
+  if (!node || node.status !== "active" || !channels.includes(channelRef)) {
+    reject("node_unavailable");
+  }
+  const at = now.toISOString();
+  const quotaBytes = entitlement.traffic_limit_bytes;
+  const linkId = digestRef("link", requestId);
+  const fingerprint = payloadDigest.slice(0, 24);
+  const desiredStateRef = `desired_state_${channelRef}_${fingerprint}`;
+  const generation = `gen_${fingerprint}`;
+  const notificationId = digestRef("edge_state_notify",
+    [nodeRef, channelRef, desiredStateRef].join("\0"));
+  const metadata = JSON.stringify({
+    distributionDigest: payloadDigest, channelRef, edgeCredentialRef,
+    linkId, desiredStateRef, generation, quotaBytes,
+  });
+  const f = createEpochFencedD1(db, epoch);
+  const s = (sql, ...args) => f.prepare(sql).bind(...args);
+  try {
+    await f.batch([
+      s(`INSERT INTO platform_issuance_requests(id,account_id,entitlement_id,
+        approval_ref,status,quantity,node_id,purpose,requested_by_ref,
+        created_at,updated_at,metadata_json)
+        SELECT ?,?,?,?,CASE WHEN ${markerGuard}
+        AND EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')
+        AND EXISTS(SELECT 1 FROM platform_entitlements
+          WHERE id=? AND account_id=? AND status='active'
+            AND traffic_limit_bytes=? AND valid_until=?)
+        AND EXISTS(SELECT 1 FROM platform_edge_registered_nodes n,
+            json_each(n.channel_refs_json) j
+          WHERE n.node_ref=? AND n.status='active' AND j.value=?)
+        THEN 'issued' ELSE NULL END,1,?,'subscription_distribution',
+        'worker_isolated',?,?,?`,
+        requestId, accountId, entitlementId, digestRef("approval", requestId),
+        accountId, entitlementId, accountId, quotaBytes, entitlement.valid_until,
+        nodeRef, channelRef, nodeRef, at, at, metadata),
+      s(`INSERT INTO platform_issued_subscription_links(id,request_id,tenant_ref,
+        artifact_ref,status,created_at,updated_at) VALUES(?,?,?,?,'active',?,?)`,
+        linkId, requestId, accountId, digestRef("artifact", requestId), at, at),
+      s(`INSERT INTO agent_nodes(node_ref,status,created_at,updated_at)
+        VALUES(?,'active',?,?) ON CONFLICT(node_ref) DO NOTHING`, nodeRef, at, at),
+      s(`INSERT INTO agent_node_channels(node_ref,channel_ref,status)
+        VALUES(?,?,'active') ON CONFLICT(node_ref,channel_ref) DO NOTHING`,
+        nodeRef, channelRef),
+      s(`UPDATE agent_desired_states SET status='superseded'
+        WHERE node_ref=? AND status='active' AND desired_state_ref<>?`,
+        nodeRef, desiredStateRef),
+      s(`INSERT INTO agent_desired_states(desired_state_ref,node_ref,generation,
+        status,issued_at,expires_at,created_at) VALUES(?,?,?,'active',?,?,?)`,
+        desiredStateRef, nodeRef, generation, at, entitlement.valid_until, at),
+      s(`INSERT INTO agent_desired_state_materials(desired_state_ref,channel_ref,
+        edge_credential_ref,digest) VALUES(?,?,?,?)`,
+        desiredStateRef, channelRef, edgeCredentialRef, materialDigest),
+      s(`INSERT INTO platform_edge_desired_state_notifications(id,node_ref,
+        channel_ref,desired_state_ref,generation,reason,status,created_at,updated_at)
+        VALUES(?,?,?,?,?,'subscription_distribution','pending',?,?)`,
+        notificationId, nodeRef, channelRef, desiredStateRef, generation, at, at),
+    ]);
+  } catch (error) {
+    if (error instanceof WriterAuthorityError) throw error;
+    const replay = await db.prepare(
+      "SELECT metadata_json FROM platform_issuance_requests WHERE id=?")
+      .bind(requestId).first().catch(() => null);
+    if (replay) {
+      const meta = JSON.parse(replay.metadata_json || "{}");
+      if (meta.distributionDigest === payloadDigest) {
+        return {
+          requestId, linkId, desiredStateRef, generation, quotaBytes,
+          notificationStatus: "pending", replayed: true,
+        };
+      }
+      reject("idempotency_key_reused");
+    }
+    reject("distribution_not_completed");
+  }
+  return {
+    requestId, linkId, desiredStateRef, generation, quotaBytes,
+    notificationStatus: "pending", replayed: false,
+  };
+}
+
+// Claim the single active distribution lease for a node+channel.
+// Same key replays; a different key while a lease is active
+// conflicts (duplicate claim is refused, never double-leased).
+export async function claimDistributionLeaseIsolated({
+  db, epoch, agentRef, nodeRef, channelRef, desiredStateRef,
+  idempotencyKey, leaseMs = 120_000,
+}) {
+  await assertIsolated(db, epoch);
+  assertKey(idempotencyKey);
+  for (const value of [agentRef, nodeRef, channelRef, desiredStateRef]) assertRef(value);
+  if (!Number.isSafeInteger(leaseMs) || leaseMs < 1_000 || leaseMs > 900_000) {
+    reject("invalid_lease");
+  }
+  const leaseRef = digestRef("lease", "distribution\0" + idempotencyKey);
+  const now = new Date();
+  const existing = await db.prepare(
+    "SELECT * FROM platform_edge_agent_leases WHERE lease_ref=?").bind(leaseRef)
+    .first().catch(() => null);
+  if (existing) {
+    if (existing.agent_ref !== agentRef || existing.node_ref !== nodeRef
+        || existing.channel_ref !== channelRef
+        || existing.desired_state_ref !== desiredStateRef) {
+      reject("idempotency_key_reused");
+    }
+    if (existing.status === "active" && Date.parse(existing.expires_at) > now.getTime()) {
+      return { leaseRef, expiresAt: existing.expires_at, replayed: true };
+    }
+    reject("distribution_lease_expired");
+  }
+  const at = now.toISOString();
+  const expiresAt = new Date(now.getTime() + leaseMs).toISOString();
+  const f = createEpochFencedD1(db, epoch);
+  const s = (sql, ...args) => f.prepare(sql).bind(...args);
+  try {
+    await f.batch([
+      s(`UPDATE platform_edge_agent_leases SET status='expired'
+        WHERE node_ref=? AND channel_ref=? AND status='active' AND expires_at<=?`,
+        nodeRef, channelRef, at),
+      s(`INSERT INTO platform_edge_agent_leases(lease_ref,agent_ref,node_ref,
+        channel_ref,desired_state_ref,status,acquired_at,renewed_at,expires_at)
+        SELECT ?,?,?,?, ?,CASE WHEN ${markerGuard}
+        AND EXISTS(SELECT 1 FROM agent_desired_states
+          WHERE desired_state_ref=? AND node_ref=? AND status='active')
+        AND EXISTS(SELECT 1 FROM platform_edge_desired_state_notifications
+          WHERE node_ref=? AND channel_ref=? AND desired_state_ref=?
+            AND status IN ('pending','acknowledged'))
+        AND NOT EXISTS(SELECT 1 FROM platform_edge_agent_leases
+          WHERE node_ref=? AND channel_ref=? AND status='active')
+        THEN 'active' ELSE NULL END,?,?,?`,
+        leaseRef, agentRef, nodeRef, channelRef, desiredStateRef,
+        desiredStateRef, nodeRef, nodeRef, channelRef, desiredStateRef,
+        nodeRef, channelRef, at, at, expiresAt),
+    ]);
+  } catch (error) {
+    if (error instanceof WriterAuthorityError) throw error;
+    const replay = await db.prepare(
+      "SELECT * FROM platform_edge_agent_leases WHERE lease_ref=?").bind(leaseRef)
+      .first().catch(() => null);
+    if (replay && replay.agent_ref === agentRef && replay.status === "active") {
+      return { leaseRef, expiresAt: replay.expires_at, replayed: true };
+    }
+    const active = await db.prepare(
+      `SELECT lease_ref FROM platform_edge_agent_leases
+       WHERE node_ref=? AND channel_ref=? AND status='active' AND expires_at>?`)
+      .bind(nodeRef, channelRef, at).first().catch(() => null);
+    if (active) reject("distribution_lease_conflict");
+    reject("distribution_lease_not_claimed");
+  }
+  return { leaseRef, expiresAt, replayed: false };
+}
+
+// Record an applied/failed receipt and advance the notification
+// under the BWH rule. Replay of the same key is a no-op return.
+export async function recordDistributionReceiptIsolated({
+  db, epoch, channelRef, desiredStateRef, status,
+  configTestOk = false, serviceActive = false, listenerUdp443 = false,
+  addCount = 0, revokeCount = 0, rotateCount = 0, unchangedCount = 0,
+  leaseRef = null, idempotencyKey,
+}) {
+  await assertIsolated(db, epoch);
+  assertKey(idempotencyKey);
+  assertRef(channelRef); assertRef(desiredStateRef);
+  if (leaseRef !== null) assertRef(leaseRef);
+  if (!["pending", "applied", "failed", "rolled_back", "drift_detected"].includes(status)) {
+    reject("invalid_receipt_status");
+  }
+  for (const count of [addCount, revokeCount, rotateCount, unchangedCount]) {
+    if (!Number.isSafeInteger(count) || count < 0) reject("invalid_receipt_counts");
+  }
+  const flags = [configTestOk, serviceActive, listenerUdp443].map((v) => v === true ? 1 : 0);
+  const receiptId = digestRef("applyreceipt", "distribution\0" + idempotencyKey);
+  const notificationOf = async () => (await db.prepare(
+    `SELECT status FROM platform_edge_desired_state_notifications
+     WHERE channel_ref=? AND desired_state_ref=?`)
+    .bind(channelRef, desiredStateRef).first().catch(() => null))?.status ?? null;
+  const existing = await db.prepare(
+    "SELECT * FROM platform_edge_apply_receipts WHERE id=?").bind(receiptId)
+    .first().catch(() => null);
+  if (existing) {
+    if (existing.channel_ref !== channelRef
+        || existing.desired_state_ref !== desiredStateRef
+        || existing.status !== status
+        || existing.config_test_ok !== flags[0]
+        || existing.service_active !== flags[1]
+        || existing.listener_udp443 !== flags[2]) {
+      reject("idempotency_key_reused");
+    }
+    return { receiptId, notificationStatus: await notificationOf(), replayed: true };
+  }
+  if (!(await notificationOf())) reject("desired_state_not_found");
+  const at = new Date().toISOString();
+  const effectiveApplied = status === "applied" && flags.every((v) => v === 1);
+  const f = createEpochFencedD1(db, epoch);
+  const s = (sql, ...args) => f.prepare(sql).bind(...args);
+  try {
+    await f.batch([
+      s(`INSERT INTO platform_edge_apply_receipts(id,channel_ref,desired_state_ref,
+        status,add_count,revoke_count,rotate_count,unchanged_count,
+        config_test_ok,service_active,listener_udp443,backup_ref,rollback_ref,
+        applied_at,created_at)
+        SELECT ?,?,?,CASE WHEN ${markerGuard}
+        AND EXISTS(SELECT 1 FROM platform_edge_desired_state_notifications
+          WHERE channel_ref=? AND desired_state_ref=?)
+        THEN ? ELSE NULL END,?,?,?,?,?,?,?,NULL,NULL,?,?`,
+        receiptId, channelRef, desiredStateRef, channelRef, desiredStateRef, status,
+        addCount, revokeCount, rotateCount, unchangedCount,
+        flags[0], flags[1], flags[2], status === "applied" ? at : null, at),
+      s(`UPDATE platform_edge_desired_state_notifications
+        SET status=CASE WHEN ? THEN 'applied' WHEN ? THEN 'failed' ELSE status END,
+            updated_at=CASE WHEN ? OR ? THEN ? ELSE updated_at END
+        WHERE channel_ref=? AND desired_state_ref=?
+          AND status IN ('pending','acknowledged')`,
+        effectiveApplied ? 1 : 0, status === "failed" ? 1 : 0,
+        effectiveApplied ? 1 : 0, status === "failed" ? 1 : 0, at,
+        channelRef, desiredStateRef),
+      ...(leaseRef && effectiveApplied ? [s(
+        `UPDATE platform_edge_agent_leases SET status='released'
+         WHERE lease_ref=? AND status='active'`, leaseRef)] : []),
+    ]);
+  } catch (error) {
+    if (error instanceof WriterAuthorityError) throw error;
+    const replay = await db.prepare(
+      "SELECT id FROM platform_edge_apply_receipts WHERE id=?").bind(receiptId)
+      .first().catch(() => null);
+    if (replay) {
+      return { receiptId, notificationStatus: await notificationOf(), replayed: true };
+    }
+    reject("distribution_receipt_not_recorded");
+  }
+  return { receiptId, notificationStatus: await notificationOf(), replayed: false };
+}
+
+async function quotaView(db, entitlementId, edgeCredentialRef) {
+  const entitlement = await db.prepare(
+    "SELECT traffic_limit_bytes FROM platform_entitlements WHERE id=?")
+    .bind(entitlementId).first().catch(() => null);
+  const rollup = await db.prepare(
+    "SELECT * FROM platform_usage_rollups WHERE edge_credential_ref=?")
+    .bind(edgeCredentialRef).first().catch(() => null);
+  const quotaBytes = entitlement?.traffic_limit_bytes ?? null;
+  const usedBytes = rollup?.total_bytes ?? 0;
+  return {
+    quotaBytes,
+    usedBytes,
+    remainingBytes: quotaBytes > 0 ? Math.max(0, quotaBytes - usedBytes) : null,
+    exhausted: quotaBytes > 0 ? usedBytes >= quotaBytes : null,
+    rollup: rollup ? {
+      uploadBytes: rollup.upload_bytes, downloadBytes: rollup.download_bytes,
+      totalBytes: rollup.total_bytes, lastObservedAt: rollup.last_observed_at,
+    } : null,
+  };
+}
+
+// Cumulative counter observation -> delta sample + rollup + cursor,
+// mirroring BWH recordCumulativeUsageSample statuses.
+export async function recordCumulativeUsageIsolated({
+  db, epoch, sourceRef, channelRef, edgeCredentialRef, accountId,
+  entitlementId, requestId, observedAt, cumulativeUploadBytes,
+  cumulativeDownloadBytes,
+}) {
+  await assertIsolated(db, epoch);
+  for (const value of [sourceRef, channelRef, edgeCredentialRef, accountId,
+    entitlementId, requestId]) assertRef(value);
+  for (const value of [cumulativeUploadBytes, cumulativeDownloadBytes]) {
+    if (!Number.isSafeInteger(value) || value < 0) reject("invalid_usage_counter");
+  }
+  if (typeof observedAt !== "string" || !Number.isFinite(Date.parse(observedAt))) {
+    reject("invalid_observed_at");
+  }
+  const binding = await db.prepare(
+    `SELECT 1 AS ok FROM platform_issuance_requests
+     WHERE id=? AND account_id=? AND entitlement_id=?`)
+    .bind(requestId, accountId, entitlementId).first().catch(() => null);
+  const material = await db.prepare(
+    `SELECT 1 AS ok FROM agent_desired_state_materials
+     WHERE channel_ref=? AND edge_credential_ref=? LIMIT 1`)
+    .bind(channelRef, edgeCredentialRef).first().catch(() => null);
+  if (!binding || !material) reject("metering_scope_denied");
+  const at = new Date().toISOString();
+  const cursor = await db.prepare(
+    `SELECT * FROM platform_usage_counter_cursors
+     WHERE source_ref=? AND channel_ref=? AND edge_credential_ref=?`)
+    .bind(sourceRef, channelRef, edgeCredentialRef).first().catch(() => null);
+  const f = createEpochFencedD1(db, epoch);
+  const s = (sql, ...args) => f.prepare(sql).bind(...args);
+  const cursorUpsert = (epochValue) => s(
+    `INSERT INTO platform_usage_counter_cursors(source_ref,channel_ref,
+      edge_credential_ref,upload_bytes,download_bytes,observed_at,epoch,updated_at)
+     VALUES(?,?,?,?,?,?,?,?)
+     ON CONFLICT(source_ref,channel_ref,edge_credential_ref) DO UPDATE SET
+      upload_bytes=excluded.upload_bytes, download_bytes=excluded.download_bytes,
+      observed_at=excluded.observed_at, epoch=excluded.epoch,
+      updated_at=excluded.updated_at`,
+    sourceRef, channelRef, edgeCredentialRef, cumulativeUploadBytes,
+    cumulativeDownloadBytes, observedAt, epochValue, at);
+  const finish = async (status, inserted, cursorEpoch, sampleId = null) => ({
+    status, inserted, sampleId, cursorEpoch,
+    ...(await quotaView(db, entitlementId, edgeCredentialRef)),
+  });
+  try {
+    if (!cursor) {
+      await f.batch([s(
+        `INSERT INTO platform_usage_counter_cursors(source_ref,channel_ref,
+          edge_credential_ref,upload_bytes,download_bytes,observed_at,epoch,updated_at)
+         SELECT ?,?,?,CASE WHEN ${markerGuard}
+         AND NOT EXISTS(SELECT 1 FROM platform_usage_counter_cursors
+           WHERE source_ref=? AND channel_ref=? AND edge_credential_ref=?)
+         THEN ? ELSE NULL END,?,?,0,?`,
+        sourceRef, channelRef, edgeCredentialRef,
+        sourceRef, channelRef, edgeCredentialRef,
+        cumulativeUploadBytes, cumulativeDownloadBytes, observedAt, at)]);
+      return finish("cursor_initialized", false, 0);
+    }
+    if (Date.parse(observedAt) <= Date.parse(cursor.observed_at)) {
+      return finish("stale_observation", false, cursor.epoch);
+    }
+    if (cumulativeUploadBytes < cursor.upload_bytes
+        || cumulativeDownloadBytes < cursor.download_bytes) {
+      await f.batch([cursorUpsert(cursor.epoch + 1)]);
+      return finish("counter_reset_detected", false, cursor.epoch + 1);
+    }
+    const uploadBytes = cumulativeUploadBytes - cursor.upload_bytes;
+    const downloadBytes = cumulativeDownloadBytes - cursor.download_bytes;
+    if (uploadBytes === 0 && downloadBytes === 0) {
+      await f.batch([cursorUpsert(cursor.epoch)]);
+      return finish("no_delta", false, cursor.epoch);
+    }
+    const sampleDigest = "sha256:" + sha256([sourceRef, channelRef,
+      edgeCredentialRef, requestId, cursor.epoch, cumulativeUploadBytes,
+      cumulativeDownloadBytes].join("\0"));
+    const sampleId = "usage_" + sampleDigest.slice(7, 31);
+    const prior = await db.prepare(
+      "SELECT id FROM platform_usage_samples WHERE sample_digest=?")
+      .bind(sampleDigest).first().catch(() => null);
+    if (prior) {
+      await f.batch([cursorUpsert(cursor.epoch)]);
+      return finish("already_recorded", false, cursor.epoch, prior.id);
+    }
+    await f.batch([
+      s(`INSERT INTO platform_usage_samples(id,source_ref,channel_ref,
+        edge_credential_ref,account_id,entitlement_id,request_id,observed_at,
+        interval_started_at,interval_ended_at,upload_bytes,download_bytes,
+        total_bytes,sample_digest,created_at)
+        SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,CASE WHEN ${markerGuard}
+        AND EXISTS(SELECT 1 FROM platform_usage_counter_cursors
+          WHERE source_ref=? AND channel_ref=? AND edge_credential_ref=?
+            AND upload_bytes=? AND download_bytes=? AND epoch=?)
+        THEN ? ELSE NULL END,?`,
+        sampleId, sourceRef, channelRef, edgeCredentialRef, accountId,
+        entitlementId, requestId, observedAt, cursor.observed_at, observedAt,
+        uploadBytes, downloadBytes, uploadBytes + downloadBytes,
+        sourceRef, channelRef, edgeCredentialRef,
+        cursor.upload_bytes, cursor.download_bytes, cursor.epoch,
+        sampleDigest, at),
+      s(`INSERT INTO platform_usage_rollups(edge_credential_ref,account_id,
+        entitlement_id,request_id,channel_ref,upload_bytes,download_bytes,
+        total_bytes,last_observed_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(edge_credential_ref) DO UPDATE SET
+          upload_bytes=platform_usage_rollups.upload_bytes+excluded.upload_bytes,
+          download_bytes=platform_usage_rollups.download_bytes+excluded.download_bytes,
+          total_bytes=platform_usage_rollups.total_bytes+excluded.total_bytes,
+          last_observed_at=excluded.last_observed_at,
+          updated_at=excluded.updated_at`,
+        edgeCredentialRef, accountId, entitlementId, requestId, channelRef,
+        uploadBytes, downloadBytes, uploadBytes + downloadBytes, observedAt, at),
+      cursorUpsert(cursor.epoch),
+    ]);
+    return finish("calculated", true, cursor.epoch, sampleId);
+  } catch (error) {
+    if (error instanceof WriterAuthorityError) throw error;
+    if (error?.code) throw error;
+    reject("metering_not_recorded");
+  }
+}

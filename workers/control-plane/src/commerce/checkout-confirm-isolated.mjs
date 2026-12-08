@@ -46,10 +46,15 @@ export async function confirmCheckoutIsolated({db,epoch,accountId,quoteRef,idemp
       new Set(keys.read).size!==keys.read.length || !keys.read.includes(keys.write) ||
       keys.read.some(x=>typeof x!=="string"||x.length>120)) reject("receipt_codec_invalid");
   const idem=keys.write, readKeys=JSON.stringify(keys.read);
+  // Identity re-check inside the write batch. Default issuer is the
+  // legacy Auth0 'portal' surface; the Cognito-direct Worker route
+  // passes issuerRef 'cognito-portal'. Anything else fails closed.
+  const identityIssuer = identity===null ? null : (identity.issuerRef ?? "portal");
+  if(identity!==null && !["portal","cognito-portal"].includes(identityIssuer))reject("checkout_identity_changed");
   const identityClause=identity===null ? "1" : `EXISTS(SELECT 1 FROM platform_identity_bindings
-    WHERE id=? AND issuer_ref='portal' AND subject_ref=? AND account_id=? AND status='active'
+    WHERE id=? AND issuer_ref=? AND subject_ref=? AND account_id=? AND status='active'
     AND ?>CAST(unixepoch('subsec')*1000 AS INTEGER))`;
-  const identityArgs=identity===null ? [] : [identity.bindingId,identity.subjectRef,accountId,identity.expiresAtMs];
+  const identityArgs=identity===null ? [] : [identity.bindingId,identityIssuer,identity.subjectRef,accountId,identity.expiresAtMs];
   const digest=canonicalCommerceRequestDigest("confirm_order",{accountId,quoteRef});
   async function readback(replayed){
     if(identity!==null && !await p("SELECT 1 WHERE "+identityClause,...identityArgs).first()) {

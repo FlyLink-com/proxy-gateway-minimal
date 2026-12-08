@@ -464,3 +464,24 @@ test("new Worker-owned Wrangler configs cannot bypass the policy", () => {
     }
   );
 });
+
+test("control-plane compatibility_flags is pinned to exactly nodejs_compat", () => {
+  withFixture((c) => {
+    c["workers/control-plane/wrangler.control-plane.jsonc"] =
+      c["workers/control-plane/wrangler.control-plane.jsonc"].replace(
+        '"compatibility_flags": ["nodejs_compat"]',
+        '"compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"]');
+  }, ({ code, stdout }) => {
+    assert.equal(code, 1);
+    assert.match(stdout, /compatibility_flags/);
+  });
+  withFixture((c) => {
+    c["workers/control-plane/wrangler.staging.jsonc"] =
+      c["workers/control-plane/wrangler.staging.jsonc"].replace(
+        '"compatibility_date": "2025-06-01",',
+        '"compatibility_date": "2025-06-01",\n  "compatibility_flags": ["nodejs_compat"],');
+  }, ({ code, stdout }) => {
+    assert.equal(code, 1);
+    assert.match(stdout, /compatibility_flags/);
+  });
+});

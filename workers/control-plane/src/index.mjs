@@ -8,6 +8,13 @@
 //                                 protected bounded write: issue one
 //                                 second-factor challenge under a
 //                                 required Idempotency-Key header
+//   GET  /v1/me                   Cognito access token + D1 binding,
+//                                 bound account projection
+//   GET  /v1/me/wallet            Cognito + binding, wallet projection
+//   GET  /v1/me/entitlements      Cognito + binding, entitlement list
+//   POST /v1/me/checkout/confirm  Cognito + binding, isolated money
+//                                 write (synthetic_only gate; see
+//                                 business-write-routes.mjs)
 //
 // Read routes require `Authorization: Bearer <token>` with the
 // CONTROL_PLANE_READ_TOKEN secret/var; the write route requires the
@@ -40,6 +47,8 @@ import { createPortalSession, logoutPortalSession } from "./portal-auth.mjs";
 import { AdminAuthState } from "./admin-auth-state.mjs";
 import { PortalAuthState } from "./portal-auth-state.mjs";
 import { startAdminLogin, completeAdminLogin, getAdminSession, logoutAdminSession } from "./admin-auth.mjs";
+import { handleMe, handleMyWallet, handleMyEntitlements } from "./business-read-routes.mjs";
+import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleRefundCheckout, handleSchedulerTick, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -294,6 +303,29 @@ export default {
       if (pathname === "/v1/auth/admin/callback") return await completeAdminLogin(request, env);
       if (pathname === "/v1/auth/admin/identity") return await getAdminSession(request, env);
       if (pathname === "/v1/auth/admin/logout") return await logoutAdminSession(request, env);
+      // Worker business takeover (read skeleton): Cognito serves the
+      // Worker directly; no BWH identity route. Read-only projections
+      // for the bound account; no business write path is mounted here.
+      if (pathname === "/v1/me") return await handleMe(request, env);
+      if (pathname === "/v1/me/wallet") return await handleMyWallet(request, env);
+      if (pathname === "/v1/me/entitlements") return await handleMyEntitlements(request, env);
+      // Isolated money write: fails closed unless the deployment sets
+      // BUSINESS_WRITE_ISOLATION_MODE=synthetic_only and the D1 carries
+      // the synthetic marker. Not a production write takeover.
+      if (pathname === "/v1/me/checkout/quote") return await handleIssueQuote(request, env);
+      if (pathname === "/v1/me/checkout/confirm") return await handleConfirmCheckout(request, env);
+      if (pathname === "/v1/me/checkout/cancel") return await handleCancelCheckout(request, env);
+      if (pathname === "/v1/internal/checkout/scheduler/tick") return await handleSchedulerTick(request, env);
+      if (pathname === "/v1/me/recharge/orders") return await handleCreateRechargeOrder(request, env);
+      if (pathname === "/v1/me/checkout/refund") return await handleRefundCheckout(request, env);
+      if (pathname === "/v1/internal/recharge/callback") return await handleRechargeCallback(request, env);
+      if (pathname === "/v1/internal/referral/accrue") return await handleReferralStep(request, env, "accrue");
+      if (pathname === "/v1/internal/referral/settle") return await handleReferralStep(request, env, "settle");
+      if (pathname === "/v1/internal/referral/reverse") return await handleReferralStep(request, env, "reverse");
+      if (pathname === "/v1/internal/subscription/distribute") return await handleSubscriptionDistribute(request, env);
+      if (pathname === "/v1/internal/subscription/lease") return await handleSubscriptionLease(request, env);
+      if (pathname === "/v1/internal/subscription/receipt") return await handleSubscriptionReceipt(request, env);
+      if (pathname === "/v1/internal/metering/cumulative") return await handleMeteringCumulative(request, env);
       if (pathname === "/v1/agent/desired-state") {
         if (request.method !== "GET") {
           return jsonError(405, "method_not_allowed", "method not allowed");
@@ -342,6 +374,25 @@ export default {
       if (denied) return denied;
       return jsonError(500, "internal_error", "internal error");
     }
+  },
+  // Isolated scheduler tick (expired-hold recovery, due claim/capture,
+  // fulfillment delivery). Fail-closed no-op unless the deployment
+  // explicitly sets the synthetic isolation mode and a scheduler
+  // epoch; no cron trigger is configured in any Wrangler config, and
+  // with no desired-state notifier composed, fulfillment commands
+  // stay pending. Not a production scheduler takeover.
+  async scheduled(event, env, ctx) {
+    if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only"
+        || !env.CONTROL_DB) return;
+    let epoch;
+    try {
+      epoch = parseWriterEpoch(env.BUSINESS_SCHEDULER_EPOCH);
+    } catch {
+      return;
+    }
+    const { runSchedulerTickIsolated } = await import(
+      "./commerce/checkout-entitlement-scheduler-isolated.mjs");
+    ctx.waitUntil(runSchedulerTickIsolated({ db: env.CONTROL_DB, epoch }));
   },
 };
 
