@@ -4,10 +4,16 @@ import test from "node:test";
 import { createRelayMoneyHandler } from "../src/relay-money-handler.mjs";
 import {
   MONEY_DIGEST_MAPPINGS,
+  createMoneyReceiptCodec,
   legacyLoadDigest,
+  moneyReceiptCodecFromEnv,
   receiptReadList,
   runtimeDigest,
 } from "../src/money-digest-construction.mjs";
+import {
+  applyMoneyDigestLoadTransform,
+  legacyLoadDigestSync,
+} from "../../../server/services/platform/money-digest-load-transform.mjs";
 
 const env = {
   AGENT_FRONT_SECRET: "synthetic-ingress-key",
@@ -130,4 +136,49 @@ test("receipt read list writes runtime digest and reads legacy too", async () =>
     runtimeDigest({ key: "short", kind: "k", scope: "s", raw: "r" }),
     /money_digest_key_invalid/,
   );
+});
+
+test("ruled codec dual-reads runtime and legacy, wallet writes runtime", async () => {
+  const key = "synthetic-money-digest-key-00000001";
+  const codec = createMoneyReceiptCodec({ key });
+  const commerce = await codec.commerce("portal:acct", "synthetic-key-0001");
+  assert.equal(commerce.read.length, 2);
+  assert.equal(commerce.read[0], commerce.write);
+  assert.equal(commerce.read[1], await legacyLoadDigest({
+    key, table: "platform_coin_commerce_operation_receipts",
+    column: "idempotency_key", raw: "synthetic-key-0001",
+  }));
+  const wallet = await codec.wallet("portal:acct", "synthetic-hold-0001");
+  assert.match(wallet, /^[0-9a-f]{64}$/);
+  assert.notEqual(wallet, commerce.write);
+  for (const method of ["cancel", "release", "capture", "paymentOrder", "paymentReceipt"]) {
+    const keys = await codec[method]("portal:acct", "synthetic-key-0001");
+    assert.equal(keys.read.length, 2, method);
+    assert.equal(keys.read[0], keys.write, method);
+  }
+  assert.equal(moneyReceiptCodecFromEnv({}), null);
+  assert.throws(() => moneyReceiptCodecFromEnv({ MONEY_DIGEST_HMAC_KEY: "short" }),
+    /money_digest_key_invalid/);
+});
+
+test("load transform mirrors legacy digest, NULL stays NULL, raw dropped", async () => {
+  const key = "synthetic-money-digest-key-00000001";
+  for (const [table, mapping] of Object.entries(MONEY_DIGEST_MAPPINGS)) {
+    for (const column of Object.keys(mapping)) {
+      assert.equal(
+        legacyLoadDigestSync({ key, table, column, raw: "synthetic-key-0001" }),
+        await legacyLoadDigest({ key, table, column, raw: "synthetic-key-0001" }),
+        `${table}.${column}`,
+      );
+    }
+  }
+  const loaded = applyMoneyDigestLoadTransform({
+    key, table: "platform_payment_receipts",
+    row: { receipt_ref: "r1", event_dedupe_key: null },
+  });
+  assert.equal(loaded.event_dedupe_key_digest, null);
+  assert.equal(Object.hasOwn(loaded, "event_dedupe_key"), false);
+  assert.throws(() => applyMoneyDigestLoadTransform({
+    key, table: "platform_unknown", row: {},
+  }), /money_digest_mapping_unknown/);
 });
