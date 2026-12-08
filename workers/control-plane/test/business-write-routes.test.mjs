@@ -76,14 +76,14 @@ test("Cognito-bound confirm creates order+hold atomically; replay does not doubl
   const res = await handleConfirmCheckout(request(), env, options);
   assert.equal(res.status, 201);
   const body = await res.json();
-  assert.match(body.order.ref, /^order_[a-f0-9]{32}$/);
+  assert.match(body.order.orderRef, /^order_[a-f0-9]{32}$/);
   assert.equal(body.order.paymentStatus, "held");
   assert.deepEqual(await state(), committed);
 
   const replay = await handleConfirmCheckout(request(), env, options);
   assert.equal(replay.status, 200);
   assert.equal(replay.headers.get("idempotency-replayed"), "true");
-  assert.equal((await replay.json()).order.ref, body.order.ref);
+  assert.equal((await replay.json()).order.orderRef, body.order.orderRef);
   assert.deepEqual(await state(), committed);
 });
 
