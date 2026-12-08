@@ -17,6 +17,11 @@ export const AGENT_NODE_REF = "node-synth-01";
 export const AGENT_CHANNEL_REFS = ["chan-synth-hy2", "chan-synth-vless"];
 
 const workerEntrypoint = fileURLToPath(new URL("../src/index.mjs", import.meta.url));
+// The business write route lazily imports the commerce confirm module,
+// whose graph reaches server/services/platform via relative paths.
+// Pin the module root to the repository root (same precedent as
+// crypto-service-binding.test.mjs) so Workerd accepts the graph.
+const repoModulesRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const migrationPaths = [
   fileURLToPath(new URL("../migrations/0001_accounts_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0002_write_idempotency.sql", import.meta.url)),
@@ -193,7 +198,9 @@ export async function createWorker({
   const mf = new Miniflare({
     modules: true,
     scriptPath: workerEntrypoint,
+    modulesRoot: repoModulesRoot,
     compatibilityDate: "2025-06-01",
+    compatibilityFlags: ["nodejs_compat"],
     d1Databases: { CONTROL_DB: "flylink-control-dev-test" },
     bindings,
   });

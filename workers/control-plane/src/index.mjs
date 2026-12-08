@@ -12,6 +12,9 @@
 //                                 bound account projection
 //   GET  /v1/me/wallet            Cognito + binding, wallet projection
 //   GET  /v1/me/entitlements      Cognito + binding, entitlement list
+//   POST /v1/me/checkout/confirm  Cognito + binding, isolated money
+//                                 write (synthetic_only gate; see
+//                                 business-write-routes.mjs)
 //
 // Read routes require `Authorization: Bearer <token>` with the
 // CONTROL_PLANE_READ_TOKEN secret/var; the write route requires the
@@ -45,6 +48,7 @@ import { AdminAuthState } from "./admin-auth-state.mjs";
 import { PortalAuthState } from "./portal-auth-state.mjs";
 import { startAdminLogin, completeAdminLogin, getAdminSession, logoutAdminSession } from "./admin-auth.mjs";
 import { handleMe, handleMyWallet, handleMyEntitlements } from "./business-read-routes.mjs";
+import { handleConfirmCheckout } from "./business-write-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -305,6 +309,10 @@ export default {
       if (pathname === "/v1/me") return await handleMe(request, env);
       if (pathname === "/v1/me/wallet") return await handleMyWallet(request, env);
       if (pathname === "/v1/me/entitlements") return await handleMyEntitlements(request, env);
+      // Isolated money write: fails closed unless the deployment sets
+      // BUSINESS_WRITE_ISOLATION_MODE=synthetic_only and the D1 carries
+      // the synthetic marker. Not a production write takeover.
+      if (pathname === "/v1/me/checkout/confirm") return await handleConfirmCheckout(request, env);
       if (pathname === "/v1/agent/desired-state") {
         if (request.method !== "GET") {
           return jsonError(405, "method_not_allowed", "method not allowed");

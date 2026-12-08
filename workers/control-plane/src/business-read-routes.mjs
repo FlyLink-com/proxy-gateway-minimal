@@ -33,8 +33,10 @@ function jsonError(status, code, message) {
   return jsonResponse(status, { error: { code, message } });
 }
 
-// Returns { account } on success or { response } with the error to send.
-async function authenticatePortalAccount(request, env, options) {
+// Returns { account, actor, bindingId } on success or { response }.
+// Shared by the read routes and the isolated business write routes so
+// both enforce the identical Cognito + binding + active-account gate.
+export async function authenticatePortalAccount(request, env, options) {
   if (!env || !env.CONTROL_DB) {
     return { response: jsonError(503, "source_unavailable", "control database binding is not configured") };
   }
@@ -65,7 +67,7 @@ async function authenticatePortalAccount(request, env, options) {
   if (account.status !== "active") {
     return { response: jsonError(403, "account_not_active", "account is not active") };
   }
-  return { account, actor };
+  return { account, actor, bindingId: resolved.bindingId };
 }
 
 export async function handleMe(request, env, options) {
