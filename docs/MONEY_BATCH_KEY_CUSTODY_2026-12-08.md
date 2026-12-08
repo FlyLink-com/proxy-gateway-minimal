@@ -1,5 +1,15 @@
 # Money Batch Key Custody (2026-12-08, prep only)
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: money_batch_key_custody
+  superseded_by: null
+  last_verified_at: 2026-12-08
+  production_authority: false
+```
+
 Status: preparation only. Business writes remain closed; no key is
 created, rotated or deployed by this document.
 
