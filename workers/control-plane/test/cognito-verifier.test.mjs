@@ -187,3 +187,18 @@ test("JWKS unknown kid refresh is throttled and errors fail closed", async () =>
     fetcher: async () => { throw new Error("unavailable"); },
   }));
 });
+
+test("accepts standard-base64 kid containing + / and = padding (production pool shape)", async () => {
+  resetCognitoJwksCacheForTests();
+  const b64Kid = makeKeys("ab+cd/ef==");
+  const fetcher = async () => new Response(JSON.stringify({ keys: [b64Kid.jwk] }), {
+    headers: { "content-type": "application/json" },
+  });
+  const claims = await verify("portal", token(b64Kid, P), { fetcher });
+  assert.equal(claims.subject, P.sub);
+  // Characters outside both base64 alphabets still fail closed.
+  for (const kid of ["bad kid", "bad.kid", "bad!kid", "bad\\kid"]) {
+    resetCognitoJwksCacheForTests();
+    await rejected(verify("portal", token({ ...b64Kid, kid }, P), { fetcher }), kid);
+  }
+});

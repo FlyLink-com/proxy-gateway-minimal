@@ -23,6 +23,10 @@ const DEFAULT_MAX_LIFETIME_S = 7200;
 const UNKNOWN_KID_REFRESH_COOLDOWN_MS = 15000;
 const ISSUER_PATTERN = /^https:\/\/cognito-idp\.[a-z]{2}(?:-[a-z]+)+-\d\.amazonaws\.com\/[A-Za-z0-9_-]+$/;
 const SUBJECT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._|:/-]{0,191}$/;
+// Cognito JWKS kids are standard-base64 strings and may contain '+', '/',
+// and '=' padding (observed on the production pool 2026-12-08); accept the
+// union of the standard-base64 and base64url alphabets, nothing else.
+const KID_PATTERN = /^[A-Za-z0-9+/=_-]+$/;
 const caches = new Map();
 const inflight = new Map();
 const unknownKidRefreshAt = new Map();
@@ -157,7 +161,7 @@ function readConfiguration(env, surface) {
 
 function validJwk(jwk) {
   if (!jwk || typeof jwk !== "object" || Array.isArray(jwk)) deny();
-  if (!nonblank(jwk.kid, 128) || !/^[A-Za-z0-9_-]+$/.test(jwk.kid)
+  if (!nonblank(jwk.kid, 128) || !KID_PATTERN.test(jwk.kid)
     || jwk.kty !== "RSA" || jwk.alg !== "RS256" || jwk.use !== "sig") deny();
   if (["d", "p", "q", "dp", "dq", "qi", "oth", "k"].some((x) => x in jwk)) deny();
   if (jwk.key_ops !== undefined
@@ -235,7 +239,7 @@ function jwtFromRequest(request) {
   const parsedHeader = safeJson(b64url(h));
   if (Object.keys(parsedHeader).some((k) => !["alg", "kid", "typ"].includes(k))) deny();
   if (parsedHeader.alg !== "RS256" || !nonblank(parsedHeader.kid, 128)
-    || !/^[A-Za-z0-9_-]+$/.test(parsedHeader.kid)
+    || !KID_PATTERN.test(parsedHeader.kid)
     || (parsedHeader.typ !== undefined && parsedHeader.typ !== "JWT")) deny();
   return {
     header: parsedHeader,
