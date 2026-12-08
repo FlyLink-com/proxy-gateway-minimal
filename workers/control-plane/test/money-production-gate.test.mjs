@@ -5,7 +5,7 @@ import { fixture } from "./fixtures/checkout-fixture.mjs";
 import { resolveMoneyWriteGate } from "../src/business-write-gate.mjs";
 import { verifyXsdCallback, xsdFormSignature } from "../src/xsd-callback.mjs";
 import {
-  handleSchedulerTick, handleSubscriptionDistribute, handleXsdRechargeCallback,
+  handleIssueQuote, handleSchedulerTick, handleSubscriptionDistribute, handleXsdRechargeCallback,
 } from "../src/business-write-routes.mjs";
 
 globalThis.crypto ??= webcrypto;
@@ -94,7 +94,7 @@ test("synthetic gate still requires the synthetic marker", async () => {
 function xsdBody(over = {}) {
   const fields = {
     mch_order_no: "payorder_test1", partnerorderid: "xsd-event-1",
-    status: "3", mchId: MERCHANT, amount: "10.00", ...over,
+    status: "1", mchId: MERCHANT, amount: "10.00", ...over,
   };
   fields.sign = xsdFormSignature(fields, SECRET);
   return new URLSearchParams(fields).toString();
@@ -113,8 +113,12 @@ test("xsd callback verification: good sign, bad sign, pending, wrong merchant", 
     () => verifyXsdCallback({ rawBody: tampered, merchantId: MERCHANT, merchantSecret: SECRET }),
     (error) => error.code === "callback_signature_invalid");
   assert.throws(
-    () => verifyXsdCallback({ rawBody: xsdBody({ status: "00" }), merchantId: MERCHANT, merchantSecret: SECRET }),
+    () => verifyXsdCallback({ rawBody: xsdBody({ status: "-1" }), merchantId: MERCHANT, merchantSecret: SECRET }),
     (error) => error.code === "payment_not_succeeded");
+  // Query-interface success status "3" is not a callback success.
+  assert.throws(
+    () => verifyXsdCallback({ rawBody: xsdBody({ status: "3" }), merchantId: MERCHANT, merchantSecret: SECRET }),
+    (error) => error.code === "payment_reconciliation_required");
   assert.throws(
     () => verifyXsdCallback({ rawBody: xsdBody({ mchId: "other-merchant" }), merchantId: MERCHANT, merchantSecret: SECRET }),
     (error) => error.code === "callback_body_invalid");
@@ -196,17 +200,22 @@ test("xsd callback half-open production gate credits zero", async (t) => {
   assert.equal(await paidUnits(f.db), before);
 });
 
-test("production scheduler tick leaves entitlement commands pending; subscription stays synthetic-only", async (t) => {
+test("checkout and scheduler stay synthetic-only in production; subscription stays synthetic-only", async (t) => {
   const f = await paymentFixture(t);
   const env = prodEnv(f.db, { CONTROL_PLANE_WRITE_TOKEN: "synthetic-write-token-0001" });
   const tick = await handleSchedulerTick(new Request(
     "https://worker.invalid/v1/internal/checkout/scheduler/tick",
     { method: "POST", headers: { authorization: "Bearer synthetic-write-token-0001" } }),
     env, { notifier: { notify: async () => { throw new Error("must not deliver"); } } });
-  assert.equal(tick.status, 200);
-  const body = await tick.json();
-  assert.equal(body.scheduler.fulfillmentSkippedNoNotifier, true);
-  assert.equal(body.scheduler.commandsDelivered, 0);
+  // Capture still depends on synthetic fixture quote grants, so the
+  // scheduler must not run under the production gate yet.
+  assert.equal(tick.status, 503);
+
+  const quote = await handleIssueQuote(new Request(
+    "https://worker.invalid/v1/me/checkout/quote",
+    { method: "POST", headers: { "idempotency-key": "quote-key-0000000001" },
+      body: JSON.stringify({ offerRef: "offer1" }) }), env);
+  assert.equal(quote.status, 503);
 
   const distribute = await handleSubscriptionDistribute(new Request(
     "https://worker.invalid/v1/internal/subscription/distribute",
