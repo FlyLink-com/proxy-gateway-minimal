@@ -85,6 +85,7 @@ const registrationCopy = {
     verificationRequired: "Enter the email verification code first.",
     verificationSendError: "Email verification failed to send.",
     submitError: "Registration submission failed.",
+    registrationDisabled: "Registration is temporarily paused. Please contact support to have an account created for you.",
     submitting: "Submitting",
     existingAccountPrefix: "Already have an account?",
     existingAccountAction: "Sign in",
@@ -150,6 +151,7 @@ const registrationCopy = {
     verificationRequired: "请先填写邮箱验证码。",
     verificationSendError: "邮箱验证码发送失败。",
     submitError: "注册提交失败。",
+    registrationDisabled: "注册暂时暂停，请联系支持由管理员为您开通账户。",
     submitting: "提交中",
     existingAccountPrefix: "已有账户？",
     existingAccountAction: "登录",
@@ -260,7 +262,7 @@ export function UserRegistrationPage({ portalClient }: UserRegistrationPageProps
       setEmailVerificationCode("");
       setStep("verify");
     } catch (caughtError) {
-      setError(errorMessage(caughtError, copy.verificationSendError));
+      setError(caughtError instanceof Error && caughtError.message === "registration_disabled" ? copy.registrationDisabled : errorMessage(caughtError, copy.verificationSendError));
     } finally {
       setVerificationPending(false);
     }
@@ -309,7 +311,7 @@ export function UserRegistrationPage({ portalClient }: UserRegistrationPageProps
         window.location.assign(portalRoutePath("login"));
       } else redirectToPortal();
     } catch (caughtError) {
-      setError(errorMessage(caughtError, copy.submitError));
+      setError(caughtError instanceof Error && caughtError.message === "registration_disabled" ? copy.registrationDisabled : errorMessage(caughtError, copy.submitError));
     } finally {
       setPending(false);
     }
