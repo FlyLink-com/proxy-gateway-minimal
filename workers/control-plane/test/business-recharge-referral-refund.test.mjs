@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createSign, generateKeyPairSync, webcrypto } from "node:crypto";
+import { createHmac, createSign, generateKeyPairSync, webcrypto } from "node:crypto";
 import { fixture } from "./fixtures/checkout-fixture.mjs";
 import { resetCognitoJwksCacheForTests } from "../src/cognito-verifier.mjs";
 import {
@@ -8,6 +8,7 @@ import {
   handleRefundCheckout,
 } from "../src/business-write-routes.mjs";
 import { syntheticCallbackSignature } from "../src/commerce/recharge-referral-refund-isolated.mjs";
+import { legacyLoadDigest } from "../src/money-digest-construction.mjs";
 
 globalThis.crypto ??= webcrypto;
 
@@ -56,16 +57,16 @@ async function setup(t) {
       amount_minor INTEGER NOT NULL, currency TEXT NOT NULL, status TEXT NOT NULL)`,
     `CREATE TABLE platform_payment_orders (
       payment_order_ref TEXT PRIMARY KEY, account_id TEXT NOT NULL, offer_ref TEXT NOT NULL,
-      create_idempotency_key TEXT NOT NULL, create_request_digest TEXT NOT NULL,
+      create_idempotency_key_digest TEXT NOT NULL, create_request_digest TEXT NOT NULL,
       expected_paid_coin_units INTEGER NOT NULL, amount_minor INTEGER NOT NULL,
       currency TEXT NOT NULL, status TEXT NOT NULL, latest_receipt_ref TEXT,
       wallet_operation_ref TEXT, wallet_lot_ref TEXT,
       expires_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-      UNIQUE(account_id, create_idempotency_key))`,
+      UNIQUE(account_id, create_idempotency_key_digest))`,
     `CREATE TABLE platform_payment_receipts (
       receipt_ref TEXT PRIMARY KEY, payment_order_ref TEXT NOT NULL,
       receipt_type TEXT NOT NULL, canonical_state TEXT NOT NULL,
-      provider_event_ref TEXT, event_dedupe_key TEXT UNIQUE,
+      provider_event_ref TEXT, event_dedupe_key_digest TEXT UNIQUE,
       amount_minor INTEGER NOT NULL, currency TEXT NOT NULL, accepted_at TEXT NOT NULL)`,
     `CREATE TABLE platform_referral_policies (
       policy_ref TEXT NOT NULL, version INTEGER NOT NULL, effective_at TEXT NOT NULL UNIQUE,
@@ -272,4 +273,50 @@ test("capture-after refund returns consumed units, revokes entitlement, replays 
     userRequest("/v1/me/checkout/refund", { orderRef: "order_r" }, "refund-key-00002"), env, options);
   assert.equal(second.status, 409);
   assert.equal((await second.json()).error.code, "order_already_refunded");
+});
+
+test("legacy loaded order and receipt digests replay-hit under production codec", async (t) => {
+  const { env, db } = await setup(t);
+  const key = "synthetic-money-digest-key-00000001";
+  env.MONEY_DIGEST_HMAC_KEY = key;
+  const now = new Date().toISOString();
+  const requestDigest = createHmac("sha256", "isolated fixtures only: not a migration key")
+    .update("create_recharge_order\0acct\0recharge100").digest("hex");
+  const orderDigest = await legacyLoadDigest({
+    key, table: "platform_payment_orders",
+    column: "create_idempotency_key", raw: "recharge-key-legacy",
+  });
+  await db.prepare(`INSERT INTO platform_payment_orders VALUES
+    ('payorder_legacy','acct','recharge100',?,?,100,1000,'CNY','created',
+     NULL,NULL,NULL,?,?,?)`)
+    .bind(orderDigest, requestDigest, now, now, now).run();
+  const replay = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, "recharge-key-legacy"),
+    env, options);
+  assert.equal(replay.status, 200);
+  assert.equal((await replay.json()).paymentOrder.ref, "payorder_legacy");
+  assert.equal(replay.headers.get("idempotency-replayed"), "true");
+
+  const receiptDigest = await legacyLoadDigest({
+    key, table: "platform_payment_receipts",
+    column: "event_dedupe_key", raw: "evt-legacy",
+  });
+  await db.prepare(`INSERT INTO platform_payment_receipts VALUES
+    ('payreceipt_legacy','payorder_legacy','callback','payment_succeeded',
+     'evt-legacy',?,1000,'CNY',?)`).bind(receiptDigest, now).run();
+  const fields = {
+    paymentOrderRef: "payorder_legacy", providerEventRef: "evt-legacy",
+    amountMinor: 1000, currency: "CNY",
+  };
+  const before = await db.prepare(
+    `SELECT coalesce(sum(available_units),0) AS units FROM platform_coin_lots
+     WHERE wallet_ref='wallet' AND coin_type='paid_coins'`).first();
+  const callbackReplay = await handleRechargeCallback(
+    callbackRequest(fields, syntheticCallbackSignature(SECRET, fields)), env);
+  assert.equal(callbackReplay.status, 200);
+  assert.equal(callbackReplay.headers.get("idempotency-replayed"), "true");
+  const after = await db.prepare(
+    `SELECT coalesce(sum(available_units),0) AS units FROM platform_coin_lots
+     WHERE wallet_ref='wallet' AND coin_type='paid_coins'`).first();
+  assert.equal(after.units, before.units);
 });

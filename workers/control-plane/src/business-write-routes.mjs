@@ -382,6 +382,7 @@ export async function handleCreateRechargeOrder(request, env, options) {
       db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.gateMode, accountId: gate.accountId,
       offerRef: gate.value, idempotencyKey: gate.idempotencyKey,
       identity: gate.identity,
+      receiptCodec: moneyReceiptCodecFromEnv(env),
     });
     return jsonResponse(result.replayed ? 200 : 201,
       { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
@@ -453,6 +454,7 @@ export async function handleRechargeCallback(request, env) {
       amountMinor: parsed.amountMinor, currency: parsed.currency,
       signature: request.headers.get("x-synthetic-signature"),
       secret: env.SYNTHETIC_CALLBACK_SECRET,
+      receiptCodec: moneyReceiptCodecFromEnv(env),
     });
     return jsonResponse(200,
       { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
@@ -660,6 +662,7 @@ export async function handleXsdRechargeCallback(request, env) {
       providerEventRef: fact.providerEventRef,
       amountMinor: fact.amountMinor, currency: fact.currency,
       verifiedBy: "xsd",
+      receiptCodec: moneyReceiptCodecFromEnv(env),
     });
     return jsonResponse(200,
       { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
