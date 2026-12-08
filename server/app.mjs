@@ -34,6 +34,7 @@ import {
 import { subscriptionRoutes } from "./routes/subscription.mjs";
 import { publicLeadRoutes } from "./routes/public-leads.mjs";
 import { userPortalRoutes } from "./routes/user-portal.mjs";
+import { createPortalReadProxyHandler, PORTAL_READ_PROXY_PATHS } from "./routes/portal-read-proxy.mjs";
 import { createPortalBrowserSessionTransport } from "./services/platform/portal-browser-session-transport.mjs";
 import { portalCoinCommerceRoutes } from "./routes/portal-coin-commerce.mjs";
 import { createPortalCoinWalletRouter } from "./routes/portal-coin-wallet.mjs";
@@ -555,6 +556,24 @@ export function createApp(state, options = {}) {
     app.use(dataPlaneAgentRoutes(state, {
       resolveClientIpFn: clientIpResolver
     }));
+  }
+  // Identity sync-cut BFF read proxy: mounted only when the relay
+  // ingress key is configured (switch-time server env). Unconfigured =
+  // routes absent, existing behavior unchanged. The handler enforces
+  // its own Bearer + GET whitelist; Worker verifies the Cognito token.
+  const portalReadProxyEnv = options.portalReadProxyEnv ?? process.env;
+  if (portalReadProxyEnv.PORTAL_READ_RELAY_INGRESS_KEY) {
+    const portalReadProxy = createPortalReadProxyHandler({
+      env: portalReadProxyEnv,
+      fetchImpl: options.portalReadProxyFetch,
+    });
+    app.use((req, res, next) => {
+      if (PORTAL_READ_PROXY_PATHS.includes(req.path)) {
+        void portalReadProxy(req, res);
+        return;
+      }
+      next();
+    });
   }
   app.use(createAuthMiddleware({
     token: state.consoleToken,

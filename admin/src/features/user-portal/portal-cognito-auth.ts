@@ -10,8 +10,11 @@
 //      (/api/read/v1/*) with the access token as Bearer; the browser
 //      never holds the relay ingress key or Access credentials.
 //
-// This module is NOT wired into the login page yet. Wiring happens at
-// the identity switch, together with registration closure (option A).
+// Wiring (identity sync-cut): the login page reaches this module only
+// when VITE_PORTAL_COGNITO_LOGIN_ENABLED=true at build time. Default
+// off keeps BWH password-session login exactly as before; flipping the
+// flag is part of the identity switch, together with registration
+// closure (option A) and the BFF ingress key on the server.
 import {
   AuthenticationDetails,
   CognitoRefreshToken,
@@ -26,7 +29,23 @@ export const PORTAL_COGNITO_CONFIG = Object.freeze({
   bootstrapClientId: "2tpmd7u9phuh5bgddibtumeaps",
 });
 
+export function isPortalCognitoLoginEnabled(
+  env: { VITE_PORTAL_COGNITO_LOGIN_ENABLED?: unknown } = import.meta.env as { VITE_PORTAL_COGNITO_LOGIN_ENABLED?: unknown },
+): boolean {
+  return env.VITE_PORTAL_COGNITO_LOGIN_ENABLED === "true"
+    || env.VITE_PORTAL_COGNITO_LOGIN_ENABLED === true;
+}
+
 const REFRESH_STORAGE_KEY = "portal-cognito-refresh-v1";
+const EMAIL_STORAGE_KEY = "portal-cognito-email-v1";
+
+export function readStoredPortalCognitoEmail(): string | null {
+  try {
+    return sessionStorage.getItem(EMAIL_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
 
 export class PortalCognitoChallengeError extends Error {
   readonly challengeName: string;
@@ -104,6 +123,7 @@ export function srpLogin(
         const refresh = session.getRefreshToken().getToken();
         try {
           sessionStorage.setItem(REFRESH_STORAGE_KEY, refresh);
+          sessionStorage.setItem(EMAIL_STORAGE_KEY, email);
         } catch {
           // Storage unavailable: session lives in memory only.
         }
@@ -175,6 +195,7 @@ export function refreshPortalSession(
 export function clearPortalCognitoSession(): void {
   try {
     sessionStorage.removeItem(REFRESH_STORAGE_KEY);
+    sessionStorage.removeItem(EMAIL_STORAGE_KEY);
   } catch {
     // ignore
   }

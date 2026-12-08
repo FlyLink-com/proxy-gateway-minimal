@@ -12,6 +12,14 @@ import type {
   UserPortalClient
 } from "./user-portal-types";
 import { createPortalBrowserFetch, readCookieSession, withPortalAuthLock } from "./portal-browser-session";
+import {
+  clearPortalCognitoSession,
+  isPortalCognitoLoginEnabled,
+  portalCognitoLogin,
+  portalReadFetch,
+  readStoredPortalCognitoEmail,
+  refreshPortalSession,
+} from "./portal-cognito-auth";
 import { createPortalReferralClient, type PortalReferralClient } from "./referrals/referral-client";
 import {
   backendFactor,
@@ -207,6 +215,42 @@ export function createHttpUserPortalClient(
   const now = options.now ?? (() => new Date());
   const rechargeActionOrigins = rechargeTrustedActionOrigins(options);
 
+  // Identity sync-cut: flag on = Cognito is login authority and reads
+  // go through the same-origin BFF; no BWH session is created (no dual
+  // recognition). Flag off (default) = existing BWH paths untouched.
+  const cognitoEnabled = options.cognitoLoginEnabled ?? isPortalCognitoLoginEnabled();
+  const cognitoLogin = options.cognitoLogin
+    ?? ((email: string, password: string) => portalCognitoLogin(email, password, options.fetchFn ?? fetch));
+  const cognitoRefresh = options.cognitoRefresh ?? refreshPortalSession;
+  const cognitoRead = options.cognitoReadFetch
+    ?? ((path: string, accessToken: string) => portalReadFetch(path, accessToken, options.fetchFn ?? fetch));
+  const cognitoStoredEmail = options.cognitoStoredEmail ?? readStoredPortalCognitoEmail;
+  const cognitoClear = options.cognitoClearSession ?? clearPortalCognitoSession;
+
+  async function cognitoSessionFromToken(
+    email: string,
+    token: { accessToken: string; expiresAtMs: number },
+  ): Promise<PortalSession> {
+    const response = await cognitoRead("/api/read/v1/me", token.accessToken);
+    if (!response.ok) throw portalError("登录状态确认失败，请重新登录。");
+    const body = (await response.json().catch(() => ({}))) as {
+      account?: { id?: unknown; status?: unknown };
+    };
+    const accountId = typeof body.account?.id === "string" ? body.account.id : "";
+    if (!accountId || body.account?.status !== "active") {
+      throw portalError("登录状态确认失败，请重新登录。");
+    }
+    return {
+      status: "authenticated_preview",
+      expiresAt: new Date(token.expiresAtMs).toISOString(),
+      userRef: accountId,
+      displayName: email,
+      authMode: "password",
+      registeredAt: now().toISOString(),
+      safety: { noAdminApi: true, noPublicAuthActivated: true, noRawPasswordReturned: true },
+    };
+  }
+
   async function createSession(
     accountId: string,
     code: string,
@@ -223,11 +267,25 @@ export function createHttpUserPortalClient(
 
   return {
     async restoreSession() {
+      if (cognitoEnabled) {
+        const email = cognitoStoredEmail();
+        if (!email) return null;
+        try {
+          return await cognitoSessionFromToken(email, await cognitoRefresh(email));
+        } catch {
+          cognitoClear();
+          return null;
+        }
+      }
       const body = await jsonRequest(fetchFn, endpoint(baseUrl, "/api/portal/browser-session"), { method: "GET" });
       if (!Object.hasOwn(body, "session")) throw portalError("Portal session is invalid.");
       return body.session === null ? null : readCookieSession(body.session);
     },
     async logout(input) {
+      if (cognitoEnabled) {
+        cognitoClear();
+        return;
+      }
       await withPortalAuthLock(async () => {
         const body = await jsonRequest(fetchFn, endpoint(baseUrl, "/api/portal/browser-session/logout"), {
           method: "POST", headers: portalSessionHeaders(input.sessionRef), body: "{}",
@@ -322,6 +380,11 @@ export function createHttpUserPortalClient(
       }
       if (input.mode === "password") {
         const accountId = requiredText(input.accountId, "请输入电子邮箱。");
+        if (cognitoEnabled) {
+          const password = requiredText(input.password, "请输入密码。");
+          const token = await withPortalAuthLock(() => cognitoLogin(accountId, password));
+          return cognitoSessionFromToken(accountId, token);
+        }
         const body = await withPortalAuthLock(() => jsonRequest(fetchFn, endpoint(baseUrl, "/api/portal/password/session"), {
           method: "POST",
           body: JSON.stringify({
