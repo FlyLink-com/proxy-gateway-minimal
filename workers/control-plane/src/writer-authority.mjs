@@ -49,6 +49,20 @@ export class WriterAuthorityRepository {
     return { authority: row.authority, phase: row.phase, epoch: row.epoch };
   }
 
+  // Server-side epoch injection (Yi 2026-12-08, recommended path):
+  // business write routes read the current epoch from the D1
+  // authority row instead of trusting a caller-supplied header.
+  // Fails closed unless D1 is the active writer; the epoch-fenced
+  // batch gate still re-checks atomically at write time, so an
+  // authority change between this read and the batch aborts.
+  async currentWritableEpoch() {
+    const state = await this.current();
+    if (state.authority !== "D1" || state.phase !== "D1_ACTIVE") {
+      throw new WriterAuthorityError("writer_authority_not_d1");
+    }
+    return state.epoch;
+  }
+
   async assertWritable(epoch) {
     if (!Number.isSafeInteger(epoch) || epoch < 1 || epoch > MAX_WRITER_EPOCH) {
       throw new WriterAuthorityError("writer_epoch_required");
@@ -87,4 +101,11 @@ export function classifyAuthorityBatchFailure(error) {
     return new WriterAuthorityError("writer_authority_unavailable");
   }
   return null;
+}
+
+export async function resolveServerEpoch(db) {
+  if (!db || typeof db.prepare !== "function" || typeof db.batch !== "function") {
+    throw new WriterAuthorityError("writer_authority_unavailable");
+  }
+  return new WriterAuthorityRepository(db).currentWritableEpoch();
 }

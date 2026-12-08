@@ -263,7 +263,13 @@ test("capture-after refund returns consumed units, revokes entitlement, replays 
   const entitlement = await db.prepare(
     "SELECT status FROM platform_entitlements WHERE id='ent_r'").first();
   assert.equal(entitlement.status, "revoked");
+  // Accepted semantics: the commerce order status is not rewritten
+  // by a refund; the refund record carries the fact.
+  const order = await db.prepare(
+    "SELECT payment_status FROM platform_coin_commerce_orders WHERE order_ref='order_r'").first();
+  assert.equal(order.payment_status, "captured");
   const second = await handleRefundCheckout(
     userRequest("/v1/me/checkout/refund", { orderRef: "order_r" }, "refund-key-00002"), env, options);
   assert.equal(second.status, 409);
+  assert.equal((await second.json()).error.code, "order_already_refunded");
 });

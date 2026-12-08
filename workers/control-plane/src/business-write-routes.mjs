@@ -33,14 +33,17 @@
 // inside confirmCheckoutIsolated). Without both, it fails closed 503,
 // so mounting the route cannot accept production traffic by accident.
 //
-// Epoch: the caller supplies x-writer-epoch, mirroring the existing
-// bounded-write route. How a browser user write obtains the epoch
-// (internal injection model) is undecided; that decision gates any
-// production enablement of this route.
+// Epoch: resolved server-side from the D1 writer authority row on
+// every request (Yi 2026-12-08 recommended path). Callers do not
+// supply x-writer-epoch on business routes; a stale or forged
+// header is ignored. The epoch-fenced batch gate still re-checks
+// atomically, so an authority flip mid-request aborts the write.
+// The Agent protocol routes keep the header fence on purpose: a
+// stale agent must be detected, not silently re-epoch'd.
 
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { isWriteAuthorized } from "./auth.mjs";
-import { parseWriterEpoch, WriterAuthorityError } from "./writer-authority.mjs";
+import { resolveServerEpoch, WriterAuthorityError } from "./writer-authority.mjs";
 
 // The commerce confirm module (and the shared server domain modules it
 // imports) uses node:crypto, which the Worker runtime cannot evaluate
@@ -144,7 +147,7 @@ function domainError(error) {
 
 // POST /v1/me/checkout/confirm { quoteRef }
 // Headers: Authorization: Bearer <Cognito access token>,
-// Idempotency-Key, x-writer-epoch. The account always comes from the
+// Idempotency-Key. Epoch is server-injected. The account always comes from the
 // verified token's D1 binding, never from the request body.
 export async function handleConfirmCheckout(request, env, options) {
   if (request.method !== "POST") {
@@ -159,7 +162,7 @@ export async function handleConfirmCheckout(request, env, options) {
   }
   let epoch;
   try {
-    epoch = parseWriterEpoch(request.headers.get("x-writer-epoch"));
+    epoch = await resolveServerEpoch(env?.CONTROL_DB);
   } catch (error) {
     return domainError(error);
   }
@@ -224,7 +227,7 @@ async function gatedWrite(request, env, options, field) {
   }
   let epoch;
   try {
-    epoch = parseWriterEpoch(request.headers.get("x-writer-epoch"));
+    epoch = await resolveServerEpoch(env?.CONTROL_DB);
   } catch (error) {
     return { response: domainError(error) };
   }
@@ -306,8 +309,8 @@ export async function handleCancelCheckout(request, env, options) {
 }
 
 // POST /v1/internal/checkout/scheduler/tick — manual scheduler
-// trigger (internal write token, synthetic isolation gate, epoch
-// header). Runs one tick: expired-hold recovery, due claim/capture,
+// trigger (internal write token, synthetic isolation gate,
+// server-injected epoch). Runs one tick: expired-hold recovery, due claim/capture,
 // and fulfillment delivery. The desired-state notifier is injected
 // by the composition root (options.notifier); the mounted route has
 // none, so fulfillment commands stay pending and are never faked as
@@ -324,7 +327,7 @@ export async function handleSchedulerTick(request, env, options) {
   }
   let epoch;
   try {
-    epoch = parseWriterEpoch(request.headers.get("x-writer-epoch"));
+    epoch = await resolveServerEpoch(env?.CONTROL_DB);
   } catch (error) {
     return domainError(error);
   }
@@ -382,7 +385,8 @@ export async function handleRefundCheckout(request, env, options) {
 }
 
 // POST /v1/internal/recharge/callback — synthetic payment callback.
-// No Cognito (provider surface); synthetic isolation gate, epoch and
+// No Cognito (provider surface); synthetic isolation gate,
+// server-injected epoch and
 // HMAC signature over the canonical fields are required. The secret
 // is a fixture env value, never a real provider credential.
 export async function handleRechargeCallback(request, env) {
@@ -394,7 +398,7 @@ export async function handleRechargeCallback(request, env) {
   }
   let epoch;
   try {
-    epoch = parseWriterEpoch(request.headers.get("x-writer-epoch"));
+    epoch = await resolveServerEpoch(env?.CONTROL_DB);
   } catch (error) {
     return domainError(error);
   }
@@ -450,7 +454,7 @@ export async function handleReferralStep(request, env, step) {
   }
   let epoch;
   try {
-    epoch = parseWriterEpoch(request.headers.get("x-writer-epoch"));
+    epoch = await resolveServerEpoch(env?.CONTROL_DB);
   } catch (error) {
     return domainError(error);
   }
@@ -485,7 +489,7 @@ export async function handleReferralStep(request, env, step) {
 }
 
 // Internal subscription/metering surface: write token + synthetic
-// isolation gate + epoch. Distribution is a system command (the
+// isolation gate + server-injected epoch. Distribution is a system command (the
 // entitlement already exists); metering is a collector observation.
 // Neither accepts production traffic while the gate is synthetic.
 async function internalJson(request, env) {
@@ -500,7 +504,7 @@ async function internalJson(request, env) {
   }
   let epoch;
   try {
-    epoch = parseWriterEpoch(request.headers.get("x-writer-epoch"));
+    epoch = await resolveServerEpoch(env?.CONTROL_DB);
   } catch (error) {
     return { response: domainError(error) };
   }

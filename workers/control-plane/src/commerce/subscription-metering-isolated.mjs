@@ -22,8 +22,11 @@
 //   (cursor epoch + 1, no sample), zero delta advances the cursor,
 //   otherwise the delta sample (BWH sample-digest formula), the
 //   rollup increment and the cursor advance land in one batch.
-//   Sample retention / load policy for the production
-//   usage_samples table is undecided and not set here.
+//   Retention/load policy (Yi 2026-12-08 recommended path): only
+//   rollups and cursors migrate; samples are kept 90 days by
+//   default (configurable via USAGE_SAMPLE_RETENTION_DAYS) and
+//   pruned by pruneUsageSamplesIsolated. Rollups/cursors are
+//   never pruned by that path.
 //
 // Isolation: synthetic marker + epoch-fenced batch on every write,
 // fail-closed on missing tables/bindings. Real node delivery, real
@@ -484,4 +487,37 @@ export async function recordCumulativeUsageIsolated({
     if (error?.code) throw error;
     reject("metering_not_recorded");
   }
+}
+
+// Usage sample retention: 90 days default, configurable. Only
+// samples age out; rollups (the cumulative projection) and cursors
+// (the delta baseline) are retained, matching the migration policy
+// of moving rollup/cursor only.
+export const DEFAULT_USAGE_SAMPLE_RETENTION_DAYS = 90;
+
+export function parseUsageSampleRetentionDays(value) {
+  if (value === undefined || value === null || value === "") {
+    return DEFAULT_USAGE_SAMPLE_RETENTION_DAYS;
+  }
+  const days = typeof value === "number" ? value : Number(value);
+  if (!Number.isSafeInteger(days) || days < 1 || days > 3650) {
+    reject("invalid_usage_retention_days");
+  }
+  return days;
+}
+
+export async function pruneUsageSamplesIsolated({
+  db, epoch, retentionDays, now = new Date(),
+} = {}) {
+  await assertIsolated(db, epoch);
+  const days = parseUsageSampleRetentionDays(retentionDays);
+  const at = now instanceof Date ? now : new Date(now);
+  if (!Number.isFinite(at.getTime())) reject("invalid_observed_at");
+  const cutoff = new Date(at.getTime() - days * 86_400_000).toISOString();
+  const f = createEpochFencedD1(db, epoch);
+  const results = await f.batch([f.prepare(
+    `DELETE FROM platform_usage_samples
+     WHERE observed_at < ? AND ${markerGuard}`).bind(cutoff)]);
+  const deleted = results?.[0]?.meta?.changes ?? results?.[0]?.changes ?? 0;
+  return { retentionDays: days, cutoff, deleted };
 }
