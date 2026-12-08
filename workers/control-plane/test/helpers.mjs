@@ -25,6 +25,7 @@ const migrationPaths = [
   fileURLToPath(new URL("../migrations/0005_writer_authority_guard_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0006_writer_authority_insert_guard_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0007_c1_delta_progress_guard_slice.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0008_cognito_identity_bindings_slice.sql", import.meta.url)),
 ];
 
 // Split a migration file into statements the same way applyMigration does.

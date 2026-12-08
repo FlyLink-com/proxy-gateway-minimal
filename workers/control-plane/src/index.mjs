@@ -8,6 +8,10 @@
 //                                 protected bounded write: issue one
 //                                 second-factor challenge under a
 //                                 required Idempotency-Key header
+//   GET  /v1/me                   Cognito access token + D1 binding,
+//                                 bound account projection
+//   GET  /v1/me/wallet            Cognito + binding, wallet projection
+//   GET  /v1/me/entitlements      Cognito + binding, entitlement list
 //
 // Read routes require `Authorization: Bearer <token>` with the
 // CONTROL_PLANE_READ_TOKEN secret/var; the write route requires the
@@ -40,6 +44,7 @@ import { createPortalSession, logoutPortalSession } from "./portal-auth.mjs";
 import { AdminAuthState } from "./admin-auth-state.mjs";
 import { PortalAuthState } from "./portal-auth-state.mjs";
 import { startAdminLogin, completeAdminLogin, getAdminSession, logoutAdminSession } from "./admin-auth.mjs";
+import { handleMe, handleMyWallet, handleMyEntitlements } from "./business-read-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -294,6 +299,12 @@ export default {
       if (pathname === "/v1/auth/admin/callback") return await completeAdminLogin(request, env);
       if (pathname === "/v1/auth/admin/identity") return await getAdminSession(request, env);
       if (pathname === "/v1/auth/admin/logout") return await logoutAdminSession(request, env);
+      // Worker business takeover (read skeleton): Cognito serves the
+      // Worker directly; no BWH identity route. Read-only projections
+      // for the bound account; no business write path is mounted here.
+      if (pathname === "/v1/me") return await handleMe(request, env);
+      if (pathname === "/v1/me/wallet") return await handleMyWallet(request, env);
+      if (pathname === "/v1/me/entitlements") return await handleMyEntitlements(request, env);
       if (pathname === "/v1/agent/desired-state") {
         if (request.method !== "GET") {
           return jsonError(405, "method_not_allowed", "method not allowed");
