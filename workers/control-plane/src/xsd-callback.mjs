@@ -35,7 +35,8 @@ export function xsdFormSignature(fields, merchantSecret) {
     .join("&");
   // XSD protocol mandates MD5 form signing; not a general-purpose
   // hash choice. Verified with timingSafeEqual before crediting.
-  const hash = createHash("md5"); // codeql[js/weak-cryptographic-algorithm]
+  // codeql[js/weak-cryptographic-algorithm]
+  const hash = createHash("md5");
   return hash.update(`${text}${merchantSecret}`, "utf8").digest("hex");
 }
 
