@@ -17,6 +17,7 @@ import {
   isPortalCognitoLoginEnabled,
   portalCognitoLogin,
   portalReadFetch,
+  portalWriteFetch,
   readStoredPortalCognitoEmail,
   refreshPortalSession,
 } from "./portal-cognito-auth";
@@ -279,6 +280,63 @@ function adaptCognitoReadBody(path: string, body: unknown): unknown {
   return body;
 }
 
+// Flag-on money-write routing (money batch): exactly four user
+// writes map to the BFF write proxy. Anything else (Admin money
+// writes, refund, subscription delivery, adsClick-bearing confirm,
+// malformed body/key) returns null and fails closed locally.
+function mapCognitoMoneyWrite(
+  path: string,
+  init: RequestInit,
+): { path: string; idempotencyKey: string; body: Record<string, string> } | null {
+  let body: unknown;
+  try { body = JSON.parse(typeof init.body === "string" ? init.body : ""); }
+  catch { return null; }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  const record = body as Record<string, unknown>;
+  const headers = (init.headers ?? {}) as Record<string, string>;
+  const headerKey = headers["Idempotency-Key"] ?? headers["idempotency-key"] ?? "";
+  const keyOk = (key: unknown): key is string =>
+    typeof key === "string" && /^[A-Za-z0-9._:-]{16,128}$/.test(key);
+  const refOk = (value: unknown): value is string =>
+    typeof value === "string" && value.length >= 1 && value.length <= 128;
+  const keys = Object.keys(record).sort().join(",");
+  if (path === "/api/portal/commerce/checkout-preview" && keys === "offerRef"
+      && refOk(record.offerRef)) {
+    // Preview has no caller key; each preview mints a fresh quote.
+    return {
+      path: "/api/write/v1/me/checkout/quote",
+      idempotencyKey: `quote-${crypto.randomUUID()}`,
+      body: { offerRef: record.offerRef },
+    };
+  }
+  if (path === "/api/portal/commerce/orders" && keys === "quoteRef"
+      && refOk(record.quoteRef) && keyOk(headerKey)) {
+    return {
+      path: "/api/write/v1/me/checkout/confirm",
+      idempotencyKey: headerKey,
+      body: { quoteRef: record.quoteRef },
+    };
+  }
+  const cancel = /^\/api\/portal\/commerce\/orders\/([^/]+)\/cancel$/.exec(path);
+  if (cancel && keys === "" && refOk(cancel[1]) && keyOk(headerKey)) {
+    return {
+      path: "/api/write/v1/me/checkout/cancel",
+      idempotencyKey: headerKey,
+      body: { orderRef: cancel[1] },
+    };
+  }
+  if (path === "/api/portal/coins/recharge/orders"
+      && keys === "idempotencyKey,offerRef"
+      && refOk(record.offerRef) && keyOk(record.idempotencyKey)) {
+    return {
+      path: "/api/write/v1/me/recharge/orders",
+      idempotencyKey: record.idempotencyKey,
+      body: { offerRef: record.offerRef },
+    };
+  }
+  return null;
+}
+
 export function createHttpUserPortalClient(
   options: HttpUserPortalClientOptions = {}
 ): UserPortalClient & {
@@ -313,6 +371,9 @@ export function createHttpUserPortalClient(
   const cognitoRefresh = options.cognitoRefresh ?? refreshPortalSession;
   const cognitoRead = options.cognitoReadFetch
     ?? ((path: string, accessToken: string) => portalReadFetch(path, accessToken, options.fetchFn ?? fetch));
+  const cognitoWrite = options.cognitoWriteFetch
+    ?? ((path: string, accessToken: string, idempotencyKey: string, body: Record<string, string>) =>
+      portalWriteFetch(path, accessToken, idempotencyKey, body, options.fetchFn ?? fetch));
   const cognitoStoredEmail = options.cognitoStoredEmail ?? readStoredPortalCognitoEmail;
   const cognitoClear = options.cognitoClearSession ?? clearPortalCognitoSession;
 
@@ -348,16 +409,27 @@ export function createHttpUserPortalClient(
   }
 
   // Fetch handed to the commerce/wallet/referral/recharge sub-clients in
-  // flag-on mode. Mapped GETs go to the BFF with the Cognito Bearer token;
-  // writes and unmapped reads get a local 503 and never reach the network.
+  // flag-on mode. Mapped GETs go to the BFF read proxy; the four user
+  // money writes go to the BFF write proxy (Worker production gate);
+  // every other write/read gets a local 503 and never reaches the
+  // network. No BWH fallback, no dual write. Worker write responses
+  // pass through; strict client parsers fail closed where the Worker
+  // projection does not yet cover the BWH shape.
   const cognitoGateFetch: typeof fetch = async (input, init = {}) => {
     const unavailable = () => new Response(
       JSON.stringify({ error: "business_unavailable" }),
       { status: 503, headers: { "content-type": "application/json" } },
     );
     const method = (init.method ?? "GET").toUpperCase();
-    if (method !== "GET") return unavailable();
     const url = new URL(String(input), "http://localhost");
+    if (method === "POST") {
+      const mappedWrite = mapCognitoMoneyWrite(url.pathname, init);
+      if (!mappedWrite) return unavailable();
+      return cognitoWrite(
+        mappedWrite.path, await cognitoAccessToken(),
+        mappedWrite.idempotencyKey, mappedWrite.body);
+    }
+    if (method !== "GET") return unavailable();
     // Commerce model is config-derived and deliberately not on the Worker
     // read surface; legacy is the read-only degradation that lets the
     // authenticated shell hydrate. Writes remain closed either way.

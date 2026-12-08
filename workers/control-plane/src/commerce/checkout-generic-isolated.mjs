@@ -26,6 +26,7 @@
 import { createHmac } from "node:crypto";
 import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
 import { WriterAuthorityRepository, WriterAuthorityError } from "../writer-authority.mjs";
+import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import { readCheckoutLotPlan } from "./checkout-lot-parity.mjs";
 import {
   applyCoinDiscount, canonicalCommerceRequestDigest, deriveCommerceOperationRefs,
@@ -44,10 +45,9 @@ const offerFields = ["offer_ref", "offer_version_ref", "version", "status", "cat
   "monthly_traffic_gb", "traffic_gb", "never_expires", "discount_basis_points"];
 function reject(code) { throw Object.assign(new Error(code), { code }); }
 
-async function assertIsolated(db, epoch) {
-  const marker = await db.prepare("SELECT mode FROM checkout_candidate_marker WHERE singleton=1")
-    .first().catch(() => null);
-  if (marker?.mode !== "synthetic_only") reject("checkout_isolation_required");
+async function assertIsolated(db, epoch, gateMode = "synthetic") {
+  try { await assertGateMarker(db, gateMode); }
+  catch (error) { reject(error?.code ?? "checkout_isolation_required"); }
   await new WriterAuthorityRepository(db).assertWritable(epoch);
 }
 
@@ -100,9 +100,9 @@ function offerFromRow(row) {
 // request replays the same quote instead of minting a second one.
 export async function issueQuoteIsolated({
   db, epoch, accountId, offerRef, idempotencyKey, actor, identity = null,
-  receiptCodec = null, discountBasisPoints = 0, quoteTtlMs = QUOTE_TTL_MS,
+  receiptCodec = null, discountBasisPoints = 0, quoteTtlMs = QUOTE_TTL_MS, gateMode = "synthetic",
 }) {
-  await assertIsolated(db, epoch);
+  await assertIsolated(db, epoch, gateMode);
   ({ accountId, offerRef } = normalizeCheckoutQuoteRequest({ accountId, offerRef }));
   if (actor?.accountId !== accountId || actor?.type !== "portal_user") reject("checkout_actor_denied");
   if (typeof idempotencyKey !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey)) {
@@ -205,7 +205,7 @@ export async function issueQuoteIsolated({
       s(`INSERT INTO platform_coin_commerce_operation_receipts(operation_ref,account_id,actor_scope,
           operation_type,idempotency_key_digest,request_digest,status,created_at)
         SELECT ?,?,?,'create_quote',?,CASE WHEN
-          EXISTS(SELECT 1 FROM checkout_candidate_marker WHERE singleton=1 AND mode='synthetic_only')
+          ${markerGuardSql(gateMode)}
           AND EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')
           AND (${ident.sql})
           AND NOT EXISTS(SELECT 1 FROM platform_coin_commerce_operation_receipts
@@ -303,9 +303,9 @@ async function readOrder(db, orderRef) {
 // lots (expired bonus goes to expired_units, mirroring BWH release),
 // order -> cancelled, cancel + release receipts in one batch.
 export async function cancelOrderIsolated({
-  db, epoch, accountId, orderRef, idempotencyKey, actor, identity = null, receiptCodec = null,
+  db, epoch, accountId, orderRef, idempotencyKey, actor, identity = null, receiptCodec = null, gateMode = "synthetic",
 }) {
-  await assertIsolated(db, epoch);
+  await assertIsolated(db, epoch, gateMode);
   ({ accountId, orderRef } = normalizeCancelOrderRequest({ accountId, orderRef }));
   if (actor?.accountId !== accountId || actor?.type !== "portal_user") reject("checkout_actor_denied");
   if (identity === null) reject("checkout_identity_required");
@@ -371,7 +371,7 @@ export async function cancelOrderIsolated({
           EXISTS(SELECT 1 ${orderRoot} AND ${orderVector}=? AND o.payment_status='held'
             AND h.status='active' AND o.cancel_until>${clock})
           AND (${lotsSnapshot})=? AND (SELECT count(*) FROM platform_coin_hold_allocations WHERE hold_ref=?)=?
-          AND EXISTS(SELECT 1 FROM checkout_candidate_marker WHERE singleton=1 AND mode='synthetic_only')
+          AND ${markerGuardSql(gateMode)}
           AND (${ident.sql})
           AND NOT EXISTS(SELECT 1 FROM platform_coin_commerce_fulfillment_commands WHERE order_ref=?)
           AND NOT EXISTS(SELECT 1 FROM platform_coin_commerce_operation_receipts
@@ -421,8 +421,8 @@ export async function cancelOrderIsolated({
 // Scheduler-side claim: held data_pack orders past cancel_until move
 // to capture_pending, one conditional batch per order. No timer or
 // scheduled handler is installed; a future scheduler calls this.
-export async function claimDueCapturesIsolated({ db, epoch, limit = 8 }) {
-  await assertIsolated(db, epoch);
+export async function claimDueCapturesIsolated({ db, epoch, limit = 8, gateMode = "synthetic" }) {
+  await assertIsolated(db, epoch, gateMode);
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) reject("claim_limit_invalid");
   const { results } = await db.prepare(`SELECT o.order_ref ${orderRoot.replace("WHERE o.order_ref=?",
     `WHERE json_extract(o.offer_snapshot_json,'$.category')='data_pack'
@@ -441,7 +441,7 @@ export async function claimDueCapturesIsolated({ db, epoch, limit = 8 }) {
             AND json_extract(o.offer_snapshot_json,'$.category')='data_pack'
             AND o.payment_status='held' AND h.status='active' AND w.status='active'
             AND o.cancel_until<=${clock} AND h.expires_at>${clock}
-            AND EXISTS(SELECT 1 FROM checkout_candidate_marker WHERE singleton=1 AND mode='synthetic_only')`,
+            AND ${markerGuardSql(gateMode)}`,
           event, orderRef),
         s(`UPDATE platform_coin_commerce_orders SET payment_status='capture_pending',updated_at=${clock}
           WHERE order_ref=? AND payment_status='held' AND EXISTS(
@@ -463,8 +463,8 @@ export async function claimDueCapturesIsolated({ db, epoch, limit = 8 }) {
 // pending fulfillment command created in the same batch. The command
 // is the handoff point; delivering it (entitlement effect) is not
 // implemented in the Worker slice.
-export async function captureClaimedIsolated({ db, epoch, orderRef, receiptCodec = null }) {
-  await assertIsolated(db, epoch);
+export async function captureClaimedIsolated({ db, epoch, orderRef, receiptCodec = null, gateMode = "synthetic" }) {
+  await assertIsolated(db, epoch, gateMode);
   if (typeof orderRef !== "string" || !/^[a-z][a-z0-9_]{2,95}$/.test(orderRef)) reject("capture_contract_invalid");
   const p = (sql, ...args) => db.prepare(sql).bind(...args);
   const { r, snapshot, observed, rows } = await readOrder(db, orderRef);
@@ -522,7 +522,7 @@ export async function captureClaimedIsolated({ db, epoch, orderRef, receiptCodec
             AND h.status='active' AND o.cancel_until<=${clock} AND h.expires_at>${clock})
           AND (${lotsSnapshot})=? AND (SELECT count(*) FROM platform_coin_hold_allocations WHERE hold_ref=?)=?
           AND ${grantExists}
-          AND EXISTS(SELECT 1 FROM checkout_candidate_marker WHERE singleton=1 AND mode='synthetic_only')
+          AND ${markerGuardSql(gateMode)}
           AND NOT EXISTS(SELECT 1 FROM platform_coin_operation_receipts
             WHERE actor_scope=? AND operation_type='capture_coin_hold'
               AND idempotency_key_digest IN (SELECT value FROM json_each(?)))

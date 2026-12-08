@@ -35,6 +35,7 @@ import { subscriptionRoutes } from "./routes/subscription.mjs";
 import { publicLeadRoutes } from "./routes/public-leads.mjs";
 import { userPortalRoutes } from "./routes/user-portal.mjs";
 import { createPortalReadProxyHandler, isPortalReadProxyPath } from "./routes/portal-read-proxy.mjs";
+import { createPortalWriteProxyHandler, isPortalWriteProxyPath } from "./routes/portal-write-proxy.mjs";
 import { createPortalBrowserSessionTransport } from "./services/platform/portal-browser-session-transport.mjs";
 import { portalCoinCommerceRoutes } from "./routes/portal-coin-commerce.mjs";
 import { createPortalCoinWalletRouter } from "./routes/portal-coin-wallet.mjs";
@@ -570,6 +571,25 @@ export function createApp(state, options = {}) {
     app.use((req, res, next) => {
       if (isPortalReadProxyPath(req.path)) {
         void portalReadProxy(req, res);
+        return;
+      }
+      next();
+    });
+  }
+  // Money-batch BFF write proxy: mounted only when explicitly
+  // enabled with its relay ingress key. Unconfigured = routes
+  // absent and flag-on writes fail closed in the client; there is
+  // no BWH fallback and no dual write.
+  const portalWriteProxyEnv = options.portalWriteProxyEnv ?? process.env;
+  if (portalWriteProxyEnv.PORTAL_MONEY_WRITE_ENABLED === "true"
+      && portalWriteProxyEnv.PORTAL_WRITE_RELAY_INGRESS_KEY) {
+    const portalWriteProxy = createPortalWriteProxyHandler({
+      env: portalWriteProxyEnv,
+      fetchImpl: options.portalWriteProxyFetch,
+    });
+    app.use((req, res, next) => {
+      if (isPortalWriteProxyPath(req.path)) {
+        void portalWriteProxy(req, res);
         return;
       }
       next();

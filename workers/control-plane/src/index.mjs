@@ -60,7 +60,7 @@ import {
   handleMyPlanSwitches, handleMyDeferredTransitions,
   handleMyDeferredTransition, handleMyUsage,
 } from "./business-read-routes.mjs";
-import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleRefundCheckout, handleSchedulerTick, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
+import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -355,6 +355,7 @@ export default {
       if (pathname === "/v1/me/recharge/orders") return await handleCreateRechargeOrder(request, env);
       if (pathname === "/v1/me/checkout/refund") return await handleRefundCheckout(request, env);
       if (pathname === "/v1/internal/recharge/callback") return await handleRechargeCallback(request, env);
+      if (pathname === "/v1/internal/recharge/callback/xsd") return await handleXsdRechargeCallback(request, env);
       if (pathname === "/v1/internal/referral/accrue") return await handleReferralStep(request, env, "accrue");
       if (pathname === "/v1/internal/referral/settle") return await handleReferralStep(request, env, "settle");
       if (pathname === "/v1/internal/referral/reverse") return await handleReferralStep(request, env, "reverse");

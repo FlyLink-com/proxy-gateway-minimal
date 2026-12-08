@@ -23,16 +23,16 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
 import { WriterAuthorityRepository, WriterAuthorityError } from "../writer-authority.mjs";
+import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 
 const digest = (kind, value) => createHmac("sha256", "isolated fixtures only: not a migration key")
   .update(kind + "\0" + value).digest("hex");
 const ref = (prefix) => prefix + "_" + crypto.randomUUID().replaceAll("-", "");
 function reject(code) { throw Object.assign(new Error(code), { code }); }
 
-async function assertIsolated(db, epoch) {
-  const marker = await db.prepare("SELECT mode FROM checkout_candidate_marker WHERE singleton=1")
-    .first().catch(() => null);
-  if (marker?.mode !== "synthetic_only") reject("checkout_isolation_required");
+async function assertIsolated(db, epoch, gateMode = "synthetic") {
+  try { await assertGateMarker(db, gateMode); }
+  catch (error) { reject(error?.code ?? "checkout_isolation_required"); }
   await new WriterAuthorityRepository(db).assertWritable(epoch);
 }
 
@@ -48,8 +48,7 @@ function identityGuard(identity, accountId) {
   };
 }
 
-const markerGuard = `EXISTS(SELECT 1 FROM checkout_candidate_marker
-  WHERE singleton=1 AND mode='synthetic_only')`;
+const markerGuard = (gateMode) => markerGuardSql(gateMode);
 
 async function walletOf(db, accountId) {
   const wallet = await db.prepare(
@@ -66,7 +65,7 @@ async function walletOf(db, accountId) {
 function creditStatements(f, {
   wallet, coinType, amountUnits, availability, sourceType, sourceRef,
   policyRef = null, policyVersion = null, actorScope, operationType,
-  idempotencyDigest, requestDigest, actorType, actorRef, guardSql, guardArgs, at,
+  idempotencyDigest, requestDigest, actorType, actorRef, guardSql, guardArgs, at, gateMode = "synthetic",
 }) {
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   const operationRef = ref("walletop");
@@ -79,7 +78,7 @@ function creditStatements(f, {
     statements: [
       s(`INSERT INTO platform_coin_operation_receipts(operation_ref,wallet_ref,actor_scope,
         operation_type,idempotency_key_digest,request_digest,status,created_at)
-        SELECT ?,?,?,?,?,CASE WHEN ${markerGuard} AND (${guardSql})
+        SELECT ?,?,?,?,?,CASE WHEN ${markerGuard(gateMode)} AND (${guardSql})
         AND EXISTS(SELECT 1 FROM platform_coin_wallets
           WHERE wallet_ref=? AND status='active' AND version=?)
         THEN ? ELSE NULL END,'started',?`,
@@ -117,9 +116,9 @@ function creditStatements(f, {
 // POST-equivalent: create a recharge payment order from the synthetic
 // offer catalog. Amounts never come from the request body.
 export async function createRechargeOrderIsolated({
-  db, epoch, accountId, offerRef, idempotencyKey, identity = null,
+  db, epoch, accountId, offerRef, idempotencyKey, identity = null, gateMode = "synthetic",
 }) {
-  await assertIsolated(db, epoch);
+  await assertIsolated(db, epoch, gateMode);
   if (typeof idempotencyKey !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey)) {
     reject("invalid_idempotency_key");
   }
@@ -146,7 +145,7 @@ export async function createRechargeOrderIsolated({
       s(`INSERT INTO platform_payment_orders(payment_order_ref,account_id,offer_ref,
         create_idempotency_key,create_request_digest,expected_paid_coin_units,
         amount_minor,currency,status,expires_at,created_at,updated_at)
-        SELECT ?,?,?,?,?,?,?,?,CASE WHEN ${markerGuard}
+        SELECT ?,?,?,?,?,?,?,?,CASE WHEN ${markerGuard(gateMode)}
         AND EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')
         AND (${ident.sql})
         AND EXISTS(SELECT 1 FROM checkout_fixture_recharge_offers
@@ -184,16 +183,22 @@ export function syntheticCallbackSignature(secret, fields) {
 // event with different amount/currency conflicts.
 export async function acceptRechargeCallbackIsolated({
   db, epoch, paymentOrderRef, providerEventRef, amountMinor, currency,
-  signature, secret,
+  signature, secret, gateMode = "synthetic", verifiedBy = null,
 }) {
-  await assertIsolated(db, epoch);
-  if (typeof secret !== "string" || secret.length < 16) reject("callback_secret_required");
-  const expected = syntheticCallbackSignature(secret,
-    { paymentOrderRef, providerEventRef, amountMinor, currency });
-  const given = typeof signature === "string" ? signature : "";
-  if (given.length !== expected.length
-      || !timingSafeEqual(Buffer.from(given), Buffer.from(expected))) {
-    reject("callback_signature_invalid");
+  await assertIsolated(db, epoch, gateMode);
+  // verifiedBy="xsd": the route already verified the XSD MD5 form
+  // signature with the injected merchant secret; never re-verify
+  // with the synthetic scheme and never accept other verifiers.
+  if (verifiedBy !== null && verifiedBy !== "xsd") reject("callback_signature_invalid");
+  if (verifiedBy !== "xsd") {
+    if (typeof secret !== "string" || secret.length < 16) reject("callback_secret_required");
+    const expected = syntheticCallbackSignature(secret,
+      { paymentOrderRef, providerEventRef, amountMinor, currency });
+    const given = typeof signature === "string" ? signature : "";
+    if (given.length !== expected.length
+        || !timingSafeEqual(Buffer.from(given), Buffer.from(expected))) {
+      reject("callback_signature_invalid");
+    }
   }
   const order = await db.prepare(
     "SELECT * FROM platform_payment_orders WHERE payment_order_ref=?")
@@ -224,11 +229,11 @@ export async function acceptRechargeCallbackIsolated({
   const credit = creditStatements(f, {
     wallet, coinType: "paid_coins", amountUnits: order.expected_paid_coin_units,
     availability: "available", sourceType: "verified_payment_capture",
-    sourceRef: settlementRef, actorScope: "payment:synthetic",
+    sourceRef: settlementRef, actorScope: verifiedBy === "xsd" ? "payment:xsd" : "payment:synthetic",
     operationType: "credit_coins",
     idempotencyDigest: digest("credit_coins", settlementRef),
     requestDigest: digest("credit_request", settlementRef),
-    actorType: "commerce_system", actorRef: "synthetic_callback",
+    actorType: "commerce_system", actorRef: verifiedBy === "xsd" ? "xsd_callback" : "synthetic_callback", gateMode,
     guardSql: `EXISTS(SELECT 1 FROM platform_payment_orders
       WHERE payment_order_ref=? AND status IN ('created','entry_ready','pending','payment_verified')
         AND amount_minor=? AND currency=? AND expected_paid_coin_units=?)
@@ -300,7 +305,7 @@ export async function accrueReferralIsolated({ db, epoch, accountId }) {
     await f.batch([
       s(`INSERT INTO platform_referral_origins(account_id,lot_ref,payment_order_ref,
         referrer_id,paid_units,credited_at,policy_json,created_at)
-        SELECT ?,?,?,?,?,?,NULL,? WHERE ${markerGuard}
+        SELECT ?,?,?,?,?,?,NULL,? WHERE ${markerGuard("synthetic")}
         AND NOT EXISTS(SELECT 1 FROM platform_referral_accruals WHERE account_id=?)`,
         accountId, first.paid_lot_ref, first.payment_order_ref, binding.referrer_id,
         first.expected_paid_coin_units, first.updated_at, at, accountId),
@@ -389,7 +394,7 @@ export async function settleReferralIsolated({ db, epoch, accountId }) {
     await f.batch([
       s(`INSERT INTO platform_coin_operation_receipts(operation_ref,wallet_ref,actor_scope,
         operation_type,idempotency_key_digest,request_digest,status,created_at)
-        SELECT ?,?,'portal_referral','confirm_coin_credit',?,CASE WHEN ${markerGuard}
+        SELECT ?,?,'portal_referral','confirm_coin_credit',?,CASE WHEN ${markerGuard("synthetic")}
         AND EXISTS(SELECT 1 FROM platform_referral_accruals
           WHERE account_id=? AND status='pending' AND confirmation_at<=?)
         AND EXISTS(SELECT 1 FROM platform_coin_wallets
@@ -484,7 +489,7 @@ export async function reverseReferralForRefundIsolated({
     await f.batch([
       s(`INSERT INTO platform_coin_operation_receipts(operation_ref,wallet_ref,actor_scope,
         operation_type,idempotency_key_digest,request_digest,status,created_at)
-        SELECT ?,?,'portal_referral','reverse_referral_reward',?,CASE WHEN ${markerGuard}
+        SELECT ?,?,'portal_referral','reverse_referral_reward',?,CASE WHEN ${markerGuard("synthetic")}
         AND EXISTS(SELECT 1 FROM platform_referral_accruals
           WHERE account_id=? AND reversed_units=?)
         AND EXISTS(SELECT 1 FROM platform_coin_wallets
@@ -581,7 +586,7 @@ export async function refundCapturedOrderIsolated({
     await f.batch([
       s(`INSERT INTO platform_coin_operation_receipts(operation_ref,wallet_ref,actor_scope,
         operation_type,idempotency_key_digest,request_digest,status,created_at)
-        SELECT ?,?,?,'refund_captured_order',?,CASE WHEN ${markerGuard}
+        SELECT ?,?,?,'refund_captured_order',?,CASE WHEN ${markerGuard("synthetic")}
         AND (${ident.sql})
         AND EXISTS(SELECT 1 FROM platform_coin_commerce_orders
           WHERE order_ref=? AND account_id=? AND payment_status='captured')
