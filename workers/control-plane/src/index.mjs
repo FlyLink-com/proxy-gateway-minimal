@@ -12,6 +12,11 @@
 //                                 bound account projection
 //   GET  /v1/me/wallet            Cognito + binding, wallet projection
 //   GET  /v1/me/entitlements      Cognito + binding, entitlement list
+//   GET  /v1/me/* + /v1/catalog/offers[/:ref]
+//                                 identity-sync user read projections
+//                                 (ledger, orders, recharge, referral,
+//                                 ads-consent, plan-switches, deferred
+//                                 transitions, usage); GET only
 //   POST /v1/me/checkout/confirm  Cognito + binding, isolated money
 //                                 write (synthetic_only gate; see
 //                                 business-write-routes.mjs)
@@ -47,7 +52,14 @@ import { createPortalSession, logoutPortalSession } from "./portal-auth.mjs";
 import { AdminAuthState } from "./admin-auth-state.mjs";
 import { PortalAuthState } from "./portal-auth-state.mjs";
 import { startAdminLogin, completeAdminLogin, getAdminSession, logoutAdminSession } from "./admin-auth.mjs";
-import { handleMe, handleMyWallet, handleMyEntitlements } from "./business-read-routes.mjs";
+import {
+  handleMe, handleMyWallet, handleMyEntitlements, handleMyWalletLedger,
+  handleCatalogOffers, handleCatalogOffer, handleMyCommerceOrders,
+  handleMyCommerceOrder, handleMyRechargeOrders, handleMyRechargeOrder,
+  handleMyReferralProfile, handleMyReferralPerformance, handleMyAdsConsent,
+  handleMyPlanSwitches, handleMyDeferredTransitions,
+  handleMyDeferredTransition, handleMyUsage,
+} from "./business-read-routes.mjs";
 import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleRefundCheckout, handleSchedulerTick, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
@@ -61,6 +73,10 @@ function jsonResponse(status, body, extraHeaders = {}) {
     status,
     headers: { "content-type": "application/json; charset=utf-8", ...extraHeaders },
   });
+}
+
+function safeDecodeRef(raw) {
+  try { return decodeURIComponent(raw); } catch { return ""; }
 }
 
 function jsonError(status, code, message) {
@@ -309,6 +325,26 @@ export default {
       if (pathname === "/v1/me") return await handleMe(request, env);
       if (pathname === "/v1/me/wallet") return await handleMyWallet(request, env);
       if (pathname === "/v1/me/entitlements") return await handleMyEntitlements(request, env);
+      // Identity-sync user read surface: GET-only D1 projections behind
+      // the same Cognito + binding gate; no business write is mounted.
+      if (pathname === "/v1/me/wallet/ledger") return await handleMyWalletLedger(request, env);
+      if (pathname === "/v1/catalog/offers") return await handleCatalogOffers(request, env);
+      if (pathname === "/v1/me/commerce/orders") return await handleMyCommerceOrders(request, env);
+      if (pathname === "/v1/me/recharge/orders") return await handleMyRechargeOrders(request, env);
+      if (pathname === "/v1/me/referral/profile") return await handleMyReferralProfile(request, env);
+      if (pathname === "/v1/me/referral/performance") return await handleMyReferralPerformance(request, env);
+      if (pathname === "/v1/me/ads-consent") return await handleMyAdsConsent(request, env);
+      if (pathname === "/v1/me/plan-switches") return await handleMyPlanSwitches(request, env);
+      if (pathname === "/v1/me/deferred/transitions") return await handleMyDeferredTransitions(request, env);
+      if (pathname === "/v1/me/usage") return await handleMyUsage(request, env);
+      const catalogOfferMatch = /^\/v1\/catalog\/offers\/([^/]+)$/.exec(pathname);
+      if (catalogOfferMatch) return await handleCatalogOffer(request, env, undefined, safeDecodeRef(catalogOfferMatch[1]));
+      const commerceOrderMatch = /^\/v1\/me\/commerce\/orders\/([^/]+)$/.exec(pathname);
+      if (commerceOrderMatch) return await handleMyCommerceOrder(request, env, undefined, safeDecodeRef(commerceOrderMatch[1]));
+      const rechargeOrderMatch = /^\/v1\/me\/recharge\/orders\/([^/]+)$/.exec(pathname);
+      if (rechargeOrderMatch) return await handleMyRechargeOrder(request, env, undefined, safeDecodeRef(rechargeOrderMatch[1]));
+      const transitionMatch = /^\/v1\/me\/deferred\/transitions\/([^/]+)$/.exec(pathname);
+      if (transitionMatch) return await handleMyDeferredTransition(request, env, undefined, safeDecodeRef(transitionMatch[1]));
       // Isolated money write: fails closed unless the deployment sets
       // BUSINESS_WRITE_ISOLATION_MODE=synthetic_only and the D1 carries
       // the synthetic marker. Not a production write takeover.
