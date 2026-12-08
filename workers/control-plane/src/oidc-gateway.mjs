@@ -10,6 +10,9 @@ const caches = new Map();
 const inflight = new Map();
 const unknownKidRefreshAt = new Map();
 const UNKNOWN_KID_REFRESH_COOLDOWN_MS = 15000;
+// JWKS kids may be standard-base64 strings containing '+', '/', and '='
+// padding; accept the union of standard-base64 and base64url alphabets.
+const KID_PATTERN = /^[A-Za-z0-9+/=_-]+$/;
 const textDecoder = new TextDecoder('utf-8', { fatal: true });
 const textEncoder = new TextEncoder();
 const configs = {
@@ -102,7 +105,7 @@ function readConfiguration(env, surface) {
 }
 function validJwk(jwk) {
   if (!jwk || typeof jwk !== 'object' || Array.isArray(jwk)) deny();
-  if (!nonblank(jwk.kid, 128) || !/^[A-Za-z0-9_-]+$/.test(jwk.kid) || jwk.kty !== 'RSA' || jwk.alg !== 'RS256' || jwk.use !== 'sig') deny();
+  if (!nonblank(jwk.kid, 128) || !KID_PATTERN.test(jwk.kid) || jwk.kty !== 'RSA' || jwk.alg !== 'RS256' || jwk.use !== 'sig') deny();
   if (['d','p','q','dp','dq','qi','oth','k'].some(x => x in jwk)) deny();
   if (jwk.key_ops !== undefined && (!Array.isArray(jwk.key_ops) || jwk.key_ops.length !== 1 || jwk.key_ops[0] !== 'verify')) deny();
   const n = b64url(jwk.n, 1500);
@@ -169,7 +172,7 @@ function jwtFromRequest(request) {
   const [h, p, s] = match[1].split('.');
   const parsedHeader = safeJson(b64url(h));
   if (Object.keys(parsedHeader).some(k => !['alg','kid','typ'].includes(k))) deny();
-  if (parsedHeader.alg !== 'RS256' || !nonblank(parsedHeader.kid, 128) || !/^[A-Za-z0-9_-]+$/.test(parsedHeader.kid) || (parsedHeader.typ !== undefined && parsedHeader.typ !== 'JWT')) deny();
+  if (parsedHeader.alg !== 'RS256' || !nonblank(parsedHeader.kid, 128) || !KID_PATTERN.test(parsedHeader.kid) || (parsedHeader.typ !== undefined && parsedHeader.typ !== 'JWT')) deny();
   return { header: parsedHeader, claims: safeJson(b64url(p)), signature: b64url(s), signed: textEncoder.encode(`${h}.${p}`) };
 }
 function verifiedClaims(claims, config, surface, nowSeconds) {
@@ -222,7 +225,7 @@ export async function verifyAuth0IdToken(idToken, env, { nonce, fetcher = fetch,
     const [h, p, sig] = parts;
     const header = safeJson(b64url(h));
     if (Object.keys(header).some(k => !['alg','kid','typ'].includes(k)) || header.alg !== 'RS256'
-      || !nonblank(header.kid,128) || !/^[A-Za-z0-9_-]+$/.test(header.kid)
+      || !nonblank(header.kid,128) || !KID_PATTERN.test(header.kid)
       || (header.typ !== undefined && header.typ !== 'JWT')) deny();
     const claims = safeJson(b64url(p));
     const clientId = env.AUTH0_ADMIN_CLIENT_ID;
