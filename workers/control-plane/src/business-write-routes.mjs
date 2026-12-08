@@ -15,11 +15,13 @@
 // checkout-confirm-isolated.mjs), plus the scheduler tick
 // (commerce/checkout-entitlement-scheduler-isolated.mjs: expired-hold
 // recovery, due claim/capture, entitlement generation, desired-state
-// notification via an injected notifier, delivered receipt). The
-// real edge desired-state chain, recharge crediting and referral
-// accrual are NOT in the Worker and business writes have NOT taken
-// over: production writes remain on BWH until their own batch
-// switches.
+// notification via an injected notifier, delivered receipt), plus
+// recharge crediting via synthetic callback, first-recharge
+// referral accrual/settle/reversal and capture-after refund
+// (commerce/recharge-referral-refund-isolated.mjs). The real edge
+// desired-state chain and real payment traffic are NOT in the
+// Worker and business writes have NOT taken over: production
+// writes remain on BWH until their own batch switches.
 //
 // Isolation gate: the route only runs when the deployment explicitly
 // sets BUSINESS_WRITE_ISOLATION_MODE=synthetic_only AND the bound D1
@@ -85,6 +87,25 @@ const DOMAIN_STATUS = new Map([
   ["cancel_window_closed", 409],
   ["quote_not_issued", 503],
   ["cancel_not_confirmed", 503],
+  ["wallet_unavailable", 409],
+  ["payment_order_not_found", 404],
+  ["payment_event_conflict", 409],
+  ["payment_order_not_payable", 409],
+  ["payment_amount_mismatch", 409],
+  ["callback_signature_invalid", 401],
+  ["callback_secret_required", 503],
+  ["recharge_order_not_created", 503],
+  ["recharge_callback_not_accepted", 503],
+  ["referral_accrual_not_found", 404],
+  ["referral_accrual_failed", 503],
+  ["referral_settle_failed", 503],
+  ["referral_settle_reconciliation_required", 409],
+  ["referral_reversal_failed", 503],
+  ["referral_reversal_reconciliation_required", 409],
+  ["refund_not_allowed", 409],
+  ["order_already_refunded", 409],
+  ["refund_reconciliation_required", 409],
+  ["refund_not_completed", 503],
 ]);
 
 function domainError(error) {
@@ -293,6 +314,150 @@ export async function handleSchedulerTick(request, env, options) {
       db: env.CONTROL_DB, epoch, notifier: options?.notifier ?? null,
     });
     return jsonResponse(200, { scheduler: summary });
+  } catch (error) {
+    return domainError(error);
+  }
+}
+
+// POST /v1/me/recharge/orders { offerRef } — synthetic catalog only.
+export async function handleCreateRechargeOrder(request, env, options) {
+  const gate = await gatedWrite(request, env, options, "offerRef");
+  if (gate.response) return gate.response;
+  try {
+    const { createRechargeOrderIsolated } = await import(
+      "./commerce/recharge-referral-refund-isolated.mjs");
+    const result = await createRechargeOrderIsolated({
+      db: env.CONTROL_DB, epoch: gate.epoch, accountId: gate.accountId,
+      offerRef: gate.value, idempotencyKey: gate.idempotencyKey,
+      identity: gate.identity,
+    });
+    return jsonResponse(result.replayed ? 200 : 201,
+      { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
+      result.replayed ? { "idempotency-replayed": "true" } : {});
+  } catch (error) {
+    return domainError(error);
+  }
+}
+
+// POST /v1/me/checkout/refund { orderRef } — capture-after refund
+// (isolated semantics; entitlement revoked in the same batch).
+export async function handleRefundCheckout(request, env, options) {
+  const gate = await gatedWrite(request, env, options, "orderRef");
+  if (gate.response) return gate.response;
+  try {
+    const { refundCapturedOrderIsolated } = await import(
+      "./commerce/recharge-referral-refund-isolated.mjs");
+    const result = await refundCapturedOrderIsolated({
+      db: env.CONTROL_DB, epoch: gate.epoch, accountId: gate.accountId,
+      orderRef: gate.value, idempotencyKey: gate.idempotencyKey,
+      identity: gate.identity,
+    });
+    return jsonResponse(200,
+      { refund: { ref: result.refundRef, status: result.status } },
+      result.replayed ? { "idempotency-replayed": "true" } : {});
+  } catch (error) {
+    return domainError(error);
+  }
+}
+
+// POST /v1/internal/recharge/callback — synthetic payment callback.
+// No Cognito (provider surface); synthetic isolation gate, epoch and
+// HMAC signature over the canonical fields are required. The secret
+// is a fixture env value, never a real provider credential.
+export async function handleRechargeCallback(request, env) {
+  if (request.method !== "POST") {
+    return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only") {
+    return jsonError(503, "business_write_not_enabled", "business write path is not enabled");
+  }
+  let epoch;
+  try {
+    epoch = parseWriterEpoch(request.headers.get("x-writer-epoch"));
+  } catch (error) {
+    return domainError(error);
+  }
+  const rawBody = await request.text();
+  if (rawBody.length > MAX_BODY_BYTES) {
+    return jsonError(400, "invalid_body", "request body is too large");
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    return jsonError(400, "invalid_body", "request body must be a JSON object");
+  }
+  const keys = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? Object.keys(parsed).sort() : [];
+  if (keys.join(",") !== "amountMinor,currency,paymentOrderRef,providerEventRef"
+      || typeof parsed.paymentOrderRef !== "string"
+      || typeof parsed.providerEventRef !== "string"
+      || !Number.isSafeInteger(parsed.amountMinor) || parsed.amountMinor <= 0
+      || typeof parsed.currency !== "string" || !/^[A-Z]{3}$/.test(parsed.currency)) {
+    return jsonError(400, "invalid_body", "request body fields are invalid");
+  }
+  try {
+    const { acceptRechargeCallbackIsolated } = await import(
+      "./commerce/recharge-referral-refund-isolated.mjs");
+    const result = await acceptRechargeCallbackIsolated({
+      db: env.CONTROL_DB, epoch,
+      paymentOrderRef: parsed.paymentOrderRef,
+      providerEventRef: parsed.providerEventRef,
+      amountMinor: parsed.amountMinor, currency: parsed.currency,
+      signature: request.headers.get("x-synthetic-signature"),
+      secret: env.SYNTHETIC_CALLBACK_SECRET,
+    });
+    return jsonResponse(200,
+      { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
+      result.replayed ? { "idempotency-replayed": "true" } : {});
+  } catch (error) {
+    return domainError(error);
+  }
+}
+
+// POST /v1/internal/referral/{accrue,settle,reverse} — internal
+// write-token surface for referral lifecycle steps.
+export async function handleReferralStep(request, env, step) {
+  if (request.method !== "POST") {
+    return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only") {
+    return jsonError(503, "business_write_not_enabled", "business write path is not enabled");
+  }
+  if (!(await isWriteAuthorized(request, env))) {
+    return jsonError(401, "unauthorized", "a valid write token is required");
+  }
+  let epoch;
+  try {
+    epoch = parseWriterEpoch(request.headers.get("x-writer-epoch"));
+  } catch (error) {
+    return domainError(error);
+  }
+  const rawBody = await request.text();
+  if (rawBody.length > MAX_BODY_BYTES) {
+    return jsonError(400, "invalid_body", "request body is too large");
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    return jsonError(400, "invalid_body", "request body must be a JSON object");
+  }
+  if (!parsed || typeof parsed.accountId !== "string" || !parsed.accountId) {
+    return jsonError(400, "invalid_body", "accountId is required");
+  }
+  try {
+    const mod = await import("./commerce/recharge-referral-refund-isolated.mjs");
+    const result = step === "accrue"
+      ? await mod.accrueReferralIsolated({ db: env.CONTROL_DB, epoch, accountId: parsed.accountId })
+      : step === "settle"
+        ? await mod.settleReferralIsolated({ db: env.CONTROL_DB, epoch, accountId: parsed.accountId })
+        : await mod.reverseReferralForRefundIsolated({
+          db: env.CONTROL_DB, epoch, accountId: parsed.accountId,
+          cumulativeRefundedPaidUnits: parsed.cumulativeRefundedPaidUnits,
+          observationRef: parsed.observationRef,
+        });
+    return jsonResponse(200, { referral: result });
   } catch (error) {
     return domainError(error);
   }
