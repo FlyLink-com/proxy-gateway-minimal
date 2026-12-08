@@ -9,8 +9,10 @@
 // mch_order_no, partnerorderid, status, mchId, amount, sign
 // (+ optional attach); sign = md5(sorted "k=v" joined by "&",
 // excluding sign/format/attach and empty values, + merchant
-// secret); amount is a CNY decimal with exponent 2; status "3" is
-// succeeded, "00" pending, anything else reconciliation-required.
+// secret); amount is a CNY decimal with exponent 2; callback
+// status "1" is succeeded, "-1" pending, anything else
+// reconciliation-required ("3"/"00" are query-interface states,
+// per server/services/platform/xsd-payment-protocol-codec.mjs).
 //
 // The merchant secret is injected via env (XSD_CALLBACK_SECRET) by
 // the deployment; this module never reads production credentials.
@@ -31,7 +33,10 @@ export function xsdFormSignature(fields, merchantSecret) {
     .sort()
     .map((key) => `${key}=${fields[key]}`)
     .join("&");
-  return createHash("md5").update(`${text}${merchantSecret}`, "utf8").digest("hex");
+  // XSD protocol mandates MD5 form signing; not a general-purpose
+  // hash choice. Verified with timingSafeEqual before crediting.
+  const hash = createHash("md5"); // codeql[js/weak-cryptographic-algorithm]
+  return hash.update(`${text}${merchantSecret}`, "utf8").digest("hex");
 }
 
 export function parseXsdAmountMinor(value) {
@@ -81,9 +86,9 @@ export function verifyXsdCallback({ rawBody, merchantId, merchantSecret }) {
     reject("callback_signature_invalid");
   }
   const amountMinor = parseXsdAmountMinor(fields.amount);
-  if (fields.status !== "3") {
+  if (fields.status !== "1") {
     // Pending / failed / unknown: verified but not creditable.
-    reject(fields.status === "00" ? "payment_not_succeeded" : "payment_reconciliation_required");
+    reject(fields.status === "-1" ? "payment_not_succeeded" : "payment_reconciliation_required");
   }
   return {
     paymentOrderRef: fields.mch_order_no,
