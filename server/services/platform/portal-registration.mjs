@@ -173,6 +173,7 @@ export function createPortalRegistrationService(options = {}) {
   const welcomeCoinGrantRefFactory = options.welcomeCoinGrantRefFactory
     || (() => defaultRef("welcome_grant"));
   const registrationWelcomeCoinsEnabled = options.registrationWelcomeCoinsEnabled === true;
+  const registrationDisabled = options.registrationDisabled === true;
   const registrationWelcomeCoinsCanaryEmailEligibilityReader =
     options.registrationWelcomeCoinsCanaryEmailEligibilityReader;
   const registrationRiskWindowMs = options.registrationRiskWindowMs ?? DEFAULT_REGISTRATION_RISK_WINDOW_MS;
@@ -280,6 +281,9 @@ export function createPortalRegistrationService(options = {}) {
   }
 
   function submitRegistration(input = {}, serverContext = {}) {
+    if (registrationDisabled) {
+      throw registrationError("registration_disabled", "registration is disabled");
+    }
     const now = isoNow(nowFn);
     const email = normalizeEmail(input.email);
     const password = normalizePassword(input.password);
