@@ -576,14 +576,19 @@ test("AGT-DATA-2: applied material staging enforces owner-only directory and fil
     bytes: Buffer.from("replacement-protected-material"),
   }]);
 
-  const [rootInfo, generationInfo, materialInfo] = await Promise.all([
-    stat(root),
-    stat(generationDir),
-    stat(materialPath),
-  ]);
-  assert.equal(rootInfo.mode & 0o777, 0o700);
-  assert.equal(generationInfo.mode & 0o777, 0o700);
-  assert.equal(materialInfo.mode & 0o777, 0o600);
+  // Windows has no POSIX mode bits (chmod/stat report 0666 regardless),
+  // so the owner-only mode assertions only apply on POSIX platforms.
+  // The staging and replacement-content checks run everywhere.
+  if (process.platform !== "win32") {
+    const [rootInfo, generationInfo, materialInfo] = await Promise.all([
+      stat(root),
+      stat(generationDir),
+      stat(materialPath),
+    ]);
+    assert.equal(rootInfo.mode & 0o777, 0o700);
+    assert.equal(generationInfo.mode & 0o777, 0o700);
+    assert.equal(materialInfo.mode & 0o777, 0o600);
+  }
   assert.equal(await readFile(materialPath, "utf8"), "replacement-protected-material");
 });
 
