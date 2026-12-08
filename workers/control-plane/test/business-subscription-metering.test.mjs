@@ -8,6 +8,9 @@ import {
   handleMeteringCumulative, handleSubscriptionDistribute,
   handleSubscriptionLease, handleSubscriptionReceipt,
 } from "../src/business-write-routes.mjs";
+import {
+  parseUsageSampleRetentionDays, pruneUsageSamplesIsolated,
+} from "../src/commerce/subscription-metering-isolated.mjs";
 
 globalThis.crypto ??= webcrypto;
 
@@ -230,4 +233,42 @@ test("cumulative metering: init, delta, replay, stale, reset, quota", async (t) 
     }, "metering-key-00007"), env);
   assert.equal(denied.status, 403);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 2);
+});
+
+test("usage samples prune at 90 days by default; rollup/cursor survive", async (t) => {
+  const { db } = await setup(t);
+  const now = new Date("2026-12-08T00:00:00.000Z");
+  const at = (daysAgo) => new Date(now.getTime() - daysAgo * 86_400_000).toISOString();
+  const sample = (id, daysAgo) => db.prepare(
+    `INSERT INTO platform_usage_samples(id,source_ref,channel_ref,
+      edge_credential_ref,account_id,entitlement_id,request_id,observed_at,
+      interval_started_at,interval_ended_at,upload_bytes,download_bytes,
+      total_bytes,sample_digest,created_at)
+     VALUES(?,'source1','chan1','cred1','acct','ent1','req1',?,?,?,1,2,3,?,?)`,
+  ).bind(id, at(daysAgo), at(daysAgo), at(daysAgo), "digest-" + id, at(daysAgo));
+  await db.batch([
+    sample("usage_old", 91), sample("usage_edge", 89), sample("usage_new", 1),
+    db.prepare(`INSERT INTO platform_usage_rollups VALUES
+      ('cred1','acct','ent1','req1','chan1',10,20,30,?,?)`).bind(at(91), at(91)),
+    db.prepare(`INSERT INTO platform_usage_counter_cursors VALUES
+      ('source1','chan1','cred1',10,20,?,0,?)`).bind(at(91), at(91)),
+  ]);
+  assert.equal(parseUsageSampleRetentionDays(undefined), 90);
+  assert.equal(parseUsageSampleRetentionDays("30"), 30);
+  assert.throws(() => parseUsageSampleRetentionDays("0"),
+    (e) => e.code === "invalid_usage_retention_days");
+  assert.throws(() => parseUsageSampleRetentionDays("abc"),
+    (e) => e.code === "invalid_usage_retention_days");
+
+  const pruned = await pruneUsageSamplesIsolated({ db, epoch: 3, now });
+  assert.equal(pruned.retentionDays, 90);
+  assert.equal(pruned.deleted, 1);
+  assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 2);
+  assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_rollups"), 1);
+  assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_counter_cursors"), 1);
+
+  const pruned30 = await pruneUsageSamplesIsolated(
+    { db, epoch: 3, retentionDays: "30", now });
+  assert.equal(pruned30.deleted, 1);
+  assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 1);
 });

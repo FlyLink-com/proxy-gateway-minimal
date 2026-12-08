@@ -250,6 +250,26 @@ test('guard trigger missing (DROP TRIGGER): preflight refuses before any write -
   assert.equal(resumed.gate.verdict, 'PASS');
 });
 
+test('guard trigger that can never fire (WHEN 0 / UPDATE OF other column): preflight refuses (#985 residual)', async () => {
+  for (const ddl of [
+    `CREATE TRIGGER c1_delta_guard_fail BEFORE UPDATE ON c1_delta_guard WHEN 0 BEGIN SELECT RAISE(ABORT, 'delta_target_not_frozen'); END;`,
+    `CREATE TRIGGER c1_delta_guard_fail BEFORE UPDATE OF id ON c1_delta_guard BEGIN SELECT RAISE(ABORT, 'delta_target_not_frozen'); END;`,
+  ]) {
+    const {baseline, frozen, target} = fixtureDbs();
+    target.exec(`DROP TRIGGER c1_delta_guard_fail;`);
+    target.exec(ddl);
+    const shim = makeShim(target);
+    const adapter = createD1DataDeltaAdapter({session: shim, pinned: PINNED, now: FIXED_NOW});
+    const {base, final} = await projections(baseline, frozen, shim);
+    await assert.rejects(() => runD1FinalDelta({
+      adapter, map: MAP, destination: DESTINATION, baseExportDigest: hash(base),
+      baseline: base, frozenSource: final, ...BASIS_INPUT,
+    }), e => e.code === 'delta_guard_missing');
+    assert.equal(checkpointSeq(target), 0);
+    assert.equal(target.prepare(`SELECT value AS v FROM c1_rehearsal_rows WHERE id='a'`).get().v, 'before');
+  }
+});
+
 test('guard static ban: the banned SELECT-form RAISE never appears in the production module', async () => {
   const source = readFileSync(
     new URL('../services/platform/c1/c1-d1-data-delta-adapter.mjs', import.meta.url), 'utf8');

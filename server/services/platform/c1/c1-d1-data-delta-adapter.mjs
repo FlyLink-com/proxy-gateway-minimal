@@ -337,10 +337,18 @@ export function createD1DataDeltaAdapter({session, pinned, now = () => new Date(
       }
       const normalized = (Array.isArray(triggerRows) ? triggerRows : [])
         .map(row => String(row?.sql ?? '').toLowerCase().replace(/\s+/g, ' '));
-      const installed = normalized.some(sql =>
-        sql.includes('before update on') &&
-        sql.includes(guard.guardedTable) &&
-        sql.includes("raise(abort, 'delta_target_not_frozen')"));
+      // Substring checks alone accept a trigger that can never fire
+      // for the guard-fire UPDATE: a WHEN clause (e.g. WHEN 0), or
+      // BEFORE UPDATE OF <other column>. Require the exact firing
+      // shape: BEFORE UPDATE [OF <guardedColumn>] ON <guardedTable>
+      // with no WHEN between the table and BEGIN, aborting with the
+      // guard message. (#985 residual hardening.)
+      const table = guard.guardedTable.toLowerCase();
+      const column = guard.guardedColumn.toLowerCase();
+      const firingShape = new RegExp(
+        'before update(?: of ' + column + ')? on "?\\[?' + table +
+        '"?\\]? begin\\b[^;]*raise\\(abort,\\s*.delta_target_not_frozen.\\)');
+      const installed = normalized.some(sql => firingShape.test(sql));
       if (!installed) {
         fail('delta_guard_missing', {table: groupOps[0]?.table, op: start, detail: 'fail-batch guard trigger absent or malformed; refused before write'});
       }

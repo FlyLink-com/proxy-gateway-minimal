@@ -120,7 +120,7 @@ test("unbound, revoked, suspended and unauthenticated write nothing", async (t) 
   assert.deepEqual(await anon.state(), clean);
 });
 
-test("isolation gate, epoch fence and header validation fail closed", async (t) => {
+test("isolation gate and header validation fail closed; epoch is server-injected", async (t) => {
   resetCognitoJwksCacheForTests();
   const { env, state } = await setup(t);
 
@@ -130,17 +130,31 @@ test("isolation gate, epoch fence and header validation fail closed", async (t) 
   assert.equal(notEnabled.status, 503);
   assert.equal((await notEnabled.json()).error.code, "business_write_not_enabled");
 
-  const staleEpoch = await handleConfirmCheckout(request({ epoch: "2" }), env, options);
-  assert.equal(staleEpoch.status, 409);
-  assert.equal((await staleEpoch.json()).error.code, "writer_epoch_stale");
-
-  const noEpoch = await handleConfirmCheckout(request({ epoch: null }), env, options);
-  assert.equal(noEpoch.status, 400);
-
   const noKey = await handleConfirmCheckout(request({ key: null }), env, options);
   assert.equal(noKey.status, 400);
   assert.equal((await noKey.json()).error.code, "invalid_idempotency_key");
+  assert.deepEqual(await state(), clean);
 
+  // Server-injected epoch (2026-12-08): a stale/forged header is
+  // ignored, and no header at all is fine — the epoch comes from
+  // the D1 authority row (fixture epoch 3).
+  const staleHeader = await handleConfirmCheckout(request({ epoch: "2" }), env, options);
+  assert.equal(staleHeader.status, 201);
+  const noHeaderReplay = await handleConfirmCheckout(request({ epoch: null }), env, options);
+  assert.equal(noHeaderReplay.status, 200);
+  assert.equal(noHeaderReplay.headers.get("idempotency-replayed"), "true");
+  assert.deepEqual(await state(), committed);
+});
+
+test("server epoch injection fails closed when D1 is not the active writer", async (t) => {
+  resetCognitoJwksCacheForTests();
+  const { env, db, state } = await setup(t);
+  await db.prepare(
+    "UPDATE platform_writer_authority SET phase='RECOVERY', epoch=4 WHERE singleton=1",
+  ).run();
+  const res = await handleConfirmCheckout(request({ epoch: "4" }), env, options);
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).error.code, "writer_authority_not_d1");
   assert.deepEqual(await state(), clean);
 });
 

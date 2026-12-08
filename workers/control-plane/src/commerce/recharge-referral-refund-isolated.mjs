@@ -7,8 +7,13 @@
 // revocation have NO BWH precedent; this slice defines them as an
 // isolated refund record (consumed -> available lot reversal +
 // entitlement revoked) without changing the commerce order status
-// machine. Production schema/semantics for refund remain a separate
-// decision; nothing here accepts real payment traffic.
+// machine. Yi accepted these semantics as-is on 2026-12-08
+// (recommended path): capture-after refund returns consumed units
+// to available, revokes the entitlement in the same batch, leaves
+// the commerce order status untouched, is idempotent by key, and
+// a second refund of the same order under a new key is rejected.
+// Referral reversal is monotonic in cumulative refunded paid
+// units. Nothing here accepts real payment traffic.
 //
 // Isolation: every entry point requires the D1
 // checkout_candidate_marker synthetic_only row and an epoch-fenced
