@@ -69,18 +69,19 @@ relay write whitelist, XSD callback ingress).
    (last count: 708 unmoved rows; recount governs), load unmoved
    rows, refresh wallets/lots alignment after expiry drift.
 6. Load mapping: five plaintext-key to digest column mappings
-   (Appendix A). Synthetic-vector validation ran 2026-12-09 and
-   found the importer construction and the Worker runtime
-   construction differ, and neither is the production algorithm;
-   the production digest construction and key must be fixed and
-   aligned between load transform and runtime read/write before
-   load. Preserve NULL payment-receipt keys (118/133 NULL); lease
+   (Appendix A). Production digest construction ruled by Yi
+   2026-12-09 (Appendix E dual-read) and wired in Draft PR #1015:
+   load transform module plus Worker receipt codec factory injected
+   into quote/confirm/cancel/scheduler routes when
+   `MONEY_DIGEST_HMAC_KEY` is present (absent keeps synthetic
+   fallback, invalid fails closed; no key placed yet). Preserve
+   NULL payment-receipt keys (118/133 NULL); lease
    columns are all NULL and load directly; D1 coin-receipt 2 rows
    stay isolated, BWH rows are source of truth, key overlap is 0.
-7. Decisions: all four decided by Yi 2026-12-09 (next section);
-   no decision blocker remains.
+7. Decisions: all four plus the digest construction decided by Yi
+   2026-12-09 (next section); no decision blocker remains.
 
-## Decisions (Yi, 2026-12-09, all four as recommended)
+## Decisions (Yi, 2026-12-09, all as recommended)
 
 - `legacy_archive` `checkout_url`/`checkout_qr_code`: load the 33
   rows without those columns; register the discarded columns
@@ -93,6 +94,11 @@ relay write whitelist, XSD callback ingress).
 - Registration: stays closed during the money switch; reopening is
   a separate step after acceptance, so welcome-coin and
   referral-binding timing are not entangled with the cutover.
+- Digest construction: Appendix E dual-read scheme ruled
+  2026-12-09. One HMAC key, versioned domain separation, runtime
+  reads [runtime, legacy], NULL stays NULL; load transform and
+  runtime codec wired in Draft PR #1015 (not merged, not deployed,
+  no key placed).
 - Acceptance: Yi personally makes one real payment at the smallest
   catalog amount, with true provider callback crediting once,
   idempotent replay crediting no second time, referral
@@ -244,11 +250,20 @@ valid provider signature. Deploying the relay opens no write while
 the Worker gate and BFF proxy stay off. Rollback is the previous
 relay deployment; write path returns to 404.
 
-## Appendix E: production digest construction (proposed, needs ruling)
+## Appendix E: production digest construction (ruled 2026-12-09)
 
-Draft PR #1015 adds `workers/control-plane/src/money-digest-construction.mjs`
-(not wired into load transform or runtime). Proposed single
-construction for Yi ruling before load: legacy load digest =
+Yi ruled the dual-read scheme as recommended on 2026-12-09.
+Draft PR #1015 wires it: `workers/control-plane/src/money-digest-construction.mjs`
+(codec factory `createMoneyReceiptCodec` / `moneyReceiptCodecFromEnv`,
+injected into quote/confirm/cancel/scheduler routes in
+`business-write-routes.mjs` when `MONEY_DIGEST_HMAC_KEY` is present)
+and `server/services/platform/money-digest-load-transform.mjs`
+(synchronous load transform mirroring the legacy digest exactly;
+synthetic importer untouched). Tests cover dual-read shape, env
+absent/invalid behaviour, load/runtime vector equality for all five
+mappings, NULL preservation and raw-column dropping. Not merged,
+not deployed, no key placed. Ruled single construction: legacy
+load digest =
 HMAC-SHA-256(key, `flylink-money-digest-v1\0legacy\0` + table +
 `\0` + column + `\0` + raw), NULL raw stays NULL; runtime digest =
 HMAC-SHA-256(key, `flylink-money-digest-v1\0runtime\0` + kind +
@@ -257,10 +272,14 @@ replay of a pre-switch idempotency key hits the loaded historical
 row once. Key at least 32 characters, generated and custodied per
 Appendix C, same key feeds load transform (by pipe, never in files
 or logs) and Worker receipt codec. Rotation: write new key, read
-old+new; historical digest columns are never rewritten. Until Yi
-rules this construction (or another), load stays blocked: never
+old+new; historical digest columns are never rewritten. Never
 load plaintext into a digest column, never load the synthetic
-stand-in expecting runtime replay to hit.
+stand-in expecting runtime replay to hit. Known remaining gap:
+the recharge runtime still queries plaintext
+`create_idempotency_key` / `event_dedupe_key` columns while D1
+holds digest columns; the codec exposes paymentOrder /
+paymentReceipt dual-read methods, but switching those queries is
+still required before recharge writes can cut over.
 
 ## Appendix F: freeze and load rehearsal checklist (not executed)
 
