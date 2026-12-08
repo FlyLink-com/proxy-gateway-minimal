@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHttpUserPortalClient } from "../features/user-portal/user-portal-http";
 import { isPortalCognitoLoginEnabled } from "../features/user-portal/portal-cognito-auth";
+import type { PortalSession } from "../features/user-portal/user-portal-types";
 
 const humanVerification = { challengeId: "synthetic", challengeAnswer: "synthetic", honeypot: "" } as never;
 
@@ -120,10 +121,14 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
     });
     return { client, fetchFn, cognitoReadFetch };
   }
-  async function login(client: ReturnType<typeof flagOnClient>["client"]) {
-    return client.authenticate({
+  async function login(client: ReturnType<typeof flagOnClient>["client"]): Promise<PortalSession> {
+    const result = await client.authenticate({
       mode: "password", accountId: "a@example.com", password: "pw", humanVerification,
     });
+    if (result.status !== "authenticated_preview") {
+      throw new Error(`expected authenticated session, got ${result.status}`);
+    }
+    return result;
   }
 
   it("reads go through BFF: entitlements, ads consent, wallet, referral", async () => {
@@ -173,11 +178,11 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
     await expect(client.createPaymentCheckout({
       userRef: session.userRef, sessionRef: ref, planId: "monthly_basic",
     } as never)).rejects.toThrow(/暂不可用/);
-    await expect(client.fetchSecurityState({ sessionRef: ref })).rejects.toThrow(/暂不可用/);
-    await expect(client.fetchCurrentResource({ sessionRef: ref })).rejects.toThrow(/暂不可用/);
+    await expect(client.fetchSecurityState!({ sessionRef: ref })).rejects.toThrow(/暂不可用/);
+    await expect(client.fetchCurrentResource!({ sessionRef: ref })).rejects.toThrow(/暂不可用/);
     await expect(client.adsConsent!.setConsent({ sessionRef: ref, adUserData: true }))
       .rejects.toThrow(/暂不可用/);
-    await expect(client.registerTrialAccount({} as never)).rejects.toThrow(/注册暂未开放/);
+    await expect(client.registerTrialAccount!({} as never)).rejects.toThrow(/注册暂未开放/);
     // Sub-client write: local 503 from the gate, never the network.
     await expect(client.referral.createLink({ sessionRef: ref })).rejects.toThrow();
     await expect(client.commerce.createOrder({ sessionRef: ref } as never)).rejects.toThrow();
