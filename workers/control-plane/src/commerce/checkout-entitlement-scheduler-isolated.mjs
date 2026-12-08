@@ -29,6 +29,7 @@
 import { createHash } from "node:crypto";
 import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
 import { WriterAuthorityRepository, WriterAuthorityError } from "../writer-authority.mjs";
+import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import { captureClaimedIsolated, claimDueCapturesIsolated } from "./checkout-generic-isolated.mjs";
 
 const clock = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
@@ -39,10 +40,9 @@ const digestRef = (prefix, value) => prefix + "_" +
   createHash("sha256").update(value).digest("hex").slice(0, 32);
 function reject(code) { throw Object.assign(new Error(code), { code }); }
 
-async function assertIsolated(db, epoch) {
-  const marker = await db.prepare("SELECT mode FROM checkout_candidate_marker WHERE singleton=1")
-    .first().catch(() => null);
-  if (marker?.mode !== "synthetic_only") reject("checkout_isolation_required");
+async function assertIsolated(db, epoch, gateMode = "synthetic") {
+  try { await assertGateMarker(db, gateMode); }
+  catch (error) { reject(error?.code ?? "checkout_isolation_required"); }
   await new WriterAuthorityRepository(db).assertWritable(epoch);
 }
 
@@ -58,8 +58,8 @@ const lotsSnapshot = `SELECT coalesce(json_group_array(json(item)),'[]') FROM (
 // hold, and close the order (held -> cancelled,
 // capture_pending -> capture_failed) with a release receipt, one
 // epoch-fenced batch per order. Replay finds the receipt and skips.
-export async function recoverExpiredHoldsIsolated({ db, epoch, limit = 8 }) {
-  await assertIsolated(db, epoch);
+export async function recoverExpiredHoldsIsolated({ db, epoch, limit = 8, gateMode = "synthetic" }) {
+  await assertIsolated(db, epoch, gateMode);
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) reject("recovery_limit_invalid");
   const p = (sql, ...args) => db.prepare(sql).bind(...args);
   const { results } = await p(`SELECT o.order_ref,o.account_id,o.payment_status,o.amount_units,
@@ -127,7 +127,7 @@ export async function recoverExpiredHoldsIsolated({ db, epoch, limit = 8 }) {
               WHERE o.order_ref=? AND o.payment_status=? AND h.status='active'
                 AND h.expires_at<=${clock} AND w.wallet_ref=? AND w.version=? AND w.status='active')
             AND (${lotsSnapshot})=? AND (SELECT count(*) FROM platform_coin_hold_allocations WHERE hold_ref=?)=?
-            AND EXISTS(SELECT 1 FROM checkout_candidate_marker WHERE singleton=1 AND mode='synthetic_only')
+            AND ${markerGuardSql(gateMode)}
             AND NOT EXISTS(SELECT 1 FROM platform_coin_commerce_fulfillment_commands WHERE order_ref=?)
             AND NOT EXISTS(SELECT 1 FROM platform_coin_operation_receipts
               WHERE actor_scope=? AND operation_type='release_coin_hold' AND idempotency_key_digest=?)
@@ -177,9 +177,9 @@ export async function recoverExpiredHoldsIsolated({ db, epoch, limit = 8 }) {
 // command; the loser observes zero changed rows and gets null.
 // Per-account predecessor ordering mirrors BWH selectClaimableCommand.
 export async function claimNextFulfillmentCommandIsolated({
-  db, epoch, leaseMs = 30_000, excludeCommandRefs = [],
+  db, epoch, leaseMs = 30_000, excludeCommandRefs = [], gateMode = "synthetic",
 }) {
-  await assertIsolated(db, epoch);
+  await assertIsolated(db, epoch, gateMode);
   if (!Number.isSafeInteger(leaseMs) || leaseMs < 1 || leaseMs > 86_400_000) {
     reject("fulfillment_lease_invalid");
   }
@@ -223,8 +223,7 @@ export async function claimNextFulfillmentCommandIsolated({
         safe_failure_code=NULL,updated_at=${clock}
       WHERE command_ref=? AND status=? AND lease_generation=?
         AND lease_token IS ? AND lease_until IS ?
-        AND EXISTS(SELECT 1 FROM checkout_candidate_marker
-          WHERE singleton=1 AND mode='synthetic_only')`)
+        AND ${markerGuardSql(gateMode)}`)
       .bind(candidate.attempt_count + 1, leaseGeneration, leaseToken,
         `+${leaseMs / 1000} seconds`, candidate.command_ref, candidate.status,
         candidate.lease_generation, candidate.lease_token, candidate.lease_until),
@@ -261,8 +260,8 @@ function validateDelivery(payload, orderOfferVersionRef) {
 // delivered receipt. Returns {status: delivered|deferred|failed}.
 // Duplicate notification is possible after lease expiry; duplicate
 // entitlement/receipt is not (deterministic ids + lease CAS).
-export async function processFulfillmentCommandIsolated({ db, epoch, command, notifier }) {
-  await assertIsolated(db, epoch);
+export async function processFulfillmentCommandIsolated({ db, epoch, command, notifier, gateMode = "synthetic" }) {
+  await assertIsolated(db, epoch, gateMode);
   if (typeof notifier?.notify !== "function") reject("fulfillment_notifier_unavailable");
   const p = (sql, ...args) => db.prepare(sql).bind(...args);
   const row = await p(`SELECT c.status,c.lease_generation,c.lease_token,c.lease_until,
@@ -297,8 +296,7 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
           max_artifacts,max_devices,traffic_limit_bytes,created_at,updated_at)
         SELECT ?,?,?,'active',?,?,1,1,?,?,?
         WHERE ${leaseGuard}
-          AND EXISTS(SELECT 1 FROM checkout_candidate_marker
-            WHERE singleton=1 AND mode='synthetic_only')
+          AND ${markerGuardSql(gateMode)}
           AND NOT EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)`,
         entitlementRef, command.accountId, command.payload.offerVersionRef, at, validUntil,
         trafficLimitBytes, at, at, ...leaseArgs, entitlementRef),
@@ -362,8 +360,7 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
           status,safe_code,recorded_at)
         SELECT ?,?,?,'delivered',NULL,?
         WHERE ${leaseGuard}
-          AND EXISTS(SELECT 1 FROM checkout_candidate_marker
-            WHERE singleton=1 AND mode='synthetic_only')
+          AND ${markerGuardSql(gateMode)}
           AND EXISTS(SELECT 1 FROM platform_entitlements
             WHERE id=? AND account_id=? AND status='active')
           AND NOT EXISTS(SELECT 1 FROM platform_coin_commerce_fulfillment_receipts
@@ -442,21 +439,24 @@ async function failCommand(db, epoch, command, safeCode) {
 // notifier, fulfillment commands are left pending untouched
 // (fail-closed: entitlement effect is never faked as delivered).
 export async function runSchedulerTickIsolated({
-  db, epoch, limit = 8, leaseMs = 30_000, notifier = null, receiptCodec = null,
+  db, epoch, limit = 8, leaseMs = 30_000, notifier = null, receiptCodec = null, gateMode = "synthetic",
 }) {
-  await assertIsolated(db, epoch);
+  await assertIsolated(db, epoch, gateMode);
+  // Money batch: capture leaves the entitlement command pending;
+  // delivery/entitlement generation is the subscription batch.
+  if (gateMode === "production") notifier = null;
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) reject("scheduler_limit_invalid");
   const summary = {
     recoveredHolds: 0, capturesClaimed: 0, capturesProcessed: 0, capturesDeferred: 0,
     commandsClaimed: 0, commandsDelivered: 0, commandsFailed: 0, commandsDeferred: 0,
     fulfillmentSkippedNoNotifier: notifier === null,
   };
-  summary.recoveredHolds = (await recoverExpiredHoldsIsolated({ db, epoch, limit })).length;
-  const claimed = await claimDueCapturesIsolated({ db, epoch, limit });
+  summary.recoveredHolds = (await recoverExpiredHoldsIsolated({ db, epoch, limit, gateMode })).length;
+  const claimed = await claimDueCapturesIsolated({ db, epoch, limit, gateMode });
   summary.capturesClaimed = claimed.length;
   for (const orderRef of claimed) {
     try {
-      await captureClaimedIsolated({ db, epoch, orderRef, receiptCodec });
+      await captureClaimedIsolated({ db, epoch, orderRef, receiptCodec, gateMode });
       summary.capturesProcessed += 1;
     } catch (e) {
       if (e instanceof WriterAuthorityError) throw e;
@@ -475,7 +475,7 @@ export async function runSchedulerTickIsolated({
   for (const { order_ref: orderRef } of stranded) {
     if (claimed.includes(orderRef)) continue;
     try {
-      await captureClaimedIsolated({ db, epoch, orderRef, receiptCodec });
+      await captureClaimedIsolated({ db, epoch, orderRef, receiptCodec, gateMode });
       summary.capturesProcessed += 1;
     } catch (e) {
       if (e instanceof WriterAuthorityError) throw e;

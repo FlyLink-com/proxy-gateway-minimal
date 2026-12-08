@@ -219,3 +219,41 @@ export async function portalReadFetch(
     headers: { authorization: `Bearer ${accessToken}` },
   });
 }
+
+/** Same-origin BFF money-write proxy call (money batch). Bearer
+ *  Cognito token + Idempotency-Key only, no ingress key, credentials
+ *  omitted: flag-on writes go to the Worker via BFF/relay and never
+ *  fall back to a BWH session (no dual write). Only the four user
+ *  money writes are allowed; anything else throws before network. */
+export const PORTAL_WRITE_PATHS = [
+  "/api/write/v1/me/checkout/quote",
+  "/api/write/v1/me/checkout/confirm",
+  "/api/write/v1/me/checkout/cancel",
+  "/api/write/v1/me/recharge/orders",
+] as const;
+
+export async function portalWriteFetch(
+  path: string,
+  accessToken: string,
+  idempotencyKey: string,
+  body: Record<string, string>,
+  fetchImpl: FetchLike = fetch,
+): Promise<Response> {
+  if (!(PORTAL_WRITE_PATHS as readonly string[]).includes(path)) {
+    throw new Error("write_path_not_allowed");
+  }
+  if (!/^[A-Za-z0-9._:-]{16,128}$/.test(idempotencyKey)) {
+    throw new Error("write_idempotency_key_invalid");
+  }
+  return fetchImpl(path, {
+    method: "POST",
+    credentials: "omit",
+    cache: "no-store",
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      "content-type": "application/json",
+      "idempotency-key": idempotencyKey,
+    },
+    body: JSON.stringify(body),
+  });
+}

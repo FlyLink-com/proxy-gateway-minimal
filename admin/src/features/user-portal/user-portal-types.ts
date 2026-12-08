@@ -611,6 +611,7 @@ export type HttpUserPortalClientOptions = {
   cognitoLogin?: (email: string, password: string) => Promise<{ accessToken: string; expiresAtMs: number }>;
   cognitoRefresh?: (email: string) => Promise<{ accessToken: string; expiresAtMs: number }>;
   cognitoReadFetch?: (path: string, accessToken: string) => Promise<Response>;
+  cognitoWriteFetch?: (path: string, accessToken: string, idempotencyKey: string, body: Record<string, string>) => Promise<Response>;
   cognitoStoredEmail?: () => string | null;
   cognitoClearSession?: () => void;
 };
