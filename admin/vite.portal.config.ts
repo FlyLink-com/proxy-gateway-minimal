@@ -53,6 +53,16 @@ function portalRechargeBuildConfig(): Plugin {
                 ? "true"
                 : "false",
             ),
+          // envPrefix is [] (no ambient env leaks into the bundle), so the
+          // Cognito login flag must be defined explicitly or
+          // isPortalCognitoLoginEnabled() is always false in the artifact.
+          // Only the exact string "true" enables; default off.
+          "import.meta.env.VITE_PORTAL_COGNITO_LOGIN_ENABLED":
+            JSON.stringify(
+              process.env.VITE_PORTAL_COGNITO_LOGIN_ENABLED === "true"
+                ? "true"
+                : "false",
+            ),
         },
       };
     },

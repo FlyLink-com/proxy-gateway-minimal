@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHttpUserPortalClient } from "../features/user-portal/user-portal-http";
 import { isPortalCognitoLoginEnabled } from "../features/user-portal/portal-cognito-auth";
+import type { PortalSession } from "../features/user-portal/user-portal-types";
 
 const humanVerification = { challengeId: "synthetic", challengeAnswer: "synthetic", honeypot: "" } as never;
 
@@ -98,5 +99,102 @@ describe("portal cognito wiring (flag gated)", () => {
     expect(cognitoLogin).not.toHaveBeenCalled();
     expect(calls.some((url) => url.includes("/api/portal/password/session"))).toBe(true);
     expect(session.userRef).toBe("acct-synth-1");
+  });
+});
+
+describe("portal cognito business surface (flag on, no BWH)", () => {
+  function flagOnClient(readBodies: Record<string, unknown>) {
+    const fetchFn = vi.fn(async () => { throw new Error("bwh_must_not_be_called"); });
+    const cognitoReadFetch = vi.fn(async (path: string) => {
+      if (path === "/api/read/v1/me") return meResponse();
+      const body = readBodies[path];
+      return new Response(JSON.stringify(body ?? {}), {
+        status: body === undefined ? 404 : 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const client = createHttpUserPortalClient({
+      fetchFn: fetchFn as never,
+      cognitoLoginEnabled: true,
+      cognitoLogin: async () => ({ accessToken: "tok", expiresAtMs: 1_900_000_000_000 }),
+      cognitoReadFetch,
+    });
+    return { client, fetchFn, cognitoReadFetch };
+  }
+  async function login(client: ReturnType<typeof flagOnClient>["client"]): Promise<PortalSession> {
+    const result = await client.authenticate({
+      mode: "password", accountId: "a@example.com", password: "pw", humanVerification,
+    });
+    if (result.status !== "authenticated_preview") {
+      throw new Error(`expected authenticated session, got ${result.status}`);
+    }
+    return result;
+  }
+
+  it("reads go through BFF: entitlements, ads consent, wallet, referral", async () => {
+    const { client, fetchFn, cognitoReadFetch } = flagOnClient({
+      "/api/read/v1/me/entitlements": { entitlements: [{
+        id: "ent-1", plan: "monthly_basic", status: "active",
+        validFrom: "2026-12-01T00:00:00.000Z", validUntil: "2027-01-01T00:00:00.000Z",
+        maxDevices: 3, trafficLimitBytes: 100 * 1024 ** 3,
+        createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z",
+      }] },
+      "/api/read/v1/me/ads-consent": { consent: null },
+      "/api/read/v1/me/wallet": {
+        wallet: { ref: "w-1", status: "active", version: 2, createdAt: "x", updatedAt: "y" },
+        balances: [
+          { coinType: "paid_coins", availableUnits: 10, heldUnits: 1 },
+          { coinType: "bonus_coins", availableUnits: 5, heldUnits: 0 },
+        ],
+      },
+      "/api/read/v1/me/referral/performance": { performance: {
+        registrations: 2, firstRechargeConversions: 1,
+        creditedFirstRechargeCoins: 3, pendingRewardCoins: 0,
+        availableRewardCoins: 3, reversedRewardCoins: 0,
+        conversionRate: 0.5, reconciliationRequired: false,
+      } },
+    });
+    const session = await login(client);
+    expect(session.sessionRef).toBe("cognito_read_only");
+    const state = await client.fetchCurrentState({ userRef: session.userRef, sessionRef: session.sessionRef });
+    expect(state.accountEntitlements?.[0]).toMatchObject({ entitlementRef: "ent-1", usable: true });
+    expect(state.subscriptionRequests).toEqual([]);
+    const consent = await client.adsConsent!.getConsent({ sessionRef: session.sessionRef! });
+    expect(consent.decision).toBe("unknown");
+    const wallet = await client.wallet.getSummary({ sessionRef: session.sessionRef! });
+    expect(wallet).toMatchObject({ status: "active", spendableUnits: 15, heldUnits: 1 });
+    const performance = await client.referral.getPerformance({ sessionRef: session.sessionRef! });
+    expect(performance.registrations).toBe(2);
+    const model = await client.commerceModel.getCommerceModel({ sessionRef: session.sessionRef! });
+    expect(model).toBe("legacy");
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(cognitoReadFetch.mock.calls.map((call) => call[0])).toContain("/api/read/v1/me/wallet");
+  });
+
+  it("writes and unmapped reads fail closed locally, no BWH call", async () => {
+    const { client, fetchFn, cognitoReadFetch } = flagOnClient({});
+    const session = await login(client);
+    const ref = session.sessionRef!;
+    await expect(client.createPaymentCheckout({
+      userRef: session.userRef, sessionRef: ref, planId: "monthly_basic",
+    } as never)).rejects.toThrow(/暂不可用/);
+    await expect(client.fetchSecurityState!({ sessionRef: ref })).rejects.toThrow(/暂不可用/);
+    await expect(client.fetchCurrentResource!({ sessionRef: ref })).rejects.toThrow(/暂不可用/);
+    await expect(client.adsConsent!.setConsent({ sessionRef: ref, adUserData: true }))
+      .rejects.toThrow(/暂不可用/);
+    await expect(client.registerTrialAccount!({} as never)).rejects.toThrow(/注册暂未开放/);
+    // Sub-client write: local 503 from the gate, never the network.
+    await expect(client.referral.createLink({ sessionRef: ref })).rejects.toThrow();
+    await expect(client.commerce.createOrder({ sessionRef: ref } as never)).rejects.toThrow();
+    expect(fetchFn).not.toHaveBeenCalled();
+    // Only the login /me read reached the BFF.
+    expect(cognitoReadFetch.mock.calls.map((call) => call[0])).toEqual(["/api/read/v1/me"]);
+  });
+
+  it("human challenge is local in flag-on mode", async () => {
+    const { client, fetchFn } = flagOnClient({});
+    const challenge = await client.issueHumanChallenge();
+    expect(challenge.challengeId).toMatch(/^local-math-v1:/);
+    expect(fetchFn).not.toHaveBeenCalled();
   });
 });
