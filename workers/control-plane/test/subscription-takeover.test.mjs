@@ -276,3 +276,45 @@ test("per-order node renders with tenant material from D1, 403 without", async (
     get("/sub/a/synthetic-artifact-secret"), noMaterial, "synthetic-artifact-secret", "full");
   assert.equal(denied.status, 403);
 });
+
+test("unresolved placeholder REALITY key node dropped, valid key renders", async (t) => {
+  const { env } = await setup(t);
+  const base = {
+    port: 443, protocol: "vless", type: "vless",
+    uuid: "11111111-2222-3333-4444-555555555555", tls: true,
+    serverName: "node.example.com", status: "online", lifecycle: "active",
+    channelPool: "stable", subscriptionBundleRef: "bundle-a",
+  };
+  const placeholder = JSON.stringify({ servers: [
+    { ...base, name: "node-a", id: "node-a", displayName: "Node A",
+      host: "node-a.example.com",
+      realityOpts: { publicKey: "${VULTR_VLESS_REALITY_PUBLIC_KEY}",
+        shortId: "${VULTR_VLESS_REALITY_SHORT_ID}" } },
+    { name: "node-b", id: "node-b", displayName: "Node B",
+      host: "node-b.example.com", port: 443, protocol: "hysteria2",
+      type: "hysteria2", password: "synthetic-pass", sni: "node-b.example.com",
+      status: "online", lifecycle: "active", channelPool: "stable",
+      subscriptionBundleRef: "bundle-a" },
+  ] });
+  const dropped = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"),
+    { ...env, SUBSCRIPTION_PROXY_CONFIG_JSON: placeholder },
+    "synthetic-artifact-secret", "full");
+  assert.equal(dropped.status, 200, await dropped.clone().text());
+  const droppedYaml = await dropped.text();
+  assert.doesNotMatch(droppedYaml, /\$\{/);
+  assert.doesNotMatch(droppedYaml, /reality-opts/);
+  assert.match(droppedYaml, /node-b\.example\.com/);
+
+  const valid = JSON.stringify({ servers: [
+    { ...base, name: "node-a", id: "node-a", displayName: "Node A",
+      host: "node-a.example.com",
+      realityOpts: { publicKey: "A".repeat(43), shortId: "0123abcd" } },
+  ] });
+  const ok = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"),
+    { ...env, SUBSCRIPTION_PROXY_CONFIG_JSON: valid },
+    "synthetic-artifact-secret", "full");
+  assert.equal(ok.status, 200, await ok.clone().text());
+  assert.match(await ok.text(), /public-key: "?A{43}"?/);
+});

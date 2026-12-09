@@ -98,8 +98,27 @@ function protocolFor(server) {
   return raw;
 }
 
-function applyMaterial(server, material) {
-  const protocol = protocolFor(server);
+// BWH resolves ${ENV} placeholders in proxy-servers.json at load time
+// (server/services/config.mjs). If the raw file reaches the Worker
+// secret unresolved, reality-opts.public-key renders as the literal
+// placeholder and Clash rejects the whole subscription ("invalid
+// REALITY public key"). Drop any server whose non-material fields are
+// still placeholders or whose REALITY key is not a 43-char base64url
+// X25519 public key, instead of emitting an invalid config.
+const PLACEHOLDER = /^\$\{[A-Z0-9_]+\}$/;
+function serverRenderable(server) {
+  const reality = server.realityOpts || server["reality-opts"] || server.realityOptions || {};
+  const fields = [server.host, server.sni, server.serverName, server.servername,
+    reality.publicKey, reality["public-key"], reality.shortId, reality["short-id"]];
+  if (fields.some((v) => typeof v === "string" && PLACEHOLDER.test(v.trim()))) return false;
+  const publicKey = String(reality.publicKey || reality["public-key"] || "").trim();
+  if (publicKey && !/^[A-Za-z0-9_-]{43}$/.test(publicKey)) return false;
+  const shortId = String(reality.shortId || reality["short-id"] || "").trim();
+  if (shortId && !/^[0-9a-fA-F]{2,16}$/.test(shortId)) return false;
+  return true;
+}
+
+function applyMaterial(server, material) {  const protocol = protocolFor(server);
   if (protocol === "vless") return { ...server, uuid: material.uuid };
   if (protocol === "hysteria2") {
     return { ...server, password: material.credentialRef
@@ -160,8 +179,8 @@ async function tenantMaterials(env, tenant) {
 async function scopedProxyConfig(env, proxyConfig, tenant) {
   const registry = createNodeRegistry({ proxyConfig });
   const scoped = registry.cloneProxyConfigForSubscriptionOutput(tenant.node_id);
-  const servers = scoped.servers || [];
-  if (!servers.some(requiresTenantMaterial)) return scoped;
+  const servers = (scoped.servers || []).filter(serverRenderable);
+  if (!servers.some(requiresTenantMaterial)) return { ...scoped, servers };
   const materials = await tenantMaterials(env, tenant);
   return {
     ...scoped,
