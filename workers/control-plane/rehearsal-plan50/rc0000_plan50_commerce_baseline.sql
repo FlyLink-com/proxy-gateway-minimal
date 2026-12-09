@@ -557,7 +557,7 @@ create table platform_coin_commerce_fulfillment_commands (
         typeof(lease_generation) = 'integer'
         and lease_generation between 0 and 2147483647
       ),
-      lease_token text,
+      lease_token_hash text,
       lease_until text,
       safe_failure_code text,
       created_at text not null,
@@ -565,14 +565,14 @@ create table platform_coin_commerce_fulfillment_commands (
       check (
         (
           status = 'processing'
-          and lease_token is not null
-          and length(lease_token) > 0
+          and lease_token_hash is not null
+          and length(lease_token_hash) > 0
           and lease_until is not null
         )
         or
         (
           status <> 'processing'
-          and lease_token is null
+          and lease_token_hash is null
           and lease_until is null
         )
       ),

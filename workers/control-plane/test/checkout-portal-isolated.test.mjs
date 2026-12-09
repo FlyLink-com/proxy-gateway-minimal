@@ -710,7 +710,7 @@ test("50 GB reconciliation transition rolls back partial evidence and reads back
   const f=await wireDispatch(t,{deliver(){sends++;throw new Error("database test must not deliver");}});
   const {listPlan50ReconciliationIsolated}=await import("../src/commerce/checkout-plan50-fulfillment.mjs");
   await f.s(`UPDATE platform_coin_commerce_fulfillment_commands SET status='processing',attempt_count=5,
-    lease_generation=5,lease_token='fixture',lease_until='2026-01-01T00:00:00.000Z'`).run();
+    lease_generation=5,lease_token_hash='fixture',lease_until='2026-01-01T00:00:00.000Z'`).run();
   await f.s(`CREATE TRIGGER fixture_stop_reconciliation BEFORE UPDATE OF status ON platform_coin_commerce_fulfillment_commands
     WHEN new.status='failed' BEGIN SELECT raise(ABORT,'fixture'); END`).run();
   await assert.rejects(f.invoke(),/fulfillment_exhaustion_unconfirmed/);
@@ -735,7 +735,7 @@ const evidenceInspect=async f=>{
 };
 async function lastFixtureLease(f,attempt){
   await f.s(`UPDATE platform_coin_commerce_fulfillment_commands SET status='processing',attempt_count=?,
-    lease_generation=?,lease_token='fixture',lease_until='2026-01-01T00:00:00.000Z'`,attempt,attempt).run();
+    lease_generation=?,lease_token_hash='fixture',lease_until='2026-01-01T00:00:00.000Z'`,attempt,attempt).run();
 }
 test("50 GB evidence refuses an unqueued order and reads a queued order with no recorded effect",async t=>{
   const f=await wireDispatch(t);
