@@ -8,6 +8,7 @@ import {
   isPortalRegistrationPath,
   isPortalWebPath,
   portalAssetPath,
+  portalDeviceRedirectTarget,
   portalDisplayPreferenceHref,
   portalRoutePath
 } from "../features/user-portal/portal-entry";
@@ -46,6 +47,39 @@ describe("portal entry boundaries", () => {
       ...location,
       pathname: "/web/register/"
     })).toBe("/portal/register?tenant=demo&view=orders&display=auto#/wallet");
+  });
+
+  test("routes phones to the mobile entry and desktops to /web/", () => {
+    const phone = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148 Safari/604.1";
+    const android = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36";
+    const desktop = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36";
+    // Phone on the desktop entry goes back to mobile login, state preserved.
+    expect(portalDeviceRedirectTarget(phone, { pathname: "/web/", search: "?view=orders", hash: "#portal=start" }))
+      .toBe("/?view=orders&display=mobile#portal=start");
+    expect(portalDeviceRedirectTarget(android, { pathname: "/web/register/", search: "", hash: "" }))
+      .toBe("/portal/register?display=mobile");
+    // Phone on the mobile entry stays.
+    expect(portalDeviceRedirectTarget(phone, { pathname: "/", search: "", hash: "" })).toBeNull();
+    expect(portalDeviceRedirectTarget(phone, { pathname: "/", search: "?display=mobile", hash: "" })).toBeNull();
+    // Desktop on the mobile entry goes to /web/, state preserved.
+    expect(portalDeviceRedirectTarget(desktop, { pathname: "/", search: "?view=wallet", hash: "#portal=wallet" }))
+      .toBe("/web/?view=wallet#portal=wallet");
+    expect(portalDeviceRedirectTarget(desktop, { pathname: "/portal/register", search: "", hash: "" }))
+      .toBe("/web/register/");
+    // Desktop on /web/ stays.
+    expect(portalDeviceRedirectTarget(desktop, { pathname: "/web/", search: "", hash: "" })).toBeNull();
+    // Explicit display choice wins over the device.
+    expect(portalDeviceRedirectTarget(desktop, { pathname: "/", search: "?display=mobile", hash: "" })).toBeNull();
+    expect(portalDeviceRedirectTarget(phone, { pathname: "/web/", search: "?display=desktop", hash: "" })).toBeNull();
+    expect(portalDeviceRedirectTarget(phone, { pathname: "/", search: "?display=desktop", hash: "" }))
+      .toBe("/web/?display=desktop");
+    // Auto follows the device.
+    expect(portalDeviceRedirectTarget(phone, { pathname: "/web/", search: "?display=auto", hash: "" }))
+      .toBe("/?display=mobile");
+    expect(portalDeviceRedirectTarget(desktop, { pathname: "/", search: "?display=auto", hash: "" }))
+      .toBe("/web/?display=auto");
+    // Non-entry paths never redirect.
+    expect(portalDeviceRedirectTarget(phone, { pathname: "/web/assets/index.js", search: "", hash: "" })).toBeNull();
   });
 
   test("prefixes public assets only for the desktop artifact", () => {
