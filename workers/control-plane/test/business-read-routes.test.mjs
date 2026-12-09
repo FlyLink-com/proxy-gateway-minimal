@@ -241,7 +241,7 @@ const syncRows = {
   platform_coin_ledger_entries: [{
     entry_ref: "led-1", operation: "credit", amount_units: 50,
     order_ref: "ord-1", source_type: "recharge",
-    resulting_wallet_version: 4, resulting_wallet_status: "active",
+    resulting_wallet_version: 4, resulting_wallet_status: "active", coin_type: "paid_coins",
     occurred_at: "2026-01-03T00:00:00.000Z",
   }],
   platform_coin_commerce_offer_versions: [{

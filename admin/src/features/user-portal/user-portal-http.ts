@@ -198,15 +198,32 @@ function mapPortalAdsConsent(raw: unknown): PortalAdsConsentState {
 // Cognito session never depends on a BWH cookie/session (no dual
 // recognition) and no business write is opened by the identity switch.
 function mapCognitoReadPath(path: string, params: URLSearchParams): string | null {
-  // Worker list routes accept only `limit`; cursor pages have no Worker
-  // equivalent, so fail closed instead of silently repeating page one.
-  if ([...params.keys()].some((key) => key !== "limit")) return null;
+  // Worker list routes accept only `limit` (wallet ledger also accepts
+  // its cursor pair); anything else fails closed instead of silently
+  // repeating page one.
+  const keys = [...params.keys()];
   const limit = params.get("limit");
-  const suffix = limit && /^[1-9]\d{0,2}$/.test(limit) && Number(limit) <= 100
-    ? `?limit=${limit}` : "";
+  const limitOk = limit !== null && /^[1-9]\d{0,2}$/.test(limit) && Number(limit) <= 100;
+  const suffix = limitOk ? `?limit=${limit}` : "";
+  if (path === "/api/portal/coins/wallet/ledger") {
+    if (keys.length === 1 && keys[0] === "limit" && limitOk) {
+      return `/api/read/v1/me/wallet/ledger${suffix}`;
+    }
+    const afterOccurredAt = params.get("afterOccurredAt");
+    const afterEntryRef = params.get("afterEntryRef");
+    if (keys.length === 3 && limitOk && afterOccurredAt && afterEntryRef
+        && !Number.isNaN(Date.parse(afterOccurredAt))
+        && new Date(afterOccurredAt).toISOString() === afterOccurredAt
+        && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(afterEntryRef)) {
+      const query = new URLSearchParams({ limit: limit!, afterOccurredAt, afterEntryRef });
+      return `/api/read/v1/me/wallet/ledger?${query.toString()}`;
+    }
+    return null;
+  }
+  if (keys.some((key) => key !== "limit")) return null;
   switch (path) {
     case "/api/portal/coins/wallet": return "/api/read/v1/me/wallet";
-    case "/api/portal/coins/wallet/ledger": return `/api/read/v1/me/wallet/ledger${suffix}`;
+    case "/api/portal/coins/recharge/offers": return "/api/read/v1/recharge/offers";
     case "/api/portal/catalog/offers":
     case "/api/portal/commerce/deferred/offers": return "/api/read/v1/catalog/offers";
     case "/api/portal/commerce/orders": return `/api/read/v1/me/commerce/orders${suffix}`;
@@ -269,6 +286,67 @@ function adaptCognitoReadBody(path: string, body: unknown): unknown {
             status: "not_created", version: 0, balances,
             spendableUnits: 0, heldUnits: 0, pendingUnits: 0,
           },
+    };
+  }
+  if (path === "/api/portal/coins/recharge/offers") {
+    // Worker catalog projection carries the client contract fields;
+    // strip provider/internal fields so the strict parser sees exactly
+    // the offer shape. Missing fields stay missing (fail closed).
+    const offers = Array.isArray(record.offers) ? record.offers : [];
+    return {
+      offers: offers.map((row) => {
+        const offer = (row ?? {}) as Record<string, unknown>;
+        return {
+          offerRef: offer.offerRef,
+          quoteVersion: offer.quoteVersion,
+          paidCoinUnits: offer.paidCoinUnits,
+          amountMinor: offer.amountMinor,
+          currency: offer.currency,
+          currencyExponent: offer.currencyExponent,
+          paymentMethods: offer.paymentMethods,
+        };
+      }),
+    };
+  }
+  if (path === "/api/portal/coins/wallet/ledger") {
+    // Worker ledger projection -> wallet client contract. Deltas are
+    // derived from the operation exactly as the BWH projection did;
+    // unknown operations pass through and the strict parser fails closed.
+    const deltas = (operation: unknown, amount: number) => {
+      switch (operation) {
+        case "credit": return [null, null, null, amount];
+        case "pending_to_reversed": return [0, -amount, 0, -amount];
+        case "available_to_reversed":
+        case "available_to_expired": return [-amount, 0, 0, -amount];
+        case "pending_to_available": return [amount, -amount, 0, 0];
+        case "available_to_held": return [-amount, 0, amount, 0];
+        case "held_to_available": return [amount, 0, -amount, 0];
+        case "held_to_consumed":
+        case "held_to_expired": return [0, 0, -amount, -amount];
+        default: return [null, null, null, null];
+      }
+    };
+    const entries = Array.isArray(record.entries) ? record.entries : [];
+    return {
+      entries: entries.map((row) => {
+        const entry = (row ?? {}) as Record<string, unknown>;
+        const amount = Number(entry.amountUnits);
+        const [availableDeltaUnits, pendingDeltaUnits, heldDeltaUnits, totalDeltaUnits] =
+          deltas(entry.operation, amount);
+        return {
+          entryRef: entry.entryRef,
+          category: entry.operation,
+          coinType: entry.coinType,
+          amountUnits: entry.amountUnits,
+          availableDeltaUnits,
+          pendingDeltaUnits,
+          heldDeltaUnits,
+          totalDeltaUnits,
+          relatedOrderRef: entry.orderRef ?? null,
+          occurredAt: entry.occurredAt,
+        };
+      }),
+      nextCursor: record.nextCursor ?? null,
     };
   }
   if (path === "/api/portal/referral/profile") {
