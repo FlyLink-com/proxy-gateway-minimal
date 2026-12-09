@@ -1,0 +1,175 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash, webcrypto } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { fixture } from "./fixtures/checkout-fixture.mjs";
+import { splitMigrationStatements } from "./helpers.mjs";
+import {
+  handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptionToken,
+} from "../src/subscription-runtime-routes.mjs";
+import { distributeSubscriptionIsolated } from "../src/commerce/subscription-metering-isolated.mjs";
+
+globalThis.crypto ??= webcrypto;
+
+// Subscription takeover batch: runtime rendering from D1 tenants/
+// artifacts, 0010 runtime+third-party DDL, and production gateMode
+// for distribution. Synthetic fixture D1 only; no real node config,
+// token, or account data.
+
+const sha256 = (v) => createHash("sha256").update(v).digest("hex");
+const PROXY_CONFIG = JSON.stringify({
+  servers: [{
+    name: "node-a", id: "node-a", displayName: "Node A", host: "node-a.example.com",
+    port: 443, protocol: "hysteria2", type: "hysteria2", password: "synthetic-pass",
+    sni: "node-a.example.com", status: "online", lifecycle: "active",
+    channelPool: "stable", subscriptionBundleRef: "bundle-a",
+  }],
+});
+
+async function setup(t) {
+  const f = await fixture(t);
+  for (const name of ["0003_agent_protocol_slice.sql",
+    "0009_subscription_metering_slice.sql",
+    "0010_subscription_runtime_distribution.sql"]) {
+    const sql = await readFile(new URL("../migrations/" + name, import.meta.url), "utf8");
+    await f.db.batch(splitMigrationStatements(sql).map((s) => f.db.prepare(s)));
+  }
+  const now = new Date().toISOString();
+  const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
+  const past = new Date(Date.now() - 86_400_000).toISOString();
+  await f.db.batch([
+    f.db.prepare(`INSERT INTO subscription_tenants VALUES
+      ('tenant1','Tenant One','active',?,'','node-a','shared-node',?,'pgsub_synth',NULL,?,?)`)
+      .bind(future, sha256("pgsub_synthetic-token"), now, now),
+    f.db.prepare(`INSERT INTO subscription_tenants VALUES
+      ('tenant2','Tenant Two','active',?,'','node-a','shared-node',?,'pgsub_synth',NULL,?,?)`)
+      .bind(past, sha256("pgsub_expired-token"), now, now),
+    f.db.prepare(`INSERT INTO subscription_artifacts
+      (id,tenant_id,artifact_hash,artifact_prefix,status,refresh_count,created_at,updated_at)
+      VALUES ('art1','tenant1',?,'synth-art','active',0,?,?)`)
+      .bind(sha256("synthetic-artifact-secret"), now, now),
+    f.db.prepare(`INSERT INTO subscription_artifacts
+      (id,tenant_id,artifact_hash,artifact_prefix,status,refresh_count,created_at,updated_at)
+      VALUES ('art2','tenant2',?,'synth-art','active',0,?,?)`)
+      .bind(sha256("expired-artifact-secret"), now, now),
+    f.db.prepare(`INSERT INTO subscription_artifacts
+      (id,tenant_id,artifact_hash,artifact_prefix,status,refresh_count,created_at,updated_at)
+      VALUES ('art3','tenant1',?,'synth-art','revoked',0,?,?)`)
+      .bind(sha256("revoked-artifact-secret"), now, now),
+  ]);
+  const env = {
+    CONTROL_DB: f.db,
+    BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+    SUBSCRIPTION_PROXY_CONFIG_JSON: PROXY_CONFIG,
+  };
+  return { ...f, env };
+}
+
+const get = (path) => new Request("https://worker.test" + path);
+
+test("0010 creates runtime and third-party tables", async (t) => {
+  const { db } = await setup(t);
+  const rows = await db.prepare(
+    `SELECT name FROM sqlite_master WHERE type='table' AND name IN
+     ('subscription_tenants','subscription_artifacts','subscription_temp_links',
+      'subscription_audit_events','platform_third_party_sources',
+      'platform_third_party_source_tiers','platform_third_party_nodes',
+      'platform_subscription_distribution_policy',
+      'platform_subscription_distribution_routes',
+      'platform_subscription_distribution_owned')`).all();
+  assert.equal(rows.results.length, 10);
+});
+
+test("artifact rendering: active yaml, expired notice, revoked 410, unknown 404", async (t) => {
+  const { env } = await setup(t);
+  const ok = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env, "synthetic-artifact-secret", "full");
+  assert.equal(ok.status, 200, await ok.clone().text());
+  const yaml = await ok.text();
+  assert.match(yaml, /proxies:/);
+  assert.match(ok.headers.get("subscription-userinfo") || "", /expire=\d+/);
+
+  const provider = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret/provider.yaml"), env,
+    "synthetic-artifact-secret", "provider");
+  assert.equal(provider.status, 200);
+  assert.match(await provider.text(), /\nproxies:/);
+
+  const expired = await handleSubscriptionArtifact(
+    get("/sub/a/expired-artifact-secret"), env, "expired-artifact-secret", "full");
+  assert.equal(expired.status, 403);
+  assert.equal(expired.headers.get("x-subscription-status"), "expired");
+  assert.doesNotMatch(await expired.text(), /node-a\.example\.com/);
+
+  const revoked = await handleSubscriptionArtifact(
+    get("/sub/a/revoked-artifact-secret"), env, "revoked-artifact-secret", "full");
+  assert.equal(revoked.status, 410);
+
+  const unknown = await handleSubscriptionArtifact(
+    get("/sub/a/nope"), env, "nope", "full");
+  assert.equal(unknown.status, 404);
+});
+
+test("token rendering and status; closed switch and missing config fail closed", async (t) => {
+  const { env } = await setup(t);
+  const ok = await handleSubscriptionToken(
+    get("/sub/clash.yaml?token=pgsub_synthetic-token"), env);
+  assert.equal(ok.status, 200, await ok.clone().text());
+  const bad = await handleSubscriptionToken(get("/sub/clash.yaml?token=wrong"), env);
+  assert.equal(bad.status, 401);
+  const status = await handleSubscriptionStatus(get("/api/subscription/status"), env);
+  assert.equal(status.status, 200);
+
+  const closed = {
+    ...env, BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true",
+    SUBSCRIPTION_WRITE_PRODUCTION_ENABLED: "false",
+  };
+  assert.equal((await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), closed,
+    "synthetic-artifact-secret", "full")).status, 503);
+  const noConfig = { ...env, SUBSCRIPTION_PROXY_CONFIG_JSON: "" };
+  assert.equal((await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), noConfig,
+    "synthetic-artifact-secret", "full")).status, 503);
+});
+
+test("distribution production gateMode writes without synthetic marker", async (t) => {
+  const { db } = await setup(t);
+  const now = new Date().toISOString();
+  const validUntil = new Date(Date.now() + 86_400_000).toISOString();
+  await db.batch([
+    db.prepare(`CREATE TABLE platform_entitlements (
+      id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT NOT NULL,
+      status TEXT NOT NULL, valid_from TEXT NOT NULL, valid_until TEXT NOT NULL,
+      max_artifacts INTEGER NOT NULL DEFAULT 1, max_devices INTEGER NOT NULL DEFAULT 1,
+      traffic_limit_bytes INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`),
+  ]);
+  await db.batch([
+    db.prepare(`INSERT INTO platform_entitlements VALUES
+      ('ent1','acct','data_pack','active','2026-01-01T00:00:00.000Z',?,1,1,1000,?,?)`)
+      .bind(validUntil, now, now),
+    db.prepare(`INSERT INTO platform_edge_registered_nodes VALUES
+      ('node1','provider1','region1','edge','["chan1"]','image1','release1',
+       'active','active','packet1',?,?,'{}')`).bind(now, now),
+  ]);
+  // Production D1 carries no synthetic marker table content for this
+  // path: drop the fixture marker so production mode is the only way.
+  await db.prepare("DELETE FROM checkout_candidate_marker").run().catch(() => {});
+  const result = await distributeSubscriptionIsolated({
+    db, epoch: 3, gateMode: "production", accountId: "acct", entitlementId: "ent1",
+    nodeRef: "node1", channelRef: "chan1", edgeCredentialRef: "cred1",
+    materialDigest: sha256("synthetic-material"),
+    idempotencyKey: "distribute-prod-key-0001",
+  });
+  assert.equal(result.notificationStatus, "pending");
+  assert.equal(result.replayed, false);
+  // Synthetic mode must now refuse (marker gone).
+  await assert.rejects(() => distributeSubscriptionIsolated({
+    db, epoch: 3, gateMode: "synthetic", accountId: "acct", entitlementId: "ent1",
+    nodeRef: "node1", channelRef: "chan1", edgeCredentialRef: "cred1",
+    materialDigest: sha256("synthetic-material"),
+    idempotencyKey: "distribute-synth-key-0002",
+  }), /checkout_isolation_required/);
+});
