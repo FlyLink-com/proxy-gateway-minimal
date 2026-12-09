@@ -189,3 +189,27 @@ test("whitelist mirrors the full Worker read surface (14 fixed + 4 ref routes)",
   );
   assert.equal(post.status, 405);
 });
+
+test("commerce orders cursor query forwards, malformed cursor 404", async () => {
+  let seen;
+  const handler = createPortalReadProxyHandler({
+    env,
+    fetchImpl: async (url) => {
+      seen = url;
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  const ok = mockRes();
+  await handler({
+    url: "/api/read/v1/me/commerce/orders?limit=25&afterCreatedAt=2026-01-02T00%3A00%3A00.000Z&afterOrderRef=ord-1",
+    method: "GET", headers: { authorization: "Bearer abc.def" },
+  }, ok);
+  assert.equal(ok.status, 200);
+  assert.match(seen, /afterCreatedAt=2026-01-02T00%3A00%3A00\.000Z&afterOrderRef=ord-1$/);
+  const bad = mockRes();
+  await handler({
+    url: "/api/read/v1/me/commerce/orders?limit=25&afterCreatedAt=nope&afterOrderRef=ord-1",
+    method: "GET", headers: { authorization: "Bearer abc.def" },
+  }, bad);
+  assert.equal(bad.status, 404);
+});
