@@ -45,6 +45,9 @@ function portalRechargeBuildConfig(): Plugin {
       ].join(".");
       return {
         define: {
+          // amazon-cognito-identity-js references bare `global`, which is
+          // undefined in browsers and blanked the portal at startup.
+          global: "globalThis",
           "import.meta.env.VITE_PORTAL_RECHARGE_CONFIG_BINDING":
             JSON.stringify(runtimeBinding),
           "import.meta.env.VITE_PUBLIC_ADS_CLICK_BINDING_ENABLED":
