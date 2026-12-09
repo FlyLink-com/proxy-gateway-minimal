@@ -500,3 +500,66 @@ test("production recharge recovery: failed XSD entry leaves created, same-key re
   assert.equal((await db.prepare(
     "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 1);
 });
+
+test("production refund gate: flag closed zero writes, flag open refunds once", async (t) => {
+  const { env, db } = await setup(t);
+  const now = new Date().toISOString();
+  await db.batch([
+    db.prepare(`UPDATE platform_coin_lots SET available_units=0, consumed_units=30,
+      updated_at=? WHERE lot_ref='paid'`).bind(now),
+    db.prepare(`INSERT INTO platform_coin_holds VALUES
+      ('hold_p','wallet','product_purchase','order_p',30,'captured',?,?,?)`)
+      .bind(now, now, now),
+    db.prepare(`INSERT INTO platform_coin_hold_allocations VALUES
+      ('alloc_p','hold_p','paid',1,30,?)`).bind(now),
+    db.prepare(`INSERT INTO platform_coin_commerce_orders(order_ref,account_id,quote_ref,
+      offer_version_ref,hold_ref,amount_units,offer_snapshot_json,allocation_snapshot_json,
+      payment_status,cancel_until,created_at,updated_at)
+      VALUES('order_p','acct','quotea','offerv1','hold_p',30,'{}','[]','captured',?,?,?)`)
+      .bind(now, now, now),
+  ]);
+  await db.prepare("DELETE FROM checkout_candidate_marker").run();
+  const prod = { ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
+    BUSINESS_WRITE_EXPECTED_EPOCH: "3",
+    MONEY_DIGEST_HMAC_KEY: "synthetic-money-digest-key-00000001",
+  };
+  // Domain switch absent (default closed): 503, zero writes.
+  const closed = await handleRefundCheckout(
+    userRequest("/v1/me/checkout/refund", { orderRef: "order_p" }, "refund-prod-00001"),
+    prod, options);
+  assert.equal(closed.status, 503);
+  assert.equal((await closed.json()).error.code, "business_write_not_enabled");
+  assert.equal((await db.prepare(
+    "SELECT count(*) AS n FROM platform_coin_commerce_refunds").first()).n, 0);
+  // Switch open but no digest key: fail closed, still zero writes.
+  const noCodec = await handleRefundCheckout(
+    userRequest("/v1/me/checkout/refund", { orderRef: "order_p" }, "refund-prod-00001"),
+    { ...prod, REFUND_WRITE_PRODUCTION_ENABLED: "true",
+      MONEY_DIGEST_HMAC_KEY: undefined }, options);
+  assert.equal(noCodec.status, 503);
+  assert.equal((await db.prepare(
+    "SELECT count(*) AS n FROM platform_coin_commerce_refunds").first()).n, 0);
+  // Switch open: refund lands once, replay hits, digest is not the
+  // fixture construction.
+  const open = { ...prod, REFUND_WRITE_PRODUCTION_ENABLED: "true" };
+  const refunded = await handleRefundCheckout(
+    userRequest("/v1/me/checkout/refund", { orderRef: "order_p" }, "refund-prod-00001"),
+    open, options);
+  assert.equal(refunded.status, 200);
+  const replay = await handleRefundCheckout(
+    userRequest("/v1/me/checkout/refund", { orderRef: "order_p" }, "refund-prod-00001"),
+    open, options);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.headers.get("idempotency-replayed"), "true");
+  const lot = await db.prepare(
+    "SELECT available_units, consumed_units FROM platform_coin_lots WHERE lot_ref='paid'").first();
+  assert.deepEqual(lot, { available_units: 30, consumed_units: 0 });
+  const row = await db.prepare(
+    "SELECT idempotency_key_digest FROM platform_coin_commerce_refunds").first();
+  const fixtureDigest = createHmac("sha256", "isolated fixtures only: not a migration key")
+    .update("refund_key\0refund-prod-00001").digest("hex");
+  assert.notEqual(row.idempotency_key_digest, fixtureDigest);
+  assert.match(row.idempotency_key_digest, /^[a-f0-9]{64}$/);
+});
