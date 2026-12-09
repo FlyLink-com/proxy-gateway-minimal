@@ -225,3 +225,38 @@ test("relay handler forwards metering cumulative with ingress + write token only
   assert.equal(noIngress.status, 401);
   assert.equal(seen.length, 1);
 });
+
+test("relay public subscription forwards without ingress and passes lifecycle headers", async () => {
+  const { createRelayMoneyHandler } = await import("../src/relay-money-handler.mjs");
+  const seen = [];
+  const handler = createRelayMoneyHandler({
+    env: { AGENT_FRONT_SECRET: "ingress-secret", CF_ACCESS_CLIENT_ID: "id",
+      CF_ACCESS_CLIENT_SECRET: "secret", WORKER_ORIGIN: "https://worker.example.com" },
+    fetchImpl: async (url, init) => {
+      seen.push({ url: String(url), headers: init.headers });
+      return new Response("proxies: []\n", { status: 200, headers: {
+        "content-type": "application/x-yaml; charset=utf-8",
+        "subscription-userinfo": "upload=1; download=2; total=3; expire=4",
+        "cache-control": "no-cache, no-store, must-revalidate",
+      } });
+    },
+  });
+  const artifact = await handler(new Request(
+    "https://relay.example.com/api/sub?__subpath=a%2Fsynthetic-artifact%2Fprovider.yaml",
+    { headers: { "user-agent": "clash-test" } }));
+  assert.equal(artifact.status, 200);
+  assert.match(artifact.headers.get("subscription-userinfo") || "", /expire=4/);
+  assert.equal(seen[0].url, "https://worker.example.com/sub/a/synthetic-artifact/provider.yaml");
+  assert.equal(seen[0].headers["cf-access-client-id"], "id");
+  assert.equal(seen[0].headers.authorization, undefined);
+  const token = await handler(new Request(
+    "https://relay.example.com/sub/clash.yaml?token=pgsub_synthetic"));
+  assert.equal(token.status, 200);
+  assert.equal(seen[1].url, "https://worker.example.com/sub/clash.yaml?token=pgsub_synthetic");
+  const bad = await handler(new Request(
+    "https://relay.example.com/sub/clash.yaml?token=pgsub_synthetic&extra=1"));
+  assert.equal(bad.status, 404);
+  const badPath = await handler(new Request(
+    "https://relay.example.com/api/sub?__subpath=..%2Fadmin"));
+  assert.equal(badPath.status, 404);
+});

@@ -381,6 +381,32 @@ export function createApp(state, options = {}) {
   app.use(["/api/admin", "/api/admin-auth"], createAdminBrowserBoundary({
     publicEnabled: adminPublicLoginEnabled, origin: state.platform?.adminBrowserOrigin
   }));
+  // Subscription Worker takeover (2026-12-09): when enabled, BWH no
+  // longer renders public /sub/* nor accepts Admin subscription /
+  // third-party / distribution writes; the Worker/D1 is the single
+  // writer and renderer (public traffic reaches it via relay +
+  // nginx). Admin reads stay available for inspection. Default off
+  // keeps every existing deployment byte-identical in behaviour.
+  const subscriptionWorkerTakeover = options.subscriptionWorkerTakeoverEnabled
+    ?? process.env.SUBSCRIPTION_WORKER_TAKEOVER_ENABLED === "true";
+  if (subscriptionWorkerTakeover) {
+    app.use((req, res, next) => {
+      const path = req.path.toLowerCase();
+      const isPublicSubscription = path === "/sub" || path.startsWith("/sub/")
+        || path === "/api/subscription/status";
+      const isAdminSubscriptionWrite = !["GET", "HEAD", "OPTIONS"].includes(req.method)
+        && /^\/api\/admin\/(subscriptions|subscription-artifacts|third-party-subscriptions)(\/|$)/.test(path);
+      if (isPublicSubscription || isAdminSubscriptionWrite) {
+        res.set("Cache-Control", "no-store");
+        res.status(410).json({ error: {
+          code: "subscription_moved_to_worker",
+          message: "subscription rendering and Admin writes moved to the Worker",
+        } });
+        return;
+      }
+      next();
+    });
+  }
   // These sensitive routes can be rejected before their handlers by cookie/CSRF
   // or JSON parsing middleware. Those failures retain their privacy headers.
   const isSubscriptionLinkMutation = req => [

@@ -43,11 +43,24 @@ const notFound = () => Response.json(
 export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
   return async function relayMoneyHandler(request) {
     const url = new URL(request.url);
-    const route = resolveRelayMoneyRoute(url.pathname, url.search);
+    // Vercel rewrite entry for the public subscription surface:
+    // /sub/:path* -> /api/sub?__subpath=:path* (token query kept).
+    // Reconstruct the original public path before whitelist checks;
+    // the marker itself never forwards.
+    let pathname = url.pathname;
+    let search = url.search;
+    if (pathname === "/api/sub" && url.searchParams.has("__subpath")) {
+      const subpath = url.searchParams.get("__subpath") || "";
+      url.searchParams.delete("__subpath");
+      pathname = `/sub/${subpath}`;
+      search = url.searchParams.toString() ? `?${url.searchParams.toString()}` : "";
+    }
+    const route = resolveRelayMoneyRoute(pathname, search);
     if (!route || request.method !== route.method) return notFound();
     if (!env?.CF_ACCESS_CLIENT_ID ||
         !env?.CF_ACCESS_CLIENT_SECRET || !env?.WORKER_ORIGIN ||
-        (route.kind !== "provider_callback" && !env?.AGENT_FRONT_SECRET)) {
+        (!["provider_callback", "subscription_public"].includes(route.kind)
+          && !env?.AGENT_FRONT_SECRET)) {
       return Response.json(
         { error: { code: "relay_unavailable", message: "relay is not configured" } },
         { status: 503, headers: { "cache-control": "no-store" } },
@@ -56,7 +69,7 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
     // Provider callbacks carry no ingress key (the provider cannot
     // send one); authenticity is the XSD signature the Worker
     // verifies, and the production gate still fails closed.
-    if (route.kind !== "provider_callback" &&
+    if (!["provider_callback", "subscription_public"].includes(route.kind) &&
         !timingSafeEqual(request.headers.get("x-flylink-ingress-key"), env.AGENT_FRONT_SECRET)) {
       return Response.json(
         { error: { code: "unauthorized", message: "unauthorized" } },
@@ -89,6 +102,16 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
     // Referral touch is a redirect that sets the attribution
     // cookie; both headers are part of its contract and pass
     // through unchanged. No other upstream header is forwarded.
+    if (route.kind === "subscription_public") {
+      for (const name of ["content-type", "subscription-userinfo",
+        "x-subscription-expires-at", "x-subscription-valid-until",
+        "x-subscription-status", "profile-web-page-url", "pragma"]) {
+        const value = upstream.headers.get(name);
+        if (value) responseHeaders[name] = value;
+      }
+      const cacheControl = upstream.headers.get("cache-control");
+      if (cacheControl) responseHeaders["cache-control"] = cacheControl;
+    }
     if (route.kind === "referral_touch") {
       const location = upstream.headers.get("location");
       const setCookie = upstream.headers.get("set-cookie");

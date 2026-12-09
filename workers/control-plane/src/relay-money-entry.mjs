@@ -12,9 +12,16 @@
 // ingress-checked write entry: kind metering_write forwards only
 // Authorization (Worker write token) + Idempotency-Key, like a
 // user write; the Worker metering production gate still applies.
+// Public subscription rendering also rides the relay after the
+// /sub/* cutover: GET /sub/a/:artifact[/profile.yaml|/provider.yaml]
+// and GET /sub/clash.yaml?token= forward to the Worker with no
+// ingress key (the artifact/token hash lookup is the auth, exactly
+// as on BWH); only user-agent/accept forward and only the YAML
+// lifecycle response headers pass back.
 // Rules: exact path whitelist only (the referral touch code is the
 // one pattern segment, exactly 32 code characters), the route's
-// own method only, no query string, Authorization/Idempotency-Key
+// own method only, no query string except the subscription token,
+// Authorization/Idempotency-Key
 // forwarded only on user writes, the Admin session cookie + Origin
 // forwarded only on Admin money writes (the Worker verifies the
 // session, fresh MFA and wallet.write scope), callback carries no
@@ -57,8 +64,27 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
 });
 
 const REFERRAL_TOUCH_PATH = /^\/api\/write\/v1\/referral\/touch\/([A-Za-z0-9_-]{32})$/;
+const SUB_ARTIFACT_PATH =
+  /^\/sub\/a\/([A-Za-z0-9_-]{1,512}(?:\.yaml)?)(\/(?:profile|provider)\.yaml)?$/;
 
 export function resolveRelayMoneyRoute(pathname, search = "") {
+  const subArtifact = SUB_ARTIFACT_PATH.exec(pathname);
+  if (subArtifact) {
+    if (search !== "") return null;
+    return Object.freeze({
+      workerPath: pathname, kind: "subscription_public", method: "GET",
+    });
+  }
+  if (pathname === "/sub/clash.yaml") {
+    const params = new URLSearchParams(search);
+    const tokens = params.getAll("token");
+    if ([...params.keys()].length !== 1 || tokens.length !== 1
+        || !/^[A-Za-z0-9_-]{1,512}$/.test(tokens[0])) return null;
+    return Object.freeze({
+      workerPath: `/sub/clash.yaml?token=${encodeURIComponent(tokens[0])}`,
+      kind: "subscription_public", method: "GET",
+    });
+  }
   if (search !== "") return null;
   if (Object.hasOwn(RELAY_MONEY_ROUTES, pathname)) {
     return RELAY_MONEY_ROUTES[pathname];
@@ -82,6 +108,14 @@ export function relayForwardHeaders(kind, headers = {}) {
   const get = (name) => headers[name] ?? headers[name.toLowerCase()] ?? null;
   if (kind === "provider_callback") {
     return { "content-type": "application/x-www-form-urlencoded" };
+  }
+  if (kind === "subscription_public") {
+    const out = {};
+    const userAgent = get("user-agent");
+    const accept = get("accept");
+    if (typeof userAgent === "string" && userAgent) out["user-agent"] = userAgent.slice(0, 512);
+    if (typeof accept === "string" && accept) out.accept = accept.slice(0, 256);
+    return out;
   }
   if (kind === "referral_touch") {
     const out = {};

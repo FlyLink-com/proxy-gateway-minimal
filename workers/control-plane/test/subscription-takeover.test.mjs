@@ -173,3 +173,63 @@ test("distribution production gateMode writes without synthetic marker", async (
     idempotencyKey: "distribute-synth-key-0002",
   }), /checkout_isolation_required/);
 });
+
+test("third-party blob decrypts and appends for bound plan; missing secret fails closed", async (t) => {
+  const { db, env } = await setup(t);
+  const { createPortalTotpSecretProtector } = await import(
+    "../../../server/services/platform/portal-totp-verifier.mjs");
+  const key = "ab".repeat(32);
+  const protector = createPortalTotpSecretProtector({ key });
+  const now = new Date().toISOString();
+  const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
+  const past = new Date(Date.now() - 86_400_000).toISOString();
+  await db.batch([
+    db.prepare(`CREATE TABLE platform_entitlements (
+      id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT NOT NULL,
+      status TEXT NOT NULL, valid_from TEXT NOT NULL, valid_until TEXT NOT NULL,
+      traffic_limit_bytes INTEGER NOT NULL DEFAULT 0)`),
+    db.prepare(`CREATE TABLE platform_portal_access_requests (
+      id TEXT PRIMARY KEY, status TEXT, tenant_id TEXT)`),
+  ]);
+  const nodeConfig = JSON.stringify({
+    name: "tp-one", displayName: "TP One", host: "tp.example.com", port: 443,
+    protocol: "hysteria2", type: "hysteria2", password: "synthetic-tp-pass",
+    sni: "tp.example.com",
+  });
+  await db.batch([
+    db.prepare(`INSERT INTO platform_entitlements VALUES
+      ('ent-tp','acct','offerv_plan_30d_50gb_monthly_v1','active',?,?,?)`)
+      .bind(past, future, 50 * 1024 ** 3),
+    db.prepare(`INSERT INTO platform_issuance_requests
+      (id,account_id,entitlement_id,approval_ref,status,quantity,node_id,purpose,requested_by_ref,created_at,updated_at)
+      VALUES ('req-tp','acct','ent-tp','appr','issued',1,'node-a','subscription','fixture',?,?)`)
+      .bind(now, now),
+    db.prepare(`INSERT INTO platform_issued_subscription_links
+      (id,request_id,tenant_ref,artifact_ref,status,created_at,updated_at)
+      VALUES ('link-tp','req-tp','tenant1','art1','active',?,?)`).bind(now, now),
+    db.prepare(`INSERT INTO platform_third_party_sources
+      (id,name,protected_url,enabled,status,created_at,updated_at)
+      VALUES ('src1','Source One','v2:synthetic',1,'ready',?,?)`).bind(now, now),
+    db.prepare(`INSERT INTO platform_third_party_source_tiers VALUES ('src1','monthly_basic')`),
+    db.prepare(`INSERT INTO platform_third_party_nodes
+      (id,source_id,fingerprint,display_name,country_code,region,protocol,protected_config,last_seen_at,active)
+      VALUES ('tpnode_00000000000000000000000000000001','src1','fp1','TP One','JP','JP','hysteria2',?,?,1)`)
+      .bind(protector.protect(nodeConfig), now),
+  ]);
+  const withSecret = { ...env, THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: key,
+    SUBSCRIPTION_PUBLIC_BASE_URL: "https://sub.example.com" };
+  const ok = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), withSecret, "synthetic-artifact-secret", "full");
+  assert.equal(ok.status, 200, await ok.clone().text());
+  const yaml = await ok.text();
+  assert.match(yaml, /tp\.example\.com/);
+  assert.match(yaml, /\[3P\] JP 1/);
+  const profile = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret/profile.yaml"), withSecret,
+    "synthetic-artifact-secret", "profile");
+  assert.equal(profile.status, 200);
+  assert.match(await profile.text(), /tp\.example\.com/);
+  const noSecret = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env, "synthetic-artifact-secret", "full");
+  assert.equal(noSecret.status, 503);
+});

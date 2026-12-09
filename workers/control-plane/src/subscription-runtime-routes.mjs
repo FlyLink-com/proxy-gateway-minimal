@@ -15,9 +15,15 @@
 // or a closed domain switch fails closed with 503 and zero rendering.
 // Per-order credential servers are dropped when no tenant material is
 // available, matching BWH applyTenantCredentialMaterial. Third-party
-// node decryption/rendering stays out of this module: protected blobs
-// are backfilled to D1, but no secret protector is composed here, so
-// rendered output carries owned servers only.
+// nodes render from the D1 protected blobs decrypted with the
+// THIRD_PARTY_SUBSCRIPTION_SECRET_KEY secret binding (same v2
+// aes-256-gcm protector as BWH), selected by the tenant's bound
+// entitlement plan exactly like BWH applyThirdPartyProxyConfig
+// (distribution disabled there: third-party servers append to owned;
+// a stored distribution route, when present, selects owned-only or
+// the routed third-party subset). A resolved plan with active nodes
+// but a missing/invalid secret fails closed instead of silently
+// degrading to owned-only after cutover.
 
 import { createHash } from "node:crypto";
 import {
@@ -31,6 +37,14 @@ import {
   generateSubscriptionExpiryNotice,
   SUBSCRIPTION_RENEWAL_URL,
 } from "../../../server/services/subscription-expiry-notice.mjs";
+import { createPortalTotpSecretProtector } from "../../../server/services/platform/portal-totp-verifier.mjs";
+import {
+  decorateThirdPartyServers,
+  THIRD_PARTY_NAME_INDEX,
+  THIRD_PARTY_NAME_RESERVATIONS,
+  thirdPartyDisplayNameBase,
+} from "../../../server/services/platform/third-party-subscription-render.mjs";
+import { resolveThirdPartyPlanIdFromBinding } from "../../../server/services/platform/third-party-subscription-tier.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(String(value), "utf8").digest("hex");
 
@@ -83,6 +97,156 @@ function scopedProxyConfig(proxyConfig, tenant) {
     ...scoped,
     servers: (scoped.servers || []).filter((server) => !requiresTenantMaterial(server)),
   };
+}
+
+
+const safeTenantRef = (tenantId) =>
+  `tenantref_${createHash("sha256").update(String(tenantId)).digest("hex").slice(0, 16)}`;
+
+// D1 mirror of BWH getThirdPartySubscriptionEligibilityByTenantRefs:
+// bound only when every latest link per alias is active/issued with
+// an active entitlement+account inside its validity window and no
+// concurrent live binding points at a different owner/entitlement.
+async function thirdPartyPlanForTenant(db, tenant, status) {
+  const id = String(tenant.id || "").trim();
+  if (!id || id.length > 512) return null;
+  const refs = [...new Set([id, safeTenantRef(id)])];
+  const placeholders = refs.map(() => "?").join(", ");
+  const atMs = Date.now();
+  const { results: rows } = await db.prepare(
+    `SELECT l.id, l.tenant_ref, l.status AS link_status,
+            r.account_id, r.entitlement_id, r.status AS request_status,
+            e.account_id AS entitlement_account_id, e.status AS entitlement_status,
+            e.plan, e.traffic_limit_bytes, e.valid_from, e.valid_until,
+            a.status AS account_status, p.status AS portal_status
+       FROM platform_issued_subscription_links l
+       LEFT JOIN platform_issuance_requests r ON r.id = l.request_id
+       LEFT JOIN platform_entitlements e ON e.id = r.entitlement_id
+       LEFT JOIN platform_accounts a ON a.id = r.account_id
+       LEFT JOIN platform_portal_access_requests p ON p.id = r.id
+      WHERE l.tenant_ref IN (${placeholders})
+      ORDER BY l.created_at DESC, l.id DESC`).bind(...refs).all();
+  if (!rows.length) return null;
+  const valid = (row) => {
+    const fromMs = Date.parse(row.valid_from);
+    const untilMs = Date.parse(row.valid_until);
+    return row.link_status === "active" && row.request_status === "issued"
+      && row.entitlement_status === "active" && row.account_status === "active"
+      && row.account_id === row.entitlement_account_id
+      && (row.portal_status == null || ["delivered", "issued"].includes(row.portal_status))
+      && Number.isFinite(fromMs) && Number.isFinite(untilMs)
+      && fromMs <= atMs && atMs < untilMs;
+  };
+  const latest = new Map();
+  for (const row of rows) if (!latest.has(row.tenant_ref)) latest.set(row.tenant_ref, row);
+  if ([...latest.values()].some((row) => !valid(row))) return null;
+  const binding = latest.values().next().value;
+  if (rows.some((row) => valid(row) && (row.account_id !== binding.account_id
+      || row.entitlement_id !== binding.entitlement_id))) return null;
+  return resolveThirdPartyPlanIdFromBinding(
+    { plan: binding.plan, trafficLimitBytes: binding.traffic_limit_bytes }, status);
+}
+
+function protocolServerFromStoredNode(config, row) {
+  const server = {
+    ...config, id: row.id, sourceId: row.source_id, name: row.display_name,
+    countryCode: row.country_code, region: row.region, protocol: row.protocol,
+    thirdParty: true, autoEligible: false, qualityClass: "",
+  };
+  const legacyDedupFingerprint = !Object.hasOwn(config, "dedupKey")
+    && server.fingerprint === row.fingerprint;
+  delete server.dedupKey;
+  delete server.adminDisplayName;
+  if (Object.hasOwn(config, "adminDisplayName")) server.thirdPartyDisplayAlias = config.adminDisplayName;
+  delete server.adminCountryCode;
+  if (Object.hasOwn(config, "adminCountryCode")) server.thirdPartyCountryOverride = config.adminCountryCode;
+  delete server.adminDisabled;
+  delete server.thirdPartyNameIndex;
+  delete server.thirdPartyNameReservations;
+  if (legacyDedupFingerprint) delete server.fingerprint;
+  return server;
+}
+
+// D1 mirror of BWH listActiveServersForPlan (same row order, paused
+// tombstone name reservations, adminDisabled handling).
+async function thirdPartyServersForPlan(env, planId) {
+  const { results: rows } = await env.CONTROL_DB.prepare(
+    `SELECT n.id, n.source_id, n.fingerprint, n.display_name, n.country_code,
+            n.region, n.protocol, n.protected_config, n.active
+       FROM platform_third_party_nodes n
+       JOIN platform_third_party_sources s ON s.id = n.source_id
+       JOIN platform_third_party_source_tiers t ON t.source_id = n.source_id
+      WHERE s.enabled = 1 AND t.plan_id = ?
+      ORDER BY n.country_code ASC, n.fingerprint ASC, n.id ASC`).bind(planId).all();
+  if (!rows.length) return [];
+  let protector;
+  try {
+    protector = createPortalTotpSecretProtector({ key: env.THIRD_PARTY_SUBSCRIPTION_SECRET_KEY });
+  } catch { return null; }
+  const servers = [];
+  let undecryptableActive = 0;
+  const nameCounters = new Map();
+  let nameReservations = [];
+  for (const row of rows) {
+    let config;
+    try {
+      const plain = protector.unprotect(row.protected_config);
+      if (typeof plain !== "string" || !plain) throw new Error("unprotect_failed");
+      config = JSON.parse(plain);
+      if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("config_invalid");
+    } catch {
+      if (row.active === 1) undecryptableActive += 1;
+      continue;
+    }
+    if (row.active !== 1 && config.adminDisabled !== true) continue;
+    const index = (nameCounters.get(row.country_code) || 0) + 1;
+    nameCounters.set(row.country_code, index);
+    if (config.adminDisabled === true) {
+      nameReservations.push(thirdPartyDisplayNameBase({
+        countryCode: row.country_code, countryOverride: config.adminCountryCode,
+        index, originalName: config.displayName || row.display_name,
+        managedAlias: config.adminDisplayName,
+      }));
+    }
+    if (row.active !== 1 || (Object.hasOwn(config, "adminDisabled") && config.adminDisabled !== false)) continue;
+    const server = protocolServerFromStoredNode(config, row);
+    server[THIRD_PARTY_NAME_INDEX] = index;
+    if (nameReservations.length > 0) {
+      server[THIRD_PARTY_NAME_RESERVATIONS] = nameReservations;
+      nameReservations = [];
+    }
+    servers.push(server);
+  }
+  // Active rows exist for the plan but none decrypted/renderable:
+  // secret or blob failure must not silently degrade after cutover.
+  // Only paused/tombstone rows is a legitimately empty selection.
+  if (!servers.length && undecryptableActive > 0) return null;
+  return servers;
+}
+
+async function applyThirdPartyServers(env, tenant, status, scoped) {
+  let planId;
+  try { planId = await thirdPartyPlanForTenant(env.CONTROL_DB, tenant, status); }
+  catch { return scoped; }
+  if (!planId) return scoped;
+  let route = null;
+  try {
+    route = await env.CONTROL_DB.prepare(
+      "SELECT mode, node_ids_json FROM platform_subscription_distribution_routes WHERE plan_id=?")
+      .bind(planId).first();
+  } catch { route = null; }
+  if (route?.mode === "owned") return scoped;
+  const nodes = await thirdPartyServersForPlan(env, planId);
+  if (nodes === null) return null;
+  if (!nodes.length) return scoped;
+  if (route?.mode === "third-party") {
+    let selected;
+    try { selected = new Set(JSON.parse(route.node_ids_json)); } catch { return null; }
+    const active = nodes.filter((node) => selected.has(node.id));
+    if (!active.length || active.length !== selected.size) return null;
+    return { ...scoped, servers: decorateThirdPartyServers(active) };
+  }
+  return { ...scoped, servers: [...scoped.servers, ...decorateThirdPartyServers(nodes, scoped.servers)] };
 }
 
 async function usageForTenant(db, tenantId) {
@@ -142,8 +306,12 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   if (status === "expired") return expiredResponse(kind === "provider");
   const proxyConfig = proxyConfigFromEnv(env);
   if (!proxyConfig) return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
-  const scoped = scopedProxyConfig(proxyConfig, tenant);
-  if (!scoped.servers.length) return jsonError(403, "subscription_node_unavailable", "Subscription node unavailable");
+  const owned = scopedProxyConfig(proxyConfig, tenant);
+  if (!owned.servers.length) return jsonError(403, "subscription_node_unavailable", "Subscription node unavailable");
+  const scoped = await applyThirdPartyServers(env, tenant, status, owned);
+  if (!scoped || !scoped.servers.length) {
+    return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
+  }
   const usage = await usageForTenant(env.CONTROL_DB, tenant.id);
   const lifecycle = { status, expiresAt: tenant.expires_at, validUntil: tenant.expires_at, usage };
   try {
@@ -151,7 +319,10 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
       return yamlResponse(generateClashProxyProvider(scoped, { lifecycle }), tenant, usage);
     }
     if (kind === "profile") {
-      const origin = new URL(request.url).origin;
+      const configured = typeof env.SUBSCRIPTION_PUBLIC_BASE_URL === "string"
+        ? env.SUBSCRIPTION_PUBLIC_BASE_URL.trim().replace(/\/+$/, "") : "";
+      const origin = /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(configured)
+        ? configured : new URL(request.url).origin;
       const providerUrl = `${origin}/sub/a/${encodeURIComponent(rawArtifact)}/provider.yaml`;
       return yamlResponse(
         generateClashProviderSubscription(scoped, { providerUrl, lifecycle }), tenant, usage);
