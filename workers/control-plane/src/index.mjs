@@ -65,7 +65,7 @@ import { handleAdminRewardClawback, handleAdminSettlementRate } from "./admin-mo
 import { handleCreateReferralLink, handleReferralTouch } from "./referral-entry-routes.mjs";
 import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleMeteringDelta, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 import { handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptionToken } from "./subscription-runtime-routes.mjs";
-import { handleGenerateSubscriptionLink, handleMySubscriptionRequests, handleResetSubscriptionLink, handleRevealSubscriptionLink } from "./portal-subscription-routes.mjs";
+import { handleGenerateSubscriptionLink, handleMySubscriptionRequests, handleResetSubscriptionLink, handleRevealSubscriptionLink, handleCredentialMaterialSync } from "./portal-subscription-routes.mjs";
 import { handleRegistrationProvision } from "./registration-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
@@ -380,6 +380,7 @@ export default {
       if (pathname === "/v1/me/subscription/generate") return await handleGenerateSubscriptionLink(request, env);
       if (pathname === "/v1/me/subscription/reveal") return await handleRevealSubscriptionLink(request, env);
       if (pathname === "/v1/me/subscription/reset") return await handleResetSubscriptionLink(request, env);
+      if (pathname === "/v1/internal/subscription/credential-materials") return await handleCredentialMaterialSync(request, env);
       const referralTouchMatch = /^\/r\/([^/]+)$/.exec(pathname);
       if (referralTouchMatch) return await handleReferralTouch(request, env, safeDecodeRef(referralTouchMatch[1]));
       if (pathname === "/v1/admin/user-commerce/settlement-rate") return await handleAdminSettlementRate(request, env);

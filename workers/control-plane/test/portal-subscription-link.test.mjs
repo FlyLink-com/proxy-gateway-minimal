@@ -7,6 +7,7 @@ import { splitMigrationStatements } from "./helpers.mjs";
 import {
   handleGenerateSubscriptionLink, handleMySubscriptionRequests,
   handleResetSubscriptionLink, handleRevealSubscriptionLink,
+  handleCredentialMaterialSync,
 } from "../src/portal-subscription-routes.mjs";
 import {
   handleSubscriptionArtifact, handleSubscriptionToken,
@@ -192,4 +193,79 @@ test("relay whitelist covers portal subscription writes", async () => {
       resolveRelayMoneyRoute(`/api/write/v1/me/subscription/${name}`),
       { workerPath: `/v1/me/subscription/${name}`, kind: "user_write", method: "POST" });
   }
+});
+
+test("portal reset rotates node credential material and blocks old", async (t) => {
+  const { env, db } = await setup(t);
+  const sql = await readFile(new URL(
+    "../migrations/0012_subscription_credential_materials.sql", import.meta.url), "utf8");
+  await db.batch(splitMigrationStatements(sql).map((x) => db.prepare(x)));
+  const { createPortalTotpSecretProtector } = await import(
+    "../../../server/services/platform/portal-totp-verifier.mjs");
+  const key = "ab".repeat(32);
+  const protector = createPortalTotpSecretProtector({ key });
+  const now = new Date().toISOString();
+  const oldMaterial = { uuid: "11111111-2222-4333-8444-555555555555",
+    password: "old-material-pass" };
+  await db.batch([
+    db.prepare(`CREATE TABLE platform_portal_edge_credentials (
+      request_id TEXT, edge_channel_ref TEXT, edge_credential_ref TEXT,
+      edge_material_digest TEXT, ordinal INTEGER)`),
+    db.prepare(`INSERT INTO platform_portal_edge_credentials
+      VALUES ('req1','node-a','cred1','sha256:old',0)`),
+    db.prepare(`INSERT INTO subscription_credential_materials VALUES (?,?,?,?,?)`)
+      .bind("cred1", "sha256:old",
+        protector.protect(JSON.stringify(oldMaterial)), now, now),
+  ]);
+  const perOrder = JSON.stringify({ servers: [{
+    name: "node-a", id: "node-a", displayName: "Node A",
+    host: "node-a.example.com", port: 443, protocol: "hysteria2",
+    type: "hysteria2", password: "shared-pass", sni: "node-a.example.com",
+    status: "online", lifecycle: "active", channelPool: "stable",
+    subscriptionBundleRef: "bundle-a", credentialMode: "per-order",
+  }] });
+  const live = { ...env, SUBSCRIPTION_PROXY_CONFIG_JSON: perOrder,
+    THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: key,
+    CONTROL_PLANE_WRITE_TOKEN: "synthetic-write-token" };
+  const generated = await handleGenerateSubscriptionLink(
+    post("/v1/me/subscription/generate",
+      { planId: "monthly", clientTarget: "clash" }), live, { authenticator });
+  const firstUrl = (await generated.json()).request.subscriptionUrl;
+  const before = await handleSubscriptionArtifact(
+    new Request(firstUrl), live, firstUrl.split("/").at(-1), "full");
+  assert.match(await before.text(), /cred1:old-material-pass/);
+  const reset = await handleResetSubscriptionLink(
+    post("/v1/me/subscription/reset", { requestRef: "req1" },
+      { "idempotency-key": "reset-rotate-key-0123456789" }),
+    live, { authenticator });
+  assert.equal(reset.status, 200, await reset.clone().text());
+  const newUrl = (await reset.json()).request.subscriptionUrl;
+  const stored = await db.prepare(
+    "SELECT material_digest, protected_material FROM subscription_credential_materials WHERE credential_ref='cred1'").first();
+  assert.notEqual(stored.material_digest, "sha256:old");
+  const rotated = JSON.parse(protector.unprotect(stored.protected_material));
+  assert.notEqual(rotated.password, oldMaterial.password);
+  assert.notEqual(rotated.uuid, oldMaterial.uuid);
+  const after = await handleSubscriptionArtifact(
+    new Request(newUrl), live, newUrl.split("/").at(-1), "full");
+  assert.equal(after.status, 200);
+  const yaml = await after.text();
+  assert.ok(yaml.includes(`cred1:${rotated.password}`));
+  assert.ok(!yaml.includes("old-material-pass"));
+  const oldArtifact = await handleSubscriptionArtifact(
+    new Request(firstUrl), live, firstUrl.split("/").at(-1), "full");
+  assert.equal(oldArtifact.status, 410);
+  const syncDenied = await handleCredentialMaterialSync(
+    post("/v1/internal/subscription/credential-materials",
+      { channels: ["node-a"] }), live);
+  assert.equal(syncDenied.status, 401);
+  const sync = await handleCredentialMaterialSync(
+    post("/v1/internal/subscription/credential-materials",
+      { channels: ["node-a"] },
+      { authorization: "Bearer synthetic-write-token" }), live);
+  assert.equal(sync.status, 200);
+  const items = (await sync.json()).items;
+  assert.equal(items.length, 1);
+  assert.equal(items[0].digest, stored.material_digest);
+  assert.equal(items[0].protected, stored.protected_material);
 });

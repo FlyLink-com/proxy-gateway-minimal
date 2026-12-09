@@ -23,6 +23,9 @@ import { createHash } from "node:crypto";
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { createEpochFencedD1 } from "./epoch-fenced-d1.mjs";
+import { isWriteAuthorized } from "./auth.mjs";
+import { createPortalTotpSecretProtector } from
+  "../../../server/services/platform/portal-totp-verifier.mjs";
 
 const MAX_BODY_BYTES = 4096;
 const REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -258,6 +261,117 @@ export async function handleRevealSubscriptionLink(request, env, options) {
   return generateOrReveal(request, env, options, body.requestRef);
 }
 
+
+// Reset must block the previously downloaded subscription on owned
+// nodes, not only kill the link: rotate the per-order edge credential
+// material rendered into the new subscription. Material is derived
+// deterministically from the reset secret so an idempotent replay
+// converges on the same credentials. TUIC keeps its uuid (the runtime
+// user map is keyed by uuid) and rotates only the password; every
+// other channel rotates uuid+password. The BWH runtime sync pulls the
+// protected material and rewrites the owned-node user configs, so the
+// old uuid/password pair stops authenticating.
+function rotatedMaterial(secret, channelRef, current) {
+  const digest = (label) => sha256Hex(
+    `portal-subscription-reset-material:${secret}:${channelRef}:${label}`);
+  const hex = digest("uuid");
+  const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-`
+    + `${"89ab"[parseInt(hex[16], 16) % 4]}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+  const password = Buffer.from(digest("password"), "hex")
+    .toString("base64url").slice(0, 32);
+  const keepUuid = /tuic/i.test(channelRef) && current?.uuid;
+  return { uuid: keepUuid ? current.uuid : uuid, password };
+}
+
+function materialDigest(material) {
+  return `sha256:${createHash("sha256").update(material.uuid)
+    .update("\0").update(material.password).digest("hex")}`;
+}
+
+async function credentialRotationStatements(env, fenced, row, secret, atIso) {
+  let credentials;
+  try {
+    const { results } = await env.CONTROL_DB.prepare(
+      `SELECT edge_channel_ref, edge_credential_ref
+         FROM platform_portal_edge_credentials WHERE request_id = ?`)
+      .bind(row.id).all();
+    credentials = results || [];
+  } catch (error) {
+    // No edge-credential table means no per-order material to rotate
+    // (legacy/synthetic tenants); any other failure fails closed.
+    return /no such table/i.test(String(error?.message || error)) ? [] : null;
+  }
+  if (!credentials.length) return [];
+  let protector;
+  try {
+    protector = createPortalTotpSecretProtector({
+      key: env.THIRD_PARTY_SUBSCRIPTION_SECRET_KEY });
+  } catch { return null; }
+  const statements = [];
+  for (const credential of credentials) {
+    let current = null;
+    try {
+      const stored = await env.CONTROL_DB.prepare(
+        `SELECT protected_material FROM subscription_credential_materials
+          WHERE credential_ref = ?`).bind(credential.edge_credential_ref).first();
+      if (stored?.protected_material) {
+        current = JSON.parse(protector.unprotect(stored.protected_material));
+      }
+    } catch { return null; }
+    const material = rotatedMaterial(
+      secret, credential.edge_channel_ref, current);
+    const digest = materialDigest(material);
+    statements.push(fenced.prepare(
+      `INSERT INTO subscription_credential_materials
+         (credential_ref, material_digest, protected_material, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(credential_ref) DO UPDATE SET
+         material_digest = excluded.material_digest,
+         protected_material = excluded.protected_material,
+         updated_at = excluded.updated_at`)
+      .bind(credential.edge_credential_ref, digest,
+        protector.protect(JSON.stringify(material)), atIso, atIso));
+    statements.push(fenced.prepare(
+      `UPDATE platform_portal_edge_credentials
+          SET edge_material_digest = ?
+        WHERE request_id = ? AND edge_credential_ref = ?`)
+      .bind(digest, row.id, credential.edge_credential_ref));
+  }
+  return statements;
+}
+
+// Owned-node runtime sync (BWH): the node host pulls the current
+// protected credential material for its channels with the Worker
+// write token (same credential as metering) and rewrites its local
+// hysteria2/tuic/xray user configs. Material stays protector-
+// encrypted in transit; the host decrypts with its local key.
+export async function handleCredentialMaterialSync(request, env) {
+  if (request.method !== "POST") return jsonError(405, "subscription_request_invalid");
+  if (!(await isWriteAuthorized(request, env))) {
+    return jsonError(401, "unauthorized");
+  }
+  const body = await readBody(request, ["channels"]);
+  if (!body || !Array.isArray(body.channels) || body.channels.length === 0
+      || body.channels.length > 16
+      || body.channels.some((c) => typeof c !== "string" || !REF_RE.test(c))) {
+    return jsonError(400, "subscription_request_invalid");
+  }
+  try {
+    const placeholders = body.channels.map(() => "?").join(", ");
+    const { results } = await env.CONTROL_DB.prepare(
+      `SELECT c.edge_channel_ref AS channel, c.edge_credential_ref AS ref,
+              c.edge_material_digest AS digest, m.protected_material AS protected
+         FROM platform_portal_edge_credentials c
+         JOIN subscription_credential_materials m
+           ON m.credential_ref = c.edge_credential_ref
+        WHERE c.edge_channel_ref IN (${placeholders})`)
+      .bind(...body.channels).all();
+    return jsonResponse(200, { items: results || [] });
+  } catch {
+    return jsonError(503, "subscription_unavailable");
+  }
+}
+
 export async function handleResetSubscriptionLink(request, env, options) {
   if (request.method !== "POST") return jsonError(405, "subscription_request_invalid");
   const idempotencyKey = request.headers.get("idempotency-key") ?? "";
@@ -293,7 +407,11 @@ export async function handleResetSubscriptionLink(request, env, options) {
     }
     const url = `${publicBaseUrl(env)}/sub/a/${secret}`;
     const fenced = createEpochFencedD1(env.CONTROL_DB, gate.epoch);
+    const rotation = await credentialRotationStatements(
+      env, fenced, row, secret, atIso);
+    if (rotation === null) return jsonError(503, "subscription_unavailable");
     await fenced.batch([
+      ...rotation,
       fenced.prepare(
         `INSERT INTO subscription_artifacts
            (id, tenant_id, artifact_hash, artifact_prefix, status,
