@@ -82,11 +82,12 @@ export function adminAuthRoutes(state, options = {}) {
   const totpAttemptRateLimit = createAttemptRateLimit();
   const bootstrapAttemptRateLimit = createAttemptRateLimit();
   const enrollmentAttemptRateLimit = createAttemptRateLimit();
+  const sessionProbeRateLimit = createAttemptRateLimit();
 
   // Admin login is AWS Cognito (SRP + forced TOTP in the browser);
   // the session probe only verifies the presented Admin access token.
   // The legacy BWH password/TOTP login endpoints below are closed.
-  router.get("/api/admin-auth/session", async (req, res) => {
+  router.get("/api/admin-auth/session", requireSourceIp, sessionProbeRateLimit, async (req, res) => {
     const session = await verifyAdminCognitoBearer(req.get("authorization"), {
       env: options.adminCognitoEnv ?? process.env,
       fetchImpl: options.adminCognitoFetch,
