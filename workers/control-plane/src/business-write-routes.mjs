@@ -162,13 +162,13 @@ function domainError(error) {
   return jsonError(503, "business_write_unavailable", "business write source is unavailable");
 }
 
-// Resolve the money write gate or a fail-closed response. Only the
-// XSD recharge callback allows the production gate for now:
-// checkout quote/confirm/cancel, scheduler capture and recharge
-// order creation still read synthetic fixture access/catalog/grant
-// tables (no production account-resource authority ported yet), so
-// they stay synthetic-only rather than reading a second data truth
-// in production. Subscription/refund/referral likewise.
+// Resolve the money write gate or a fail-closed response. The XSD
+// recharge callback and recharge order creation allow the
+// production gate (injected catalog + XSD entry client, prep10);
+// checkout quote/confirm/cancel and scheduler capture still read
+// synthetic fixture access/catalog/grant tables, so they stay
+// synthetic-only rather than reading a second data truth in
+// production. Subscription/refund/referral likewise.
 async function gateOrResponse(env, allowProduction) {
   try {
     return { gate: await resolveMoneyWriteGate(env, { allowProduction }) };
@@ -384,11 +384,26 @@ function xsdPaymentConfig(env) {
     merchantBindingRef: "xsd_production_primary" };
 }
 
-// POST /v1/me/recharge/orders { offerRef } — synthetic catalog only.
+// POST /v1/me/recharge/orders { offerRef } — synthetic fixture
+// catalog, or production injected catalog + XSD entry client.
+// Response is the Portal recharge order projection (17 fields).
 export async function handleCreateRechargeOrder(request, env, options) {
-  const gate = await gatedWrite(request, env, options, "offerRef");
+  const gate = await gatedWrite(request, env, options, "offerRef", true);
   if (gate.response) return gate.response;
   try {
+    let catalogOffer = null;
+    let createEntry = null;
+    if (gate.gateMode === "production") {
+      const { projectRechargeOffers } = await import("./recharge-offer-projection.mjs");
+      const { xsdCreateEntryFromEnv } = await import("./xsd-create-client.mjs");
+      catalogOffer = projectRechargeOffers(env.RECHARGE_OFFER_CATALOG_JSON)
+        ?.find((offer) => offer.offerRef === gate.value) ?? null;
+      createEntry = xsdCreateEntryFromEnv(env, options?.fetchImpl ?? fetch);
+      if (!catalogOffer || !createEntry || !xsdPaymentConfig(env)) {
+        return jsonError(503, "payment_config_invalid",
+          "production recharge is not configured");
+      }
+    }
     const { createRechargeOrderIsolated } = await import(
       "./commerce/recharge-referral-refund-isolated.mjs");
     const result = await createRechargeOrderIsolated({
@@ -397,9 +412,10 @@ export async function handleCreateRechargeOrder(request, env, options) {
       identity: gate.identity,
       receiptCodec: moneyReceiptCodecFromEnv(env),
       paymentConfig: xsdPaymentConfig(env),
+      catalogOffer, createEntry,
     });
     return jsonResponse(result.replayed ? 200 : 201,
-      { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
+      { recharge: { order: result.order } },
       result.replayed ? { "idempotency-replayed": "true" } : {});
   } catch (error) {
     return domainError(error);

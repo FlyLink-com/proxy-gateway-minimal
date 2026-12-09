@@ -15,8 +15,8 @@ enabling business writes, production data changes, or real payment.
 Money switch remains NO-GO until every blocker below is cleared and Yi
 gives a separate explicit go for the switch step itself.
 
-Baseline: master `56e7592e` (#1016 recharge digest-column switch)
-deployed 2026-12-09 (Worker version 15;
+Baseline: master `2b6c360c` (#1017 recharge insert-column completion)
+deployed 2026-12-09 (Worker version 16;
 BWH/frontends/relay had no runtime diff). Business writes remain
 closed at every layer (Worker production gate, BFF write proxy,
 relay write whitelist, XSD callback ingress).
@@ -50,14 +50,14 @@ relay write whitelist, XSD callback ingress).
   with codec dual-read [runtime, legacy]; synthetic fallback
   writes the fixture digest. Plaintext keys no longer enter D1
   payment tables from this code path.
-- Recharge insert-column completion (prep9 Draft): order/receipt
+- Recharge insert-column completion (#1017 merged, deployed closed): order/receipt
   inserts fill the full real D1 column set (blocker 6 values from
   the BWH payment-store contract; synthetic rehearsal labelled
   `synthetic_fixture`). XSD verified fact carries provider
   order/capture refs, merchant-scope + payload digests and the
   BWH event dedupe key; missing scope digest fails closed.
   Synthetic tests run against the real column set with the
-  credited/verified CHECK constraints. Not merged, not deployed.
+  credited/verified CHECK constraints.
 
 ## Blockers before switch
 
@@ -278,6 +278,11 @@ only; values never enter chat, files, logs or receipts.
       construction before load.
 - [ ] `RECHARGE_OFFER_CATALOG_JSON`: Worker env per Appendix B;
       absent catalog must keep failing closed 503.
+- [ ] `XSD_NOTIFY_URL` / `XSD_RETURN_URL`: Worker env, https URLs
+      (notify = public relay callback
+      `/api/callback/v1/recharge/xsd`, return = Portal wallet);
+      absent/malformed production create fails closed 503 with
+      zero order rows (prep10).
 - [ ] Freeze key: intentionally not created (Yi ruling); freeze
       stays manual.
 - [ ] Suspected leak: rotate first, then reconcile money writes
@@ -359,7 +364,7 @@ contents read or copied.
       and discards the load; after D1 money writes, forward repair
       only.
 
-## Appendix G: remaining go checklist (prep9, 2026-12-09)
+## Appendix G: remaining go checklist (prep10, 2026-12-09)
 
 No item below is executed by preparation. Each needs Yi's
 separate explicit go for that step; business writes stay closed
@@ -367,13 +372,16 @@ until the switch step itself.
 
 - [x] Merge + deploy prep6 recharge digest-column switch (#1016,
       Worker version 15, writes still closed, probes closed).
-- [ ] Merge + deploy prep9 insert-column completion (writes
-      still closed), then re-probe closed state.
-- [ ] Production recharge order creation port: injected catalog
-      (not fixture table), XSD create-entry client, production
-      gate for the create route; synthetic test against the real
-      column set. Until then new post-switch orders cannot be
-      created/entered from the Worker.
+- [x] Merge + deploy prep9 insert-column completion (#1017,
+      Worker version 16, writes still closed, probes closed).
+- [ ] Merge + deploy prep10 production recharge order creation
+      port (writes still closed): injected catalog (not fixture
+      table), XSD create-entry client
+      (`xsd-create-client.mjs`), production gate for the create
+      route, Portal 17-field order projection; entry URL returned
+      transiently, D1 stores only next_action_type/expires, replay
+      does not re-call the provider. Synthetic production-gate
+      test against the real column set.
 - [ ] Relay本体部署: adopt `relay-money-handler.mjs` in the
       Vercel relay project per Appendix D; probe matrix closed
       (non-whitelist/query/GET 404, bad ingress 401, whitelisted
@@ -393,9 +401,8 @@ until the switch step itself.
       ingress + Access token in Vercel
       env. 1Password service account is read-only; new entries
       are Yi interactive. Values never in chat/files/logs.
-- [ ] Recharge insert-column completion (blocker 6): prepared
-      in prep9 Draft with synthetic tests against the real
-      column set; merge + deploy closed is the remaining step.
+- [x] Recharge insert-column completion (blocker 6): #1017
+      merged and deployed closed.
 - [ ] 冻结装载: Appendix F verbatim. Freeze BWH money writes
       AND expiry scheduler, probe both, drain, recount (708
       last count; recount governs), load with Appendix E
@@ -406,7 +413,7 @@ until the switch step itself.
       three-way reconciliation. After D1 money writes, forward
       repair only.
 
-Decision needed from Yi: none new in prep9. Insert-column values
+Decision needed from Yi: none new in prep10. Insert-column values
 are an engineering contract read from BWH code; the payment
 method and merchant scope digest are config values copied from
 BWH at landing, not product decisions and never guessed.
