@@ -191,3 +191,37 @@ test("load transform mirrors legacy digest, NULL stays NULL, raw dropped", async
     key, table: "platform_unknown", row: {},
   }), /money_digest_mapping_unknown/);
 });
+
+test("relay handler forwards metering cumulative with ingress + write token only", async () => {
+  const seen = [];
+  const handler = createRelayMoneyHandler({
+    env,
+    fetchImpl: async (url, init) => {
+      seen.push({ url: String(url), init });
+      return Response.json({ metering: { status: "calculated" } }, { status: 200 });
+    },
+  });
+  const res = await handler(new Request(
+    "https://relay.example.invalid/api/write/v1/internal/metering/cumulative", {
+      method: "POST",
+      headers: {
+        "x-flylink-ingress-key": env.AGENT_FRONT_SECRET,
+        authorization: "Bearer synthetic-write-token",
+        "idempotency-key": "metering:synthetic-0001",
+        cookie: "session=synthetic",
+      },
+      body: "{}",
+    }));
+  assert.equal(res.status, 200);
+  assert.equal(seen[0].url,
+    "https://worker.example.invalid/v1/internal/metering/cumulative");
+  assert.equal(seen[0].init.headers.authorization, "Bearer synthetic-write-token");
+  assert.equal(seen[0].init.headers.cookie, undefined);
+  assert.equal(seen[0].init.headers["x-flylink-ingress-key"], undefined);
+  const noIngress = await handler(new Request(
+    "https://relay.example.invalid/api/write/v1/internal/metering/cumulative", {
+      method: "POST", headers: { authorization: "Bearer synthetic-write-token" }, body: "{}",
+    }));
+  assert.equal(noIngress.status, 401);
+  assert.equal(seen.length, 1);
+});
