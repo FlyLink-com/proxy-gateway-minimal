@@ -58,6 +58,31 @@ export function isMobileUserAgent(userAgent: string | undefined) {
   return typeof userAgent === "string" && MOBILE_USER_AGENT.test(userAgent);
 }
 
+export type PortalDeviceSignals = {
+  maxTouchPoints?: number;
+  coarsePointer?: boolean;
+  viewportWidth?: number;
+};
+
+/**
+ * iOS Safari "Request Desktop Website" sends a Macintosh user agent, so the
+ * UA alone misroutes phones to the desktop entry. Touch hardware plus a
+ * coarse pointer or a narrow viewport identifies those phones; a desktop
+ * with a touchscreen keeps a fine pointer and a wide viewport, so it is
+ * not affected.
+ */
+export function isMobileDevice(
+  userAgent: string | undefined,
+  signals: PortalDeviceSignals = {},
+) {
+  if (isMobileUserAgent(userAgent)) return true;
+  const touch = (signals.maxTouchPoints ?? 0) > 0;
+  if (!touch) return false;
+  if (typeof userAgent === "string" && /Macintosh/iu.test(userAgent)) return true;
+  if (signals.coarsePointer) return true;
+  return typeof signals.viewportWidth === "number" && signals.viewportWidth <= 820;
+}
+
 /**
  * Device routing for the portal entry pages: phone browsers belong on the
  * mobile root entry, desktop browsers on /web/. An explicit
@@ -68,16 +93,17 @@ export function isMobileUserAgent(userAgent: string | undefined) {
 export function portalDeviceRedirectTarget(
   userAgent: string | undefined,
   location: PortalEntryLocation | null = currentLocation(),
+  signals: PortalDeviceSignals = {},
 ): string | null {
   const pathname = normalizedPathname(location?.pathname);
   const entryPaths = new Set([
-    "/", "/portal", "/portal/register", "/web", "/web/register",
+    "/", "/m", "/portal", "/portal/register", "/web", "/web/register",
   ]);
   if (!entryPaths.has(pathname)) return null;
 
   const params = new URLSearchParams(location?.search || "");
   const display = params.get("display");
-  const mobile = isMobileUserAgent(userAgent);
+  const mobile = isMobileDevice(userAgent, signals);
   const registration = isPortalRegistrationPath(pathname);
   const build = (targetPath: string, nextDisplay: string | null) => {
     const next = new URLSearchParams(params);
