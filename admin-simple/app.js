@@ -4659,10 +4659,17 @@
 	* SPDX-License-Identifier: Apache-2.0
 	*/
 	//#endregion
+	//#region src/app/admin-cognito-auth.ts
+	const ADMIN_COGNITO_CONFIG = Object.freeze({
+		region: "ap-northeast-1",
+		userPoolId: "ap-northeast-1_GwSkQ8ZQV",
+		clientId: "4lrp82n6hl4i9145tut175fpv4"
+	});
+	//#endregion
 	//#region src/admin-simple-main.js
 	const pool = new CognitoUserPool({
-		UserPoolId: "ap-northeast-1_GwSkQ8ZQV",
-		ClientId: "4lrp82n6hl4i9145tut175fpv4"
+		UserPoolId: ADMIN_COGNITO_CONFIG.userPoolId,
+		ClientId: ADMIN_COGNITO_CONFIG.clientId
 	});
 	let user = null;
 	let token = null;
