@@ -990,6 +990,21 @@ function aggregateTrafficUsage(orderRows: PortalOrderRow[], accountEntitlements:
   if (summary.totalBytes <= 0 && entitlementQuotaBytes > 0) {
     summary.totalBytes = entitlementQuotaBytes;
   }
+  // Flag-on (Cognito) mode has no subscription requests; usage comes from
+  // the Worker rollup aggregate merged onto entitlements. Only fall back
+  // to it when no order carried usage, so the legacy path never doubles.
+  if (summary.measuredOrders === 0) {
+    for (const entitlement of accountEntitlements) {
+      if (!entitlement.usage || !usableTrafficEntitlement(entitlement)) continue;
+      summary.uploadBytes += entitlement.usage.uploadBytes;
+      summary.downloadBytes += entitlement.usage.downloadBytes;
+      summary.usedBytes += entitlement.usage.usedBytes;
+      summary.measuredOrders += 1;
+      if (summary.totalBytes > 0 && summary.usedBytes >= summary.totalBytes) {
+        summary.overLimitOrders = Math.max(summary.overLimitOrders, 1);
+      }
+    }
+  }
   return summary;
 }
 
@@ -3637,9 +3652,11 @@ function UsagePanel({
                   <small>{uiText(locale, "账户共享流量额度", "Account shared traffic quota")}</small>
                 </span>
                 <div className="portal-traffic-meter" aria-hidden="true">
-                  <span style={{ width: "0%" }} />
+                  <span style={{ width: `${entitlementQuotaBytes > 0 && currentEntitlement.usage
+                    ? Math.max(0, Math.min(100, (currentEntitlement.usage.usedBytes / entitlementQuotaBytes) * 100))
+                    : 0}%` }} />
                 </div>
-                <em>{`0 B / ${formatTrafficBytes(entitlementQuotaBytes)}`}</em>
+                <em>{`${formatTrafficBytes(currentEntitlement.usage?.usedBytes ?? 0)} / ${formatTrafficBytes(entitlementQuotaBytes)}`}</em>
               </div>
             </div>
           ) : (

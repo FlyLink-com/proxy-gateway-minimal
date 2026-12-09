@@ -139,6 +139,10 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
         maxDevices: 3, trafficLimitBytes: 100 * 1024 ** 3,
         createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z",
       }] },
+      "/api/read/v1/me/usage": { usage: [{
+        entitlementId: "ent-1", uploadBytes: 1024, downloadBytes: 2048,
+        totalBytes: 3072, lastObservedAt: "2026-12-09T12:54:32.000Z",
+      }], quotas: [] },
       "/api/read/v1/me/ads-consent": { consent: null },
       "/api/read/v1/me/wallet": {
         wallet: { ref: "w-1", status: "active", version: 2, createdAt: "x", updatedAt: "y" },
@@ -158,6 +162,10 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
     expect(session.sessionRef).toBe("cognito_read_only");
     const state = await client.fetchCurrentState({ userRef: session.userRef, sessionRef: session.sessionRef });
     expect(state.accountEntitlements?.[0]).toMatchObject({ entitlementRef: "ent-1", usable: true });
+    expect(state.accountEntitlements?.[0]?.usage).toEqual({
+      uploadBytes: 1024, downloadBytes: 2048, usedBytes: 3072,
+      updatedAt: "2026-12-09T12:54:32.000Z",
+    });
     expect(state.subscriptionRequests).toEqual([]);
     const consent = await client.adsConsent!.getConsent({ sessionRef: session.sessionRef! });
     expect(consent.decision).toBe("unknown");
