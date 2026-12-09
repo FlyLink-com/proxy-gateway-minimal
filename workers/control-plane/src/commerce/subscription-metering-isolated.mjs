@@ -28,16 +28,15 @@
 //   pruned by pruneUsageSamplesIsolated. Rollups/cursors are
 //   never pruned by that path.
 //
-// Isolation: synthetic marker + epoch-fenced batch on every write,
-// fail-closed on missing tables/bindings. Real node delivery and
-// real subscription rendering stay on BWH. Metering takeover
-// (2026-12-09): cumulative metering + sample pruning additionally
-// accept gateMode="production" (business-write-gate domain switch
-// METERING_WRITE_PRODUCTION_ENABLED, default closed); distribution,
-// lease and receipt stay synthetic-only. Production scope is
-// derived from the migrated rollup row when no desired-state
-// material exists yet (Agent not started), and caller-supplied
-// account/entitlement/request/channel must match it exactly.
+// Isolation: synthetic marker (or production gateMode with no marker
+// in the bound D1) + epoch-fenced batch on every write, fail-closed
+// on missing tables/bindings. The route layer resolves the domain
+// switch (SUBSCRIPTION_WRITE_PRODUCTION_ENABLED for distribution/
+// lease/receipt, METERING_WRITE_PRODUCTION_ENABLED for cumulative
+// metering/prune); Agent production start is separate and not
+// implied. Production metering scope derives from the migrated
+// rollup row when no desired-state material exists yet, with
+// caller-supplied ids matching it exactly.
 
 import { createHash } from "node:crypto";
 import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
@@ -60,23 +59,15 @@ function assertKey(value) {
   return value;
 }
 
-const markerGuard = `EXISTS(SELECT 1 FROM checkout_candidate_marker
-  WHERE singleton=1 AND mode='synthetic_only')`;
+// Production mode (subscription takeover batch): no synthetic marker
+// may exist in the bound D1 and the SQL guard is neutral, with
+// authority atomicity from the epoch fence. Synthetic keeps the
+// marker guard. Caller resolves the domain switch before dispatch.
+const markerGuard = (gateMode) => markerGuardSql(gateMode);
 
-async function assertIsolated(db, epoch) {
-  const marker = await db.prepare("SELECT mode FROM checkout_candidate_marker WHERE singleton=1")
-    .first().catch(() => null);
-  if (marker?.mode !== "synthetic_only") reject("checkout_isolation_required");
-  await new WriterAuthorityRepository(db).assertWritable(epoch);
-}
-
-// Metering/prune gate: synthetic keeps the marker check; production
-// rejects any marker row and relies on D1 authority + epoch fence.
-async function assertMeteringGate(db, epoch, gateMode) {
-  if (gateMode !== "production" && gateMode !== "synthetic") {
-    reject("checkout_isolation_required");
-  }
-  await assertGateMarker(db, gateMode);
+async function assertIsolated(db, epoch, gateMode = "synthetic") {
+  try { await assertGateMarker(db, gateMode); }
+  catch { reject("checkout_isolation_required"); }
   await new WriterAuthorityRepository(db).assertWritable(epoch);
 }
 
@@ -86,9 +77,9 @@ async function assertMeteringGate(db, epoch, gateMode) {
 // the same key with a different payload conflicts.
 export async function distributeSubscriptionIsolated({
   db, epoch, accountId, entitlementId, nodeRef, channelRef,
-  edgeCredentialRef, materialDigest, idempotencyKey,
+  edgeCredentialRef, materialDigest, idempotencyKey, gateMode = "synthetic",
 }) {
-  await assertIsolated(db, epoch);
+  await assertIsolated(db, epoch, gateMode);
   assertKey(idempotencyKey);
   for (const value of [accountId, entitlementId, nodeRef, channelRef, edgeCredentialRef]) {
     assertRef(value);
@@ -154,7 +145,7 @@ export async function distributeSubscriptionIsolated({
       s(`INSERT INTO platform_issuance_requests(id,account_id,entitlement_id,
         approval_ref,status,quantity,node_id,purpose,requested_by_ref,
         created_at,updated_at,metadata_json)
-        SELECT ?,?,?,?,CASE WHEN ${markerGuard}
+        SELECT ?,?,?,?,CASE WHEN ${markerGuard(gateMode)}
         AND EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')
         AND EXISTS(SELECT 1 FROM platform_entitlements
           WHERE id=? AND account_id=? AND status='active'
@@ -217,9 +208,9 @@ export async function distributeSubscriptionIsolated({
 // conflicts (duplicate claim is refused, never double-leased).
 export async function claimDistributionLeaseIsolated({
   db, epoch, agentRef, nodeRef, channelRef, desiredStateRef,
-  idempotencyKey, leaseMs = 120_000,
+  idempotencyKey, leaseMs = 120_000, gateMode = "synthetic",
 }) {
-  await assertIsolated(db, epoch);
+  await assertIsolated(db, epoch, gateMode);
   assertKey(idempotencyKey);
   for (const value of [agentRef, nodeRef, channelRef, desiredStateRef]) assertRef(value);
   if (!Number.isSafeInteger(leaseMs) || leaseMs < 1_000 || leaseMs > 900_000) {
@@ -252,7 +243,7 @@ export async function claimDistributionLeaseIsolated({
         nodeRef, channelRef, at),
       s(`INSERT INTO platform_edge_agent_leases(lease_ref,agent_ref,node_ref,
         channel_ref,desired_state_ref,status,acquired_at,renewed_at,expires_at)
-        SELECT ?,?,?,?, ?,CASE WHEN ${markerGuard}
+        SELECT ?,?,?,?, ?,CASE WHEN ${markerGuard(gateMode)}
         AND EXISTS(SELECT 1 FROM agent_desired_states
           WHERE desired_state_ref=? AND node_ref=? AND status='active')
         AND EXISTS(SELECT 1 FROM platform_edge_desired_state_notifications
@@ -289,9 +280,9 @@ export async function recordDistributionReceiptIsolated({
   db, epoch, channelRef, desiredStateRef, status,
   configTestOk = false, serviceActive = false, listenerUdp443 = false,
   addCount = 0, revokeCount = 0, rotateCount = 0, unchangedCount = 0,
-  leaseRef = null, idempotencyKey,
+  leaseRef = null, idempotencyKey, gateMode = "synthetic",
 }) {
-  await assertIsolated(db, epoch);
+  await assertIsolated(db, epoch, gateMode);
   assertKey(idempotencyKey);
   assertRef(channelRef); assertRef(desiredStateRef);
   if (leaseRef !== null) assertRef(leaseRef);
@@ -332,7 +323,7 @@ export async function recordDistributionReceiptIsolated({
         status,add_count,revoke_count,rotate_count,unchanged_count,
         config_test_ok,service_active,listener_udp443,backup_ref,rollback_ref,
         applied_at,created_at)
-        SELECT ?,?,?,CASE WHEN ${markerGuard}
+        SELECT ?,?,?,CASE WHEN ${markerGuard(gateMode)}
         AND EXISTS(SELECT 1 FROM platform_edge_desired_state_notifications
           WHERE channel_ref=? AND desired_state_ref=?)
         THEN ? ELSE NULL END,?,?,?,?,?,?,?,NULL,NULL,?,?`,
@@ -396,12 +387,11 @@ async function quotaView(db, entitlementId, edgeCredentialRef) {
 // Cumulative counter observation -> delta sample + rollup + cursor,
 // mirroring BWH recordCumulativeUsageSample statuses.
 export async function recordCumulativeUsageIsolated({
-  db, epoch, gateMode = "synthetic", sourceRef, channelRef,
-  edgeCredentialRef, accountId, entitlementId, requestId, observedAt,
-  cumulativeUploadBytes, cumulativeDownloadBytes,
+  db, epoch, sourceRef, channelRef, edgeCredentialRef, accountId,
+  entitlementId, requestId, observedAt, cumulativeUploadBytes,
+  cumulativeDownloadBytes, gateMode = "synthetic",
 }) {
-  await assertMeteringGate(db, epoch, gateMode);
-  const guard = markerGuardSql(gateMode);
+  await assertIsolated(db, epoch, gateMode);
   for (const value of [sourceRef, channelRef, edgeCredentialRef, accountId,
     entitlementId, requestId]) assertRef(value);
   for (const value of [cumulativeUploadBytes, cumulativeDownloadBytes]) {
@@ -460,7 +450,7 @@ export async function recordCumulativeUsageIsolated({
       await f.batch([s(
         `INSERT INTO platform_usage_counter_cursors(source_ref,channel_ref,
           edge_credential_ref,upload_bytes,download_bytes,observed_at,epoch,updated_at)
-         SELECT ?,?,?,CASE WHEN ${guard}
+         SELECT ?,?,?,CASE WHEN ${markerGuard(gateMode)}
          AND NOT EXISTS(SELECT 1 FROM platform_usage_counter_cursors
            WHERE source_ref=? AND channel_ref=? AND edge_credential_ref=?)
          THEN ? ELSE NULL END,?,?,0,?`,
@@ -499,7 +489,7 @@ export async function recordCumulativeUsageIsolated({
         edge_credential_ref,account_id,entitlement_id,request_id,observed_at,
         interval_started_at,interval_ended_at,upload_bytes,download_bytes,
         total_bytes,sample_digest,created_at)
-        SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,CASE WHEN ${guard}
+        SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,CASE WHEN ${markerGuard(gateMode)}
         AND EXISTS(SELECT 1 FROM platform_usage_counter_cursors
           WHERE source_ref=? AND channel_ref=? AND edge_credential_ref=?
             AND upload_bytes=? AND download_bytes=? AND epoch=?)
@@ -549,10 +539,9 @@ export function parseUsageSampleRetentionDays(value) {
 }
 
 export async function pruneUsageSamplesIsolated({
-  db, epoch, gateMode = "synthetic", retentionDays, now = new Date(),
+  db, epoch, retentionDays, now = new Date(), gateMode = "synthetic",
 } = {}) {
-  await assertMeteringGate(db, epoch, gateMode);
-  const guard = markerGuardSql(gateMode);
+  await assertIsolated(db, epoch, gateMode);
   const days = parseUsageSampleRetentionDays(retentionDays);
   const at = now instanceof Date ? now : new Date(now);
   if (!Number.isFinite(at.getTime())) reject("invalid_observed_at");
@@ -560,7 +549,7 @@ export async function pruneUsageSamplesIsolated({
   const f = createEpochFencedD1(db, epoch);
   const results = await f.batch([f.prepare(
     `DELETE FROM platform_usage_samples
-     WHERE observed_at < ? AND ${guard}`).bind(cutoff)]);
+     WHERE observed_at < ? AND ${markerGuard(gateMode)}`).bind(cutoff)]);
   const deleted = results?.[0]?.meta?.changes ?? results?.[0]?.changes ?? 0;
   return { retentionDays: days, cutoff, deleted };
 }

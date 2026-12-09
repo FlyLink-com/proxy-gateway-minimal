@@ -64,6 +64,7 @@ import { handleRechargeOffers } from "./recharge-offer-projection.mjs";
 import { handleAdminRewardClawback, handleAdminSettlementRate } from "./admin-money-routes.mjs";
 import { handleCreateReferralLink, handleReferralTouch } from "./referral-entry-routes.mjs";
 import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
+import { handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptionToken } from "./subscription-runtime-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -378,6 +379,17 @@ export default {
       if (pathname === "/v1/internal/subscription/lease") return await handleSubscriptionLease(request, env);
       if (pathname === "/v1/internal/subscription/receipt") return await handleSubscriptionReceipt(request, env);
       if (pathname === "/v1/internal/metering/cumulative") return await handleMeteringCumulative(request, env);
+      // Subscription runtime rendering (takeover batch): hash-auth
+      // artifact/token routes mirroring BWH /sub/*; domain switch +
+      // proxy-config secret gate inside the handler, fail closed.
+      if (pathname === "/sub/clash.yaml") return await handleSubscriptionToken(request, env);
+      if (pathname === "/api/subscription/status") return await handleSubscriptionStatus(request, env);
+      const subProfileMatch = /^\/sub\/a\/([^/]+)\/profile\.yaml$/.exec(pathname);
+      if (subProfileMatch) return await handleSubscriptionArtifact(request, env, safeDecodeRef(subProfileMatch[1]), "profile");
+      const subProviderMatch = /^\/sub\/a\/([^/]+)\/provider\.yaml$/.exec(pathname);
+      if (subProviderMatch) return await handleSubscriptionArtifact(request, env, safeDecodeRef(subProviderMatch[1]), "provider");
+      const subArtifactMatch = /^\/sub\/a\/([^/]+)$/.exec(pathname);
+      if (subArtifactMatch) return await handleSubscriptionArtifact(request, env, safeDecodeRef(subArtifactMatch[1]), "full");
       if (pathname === "/v1/agent/desired-state") {
         if (request.method !== "GET") {
           return jsonError(405, "method_not_allowed", "method not allowed");

@@ -32,11 +32,11 @@
 // accept the production gate (explicit production switch + XSD
 // provider pin + D1 authority/epoch verification, no synthetic
 // marker). Mis-opened/half-open/authority-mismatch fails closed
-// 503 with zero writes. Subscription distribution and refund stay
-// synthetic-only; cumulative metering additionally accepts the
-// production gate under METERING_WRITE_PRODUCTION_ENABLED
-// (default closed, metering takeover). Capture leaves the entitlement
-// command pending until the subscription batch. Referral steps
+// 503 with zero writes. Subscription distribution accepts the
+// production gate behind SUBSCRIPTION_WRITE_PRODUCTION_ENABLED and
+// cumulative metering behind METERING_WRITE_PRODUCTION_ENABLED
+// (both default closed); refund stays synthetic-only.
+// Referral steps
 // and Admin money writes (admin-money-routes.mjs) additionally
 // require REFERRAL_WRITE_PRODUCTION_ENABLED="true" in production
 // mode (default closed; referral batch).
@@ -550,15 +550,18 @@ export async function handleReferralStep(request, env, step) {
   }
 }
 
-// Internal subscription/metering surface: write token + synthetic
-// isolation gate + server-injected epoch. Distribution is a system command (the
+// Internal subscription/metering surface: write token + isolation
+// gate + server-injected epoch. Distribution is a system command (the
 // entitlement already exists); metering is a collector observation.
-// Neither accepts production traffic while the gate is synthetic.
-async function internalJson(request, env, { allowProduction = false, productionFlag = null } = {}) {
+// Production mode additionally requires the caller's domain switch
+// (subscription by default; metering route passes its own), default
+// closed. Agent production start is separate and not implied.
+async function internalJson(request, env,
+  productionFlag = "SUBSCRIPTION_WRITE_PRODUCTION_ENABLED") {
   if (request.method !== "POST") {
     return { response: jsonError(405, "method_not_allowed", "method not allowed") };
   }
-  const gated = await gateOrResponse(env, allowProduction, productionFlag);
+  const gated = await gateOrResponse(env, true, productionFlag);
   if (gated.response) return { response: gated.response };
   if (!(await isWriteAuthorized(request, env))) {
     return { response: jsonError(401, "unauthorized", "a valid write token is required") };
@@ -591,7 +594,7 @@ export async function handleSubscriptionDistribute(request, env) {
     const { distributeSubscriptionIsolated } = await import(
       "./commerce/subscription-metering-isolated.mjs");
     const result = await distributeSubscriptionIsolated({
-      db: env.CONTROL_DB, epoch: gate.epoch, idempotencyKey: gate.idempotencyKey,
+      db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.gateMode, idempotencyKey: gate.idempotencyKey,
       accountId: gate.parsed.accountId, entitlementId: gate.parsed.entitlementId,
       nodeRef: gate.parsed.nodeRef, channelRef: gate.parsed.channelRef,
       edgeCredentialRef: gate.parsed.edgeCredentialRef,
@@ -611,7 +614,7 @@ export async function handleSubscriptionLease(request, env) {
     const { claimDistributionLeaseIsolated } = await import(
       "./commerce/subscription-metering-isolated.mjs");
     const result = await claimDistributionLeaseIsolated({
-      db: env.CONTROL_DB, epoch: gate.epoch, idempotencyKey: gate.idempotencyKey,
+      db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.gateMode, idempotencyKey: gate.idempotencyKey,
       agentRef: gate.parsed.agentRef, nodeRef: gate.parsed.nodeRef,
       channelRef: gate.parsed.channelRef,
       desiredStateRef: gate.parsed.desiredStateRef,
@@ -631,7 +634,7 @@ export async function handleSubscriptionReceipt(request, env) {
     const { recordDistributionReceiptIsolated } = await import(
       "./commerce/subscription-metering-isolated.mjs");
     const result = await recordDistributionReceiptIsolated({
-      db: env.CONTROL_DB, epoch: gate.epoch, idempotencyKey: gate.idempotencyKey,
+      db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.gateMode, idempotencyKey: gate.idempotencyKey,
       channelRef: gate.parsed.channelRef,
       desiredStateRef: gate.parsed.desiredStateRef,
       status: gate.parsed.status,
@@ -652,10 +655,8 @@ export async function handleSubscriptionReceipt(request, env) {
 }
 
 export async function handleMeteringCumulative(request, env) {
-  const gate = await internalJson(request, env, {
-    allowProduction: true,
-    productionFlag: "METERING_WRITE_PRODUCTION_ENABLED",
-  });
+  const gate = await internalJson(
+    request, env, "METERING_WRITE_PRODUCTION_ENABLED");
   if (gate.response) return gate.response;
   try {
     const { recordCumulativeUsageIsolated } = await import(
