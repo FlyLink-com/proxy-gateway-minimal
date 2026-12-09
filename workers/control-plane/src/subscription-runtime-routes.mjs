@@ -45,7 +45,9 @@ import {
   thirdPartyDisplayNameBase,
 } from "../../../server/services/platform/third-party-subscription-render.mjs";
 import { resolveThirdPartyPlanIdFromBinding } from "../../../server/services/platform/third-party-subscription-tier.mjs";
-import { usageCycleFiltersForBinding } from "../../../server/services/platform/usage-billing-cycle.mjs";
+import {
+  cycleUsageFromRollup, usageCycleFiltersForBinding,
+} from "../../../server/services/platform/usage-billing-cycle.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(String(value), "utf8").digest("hex");
 
@@ -349,10 +351,12 @@ async function applyThirdPartyServers(env, tenant, status, scoped) {
 // link's tenant_ref is the safe alias form (tenantref_<hash>) in
 // production, never the raw tenant id, so match both refs. Binding
 // is the latest active/issued link with an active entitlement.
-// Usage sums the D1 rollups by entitlement (same source as the
-// portal /me/usage display; D1 samples only carry recent deltas,
-// so a cycle sample sum would under-report), falling back to
-// current-cycle samples when no rollup exists yet.
+// Usage is current-cycle usage from the D1 rollups by entitlement
+// (same source as the portal /me/usage display): rollups are
+// cumulative and each row carries a cycle baseline snapshot, so the
+// monthly quota refreshes at the cycle boundary without deleting
+// history. Falls back to current-cycle samples when no rollup
+// exists yet.
 async function usageForTenant(db, tenantId) {
   const id = String(tenantId || "").trim();
   if (!id) return null;
@@ -371,17 +375,24 @@ async function usageForTenant(db, tenantId) {
       .bind(id, safeTenantRef(id)).first();
     if (!binding) return null;
     const totalBytes = Number(binding.traffic_limit_bytes) || 0;
-    const rollup = await db.prepare(
-      `SELECT COUNT(*) AS c, COALESCE(SUM(upload_bytes),0) AS up,
-              COALESCE(SUM(download_bytes),0) AS down
+    const { results: rollupRows } = await db.prepare(
+      `SELECT upload_bytes, download_bytes, total_bytes, cycle_started_at,
+              cycle_baseline_upload_bytes, cycle_baseline_download_bytes,
+              cycle_baseline_total_bytes
          FROM platform_usage_rollups WHERE entitlement_id = ?`)
-      .bind(binding.entitlement_id).first();
-    if (rollup && Number(rollup.c) > 0) {
-      return {
-        uploadBytes: Number(rollup.up) || 0,
-        downloadBytes: Number(rollup.down) || 0,
-        totalBytes,
-      };
+      .bind(binding.entitlement_id).all();
+    if (rollupRows.length > 0) {
+      const nowIso = new Date().toISOString();
+      let uploadBytes = 0, downloadBytes = 0;
+      for (const row of rollupRows) {
+        const cycle = cycleUsageFromRollup(row, {
+          plan: binding.plan, validFrom: binding.valid_from,
+          validUntil: binding.valid_until,
+        }, nowIso);
+        uploadBytes += cycle.uploadBytes;
+        downloadBytes += cycle.downloadBytes;
+      }
+      return { uploadBytes, downloadBytes, totalBytes };
     }
     const cycle = usageCycleFiltersForBinding({
       plan: binding.plan, validFrom: binding.valid_from,
@@ -405,13 +416,19 @@ async function usageForTenant(db, tenantId) {
     }
     if (binding.edge_credential_ref) {
       const rollup = await db.prepare(
-        `SELECT upload_bytes, download_bytes FROM platform_usage_rollups
-          WHERE edge_credential_ref = ?`)
+        `SELECT upload_bytes, download_bytes, total_bytes, cycle_started_at,
+                cycle_baseline_upload_bytes, cycle_baseline_download_bytes,
+                cycle_baseline_total_bytes
+           FROM platform_usage_rollups WHERE edge_credential_ref = ?`)
         .bind(binding.edge_credential_ref).first();
       if (rollup) {
+        const cycle = cycleUsageFromRollup(rollup, {
+          plan: binding.plan, validFrom: binding.valid_from,
+          validUntil: binding.valid_until,
+        }, new Date().toISOString());
         return {
-          uploadBytes: Number(rollup.upload_bytes) || 0,
-          downloadBytes: Number(rollup.download_bytes) || 0,
+          uploadBytes: cycle.uploadBytes,
+          downloadBytes: cycle.downloadBytes,
           totalBytes,
         };
       }

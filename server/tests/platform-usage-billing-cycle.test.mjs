@@ -130,3 +130,37 @@ test("default-off deployment preserves existing monthly anniversary handling for
     cadence: "monthly_anniversary"
   });
 });
+
+test("rollup cycle baseline: monthly refresh without deleting cumulative history", async () => {
+  const { cycleUsageFromRollup, rollupCycleBaselineForWrite } = await import(
+    "../services/platform/usage-billing-cycle.mjs");
+  const binding = {
+    plan: "yearly",
+    validFrom: "2026-09-05T00:00:00.000Z",
+    validUntil: "2027-09-05T00:00:00.000Z"
+  };
+  const legacy = { upload_bytes: 40, download_bytes: 60, total_bytes: 100, cycle_started_at: null };
+  // Legacy row in the migration cycle keeps the cumulative view.
+  assert.deepEqual(cycleUsageFromRollup(legacy, binding, "2026-12-09T00:00:00.000Z"),
+    { uploadBytes: 40, downloadBytes: 60, totalBytes: 100 });
+  const init = rollupCycleBaselineForWrite(legacy, binding, "2026-12-09T00:00:00.000Z");
+  assert.equal(init.cycleStartedAt, "2026-12-05T00:00:00.000Z");
+  assert.equal(init.baselineTotalBytes, 0);
+  // First write of the next cycle snapshots the cumulative baseline.
+  const stored = { ...legacy, cycle_started_at: init.cycleStartedAt,
+    cycle_baseline_upload_bytes: 0, cycle_baseline_download_bytes: 0,
+    cycle_baseline_total_bytes: 0 };
+  const rolled = rollupCycleBaselineForWrite(stored, binding, "2027-01-06T00:00:00.000Z");
+  assert.equal(rolled.cycleStartedAt, "2027-01-05T00:00:00.000Z");
+  assert.equal(rolled.baselineTotalBytes, 100);
+  const after = { upload_bytes: 45, download_bytes: 70, total_bytes: 115,
+    cycle_started_at: rolled.cycleStartedAt,
+    cycle_baseline_upload_bytes: rolled.baselineUploadBytes,
+    cycle_baseline_download_bytes: rolled.baselineDownloadBytes,
+    cycle_baseline_total_bytes: rolled.baselineTotalBytes };
+  assert.deepEqual(cycleUsageFromRollup(after, binding, "2027-01-06T00:00:00.000Z"),
+    { uploadBytes: 5, downloadBytes: 10, totalBytes: 15 });
+  // No sample since the boundary: current-cycle usage reads zero.
+  assert.deepEqual(cycleUsageFromRollup(stored, binding, "2027-01-06T00:00:00.000Z"),
+    { uploadBytes: 0, downloadBytes: 0, totalBytes: 0 });
+});
