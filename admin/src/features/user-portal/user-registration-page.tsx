@@ -255,7 +255,8 @@ export function UserRegistrationPage({ portalClient }: UserRegistrationPageProps
         throw new Error(copy.verificationSendError);
       }
       const nextVerification = await portalClient.requestRegistrationEmailVerification({
-        email
+        email,
+        password: normalizedPassword
       });
       setEmailVerification(nextVerification);
       setVerificationExpiresAtMs(Date.now() + nextVerification.expiresInSeconds * 1000);

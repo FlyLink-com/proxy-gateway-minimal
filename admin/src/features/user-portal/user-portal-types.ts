@@ -200,6 +200,7 @@ export type PortalRegistrationInput = {
 
 export type PortalRegistrationEmailVerificationInput = {
   email: string;
+  password?: string;
 };
 
 export type PortalRegistrationEmailVerificationProof = {
@@ -620,6 +621,9 @@ export type HttpUserPortalClientOptions = {
   cognitoRefresh?: (email: string) => Promise<{ accessToken: string; expiresAtMs: number }>;
   cognitoReadFetch?: (path: string, accessToken: string) => Promise<Response>;
   cognitoWriteFetch?: (path: string, accessToken: string, idempotencyKey: string, body: Record<string, string>) => Promise<Response>;
+  cognitoSignUp?: (email: string, password: string) => Promise<void>;
+  cognitoConfirmSignUp?: (email: string, code: string) => Promise<void>;
+  cognitoResendCode?: (email: string) => Promise<void>;
   cognitoStoredEmail?: () => string | null;
   cognitoClearSession?: () => void;
 };

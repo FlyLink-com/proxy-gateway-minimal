@@ -225,6 +225,75 @@ export async function portalReadFetch(
  *  omitted: flag-on writes go to the Worker via BFF/relay and never
  *  fall back to a BWH session (no dual write). Only the four user
  *  money writes are allowed; anything else throws before network. */
+/** Self-service sign-up; Cognito sends the email verification code. */
+export async function portalCognitoSignUp(
+  email: string,
+  password: string,
+  fetchImpl: FetchLike = fetch,
+  config = PORTAL_COGNITO_CONFIG,
+): Promise<void> {
+  const response = await fetchImpl(cognitoEndpoint(config.region), {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-amz-json-1.1",
+      "x-amz-target": "AWSCognitoIdentityProviderService.SignUp",
+    },
+    body: JSON.stringify({
+      ClientId: config.mainClientId,
+      Username: email,
+      Password: password,
+      UserAttributes: [{ Name: "email", Value: email }],
+    }),
+  });
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => ({}))) as { __type?: string };
+    throw new Error(`cognito_signup_failed:${payload.__type ?? response.status}`);
+  }
+}
+
+export async function portalCognitoConfirmSignUp(
+  email: string,
+  code: string,
+  fetchImpl: FetchLike = fetch,
+  config = PORTAL_COGNITO_CONFIG,
+): Promise<void> {
+  const response = await fetchImpl(cognitoEndpoint(config.region), {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-amz-json-1.1",
+      "x-amz-target": "AWSCognitoIdentityProviderService.ConfirmSignUp",
+    },
+    body: JSON.stringify({
+      ClientId: config.mainClientId,
+      Username: email,
+      ConfirmationCode: code,
+    }),
+  });
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => ({}))) as { __type?: string };
+    throw new Error(`cognito_confirm_failed:${payload.__type ?? response.status}`);
+  }
+}
+
+export async function portalCognitoResendCode(
+  email: string,
+  fetchImpl: FetchLike = fetch,
+  config = PORTAL_COGNITO_CONFIG,
+): Promise<void> {
+  const response = await fetchImpl(cognitoEndpoint(config.region), {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-amz-json-1.1",
+      "x-amz-target": "AWSCognitoIdentityProviderService.ResendConfirmationCode",
+    },
+    body: JSON.stringify({ ClientId: config.mainClientId, Username: email }),
+  });
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => ({}))) as { __type?: string };
+    throw new Error(`cognito_resend_failed:${payload.__type ?? response.status}`);
+  }
+}
+
 export const PORTAL_WRITE_PATHS = [
   "/api/write/v1/me/checkout/quote",
   "/api/write/v1/me/checkout/confirm",
@@ -234,6 +303,7 @@ export const PORTAL_WRITE_PATHS = [
   "/api/write/v1/me/subscription/generate",
   "/api/write/v1/me/subscription/reveal",
   "/api/write/v1/me/subscription/reset",
+  "/api/write/v1/me/registration/provision",
 ] as const;
 
 export async function portalWriteFetch(
