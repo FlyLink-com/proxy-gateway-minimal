@@ -374,16 +374,24 @@ export async function handleMyCommerceOrder(request, env, options, orderRef) {
   });
 }
 
-const RECHARGE_COLUMNS = `payment_order_ref, offer_ref,
+const RECHARGE_COLUMNS = `payment_order_ref, offer_ref, quote_version,
   expected_paid_coin_units, amount_minor, currency, currency_exponent,
-  payment_method, status, expires_at, created_at, updated_at`;
+  adapter_key, payment_method, status, provider_order_ref,
+  wallet_operation_ref, wallet_lot_ref, expires_at, created_at, updated_at`;
+// Full Portal recharge order contract: the client parses list/detail
+// orders with the same strict projection as create/capture responses.
+// nextAction stays null on reads (entry URLs are transient, never stored).
 function projectRechargeRow(r) {
   return {
     orderRef: r.payment_order_ref, offerRef: r.offer_ref,
+    quoteVersion: num(r.quote_version),
     expectedPaidCoinUnits: num(r.expected_paid_coin_units),
     amountMinor: num(r.amount_minor), currency: r.currency,
     currencyExponent: num(r.currency_exponent),
-    paymentMethod: r.payment_method, status: r.status,
+    adapterKey: r.adapter_key, paymentMethod: r.payment_method,
+    status: r.status, providerOrderRef: r.provider_order_ref ?? null,
+    nextAction: null, walletOperationRef: r.wallet_operation_ref ?? null,
+    walletLotRef: r.wallet_lot_ref ?? null,
     expiresAt: r.expires_at, createdAt: r.created_at, updatedAt: r.updated_at,
   };
 }
@@ -412,7 +420,7 @@ export async function handleMyRechargeOrder(request, env, options, orderRef) {
           WHERE account_id = ? AND payment_order_ref = ?`,
       ).bind(auth.account.id, orderRef).first();
     if (!row) return jsonError(404, "order_not_found", "order not found");
-    return jsonResponse(200, { recharge: projectRechargeRow(row) });
+    return jsonResponse(200, { recharge: { order: projectRechargeRow(row) } });
   });
 }
 

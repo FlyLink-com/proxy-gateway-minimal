@@ -178,6 +178,16 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
         provider: "xsd", quoteVersion: 1, paidCoinUnits: 10, currencyExponent: 2,
         paymentMethods: ["alipay"],
       }] },
+      "/api/read/v1/me/recharge/orders": { recharges: [{
+        orderRef: "pay-1", offerRef: "recharge-10", quoteVersion: 1,
+        expectedPaidCoinUnits: 10, amountMinor: 1000, currency: "CNY",
+        currencyExponent: 2, adapterKey: "xsd_v1", paymentMethod: "alipay",
+        status: "credited", providerOrderRef: null, nextAction: null,
+        walletOperationRef: null, walletLotRef: null,
+        expiresAt: "2026-12-09T00:15:00.000Z",
+        createdAt: "2026-12-09T00:00:00.000Z",
+        updatedAt: "2026-12-09T00:00:00.000Z",
+      }] },
       "/api/read/v1/me/wallet/ledger?limit=25": {
         entries: [{
           entryRef: "led-1", operation: "credit", coinType: "paid_coins",
@@ -195,6 +205,9 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
       amountMinor: 1000, currency: "CNY", currencyExponent: 2,
       paymentMethods: ["alipay"],
     }]);
+    const orders = await client.recharge.listOrders({ sessionRef: session.sessionRef! });
+    expect(orders).toHaveLength(1);
+    expect(orders[0]).toMatchObject({ orderRef: "pay-1", status: "credited" });
     const ledger = await client.wallet.listLedger({ sessionRef: session.sessionRef!, limit: 25 });
     expect(ledger.entries[0]).toMatchObject({
       entryRef: "led-1", category: "credit", coinType: "paid_coins",
