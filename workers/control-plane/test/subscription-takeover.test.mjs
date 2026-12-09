@@ -233,3 +233,46 @@ test("third-party blob decrypts and appends for bound plan; missing secret fails
     get("/sub/a/synthetic-artifact-secret"), env, "synthetic-artifact-secret", "full");
   assert.equal(noSecret.status, 503);
 });
+
+test("per-order node renders with tenant material from D1, 403 without", async (t) => {
+  const { db, env } = await setup(t);
+  const sql = await readFile(new URL(
+    "../migrations/0012_subscription_credential_materials.sql", import.meta.url), "utf8");
+  await db.batch(splitMigrationStatements(sql).map((s) => db.prepare(s)));
+  const { createPortalTotpSecretProtector } = await import(
+    "../../../server/services/platform/portal-totp-verifier.mjs");
+  const key = "cd".repeat(32);
+  const protector = createPortalTotpSecretProtector({ key });
+  const now = new Date().toISOString();
+  await db.batch([
+    db.prepare(`CREATE TABLE platform_portal_edge_credentials (
+      request_id TEXT, edge_channel_ref TEXT, edge_credential_ref TEXT,
+      edge_material_digest TEXT, ordinal INTEGER)`),
+    db.prepare(`CREATE TABLE platform_portal_access_requests (
+      id TEXT PRIMARY KEY, tenant_id TEXT)`),
+    db.prepare(`INSERT INTO platform_portal_access_requests VALUES ('req1','tenant1')`),
+    db.prepare(`INSERT INTO platform_portal_edge_credentials
+      VALUES ('req1','node-a','cred1','sha256:x',0)`),
+    db.prepare(`INSERT INTO subscription_credential_materials VALUES (?,?,?,?,?)`)
+      .bind("cred1", "sha256:x", protector.protect(JSON.stringify(
+        { uuid: "11111111-2222-3333-4444-555555555555", password: "synthetic-material-pass" })),
+        now, now),
+  ]);
+  const perOrder = JSON.stringify({ servers: [{
+    name: "node-a", id: "node-a", displayName: "Node A", host: "node-a.example.com",
+    port: 443, protocol: "hysteria2", type: "hysteria2", password: "shared-pass",
+    sni: "node-a.example.com", status: "online", lifecycle: "active",
+    channelPool: "stable", subscriptionBundleRef: "bundle-a",
+    credentialMode: "per-order",
+  }] });
+  const withMaterial = { ...env, SUBSCRIPTION_PROXY_CONFIG_JSON: perOrder,
+    THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: key };
+  const ok = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), withMaterial, "synthetic-artifact-secret", "full");
+  assert.equal(ok.status, 200, await ok.clone().text());
+  assert.match(await ok.text(), /cred1:synthetic-material-pass/);
+  const noMaterial = { ...env, SUBSCRIPTION_PROXY_CONFIG_JSON: perOrder };
+  const denied = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), noMaterial, "synthetic-artifact-secret", "full");
+  assert.equal(denied.status, 403);
+});

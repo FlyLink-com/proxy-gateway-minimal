@@ -90,12 +90,86 @@ function requiresTenantMaterial(server) {
     "per-user-credential", "dedicated"].includes(mode);
 }
 
-function scopedProxyConfig(proxyConfig, tenant) {
+function protocolFor(server) {
+  const raw = String(server.protocol || server.clashType || server.type || "ss")
+    .trim().toLowerCase();
+  if (["ss", "shadowsocks", "shadowsocks-libev", "shadowsocks-rust"].includes(raw)) return "ss";
+  if (raw === "hysteria2" || raw === "hy2") return "hysteria2";
+  return raw;
+}
+
+function applyMaterial(server, material) {
+  const protocol = protocolFor(server);
+  if (protocol === "vless") return { ...server, uuid: material.uuid };
+  if (protocol === "hysteria2") {
+    return { ...server, password: material.credentialRef
+      ? `${material.credentialRef}:${material.password}` : material.password };
+  }
+  if (protocol === "ss") {
+    const serverPassword = String(server.serverPassword || server["server-password"] || "").trim();
+    return { ...server, password: serverPassword
+      ? `${serverPassword}:${material.password}` : material.password };
+  }
+  return { ...server, uuid: material.uuid, password: material.password };
+}
+
+// Per-order servers need the tenant's edge credential material, which
+// BWH resolved from its local material file. On the Worker the same
+// material lives encrypted in D1 (subscription_credential_materials,
+// protector key = THIRD_PARTY_SUBSCRIPTION_SECRET_KEY binding), keyed
+// by the edge credential ref bound to the tenant's issued request.
+// Without this every production node (all per-order) was dropped and
+// rendering failed 403 node-unavailable after the sub cutover.
+async function tenantMaterials(env, tenant) {
+  const materials = new Map();
+  let protector;
+  try {
+    protector = createPortalTotpSecretProtector({
+      key: env.THIRD_PARTY_SUBSCRIPTION_SECRET_KEY,
+    });
+  } catch { return materials; }
+  const id = String(tenant.id || "").trim();
+  if (!id) return materials;
+  try {
+    const { results } = await env.CONTROL_DB.prepare(
+      `SELECT c.edge_channel_ref AS channel, c.edge_credential_ref AS ref,
+              m.protected_material AS protected
+         FROM platform_portal_edge_credentials c
+         JOIN subscription_credential_materials m
+           ON m.credential_ref = c.edge_credential_ref
+        WHERE c.request_id IN (
+                SELECT request_id FROM platform_issued_subscription_links
+                 WHERE tenant_ref IN (?, ?)
+                 ORDER BY updated_at DESC, id DESC LIMIT 1)
+           OR c.request_id IN (
+                SELECT id FROM platform_portal_access_requests
+                 WHERE tenant_id = ?)`).bind(id, safeTenantRef(id), id).all();
+    for (const row of results || []) {
+      try {
+        const plain = protector.unprotect(row.protected);
+        const material = typeof plain === "string" ? JSON.parse(plain) : null;
+        if (material?.uuid && material?.password && row.channel) {
+          materials.set(row.channel, { ...material, credentialRef: row.ref });
+        }
+      } catch { /* undecryptable row: server stays dropped, fail closed */ }
+    }
+  } catch { /* material table absent: fail closed like before */ }
+  return materials;
+}
+
+async function scopedProxyConfig(env, proxyConfig, tenant) {
   const registry = createNodeRegistry({ proxyConfig });
   const scoped = registry.cloneProxyConfigForSubscriptionOutput(tenant.node_id);
+  const servers = scoped.servers || [];
+  if (!servers.some(requiresTenantMaterial)) return scoped;
+  const materials = await tenantMaterials(env, tenant);
   return {
     ...scoped,
-    servers: (scoped.servers || []).filter((server) => !requiresTenantMaterial(server)),
+    servers: servers.flatMap((server) => {
+      if (!requiresTenantMaterial(server)) return [server];
+      const material = materials.get(server.name) || materials.get(server.id);
+      return material ? [applyMaterial(server, material)] : [];
+    }),
   };
 }
 
@@ -308,7 +382,7 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   if (status === "expired") return expiredResponse(kind === "provider");
   const proxyConfig = proxyConfigFromEnv(env);
   if (!proxyConfig) return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
-  const owned = scopedProxyConfig(proxyConfig, tenant);
+  const owned = await scopedProxyConfig(env, proxyConfig, tenant);
   if (!owned.servers.length) return jsonError(403, "subscription_node_unavailable", "Subscription node unavailable");
   const scoped = await applyThirdPartyServers(env, tenant, status, owned);
   if (!scoped || !scoped.servers.length) {
