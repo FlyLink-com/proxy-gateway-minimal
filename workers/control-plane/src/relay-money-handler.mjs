@@ -15,8 +15,9 @@
 //   CF_ACCESS_CLIENT_SECRET   Cloudflare Access service token secret
 //   WORKER_ORIGIN             https origin of the production Worker
 //
-// Behaviour: exact whitelist + POST only + no query string, anything
-// else 404. Ingress key compared in constant time. Only contract
+// Behaviour: exact whitelist + the route's own method only + no
+// query string, anything else 404. Ingress key compared in
+// constant time on user/Admin/touch routes. Only contract
 // headers forwarded; Access credentials injected by the relay and
 // never forwarded to the caller. Upstream failure is 502 with no
 // detail. Response body/status pass through unchanged.
@@ -43,10 +44,10 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
   return async function relayMoneyHandler(request) {
     const url = new URL(request.url);
     const route = resolveRelayMoneyRoute(url.pathname, url.search);
-    if (!route || request.method !== "POST") return notFound();
+    if (!route || request.method !== route.method) return notFound();
     if (!env?.CF_ACCESS_CLIENT_ID ||
         !env?.CF_ACCESS_CLIENT_SECRET || !env?.WORKER_ORIGIN ||
-        (route.kind === "user_write" && !env?.AGENT_FRONT_SECRET)) {
+        (route.kind !== "provider_callback" && !env?.AGENT_FRONT_SECRET)) {
       return Response.json(
         { error: { code: "relay_unavailable", message: "relay is not configured" } },
         { status: 503, headers: { "cache-control": "no-store" } },
@@ -55,7 +56,7 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
     // Provider callbacks carry no ingress key (the provider cannot
     // send one); authenticity is the XSD signature the Worker
     // verifies, and the production gate still fails closed.
-    if (route.kind === "user_write" &&
+    if (route.kind !== "provider_callback" &&
         !timingSafeEqual(request.headers.get("x-flylink-ingress-key"), env.AGENT_FRONT_SECRET)) {
       return Response.json(
         { error: { code: "unauthorized", message: "unauthorized" } },
@@ -73,9 +74,9 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
     let upstream;
     try {
       upstream = await fetchImpl(new URL(route.workerPath, origin), {
-        method: "POST",
+        method: route.method,
         headers,
-        body: await request.text(),
+        ...(route.method === "GET" ? {} : { body: await request.text() }),
         redirect: "manual",
       });
     } catch {
@@ -84,9 +85,19 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
         { status: 502, headers: { "cache-control": "no-store" } },
       );
     }
+    const responseHeaders = { "cache-control": "no-store" };
+    // Referral touch is a redirect that sets the attribution
+    // cookie; both headers are part of its contract and pass
+    // through unchanged. No other upstream header is forwarded.
+    if (route.kind === "referral_touch") {
+      const location = upstream.headers.get("location");
+      const setCookie = upstream.headers.get("set-cookie");
+      if (location) responseHeaders.location = location;
+      if (setCookie) responseHeaders["set-cookie"] = setCookie;
+    }
     return new Response(upstream.body, {
       status: upstream.status,
-      headers: { "cache-control": "no-store" },
+      headers: responseHeaders,
     });
   };
 }

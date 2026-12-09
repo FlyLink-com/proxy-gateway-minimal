@@ -62,6 +62,7 @@ import {
 } from "./business-read-routes.mjs";
 import { handleRechargeOffers } from "./recharge-offer-projection.mjs";
 import { handleAdminRewardClawback, handleAdminSettlementRate } from "./admin-money-routes.mjs";
+import { handleCreateReferralLink, handleReferralTouch } from "./referral-entry-routes.mjs";
 import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
@@ -368,6 +369,9 @@ export default {
       if (pathname === "/v1/internal/referral/accrue") return await handleReferralStep(request, env, "accrue");
       if (pathname === "/v1/internal/referral/settle") return await handleReferralStep(request, env, "settle");
       if (pathname === "/v1/internal/referral/reverse") return await handleReferralStep(request, env, "reverse");
+      if (pathname === "/v1/me/referral/link") return await handleCreateReferralLink(request, env);
+      const referralTouchMatch = /^\/r\/([^/]+)$/.exec(pathname);
+      if (referralTouchMatch) return await handleReferralTouch(request, env, safeDecodeRef(referralTouchMatch[1]));
       if (pathname === "/v1/admin/user-commerce/settlement-rate") return await handleAdminSettlementRate(request, env);
       if (pathname === "/v1/admin/user-commerce/reward-clawbacks") return await handleAdminRewardClawback(request, env);
       if (pathname === "/v1/internal/subscription/distribute") return await handleSubscriptionDistribute(request, env);
