@@ -6,7 +6,7 @@
 // Modes (BUSINESS_WRITE_ISOLATION_MODE):
 // - "synthetic_only": existing isolated slice. Requires the D1
 //   checkout_candidate_marker synthetic_only row.
-// - "production": money routes only (allowProduction). Requires ALL
+// - "production": allowProduction routes only. Requires ALL
 //   of: BUSINESS_WRITE_PRODUCTION_ENABLED="true",
 //   MONEY_PAYMENT_PROVIDER="xsd" (production provider evidence:
 //   BWH PLATFORM_XSD_PAYMENT_ENABLED=true, PayPal/ChaoJiPay false),
@@ -67,11 +67,12 @@ export async function assertGateMarker(db, gateMode) {
 
 // Resolve { mode, epoch } or throw. allowProduction=false keeps a
 // route synthetic-only even when the deployment is production
-// (subscription distribution/metering and refund are outside the
-// money/referral batches). productionFlag names an additional
-// per-domain env switch that must also be exactly "true" in
-// production mode (referral batch: REFERRAL_WRITE_PRODUCTION_ENABLED,
-// default unset = closed even while the money gate is open).
+// (subscription distribution and refund). productionFlag names an
+// additional per-domain env switch that must also be exactly
+// "true" in production mode (referral batch:
+// REFERRAL_WRITE_PRODUCTION_ENABLED; metering takeover:
+// METERING_WRITE_PRODUCTION_ENABLED; default unset = closed even
+// while the money gate is open).
 export async function resolveMoneyWriteGate(
   env, { allowProduction = false, productionFlag = null } = {}) {
   const mode = env?.BUSINESS_WRITE_ISOLATION_MODE;

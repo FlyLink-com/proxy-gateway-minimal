@@ -30,9 +30,13 @@
 //
 // Isolation: synthetic marker (or production gateMode with no marker
 // in the bound D1) + epoch-fenced batch on every write, fail-closed
-// on missing tables/bindings. The route layer resolves the
-// SUBSCRIPTION_WRITE_PRODUCTION_ENABLED domain switch; Agent
-// production start is separate and not implied by this module.
+// on missing tables/bindings. The route layer resolves the domain
+// switch (SUBSCRIPTION_WRITE_PRODUCTION_ENABLED for distribution/
+// lease/receipt, METERING_WRITE_PRODUCTION_ENABLED for cumulative
+// metering/prune); Agent production start is separate and not
+// implied. Production metering scope derives from the migrated
+// rollup row when no desired-state material exists yet, with
+// caller-supplied ids matching it exactly.
 
 import { createHash } from "node:crypto";
 import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
@@ -360,11 +364,19 @@ async function quotaView(db, entitlementId, edgeCredentialRef) {
     .bind(edgeCredentialRef).first().catch(() => null);
   const quotaBytes = entitlement?.traffic_limit_bytes ?? null;
   const usedBytes = rollup?.total_bytes ?? 0;
+  const exhausted = quotaBytes > 0 ? usedBytes >= quotaBytes : null;
   return {
     quotaBytes,
     usedBytes,
     remainingBytes: quotaBytes > 0 ? Math.max(0, quotaBytes - usedBytes) : null,
-    exhausted: quotaBytes > 0 ? usedBytes >= quotaBytes : null,
+    exhausted,
+    // Quota enforcement decision, mirroring BWH quotaDecision: the
+    // collector-side lifecycle gate suspends traffic supply on
+    // suspend_required; metering itself never mutates supply.
+    quotaEnforcement: quotaBytes > 0
+      ? (exhausted ? "suspend_required" : "within_quota")
+      : "unmetered_no_limit",
+    lifecycleAction: exhausted ? "traffic_supply_suspend_required" : null,
     rollup: rollup ? {
       uploadBytes: rollup.upload_bytes, downloadBytes: rollup.download_bytes,
       totalBytes: rollup.total_bytes, lastObservedAt: rollup.last_observed_at,
@@ -396,7 +408,22 @@ export async function recordCumulativeUsageIsolated({
     `SELECT 1 AS ok FROM agent_desired_state_materials
      WHERE channel_ref=? AND edge_credential_ref=? LIMIT 1`)
     .bind(channelRef, edgeCredentialRef).first().catch(() => null);
-  if (!binding || !material) reject("metering_scope_denied");
+  if (!binding || !material) {
+    // Production takeover: samples were not migrated and the Agent
+    // desired-state material may not exist yet, but rollups/cursors
+    // migrated equal. Derive scope from the rollup row for this
+    // credential; every caller-supplied id must match it exactly.
+    const rollupScope = gateMode === "production" ? await db.prepare(
+      `SELECT account_id, entitlement_id, request_id, channel_ref
+       FROM platform_usage_rollups WHERE edge_credential_ref=?`)
+      .bind(edgeCredentialRef).first().catch(() => null) : null;
+    if (!rollupScope || rollupScope.account_id !== accountId
+        || rollupScope.entitlement_id !== entitlementId
+        || rollupScope.request_id !== requestId
+        || rollupScope.channel_ref !== channelRef) {
+      reject("metering_scope_denied");
+    }
+  }
   const at = new Date().toISOString();
   const cursor = await db.prepare(
     `SELECT * FROM platform_usage_counter_cursors

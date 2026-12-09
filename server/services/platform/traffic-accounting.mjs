@@ -147,7 +147,11 @@ export function createTrafficAccountingService({
   // every sample write registers a write for its duration (W-117/W-118),
   // so the freeze-time drain tracker can observe work in flight. When
   // absent, behaviour is exactly as before: no tracking, no overhead.
-  drainTracker = null
+  drainTracker = null,
+  // Metering takeover: when set, cumulative observations are
+  // recorded ONLY on the Worker/D1 (async); no local sample write
+  // and no fallback on failure. Delta observations stay local.
+  remoteCumulativeRecorder = null
 } = {}) {
   if (
     !controlStore
@@ -155,6 +159,10 @@ export function createTrafficAccountingService({
     || typeof controlStore.recordUsageSample !== "function"
   ) {
     throw trafficError("validation_error", "controlStore with usage methods is required");
+  }
+  if (remoteCumulativeRecorder !== null
+      && typeof remoteCumulativeRecorder !== "function") {
+    throw trafficError("validation_error", "remoteCumulativeRecorder must be a function");
   }
   if (
     drainTracker !== null
@@ -213,6 +221,47 @@ export function createTrafficAccountingService({
     }
   }
 
+  function finishObservation({ normalized, binding, usage, currentCycleUsage }) {
+    const decision = quotaDecision({
+      binding,
+      usage: currentCycleUsage
+    });
+
+    return {
+      ok: true,
+      status: decision.status,
+      accountingMode: normalized.accountingMode,
+      accountingStatus: usage.status || (usage.inserted ? "calculated" : "already_recorded"),
+      sourceRef: normalized.sourceRef,
+      channelRef: normalized.channelRef,
+      edgeCredentialRef: normalized.edgeCredentialRef,
+      requestId: binding.requestId,
+      accountId: binding.accountId,
+      portalUserRef: binding.portalUserRef,
+      entitlementId: binding.entitlementId,
+      sampleInserted: usage.inserted,
+      sample: usage.sample,
+      rollup: usage.rollup,
+      quota: {
+        trafficLimitBytes: binding.trafficLimitBytes,
+        usedBytes: currentCycleUsage.totalBytes
+      },
+      nextAction: decision.nextAction,
+      execution: {
+        directRuntimeMutationAllowed: false,
+        subscriptionMutationRequired: decision.status === "over_quota_disable_required",
+        trafficSupplyMutationRequired: decision.status === "over_quota_disable_required",
+        accountMutationRequired: false
+      },
+      lifecycleAction: decision.lifecycleAction,
+      trafficSupply: decision.trafficSupply,
+      safety: {
+        noRawRuntimePayload: true,
+        noSecretMaterialReturned: true
+      }
+    };
+  }
+
   function recordUsageObservationInner(input = {}) {
     const normalized = {
       accountingMode: accountingMode(input.accountingMode),
@@ -263,6 +312,20 @@ export function createTrafficAccountingService({
       requestId: binding.requestId,
       createdAt: isoNow(nowFn)
     };
+    if (normalized.accountingMode === "cumulative" && remoteCumulativeRecorder) {
+      inFlightCumulativeSampleWrites += 1;
+      return Promise.resolve()
+        .then(() => remoteCumulativeRecorder(record))
+        .then((usage) => finishObservation({
+          normalized, binding, usage,
+          currentCycleUsage: {
+            uploadBytes: Number(usage.rollup?.uploadBytes ?? 0),
+            downloadBytes: Number(usage.rollup?.downloadBytes ?? 0),
+            totalBytes: Number(usage.quota?.usedBytes ?? usage.rollup?.totalBytes ?? 0)
+          }
+        }))
+        .finally(() => { inFlightCumulativeSampleWrites -= 1; });
+    }
     const recordSample = () => {
       if (normalized.accountingMode === "cumulative") {
         if (typeof controlStore.recordCumulativeUsageSample !== "function") {
@@ -313,50 +376,14 @@ export function createTrafficAccountingService({
         inFlightDeltaSampleWrites -= 1;
       }
     }
-    const currentCycleUsage = currentCycleUsageFor({
-      controlStore,
-      binding,
-      observedAt: normalized.observedAt,
-      fallbackRollup: usage.rollup
+    return finishObservation({
+      normalized, binding, usage,
+      currentCycleUsage: currentCycleUsageFor({
+        controlStore, binding,
+        observedAt: normalized.observedAt,
+        fallbackRollup: usage.rollup
+      })
     });
-    const decision = quotaDecision({
-      binding,
-      usage: currentCycleUsage
-    });
-
-    return {
-      ok: true,
-      status: decision.status,
-      accountingMode: normalized.accountingMode,
-      accountingStatus: usage.status || (usage.inserted ? "calculated" : "already_recorded"),
-      sourceRef: normalized.sourceRef,
-      channelRef: normalized.channelRef,
-      edgeCredentialRef: normalized.edgeCredentialRef,
-      requestId: binding.requestId,
-      accountId: binding.accountId,
-      portalUserRef: binding.portalUserRef,
-      entitlementId: binding.entitlementId,
-      sampleInserted: usage.inserted,
-      sample: usage.sample,
-      rollup: usage.rollup,
-      quota: {
-        trafficLimitBytes: binding.trafficLimitBytes,
-        usedBytes: currentCycleUsage.totalBytes
-      },
-      nextAction: decision.nextAction,
-      execution: {
-        directRuntimeMutationAllowed: false,
-        subscriptionMutationRequired: decision.status === "over_quota_disable_required",
-        trafficSupplyMutationRequired: decision.status === "over_quota_disable_required",
-        accountMutationRequired: false
-      },
-      lifecycleAction: decision.lifecycleAction,
-      trafficSupply: decision.trafficSupply,
-      safety: {
-        noRawRuntimePayload: true,
-        noSecretMaterialReturned: true
-      }
-    };
   }
 
   return {

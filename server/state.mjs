@@ -97,6 +97,7 @@ import { createXrayVlessUsageCollector } from "./services/edge/xray-vless-usage-
 import { createXrayStatsCliUsageSnapshotReader } from "./services/edge/xray-stats-cli-usage-reader.mjs";
 import { createRuntimeUsageAccountingService, normalizeTrafficUsageCollectionScope } from "./services/platform/runtime-usage-accounting.mjs";
 import { createTrafficAccountingService } from "./services/platform/traffic-accounting.mjs";
+import { meteringWorkerRecorderFromEnv } from "./services/platform/metering-worker-client.mjs";
 import { createFileTrafficCollectorStatusStore } from "./services/platform/traffic-collector-admin-projection.mjs";
 import { createJapanTuicRepairObservationStore } from "./services/platform/japan-tuic-repair-observation.mjs";
 import { createOrderUsageQuotaLifecycleGate } from "./services/platform/order-usage-quota-lifecycle-gate.mjs";
@@ -2618,7 +2619,12 @@ export function createRuntimeState(options = {}) {
   );
   const platformTrafficAccounting = options.platformTrafficAccounting || createTrafficAccountingService({
     controlStore: platformControlStore,
-    nowFn: options.trafficAccountingNowFn
+    nowFn: options.trafficAccountingNowFn,
+    // Metering takeover: default null (local). When BWH env sets
+    // PLATFORM_METERING_WORKER_ORIGIN + _WRITE_TOKEN, cumulative
+    // observations record only on the Worker/D1, no dual write.
+    remoteCumulativeRecorder: options.remoteCumulativeRecorder
+      ?? meteringWorkerRecorderFromEnv(env, options.meteringWorkerFetch)
   });
   const orderUsageQuotaLifecycleGate = options.orderUsageQuotaLifecycleGate || (
     platformPortalAccessRequests
