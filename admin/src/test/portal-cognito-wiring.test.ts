@@ -138,10 +138,18 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
         validFrom: "2026-12-01T00:00:00.000Z", validUntil: "2027-01-01T00:00:00.000Z",
         maxDevices: 3, trafficLimitBytes: 100 * 1024 ** 3,
         createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z",
+      }, {
+        id: "ent-2", plan: "monthly_plus", status: "active",
+        validFrom: "2026-12-01T00:00:00.000Z", validUntil: "2027-01-01T00:00:00.000Z",
+        maxDevices: 3, trafficLimitBytes: 0,
+        createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z",
       }] },
       "/api/read/v1/me/usage": { usage: [{
         entitlementId: "ent-1", uploadBytes: 1024, downloadBytes: 2048,
         totalBytes: 3072, lastObservedAt: "2026-12-09T12:54:32.000Z",
+      }, {
+        entitlementId: "ent-2", uploadBytes: 4096, downloadBytes: 8192,
+        totalBytes: 12288, lastObservedAt: "2026-12-09T12:54:32.000Z",
       }], quotas: [] },
       "/api/read/v1/me/ads-consent": { consent: null },
       "/api/read/v1/me/subscription/requests": { items: [{
@@ -181,6 +189,9 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
       uploadBytes: 1024, downloadBytes: 2048, usedBytes: 3072,
       updatedAt: "2026-12-09T12:54:32.000Z",
     });
+    // Limit 0 is unlimited, not unusable: its usage must surface too.
+    expect(state.accountEntitlements?.[1]).toMatchObject({ entitlementRef: "ent-2", usable: true });
+    expect(state.accountEntitlements?.[1]?.usage?.usedBytes).toBe(12288);
     const consent = await client.adsConsent!.getConsent({ sessionRef: session.sessionRef! });
     expect(consent.decision).toBe("unknown");
     const wallet = await client.wallet.getSummary({ sessionRef: session.sessionRef! });

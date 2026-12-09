@@ -1034,7 +1034,8 @@ function isPortalPlanId(value: string): value is PortalPlanId {
 }
 
 function usableTrafficEntitlement(entitlement: PortalAccountEntitlement) {
-  return entitlement.usable && Number(entitlement.quota?.trafficGb ?? 0) > 0;
+  // Quota 0 is unlimited; it must not exclude the entitlement's usage.
+  return entitlement.usable;
 }
 
 function entitlementTrafficBytes(entitlement: PortalAccountEntitlement) {
@@ -3656,7 +3657,7 @@ function UsagePanel({
                     ? Math.max(0, Math.min(100, (currentEntitlement.usage.usedBytes / entitlementQuotaBytes) * 100))
                     : 0}%` }} />
                 </div>
-                <em>{`${formatTrafficBytes(currentEntitlement.usage?.usedBytes ?? 0)} / ${formatTrafficBytes(entitlementQuotaBytes)}`}</em>
+                <em>{`${formatTrafficBytes(currentEntitlement.usage?.usedBytes ?? 0)} / ${entitlementQuotaBytes > 0 ? formatTrafficBytes(entitlementQuotaBytes) : uiText(locale, "不限量", "unlimited")}`}</em>
               </div>
             </div>
           ) : (
