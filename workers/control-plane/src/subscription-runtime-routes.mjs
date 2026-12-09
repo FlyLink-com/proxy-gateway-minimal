@@ -45,6 +45,7 @@ import {
   thirdPartyDisplayNameBase,
 } from "../../../server/services/platform/third-party-subscription-render.mjs";
 import { resolveThirdPartyPlanIdFromBinding } from "../../../server/services/platform/third-party-subscription-tier.mjs";
+import { usageCycleFiltersForBinding } from "../../../server/services/platform/usage-billing-cycle.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(String(value), "utf8").digest("hex");
 
@@ -344,23 +345,78 @@ async function applyThirdPartyServers(env, tenant, status, scoped) {
   return { ...scoped, servers: [...scoped.servers, ...decorateThirdPartyServers(nodes, scoped.servers)] };
 }
 
+// Mirror BWH subscriptionTrafficUsage binding selection: the issued
+// link's tenant_ref is the safe alias form (tenantref_<hash>) in
+// production, never the raw tenant id, so match both refs. Binding
+// is the latest active/issued link with an active entitlement.
+// Usage sums the D1 rollups by entitlement (same source as the
+// portal /me/usage display; D1 samples only carry recent deltas,
+// so a cycle sample sum would under-report), falling back to
+// current-cycle samples when no rollup exists yet.
 async function usageForTenant(db, tenantId) {
+  const id = String(tenantId || "").trim();
+  if (!id) return null;
   try {
-    const row = await db.prepare(
-      `SELECT COALESCE(SUM(r.upload_bytes),0) AS up,
-              COALESCE(SUM(r.download_bytes),0) AS down,
-              COALESCE(MAX(e.traffic_limit_bytes),0) AS total
+    const binding = await db.prepare(
+      `SELECT q.id AS request_id, q.entitlement_id, e.plan,
+              e.valid_from, e.valid_until, e.traffic_limit_bytes,
+              p.edge_credential_ref
          FROM platform_issued_subscription_links l
          JOIN platform_issuance_requests q ON q.id = l.request_id
-         LEFT JOIN platform_entitlements e ON e.id = q.entitlement_id
-         LEFT JOIN platform_usage_rollups r ON r.request_id = q.id
-        WHERE l.tenant_ref = ?`).bind(tenantId).first();
-    if (!row) return null;
-    return {
-      uploadBytes: Number(row.up) || 0,
-      downloadBytes: Number(row.down) || 0,
-      totalBytes: Number(row.total) || 0,
-    };
+         JOIN platform_entitlements e ON e.id = q.entitlement_id
+         LEFT JOIN platform_portal_access_requests p ON p.id = q.id
+        WHERE l.status = 'active' AND q.status = 'issued'
+          AND e.status = 'active' AND l.tenant_ref IN (?, ?)
+        ORDER BY l.created_at DESC, l.id DESC LIMIT 1`)
+      .bind(id, safeTenantRef(id)).first();
+    if (!binding) return null;
+    const totalBytes = Number(binding.traffic_limit_bytes) || 0;
+    const rollup = await db.prepare(
+      `SELECT COUNT(*) AS c, COALESCE(SUM(upload_bytes),0) AS up,
+              COALESCE(SUM(download_bytes),0) AS down
+         FROM platform_usage_rollups WHERE entitlement_id = ?`)
+      .bind(binding.entitlement_id).first();
+    if (rollup && Number(rollup.c) > 0) {
+      return {
+        uploadBytes: Number(rollup.up) || 0,
+        downloadBytes: Number(rollup.down) || 0,
+        totalBytes,
+      };
+    }
+    const cycle = usageCycleFiltersForBinding({
+      plan: binding.plan, validFrom: binding.valid_from,
+      validUntil: binding.valid_until,
+    }, new Date().toISOString());
+    const clauses = ["request_id = ?"];
+    const params = [binding.request_id];
+    if (cycle.observedFrom) { clauses.push("observed_at >= ?"); params.push(cycle.observedFrom); }
+    if (cycle.observedTo) { clauses.push("observed_at < ?"); params.push(cycle.observedTo); }
+    const samples = await db.prepare(
+      `SELECT COUNT(*) AS c, COALESCE(SUM(upload_bytes),0) AS up,
+              COALESCE(SUM(download_bytes),0) AS down
+         FROM platform_usage_samples WHERE ${clauses.join(" AND ")}`)
+      .bind(...params).first();
+    if (samples && Number(samples.c) > 0) {
+      return {
+        uploadBytes: Number(samples.up) || 0,
+        downloadBytes: Number(samples.down) || 0,
+        totalBytes,
+      };
+    }
+    if (binding.edge_credential_ref) {
+      const rollup = await db.prepare(
+        `SELECT upload_bytes, download_bytes FROM platform_usage_rollups
+          WHERE edge_credential_ref = ?`)
+        .bind(binding.edge_credential_ref).first();
+      if (rollup) {
+        return {
+          uploadBytes: Number(rollup.upload_bytes) || 0,
+          downloadBytes: Number(rollup.download_bytes) || 0,
+          totalBytes,
+        };
+      }
+    }
+    return { uploadBytes: 0, downloadBytes: 0, totalBytes };
   } catch { return null; }
 }
 
