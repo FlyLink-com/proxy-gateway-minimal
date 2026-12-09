@@ -8,7 +8,7 @@
 // are logged.
 import { createDecipheriv } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chownSync, copyFileSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 
 const CHANNELS = [
   "channel-vultr-a-hy2",
@@ -69,6 +69,13 @@ function yamlScalar(value) {
   return /^[A-Za-z0-9._:-]+$/.test(value) ? value : JSON.stringify(value);
 }
 
+function yamlUnscalar(value) {
+  if (value.startsWith('"')) {
+    try { return JSON.parse(value); } catch { return value; }
+  }
+  return value;
+}
+
 // hysteria2: auth.userpass maps credentialRef -> password.
 function syncHysteria(text, byRef) {
   let changed = 0;
@@ -76,7 +83,7 @@ function syncHysteria(text, byRef) {
     const match = /^(\s+)([A-Za-z0-9._:-]+):\s*(\S+)\s*$/.exec(line);
     if (!match) return line;
     const material = byRef.get(match[2]);
-    if (!material || match[3] === material.password) return line;
+    if (!material || yamlUnscalar(match[3]) === material.password) return line;
     changed += 1;
     return `${match[1]}${match[2]}: ${yamlScalar(material.password)}`;
   }).join("\n");
@@ -91,7 +98,7 @@ function syncTuic(text, byUuid) {
     const match = /^(\s+)([0-9a-fA-F-]{36}):\s*(\S+)\s*$/.exec(line);
     if (!match) return line;
     const material = byUuid.get(match[2].toLowerCase());
-    if (!material || match[3] === material.password) return line;
+    if (!material || yamlUnscalar(match[3]) === material.password) return line;
     changed += 1;
     return `${match[1]}${match[2]}: ${yamlScalar(material.password)}`;
   }).join("\n");
@@ -117,6 +124,8 @@ function syncXray(text, byRef) {
 function applyConfig(path, nextText, validate) {
   const candidate = `${path}.candidate-credential-sync`;
   writeFileSync(candidate, nextText, { mode: 0o600 });
+  const { uid, gid } = statSync(path);
+  chownSync(candidate, uid, gid);
   if (validate) validate(candidate);
   copyFileSync(path, `${path}.bak-credential-sync`);
   renameSync(candidate, path);
