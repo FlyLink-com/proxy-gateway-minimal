@@ -364,12 +364,12 @@ export async function handleSchedulerTick(request, env, options) {
     return jsonError(401, "unauthorized", "a valid write token is required");
   }
   try {
-    const { runSchedulerTickIsolated } = await import(
+    const { runSchedulerTickIsolated, entitlementEffectNotifier } = await import(
       "./commerce/checkout-entitlement-scheduler-isolated.mjs");
     const summary = await runSchedulerTickIsolated({
       db: env.CONTROL_DB, epoch: gated.gate.epoch, gateMode: gated.gate.mode,
-      // Production money batch: entitlement commands stay pending.
-      notifier: gated.gate.mode === "production" ? null : (options?.notifier ?? null),
+      notifier: gated.gate.mode === "production"
+        ? entitlementEffectNotifier : (options?.notifier ?? null),
       receiptCodec: moneyReceiptCodecFromEnv(env),
     });
     return jsonResponse(200, { scheduler: summary });
