@@ -106,13 +106,13 @@ test("referral link, admin money writes and touch forward on their own contracts
   await handler({
     url: "/api/write/v1/admin/user-commerce/settlement-rate",
     method: "PUT",
-    headers: { cookie: "session=1", origin: "https://admin.example.test" },
+    headers: { authorization: "Bearer admin.token-1", origin: "https://admin.example.test" },
     body: { ratePercent: 12.5, effectiveAt: "2026-12-10" },
   }, res);
   assert.equal(res.status, 200);
   assert.equal(seen.at(-1).init.method, "PUT");
-  assert.equal(seen.at(-1).init.headers.cookie, "session=1");
-  assert.equal(seen.at(-1).init.headers.authorization, undefined);
+  assert.equal(seen.at(-1).init.headers.authorization, "Bearer admin.token-1");
+  assert.equal(seen.at(-1).init.headers.cookie, undefined);
   assert.deepEqual(JSON.parse(seen.at(-1).init.body),
     { ratePercent: 12.5, effectiveAt: "2026-12-10" });
 
@@ -120,7 +120,7 @@ test("referral link, admin money writes and touch forward on their own contracts
   await handler({
     url: "/api/write/v1/admin/user-commerce/reward-clawbacks",
     method: "POST",
-    headers: { cookie: "session=1" },
+    headers: { authorization: "Bearer admin.token-1" },
     body: { accountId: "acct", coins: "4", reason: "test", extra: 1 },
   }, res);
   assert.equal(res.status, 400);

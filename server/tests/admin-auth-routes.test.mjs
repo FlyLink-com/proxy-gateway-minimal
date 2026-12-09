@@ -85,8 +85,7 @@ test("admin-auth session omits the configured portal admin and gates admin APIs 
     assert.equal(status.status, 200);
     assert.deepEqual(await status.json(), {
       authenticated: false,
-      mode: "portalAccount",
-      setupRequired: false
+      mode: "cognito"
     });
 
     const bearerOnly = await fetch(`${baseUrl}/api/admin/subscriptions`, {
@@ -104,7 +103,7 @@ test("admin-auth session omits the configured portal admin and gates admin APIs 
   }
 });
 
-test("admin-auth login limits repeated attempts by source IP", async () => {
+test("legacy BWH admin login endpoints are closed; Admin login is Cognito", async () => {
   const state = baseState({
     platform: {
       adminAuthRoutesEnabled: true,
@@ -113,177 +112,20 @@ test("admin-auth login limits repeated attempts by source IP", async () => {
   });
   const { server, baseUrl } = await listen(createApp(state));
   try {
-    for (let attempt = 0; attempt < 10; attempt += 1) {
-      const response = await fetch(`${baseUrl}/api/admin-auth/login`, {
+    for (const path of ["/api/admin-auth/login", "/api/admin-auth/totp/verify"]) {
+      const response = await fetch(`${baseUrl}${path}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ operatorRef: "synthetic-operator", bootstrapToken: "invalid" })
+        body: JSON.stringify({ bootstrapToken: "invalid", code: "000000" })
       });
-      assert.equal(response.status, 401);
+      assert.equal(response.status, 404, path);
+      assert.deepEqual(await response.json(), { error: "not_found" });
     }
-
-    const limited = await fetch(`${baseUrl}/api/admin-auth/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ operatorRef: "synthetic-operator", bootstrapToken: "invalid" })
-    });
-    assert.equal(limited.status, 429);
-    assert.equal(limited.headers.get("retry-after"), "60");
-    assert.deepEqual(await limited.json(), { error: "Too Many Requests" });
+    const status = await fetch(`${baseUrl}/api/admin-auth/session`);
+    assert.equal(status.status, 200);
+    assert.deepEqual(await status.json(), { authenticated: false, mode: "cognito" });
   } finally {
     server.close();
-  }
-});
-
-test("admin-auth TOTP verification limits repeated attempts by source IP", async () => {
-  const state = baseState({
-    platform: {
-      adminAuthRoutesEnabled: true,
-      adminAuth: rejectingAdminAuth()
-    }
-  });
-  const { server, baseUrl } = await listen(createApp(state));
-  try {
-    for (let attempt = 0; attempt < 10; attempt += 1) {
-      const response = await fetch(`${baseUrl}/api/admin-auth/totp/verify`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ challengeRef: "synthetic-challenge", code: "000000" })
-      });
-      assert.equal(response.status, 401);
-    }
-
-    const limited = await fetch(`${baseUrl}/api/admin-auth/totp/verify`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ challengeRef: "synthetic-challenge", code: "000000" })
-    });
-    assert.equal(limited.status, 429);
-    assert.equal(limited.headers.get("retry-after"), "60");
-    assert.deepEqual(await limited.json(), { error: "Too Many Requests" });
-  } finally {
-    server.close();
-  }
-});
-
-test("portal-account admin auth permits only portal_user_20260604_001 with password and TOTP", async () => {
-  const tempDir = mkdtempSync(join(tmpdir(), "admin-auth-portal-account-"));
-  const store = createSqliteSubscriptionControlStore({
-    dbPath: join(tempDir, "control.sqlite")
-  });
-  try {
-    store.createAccount({
-      id: ADMIN_ACCOUNT_ID,
-      ownerRef: "owner_safe_ref",
-      status: "active",
-      createdAt: "2026-07-08T00:00:00.000Z",
-      updatedAt: "2026-07-08T00:00:00.000Z"
-    });
-    const passwordCredentialService = createPortalPasswordCredentialService({
-      controlStore: store,
-      nowFn: () => "2026-07-08T00:00:00.000Z",
-      saltFactory: () => Buffer.from("0123456789abcdef", "utf8"),
-      credentialRefFactory: () => "portal_pwd_admin_1"
-    });
-    passwordCredentialService.issueInitialPasswordCredential({
-      accountId: ADMIN_ACCOUNT_ID,
-      plainPassword: "synthetic-portal-password",
-      issuedByRef: "operator_safe_ref",
-      approvalRef: "approval_safe_ref"
-    });
-    store.createPortalTotpCredential({
-      id: "portal_totp_admin_1",
-      accountId: ADMIN_ACCOUNT_ID,
-      encryptedTotpSecret: "enc:portal-admin-totp",
-      status: "active",
-      failureCount: 0,
-      enrolledAt: "2026-07-08T00:00:00.000Z",
-      updatedAt: "2026-07-08T00:00:00.000Z"
-    });
-
-    const state = baseState({
-      platform: {
-        adminAuthRoutesEnabled: true,
-        controlStore: store,
-        adminAuth: createPortalAccountAdminAuthService({
-          controlStore: store,
-          passwordCredentialService,
-          nowFn: () => "2026-07-08T00:00:00.000Z",
-          sessionSecret: "synthetic-admin-session-secret",
-          accountId: ADMIN_ACCOUNT_ID,
-          challengeRefFactory: () => "admin_portal_challenge_1",
-          sessionRefFactory: () => "admin_portal_session_1",
-          totpVerifier: ({ encryptedTotpSecret, code }) => (
-            encryptedTotpSecret === "enc:portal-admin-totp" && code === "654321"
-          )
-        })
-      }
-    });
-    const app = createApp(state);
-    const { server, baseUrl } = await listen(app);
-    try {
-      const status = await fetch(`${baseUrl}/api/admin-auth/session`);
-      assert.equal(status.status, 200);
-      assert.deepEqual(await status.json(), {
-        authenticated: false,
-        mode: "portalAccount",
-        setupRequired: false
-      });
-
-      const wrongAccount = await fetch(`${baseUrl}/api/admin-auth/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ operatorRef: "portal_user_other", bootstrapToken: "synthetic-portal-password" })
-      });
-      assert.equal(wrongAccount.status, 401);
-
-      const login = await fetch(`${baseUrl}/api/admin-auth/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ bootstrapToken: "synthetic-portal-password" })
-      });
-      assert.equal(login.status, 202);
-      const loginBody = await login.json();
-      assert.equal(loginBody.challenge.challengeRef, "admin_portal_challenge_1");
-      assert.equal(loginBody.challenge.operatorRef, ADMIN_ACCOUNT_ID);
-      assert.doesNotMatch(JSON.stringify(loginBody), /synthetic-portal-password|portal-admin-totp|enc:/);
-
-      const badTotp = await fetch(`${baseUrl}/api/admin-auth/totp/verify`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ challengeRef: "admin_portal_challenge_1", code: "000000" })
-      });
-      assert.equal(badTotp.status, 401);
-
-      const secondLogin = await fetch(`${baseUrl}/api/admin-auth/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ operatorRef: ADMIN_ACCOUNT_ID, bootstrapToken: "synthetic-portal-password" })
-      });
-      assert.equal(secondLogin.status, 202);
-
-      const verified = await fetch(`${baseUrl}/api/admin-auth/totp/verify`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ challengeRef: "admin_portal_challenge_1", code: "654321" })
-      });
-      assert.equal(verified.status, 200);
-      const cookie = verified.headers.get("set-cookie").split(";")[0];
-      const verifiedBody = await verified.json();
-      assert.equal(verifiedBody.session.operatorRef, ADMIN_ACCOUNT_ID);
-      assert.doesNotMatch(JSON.stringify(verifiedBody), /synthetic-portal-password|654321|portal-admin-totp|enc:/);
-
-      const protectedApi = await fetch(`${baseUrl}/api/admin/subscriptions`, {
-        headers: { Cookie: cookie }
-      });
-      assert.equal(protectedApi.status, 200);
-      assert.deepEqual(await protectedApi.json(), { items: [{ id: "tenant_1" }] });
-    } finally {
-      server.close();
-    }
-  } finally {
-    store.close();
-    rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   }
 });
 

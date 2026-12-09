@@ -9,9 +9,10 @@
 // Referral batch adds three entry kinds on the same proxy:
 // - POST /api/write/v1/me/referral/link: user write, empty body.
 // - Admin money writes (settlement-rate PUT, reward-clawbacks
-//   POST): the Admin session cookie + Origin are forwarded instead
-//   of a Bearer token; the Worker verifies session, fresh MFA and
-//   wallet.write scope. No Cognito token is accepted here.
+//   POST): the Cognito Admin access token (Bearer) + Origin are
+//   forwarded; the Worker verifies the token against the Admin
+//   pool, resolves the cognito-admin binding, and requires fresh
+//   authentication and the wallet.write scope.
 // - GET /api/write/v1/referral/touch/:code: touch capture; the
 //   relay/Worker redirect and attribution Set-Cookie pass back
 //   unchanged. Prefetch hints are forwarded so scanners create
@@ -133,12 +134,12 @@ export function createPortalWriteProxyHandler({
       }
     } else {
       if (route.kind === "admin_write") {
-        const cookie = req.headers?.cookie || "";
-        if (!cookie) {
+        const authorization = req.headers?.authorization || "";
+        if (!/^Bearer [A-Za-z0-9._-]+$/.test(authorization)) {
           sendJson(res, 401, { error: "unauthorized" });
           return;
         }
-        upstreamHeaders.cookie = cookie;
+        upstreamHeaders.authorization = authorization;
         const origin = req.headers?.origin;
         if (typeof origin === "string" && origin) upstreamHeaders.origin = origin;
       } else {
