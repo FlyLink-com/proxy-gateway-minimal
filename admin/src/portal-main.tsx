@@ -5,8 +5,10 @@ import { UserPortalPage } from "./features/user-portal/user-portal-page";
 import { AdsConsentPreferencePanel } from "./features/ads-consent-preference-panel";
 import { consumePortalAdsClickHandoff } from "./features/ads-attribution";
 import {
+  applyForceMobileLayout,
   isPortalRegistrationPath,
   portalDeviceRedirectTarget,
+  shouldForceMobileLayout,
 } from "./features/user-portal/portal-entry";
 import { createHttpUserPortalClient } from "./features/user-portal/user-portal-client";
 import "./portal-static-preserve.css";
@@ -77,6 +79,15 @@ const deviceRedirect = portalDeviceRedirectTarget(
 if (deviceRedirect) {
   window.location.replace(deviceRedirect);
 } else {
+  // Phones in desktop-website mode have a wide layout viewport, so the
+  // max-width mobile layout would never match on the mobile entry.
+  if (shouldForceMobileLayout(window.navigator.userAgent, window.location, {
+    maxTouchPoints: window.navigator.maxTouchPoints,
+    coarsePointer: window.matchMedia("(pointer: coarse)").matches,
+    viewportWidth: window.innerWidth,
+  })) {
+    applyForceMobileLayout();
+  }
   createRoot(portalRoot).render(
     <StrictMode>
       <PortalOnlyApp />

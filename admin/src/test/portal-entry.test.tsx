@@ -10,7 +10,8 @@ import {
   portalAssetPath,
   portalDeviceRedirectTarget,
   portalDisplayPreferenceHref,
-  portalRoutePath
+  portalRoutePath,
+  shouldForceMobileLayout
 } from "../features/user-portal/portal-entry";
 
 beforeEach(() => { vi.stubGlobal("BroadcastChannel", undefined); });
@@ -110,6 +111,17 @@ describe("portal entry boundaries", () => {
     expect(portalDeviceRedirectTarget(windows, { pathname: "/m/", search: "", hash: "" },
       { maxTouchPoints: 0, coarsePointer: false, viewportWidth: 1440 }))
       .toBe("/web/");
+  });
+
+  test("forces mobile layout for phones at wide layout viewports", () => {
+    const phone = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148 Safari/604.1";
+    const desktopMode = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15";
+    const desktop = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36";
+    expect(shouldForceMobileLayout(phone, { pathname: "/", search: "?_gl=1" })).toBe(true);
+    expect(shouldForceMobileLayout(desktopMode, { pathname: "/" }, { maxTouchPoints: 5, coarsePointer: true, viewportWidth: 980 })).toBe(true);
+    expect(shouldForceMobileLayout(desktop, { pathname: "/web/" }, { maxTouchPoints: 0, viewportWidth: 1280 })).toBe(false);
+    expect(shouldForceMobileLayout(phone, { pathname: "/", search: "?display=desktop" })).toBe(false);
+    expect(shouldForceMobileLayout(desktop, { pathname: "/", search: "?display=mobile" })).toBe(true);
   });
 
   test("prefixes public assets only for the desktop artifact", () => {
