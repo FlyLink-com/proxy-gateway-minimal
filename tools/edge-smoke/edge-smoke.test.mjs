@@ -37,3 +37,18 @@ test('passes healthy target', async () => {
   s.close();
   assert.equal(failures, 0);
 });
+
+test('dummy bearer probe forwards authorization header', async () => {
+  const s = createServer((req, res) => {
+    res.statusCode = req.headers.authorization === 'Bearer edge-smoke-dummy' ? 401 : 404;
+    res.end('{}');
+  });
+  await new Promise((resolve) => s.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${s.address().port}`;
+  const failures = await runChecks([{
+    name: 'api-dummy-bearer', url: `${base}/api/read/v1/me/plan-switch/state`,
+    expect: [401], headers: { authorization: 'Bearer edge-smoke-dummy' },
+  }], quiet);
+  s.close();
+  assert.equal(failures, 0);
+});
