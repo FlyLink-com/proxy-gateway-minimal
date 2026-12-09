@@ -57,7 +57,7 @@ import {
   handleCatalogOffers, handleCatalogOffer, handleMyCommerceOrders,
   handleMyCommerceOrder, handleMyRechargeOrders, handleMyRechargeOrder,
   handleMyReferralProfile, handleMyReferralPerformance, handleMyAdsConsent,
-  handleMyPlanSwitches, handleMyDeferredTransitions,
+  handleMyPlanSwitches, handleMyPlanSwitchState, handleMyDeferredTransitions,
   handleMyDeferredTransition, handleMyUsage,
 } from "./business-read-routes.mjs";
 import { handleRechargeOffers } from "./recharge-offer-projection.mjs";
@@ -349,6 +349,7 @@ export default {
       if (pathname === "/v1/me/referral/performance") return await handleMyReferralPerformance(request, env);
       if (pathname === "/v1/me/ads-consent") return await handleMyAdsConsent(request, env);
       if (pathname === "/v1/me/plan-switches") return await handleMyPlanSwitches(request, env);
+      if (pathname === "/v1/me/plan-switch/state") return await handleMyPlanSwitchState(request, env);
       if (pathname === "/v1/me/deferred/transitions") return await handleMyDeferredTransitions(request, env);
       if (pathname === "/v1/me/usage") return await handleMyUsage(request, env);
       const catalogOfferMatch = /^\/v1\/catalog\/offers\/([^/]+)$/.exec(pathname);

@@ -16,12 +16,40 @@ export const DEFAULT_CHECKS = [
   { name: 'portal', url: 'https://portal.gccwebos.com/', expect: [200],
     bundle: { denylist: ['index-BdjMLooj.js'], markers: ['subscription/requests'] } },
   { name: 'mobile-api-usage-unauth', url: 'https://mobile.gccwebos.com/api/read/v1/me/usage', expect: [401] },
+  // Batch unauthenticated probe of the whole user API surface (read
+  // whitelist + write entries): every route must answer 401, never
+  // 404/5xx. Catches a dropped BFF/relay whitelist entry or a dead
+  // upstream in bulk instead of one user report at a time. Authenticated
+  // shape checks stay in unit tests (no credentials in CI).
+  ...[
+    'me', 'me/wallet', 'me/entitlements', 'me/wallet/ledger?limit=1',
+    'catalog/offers', 'me/commerce/orders?limit=1',
+    'me/recharge/orders?limit=1', 'me/referral/profile',
+    'me/referral/performance', 'me/ads-consent',
+    'me/plan-switches?limit=1', 'me/plan-switch/state',
+    'me/deferred/transitions?limit=1', 'me/usage',
+    'me/subscription/requests', 'recharge/offers',
+  ].map((path) => ({
+    name: `api-read-unauth-${path.split('?')[0]}`,
+    url: `https://mobile.gccwebos.com/api/read/v1/${path}`, expect: [401],
+  })),
+  ...[
+    'me/checkout/quote', 'me/checkout/confirm', 'me/checkout/cancel',
+    'me/checkout/refund', 'me/recharge/orders', 'me/referral/link',
+    'me/registration/provision', 'me/subscription/generate',
+    'me/subscription/reveal', 'me/subscription/reset',
+  ].map((path) => ({
+    name: `api-write-unauth-${path}`,
+    url: `https://mobile.gccwebos.com/api/write/v1/${path}`,
+    method: 'POST', expect: [401],
+  })),
   { name: 'sub-invalid-token', url: 'https://sub.gccwebos.com/sub/clash.yaml?token=invalidprobe123', expect: [401] },
   { name: 'sub-invalid-artifact', url: 'https://sub.gccwebos.com/sub/a/invalidprobe123', expect: [404] },
 ];
 
-async function get(url) {
-  const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(20000) });
+async function get(url, method = 'GET') {
+  const res = await fetch(url, { method, redirect: 'follow', signal: AbortSignal.timeout(20000),
+    ...(method === 'POST' ? { headers: { 'content-type': 'application/json' }, body: '{}' } : {}) });
   return { status: res.status, text: await res.text() };
 }
 
@@ -30,7 +58,7 @@ export async function runChecks(checks, log = console.log) {
   for (const c of checks) {
     const problems = [];
     try {
-      const { status, text } = await get(c.url);
+      const { status, text } = await get(c.url, c.method);
       if (!c.expect.includes(status)) problems.push(`status ${status} != ${c.expect.join('/')}`);
       for (const s of c.bodyIncludes ?? []) if (!text.includes(s)) problems.push(`body missing "${s}"`);
       if (c.bundle) {

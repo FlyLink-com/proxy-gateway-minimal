@@ -12,7 +12,7 @@
 //
 // The whitelist mirrors the Worker read surface exactly
 // (workers/control-plane/src/business-read-routes.mjs, #1003 + #1007):
-// 15 fixed paths + 4 single-ref parameterized paths. List routes accept
+// 16 fixed paths + 4 single-ref parameterized paths. List routes accept
 // only the Worker's own `limit` query (1-100); any other query key is
 // rejected here instead of being forwarded.
 
@@ -28,6 +28,7 @@ export const PORTAL_READ_PROXY_PATHS = Object.freeze([
   "/api/read/v1/me/referral/performance",
   "/api/read/v1/me/ads-consent",
   "/api/read/v1/me/plan-switches",
+  "/api/read/v1/me/plan-switch/state",
   "/api/read/v1/me/deferred/transitions",
   "/api/read/v1/me/usage",
   "/api/read/v1/me/subscription/requests",
