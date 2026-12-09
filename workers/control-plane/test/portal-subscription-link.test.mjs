@@ -8,7 +8,9 @@ import {
   handleGenerateSubscriptionLink, handleMySubscriptionRequests,
   handleResetSubscriptionLink, handleRevealSubscriptionLink,
 } from "../src/portal-subscription-routes.mjs";
-import { handleSubscriptionArtifact } from "../src/subscription-runtime-routes.mjs";
+import {
+  handleSubscriptionArtifact, handleSubscriptionToken,
+} from "../src/subscription-runtime-routes.mjs";
 import { resolveRelayMoneyRoute } from "../src/relay-money-entry.mjs";
 
 globalThis.crypto ??= webcrypto;
@@ -79,7 +81,7 @@ const post = (path, body, headers = {}) => new Request("https://worker.test" + p
   body: JSON.stringify(body),
 });
 
-test("portal generate mints once, reveal returns same, list carries no URL", async (t) => {
+test("portal generate mints once, reveal returns same, list carries current URL", async (t) => {
   const { env, db } = await setup(t);
   const list = await handleMySubscriptionRequests(
     new Request("https://worker.test/v1/me/subscription/requests"),
@@ -112,6 +114,9 @@ test("portal generate mints once, reveal returns same, list carries no URL", asy
     "SELECT COUNT(*) AS n FROM subscription_artifacts WHERE tenant_id='tenant1'")
     .first();
   assert.equal(artifacts.n, 2); // backfilled old + one minted, no rotation
+  const legacy = await handleSubscriptionToken(new Request(
+    "https://sub.gccwebos.com/sub/clash.yaml?token=pgsub_synthetic-token"), env);
+  assert.equal(legacy.status, 401);
 });
 
 test("portal reset rotates once per idempotency key and revokes previous", async (t) => {
@@ -137,6 +142,23 @@ test("portal reset rotates once per idempotency key and revokes previous", async
     "SELECT COUNT(*) AS n FROM subscription_artifacts WHERE tenant_id='tenant1' AND status='active'")
     .first();
   assert.equal(active.n, 1);
+  // Legacy token link dies on reset; new secret works as token too.
+  const oldToken = await handleSubscriptionToken(new Request(
+    "https://sub.gccwebos.com/sub/clash.yaml?token=pgsub_synthetic-token"), env);
+  assert.equal(oldToken.status, 401);
+  const newSecret = resetBody.request.subscriptionUrl.split("/").at(-1);
+  const newToken = await handleSubscriptionToken(new Request(
+    `https://sub.gccwebos.com/sub/clash.yaml?token=${newSecret}`), env);
+  assert.equal(newToken.status, 200, await newToken.clone().text());
+  const oldArtifact = await handleSubscriptionArtifact(
+    new Request(firstUrl), env, firstUrl.split("/").at(-1), "full");
+  assert.equal(oldArtifact.status, 410);
+  // Reload list displays the post-reset URL, not the previous one.
+  const list = await handleMySubscriptionRequests(
+    new Request("https://worker.test/v1/me/subscription/requests"),
+    env, { authenticator });
+  assert.equal((await list.json()).items[0].subscriptionUrl,
+    resetBody.request.subscriptionUrl);
 });
 
 test("portal generate fails closed without active entitlement or gate", async (t) => {
