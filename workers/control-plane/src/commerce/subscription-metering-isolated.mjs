@@ -42,6 +42,9 @@ import { createHash } from "node:crypto";
 import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
 import { WriterAuthorityRepository, WriterAuthorityError } from "../writer-authority.mjs";
 import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
+import {
+  cycleUsageFromRollup, rollupCycleBaselineForWrite,
+} from "../../../../server/services/platform/usage-billing-cycle.mjs";
 
 const REF = /^[A-Za-z0-9._:-]{1,128}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -367,13 +370,17 @@ export async function recordDistributionReceiptIsolated({
 
 async function quotaView(db, entitlementId, edgeCredentialRef) {
   const entitlement = await db.prepare(
-    "SELECT traffic_limit_bytes FROM platform_entitlements WHERE id=?")
+    "SELECT plan, valid_from, valid_until, traffic_limit_bytes FROM platform_entitlements WHERE id=?")
     .bind(entitlementId).first().catch(() => null);
   const rollup = await db.prepare(
     "SELECT * FROM platform_usage_rollups WHERE edge_credential_ref=?")
     .bind(edgeCredentialRef).first().catch(() => null);
   const quotaBytes = entitlement?.traffic_limit_bytes ?? null;
-  const usedBytes = rollup?.total_bytes ?? 0;
+  const cycleUsage = rollup ? cycleUsageFromRollup(rollup, {
+    plan: entitlement?.plan, validFrom: entitlement?.valid_from,
+    validUntil: entitlement?.valid_until,
+  }, new Date().toISOString()) : null;
+  const usedBytes = cycleUsage?.totalBytes ?? 0;
   const exhausted = quotaBytes > 0 ? usedBytes >= quotaBytes : null;
   return {
     quotaBytes,
@@ -388,11 +395,41 @@ async function quotaView(db, entitlementId, edgeCredentialRef) {
       : "unmetered_no_limit",
     lifecycleAction: exhausted ? "traffic_supply_suspend_required" : null,
     rollup: rollup ? {
-      uploadBytes: rollup.upload_bytes, downloadBytes: rollup.download_bytes,
-      totalBytes: rollup.total_bytes, lastObservedAt: rollup.last_observed_at,
+      uploadBytes: cycleUsage.uploadBytes, downloadBytes: cycleUsage.downloadBytes,
+      totalBytes: cycleUsage.totalBytes, lastObservedAt: rollup.last_observed_at,
+      cycleStartedAt: rollup.cycle_started_at ?? null,
     } : null,
   };
 }
+
+async function cycleBaselineFor(db, entitlementId, edgeCredentialRef, observedAt) {
+  const [entitlement, rollup] = await Promise.all([
+    db.prepare("SELECT plan, valid_from, valid_until FROM platform_entitlements WHERE id=?")
+      .bind(entitlementId).first().catch(() => null),
+    db.prepare("SELECT * FROM platform_usage_rollups WHERE edge_credential_ref=?")
+      .bind(edgeCredentialRef).first().catch(() => null),
+  ]);
+  return rollupCycleBaselineForWrite(rollup, {
+    plan: entitlement?.plan, validFrom: entitlement?.valid_from,
+    validUntil: entitlement?.valid_until,
+  }, observedAt);
+}
+
+const ROLLUP_UPSERT = `INSERT INTO platform_usage_rollups(edge_credential_ref,account_id,
+        entitlement_id,request_id,channel_ref,upload_bytes,download_bytes,
+        total_bytes,last_observed_at,updated_at,cycle_started_at,
+        cycle_baseline_upload_bytes,cycle_baseline_download_bytes,
+        cycle_baseline_total_bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(edge_credential_ref) DO UPDATE SET
+          upload_bytes=platform_usage_rollups.upload_bytes+excluded.upload_bytes,
+          download_bytes=platform_usage_rollups.download_bytes+excluded.download_bytes,
+          total_bytes=platform_usage_rollups.total_bytes+excluded.total_bytes,
+          last_observed_at=excluded.last_observed_at,
+          updated_at=excluded.updated_at,
+          cycle_started_at=excluded.cycle_started_at,
+          cycle_baseline_upload_bytes=excluded.cycle_baseline_upload_bytes,
+          cycle_baseline_download_bytes=excluded.cycle_baseline_download_bytes,
+          cycle_baseline_total_bytes=excluded.cycle_baseline_total_bytes`;
 
 // Cumulative counter observation -> delta sample + rollup + cursor,
 // mirroring BWH recordCumulativeUsageSample statuses.
@@ -494,6 +531,7 @@ export async function recordCumulativeUsageIsolated({
       await f.batch([cursorUpsert(cursor.epoch)]);
       return finish("already_recorded", false, cursor.epoch, prior.id);
     }
+    const baseline = await cycleBaselineFor(db, entitlementId, edgeCredentialRef, observedAt);
     await f.batch([
       s(`INSERT INTO platform_usage_samples(id,source_ref,channel_ref,
         edge_credential_ref,account_id,entitlement_id,request_id,observed_at,
@@ -510,17 +548,11 @@ export async function recordCumulativeUsageIsolated({
         sourceRef, channelRef, edgeCredentialRef,
         cursor.upload_bytes, cursor.download_bytes, cursor.epoch,
         sampleDigest, at),
-      s(`INSERT INTO platform_usage_rollups(edge_credential_ref,account_id,
-        entitlement_id,request_id,channel_ref,upload_bytes,download_bytes,
-        total_bytes,last_observed_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(edge_credential_ref) DO UPDATE SET
-          upload_bytes=platform_usage_rollups.upload_bytes+excluded.upload_bytes,
-          download_bytes=platform_usage_rollups.download_bytes+excluded.download_bytes,
-          total_bytes=platform_usage_rollups.total_bytes+excluded.total_bytes,
-          last_observed_at=excluded.last_observed_at,
-          updated_at=excluded.updated_at`,
+      s(ROLLUP_UPSERT,
         edgeCredentialRef, accountId, entitlementId, requestId, channelRef,
-        uploadBytes, downloadBytes, uploadBytes + downloadBytes, observedAt, at),
+        uploadBytes, downloadBytes, uploadBytes + downloadBytes, observedAt, at,
+        baseline?.cycleStartedAt ?? null, baseline?.baselineUploadBytes ?? 0,
+        baseline?.baselineDownloadBytes ?? 0, baseline?.baselineTotalBytes ?? 0),
       cursorUpsert(cursor.epoch),
     ]);
     return finish("calculated", true, cursor.epoch, sampleId);
@@ -590,6 +622,7 @@ export async function recordDeltaUsageIsolated({
   const f = createEpochFencedD1(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
+    const baseline = await cycleBaselineFor(db, entitlementId, edgeCredentialRef, observedAt);
     await f.batch([
       s(`INSERT INTO platform_usage_samples(id,source_ref,channel_ref,
         edge_credential_ref,account_id,entitlement_id,request_id,observed_at,
@@ -601,17 +634,11 @@ export async function recordDeltaUsageIsolated({
         entitlementId, requestId, observedAt, intervalStartedAt,
         intervalEndedAt, uploadBytes, downloadBytes,
         uploadBytes + downloadBytes, sampleDigest, at),
-      s(`INSERT INTO platform_usage_rollups(edge_credential_ref,account_id,
-        entitlement_id,request_id,channel_ref,upload_bytes,download_bytes,
-        total_bytes,last_observed_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(edge_credential_ref) DO UPDATE SET
-          upload_bytes=platform_usage_rollups.upload_bytes+excluded.upload_bytes,
-          download_bytes=platform_usage_rollups.download_bytes+excluded.download_bytes,
-          total_bytes=platform_usage_rollups.total_bytes+excluded.total_bytes,
-          last_observed_at=excluded.last_observed_at,
-          updated_at=excluded.updated_at`,
+      s(ROLLUP_UPSERT,
         edgeCredentialRef, accountId, entitlementId, requestId, channelRef,
-        uploadBytes, downloadBytes, uploadBytes + downloadBytes, observedAt, at),
+        uploadBytes, downloadBytes, uploadBytes + downloadBytes, observedAt, at,
+        baseline?.cycleStartedAt ?? null, baseline?.baselineUploadBytes ?? 0,
+        baseline?.baselineDownloadBytes ?? 0, baseline?.baselineTotalBytes ?? 0),
     ]);
     return finish("calculated", true, sampleId);
   } catch (error) {

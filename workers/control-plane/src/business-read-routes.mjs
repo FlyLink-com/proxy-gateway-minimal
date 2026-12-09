@@ -19,6 +19,7 @@ import { verifyCognitoAccessToken } from "./cognito-verifier.mjs";
 import { AccountRepository } from "./repositories/account-repository.mjs";
 import { IdentityBindingRepository } from "./repositories/identity-binding-repository.mjs";
 import { projectOfferRow as projectCatalogOfferRow } from "./write-response-projection.mjs";
+import { cycleUsageFromRollup } from "../../../server/services/platform/usage-billing-cycle.mjs";
 
 function jsonResponse(status, body) {
   return new Response(JSON.stringify(body), {
@@ -696,16 +697,39 @@ export async function handleMyUsage(request, env, options) {
     if (!hasNoQuery(request)) return jsonError(400, "invalid_query", "query is invalid");
     // Aggregated per entitlement only: credential/channel/request refs in
     // the rollup rows are delivery material and never leave the Worker.
-    const { results: usage } = await env.CONTROL_DB
+    // Current-cycle usage per entitlement: rollups are cumulative, so
+    // subtract each row's cycle baseline (monthly quota refresh).
+    const { results: rollupRows } = await env.CONTROL_DB
       .prepare(
-        `SELECT entitlement_id, SUM(upload_bytes) AS upload_bytes,
-                SUM(download_bytes) AS download_bytes,
-                SUM(total_bytes) AS total_bytes,
-                MAX(last_observed_at) AS last_observed_at
-           FROM platform_usage_rollups
-          WHERE account_id = ? GROUP BY entitlement_id
-          ORDER BY entitlement_id LIMIT 100`,
+        `SELECT r.entitlement_id, r.upload_bytes, r.download_bytes,
+                r.total_bytes, r.last_observed_at, r.cycle_started_at,
+                r.cycle_baseline_upload_bytes, r.cycle_baseline_download_bytes,
+                r.cycle_baseline_total_bytes,
+                e.plan, e.valid_from, e.valid_until
+           FROM platform_usage_rollups r
+           LEFT JOIN platform_entitlements e ON e.id = r.entitlement_id
+          WHERE r.account_id = ?
+          ORDER BY r.entitlement_id LIMIT 500`,
       ).bind(auth.account.id).all();
+    const usageByEntitlement = new Map();
+    const nowIso = new Date().toISOString();
+    for (const r of rollupRows) {
+      const cycle = cycleUsageFromRollup(r, {
+        plan: r.plan, validFrom: r.valid_from, validUntil: r.valid_until,
+      }, nowIso);
+      const agg = usageByEntitlement.get(r.entitlement_id) ?? {
+        entitlementId: r.entitlement_id, uploadBytes: 0, downloadBytes: 0,
+        totalBytes: 0, lastObservedAt: null,
+      };
+      agg.uploadBytes += cycle.uploadBytes;
+      agg.downloadBytes += cycle.downloadBytes;
+      agg.totalBytes += cycle.totalBytes;
+      if (!agg.lastObservedAt || r.last_observed_at > agg.lastObservedAt) {
+        agg.lastObservedAt = r.last_observed_at;
+      }
+      usageByEntitlement.set(r.entitlement_id, agg);
+    }
+    const usage = [...usageByEntitlement.values()].slice(0, 100);
     const { results: quotas } = await env.CONTROL_DB
       .prepare(
         `SELECT entitlement_id, metric, period, amount, updated_at
@@ -713,11 +737,7 @@ export async function handleMyUsage(request, env, options) {
           WHERE account_id = ? ORDER BY entitlement_id, metric, period LIMIT 100`,
       ).bind(auth.account.id).all();
     return jsonResponse(200, {
-      usage: usage.map((r) => ({
-        entitlementId: r.entitlement_id, uploadBytes: num(r.upload_bytes),
-        downloadBytes: num(r.download_bytes), totalBytes: num(r.total_bytes),
-        lastObservedAt: r.last_observed_at,
-      })),
+      usage,
       quotas: quotas.map((r) => ({
         entitlementId: r.entitlement_id, metric: r.metric, period: r.period,
         amount: num(r.amount), updatedAt: r.updated_at,

@@ -25,7 +25,8 @@ const DIGEST = createHash("sha256").update("synthetic-material").digest("hex");
 async function setup(t) {
   const f = await fixture(t);
   for (const name of ["0003_agent_protocol_slice.sql",
-    "0009_subscription_metering_slice.sql"]) {
+    "0009_subscription_metering_slice.sql",
+    "0013_usage_rollup_cycle_baseline.sql"]) {
     const sql = await readFile(new URL("../migrations/" + name, import.meta.url), "utf8");
     await f.db.batch(splitMigrationStatements(sql).map((s) => f.db.prepare(s)));
   }
@@ -256,7 +257,7 @@ test("usage samples prune at 90 days by default; rollup/cursor survive", async (
   ).bind(id, at(daysAgo), at(daysAgo), at(daysAgo), "digest-" + id, at(daysAgo));
   await db.batch([
     sample("usage_old", 91), sample("usage_edge", 89), sample("usage_new", 1),
-    db.prepare(`INSERT INTO platform_usage_rollups VALUES
+    db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref,account_id,entitlement_id,request_id,channel_ref,upload_bytes,download_bytes,total_bytes,last_observed_at,updated_at) VALUES
       ('cred1','acct','ent1','req1','chan1',10,20,30,?,?)`).bind(at(91), at(91)),
     db.prepare(`INSERT INTO platform_usage_counter_cursors VALUES
       ('source1','chan1','cred1',10,20,?,0,?)`).bind(at(91), at(91)),
@@ -287,7 +288,7 @@ test("production metering gate: flag default closed, rollup-derived scope, quota
   // Migrated production state: rollup + cursor equal, samples not
   // migrated, no issuance/material rows, no synthetic marker.
   await db.batch([
-    db.prepare(`INSERT INTO platform_usage_rollups VALUES
+    db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref,account_id,entitlement_id,request_id,channel_ref,upload_bytes,download_bytes,total_bytes,last_observed_at,updated_at) VALUES
       ('cred1','acct','ent1','req1','chan1',400,500,900,?,?)`).bind(now, now),
     db.prepare(`INSERT INTO platform_usage_counter_cursors VALUES
       ('source1','chan1','cred1',400,500,?,0,?)`)
@@ -359,7 +360,7 @@ test("production delta metering: sample+rollup once, replay idempotent, scope de
   const { db, env } = await setup(t);
   const now = new Date().toISOString();
   await db.batch([
-    db.prepare(`INSERT INTO platform_usage_rollups VALUES
+    db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref,account_id,entitlement_id,request_id,channel_ref,upload_bytes,download_bytes,total_bytes,last_observed_at,updated_at) VALUES
       ('cred1','acct','ent1','req1','chan1',400,500,900,?,?)`).bind(now, now),
     db.prepare("DELETE FROM checkout_candidate_marker"),
   ]);
