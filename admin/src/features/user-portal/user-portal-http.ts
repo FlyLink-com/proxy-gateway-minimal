@@ -248,6 +248,7 @@ function mapCognitoReadPath(path: string, params: URLSearchParams): string | nul
     case "/api/portal/coins/recharge/orders": return `/api/read/v1/me/recharge/orders${suffix}`;
     case "/api/portal/referral/profile": return "/api/read/v1/me/referral/profile";
     case "/api/portal/referral/performance": return "/api/read/v1/me/referral/performance";
+    case "/api/portal/commerce/plan-switch/state": return "/api/read/v1/me/plan-switch/state";
     default: break;
   }
   let match: RegExpExecArray | null;
@@ -644,11 +645,6 @@ export function createHttpUserPortalClient(
       return new Response(JSON.stringify({ commerceModel: "legacy" }), {
         status: 200, headers: { "content-type": "application/json" },
       });
-    }
-    // Plan-switch state has no Worker equivalent shape; the client's own
-    // contract reads 404 as "no pending switch state".
-    if (url.pathname === "/api/portal/commerce/plan-switch/state") {
-      return new Response("", { status: 404 });
     }
     const mapped = mapCognitoReadPath(url.pathname, url.searchParams);
     if (!mapped) return unavailable();

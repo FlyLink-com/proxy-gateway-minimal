@@ -573,6 +573,82 @@ export async function handleMyPlanSwitches(request, env, options) {
   });
 }
 
+// Plan-switch state for the purchase page (legacy commerce contract
+// {current, pendingSwitch, offers}). Worker checkout quotes ordinary
+// purchases only -- it does not price upgrade/downgrade switches -- so
+// non-current tiers report action "unavailable" with null charges and
+// no reason code (the client reads that as ordinary purchase, label
+// 购买), and the current tier reports current_renew at the published
+// catalog price, which is what the quote charges. Returning the real
+// current/pending facts replaces the old fail-closed 503 that made the
+// purchase page show 套餐切换状态暂时无法确认 on every load.
+const PLAN_SWITCH_TIERS = [
+  { offerRef: "offer_plan_30d_50gb_monthly", offerVersionRef: "offerv_plan_30d_50gb_monthly_v1" },
+  { offerRef: "offer_plan_30d_100gb_monthly", offerVersionRef: "offerv_plan_30d_100gb_monthly_v1" },
+  { offerRef: "offer_plan_365d_200gb_monthly", offerVersionRef: "offerv_plan_365d_200gb_monthly_v1" },
+];
+export async function handleMyPlanSwitchState(request, env, options) {
+  return readRoute(request, env, options, async (auth) => {
+    if (!hasNoQuery(request)) return jsonError(400, "invalid_query", "query is invalid");
+    const nowIso = new Date().toISOString();
+    const entitlement = await env.CONTROL_DB
+      .prepare(
+        `SELECT plan, valid_until FROM platform_entitlements
+          WHERE account_id = ? AND valid_until > ?
+          ORDER BY valid_until DESC, id DESC LIMIT 1`,
+      ).bind(auth.account.id, nowIso).first();
+    const currentTier = entitlement
+      ? PLAN_SWITCH_TIERS.find((t) => t.offerVersionRef === entitlement.plan) ?? null
+      : null;
+    const scheduled = await env.CONTROL_DB
+      .prepare(
+        `SELECT to_offer_version_ref, effective_at
+           FROM platform_scheduled_plan_switches
+          WHERE account_id = ? AND status IN ('scheduled', 'applying')
+          ORDER BY switch_ref ASC LIMIT 1`,
+      ).bind(auth.account.id).first();
+    const pendingTier = scheduled
+      ? PLAN_SWITCH_TIERS.find((t) => t.offerVersionRef === scheduled.to_offer_version_ref) ?? null
+      : null;
+    const { results: published } = await env.CONTROL_DB
+      .prepare(
+        `SELECT offer_ref, base_coin_units
+           FROM platform_coin_commerce_offer_versions
+          WHERE status = 'published'
+            AND offer_ref IN (${PLAN_SWITCH_TIERS.map(() => "?").join(", ")})
+            AND version = (SELECT MAX(version)
+                             FROM platform_coin_commerce_offer_versions v2
+                            WHERE v2.offer_ref = platform_coin_commerce_offer_versions.offer_ref
+                              AND v2.status = 'published')`,
+      ).bind(...PLAN_SWITCH_TIERS.map((t) => t.offerRef)).all();
+    const priceByRef = new Map(published.map((r) => [r.offer_ref, num(r.base_coin_units)]));
+    return jsonResponse(200, {
+      current: currentTier
+        ? { offerRef: currentTier.offerRef, validUntil: entitlement.valid_until }
+        : null,
+      pendingSwitch: pendingTier
+        ? { toOfferRef: pendingTier.offerRef, effectiveAt: scheduled.effective_at }
+        : null,
+      offers: PLAN_SWITCH_TIERS.map((tier) => {
+        const price = priceByRef.get(tier.offerRef);
+        if (currentTier && tier.offerRef === currentTier.offerRef
+            && Number.isSafeInteger(price) && price > 0) {
+          return {
+            offerRef: tier.offerRef, action: "current_renew",
+            chargeUnits: price, creditUnits: 0,
+            effectiveAt: null, reasonCode: null,
+          };
+        }
+        return {
+          offerRef: tier.offerRef, action: "unavailable",
+          chargeUnits: null, creditUnits: null,
+          effectiveAt: null, reasonCode: null,
+        };
+      }),
+    });
+  });
+}
+
 const TRANSITION_COLUMNS = `transition_ref, order_ref, offer_version_ref,
   commercial_model, flow_kind, amount_units, scheduled_for,
   expected_valid_until, state, safe_code, settled_at, created_at, updated_at`;
