@@ -66,6 +66,7 @@ import { handleCreateReferralLink, handleReferralTouch } from "./referral-entry-
 import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleMeteringDelta, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 import { handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptionToken } from "./subscription-runtime-routes.mjs";
 import { handleGenerateSubscriptionLink, handleMySubscriptionRequests, handleResetSubscriptionLink, handleRevealSubscriptionLink } from "./portal-subscription-routes.mjs";
+import { handleRegistrationProvision } from "./registration-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -373,6 +374,7 @@ export default {
       if (pathname === "/v1/internal/referral/settle") return await handleReferralStep(request, env, "settle");
       if (pathname === "/v1/internal/referral/reverse") return await handleReferralStep(request, env, "reverse");
       if (pathname === "/v1/me/referral/link") return await handleCreateReferralLink(request, env);
+      if (pathname === "/v1/me/registration/provision") return await handleRegistrationProvision(request, env);
       if (pathname === "/v1/me/subscription/requests") return await handleMySubscriptionRequests(request, env);
       if (pathname === "/v1/me/subscription/generate") return await handleGenerateSubscriptionLink(request, env);
       if (pathname === "/v1/me/subscription/reveal") return await handleRevealSubscriptionLink(request, env);

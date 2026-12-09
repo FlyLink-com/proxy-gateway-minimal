@@ -41,15 +41,55 @@ describe("portal cognito wiring (flag gated)", () => {
     expect(session).toMatchObject({ userRef: "acct-synth-1", displayName: "a@example.com" });
   });
 
-  it("flag on: unbound /me fails closed", async () => {
+  it("flag on: unbound /me fails closed when provisioning fails", async () => {
     const client = createHttpUserPortalClient({
       cognitoLoginEnabled: true,
       cognitoLogin: async () => ({ accessToken: "tok", expiresAtMs: 1_900_000_000_000 }),
       cognitoReadFetch: async () => meResponse(403),
+      cognitoWriteFetch: async () => new Response("{}", { status: 503 }),
     });
     await expect(client.authenticate({
       mode: "password", accountId: "a@example.com", password: "pw", humanVerification,
     })).rejects.toThrow();
+  });
+
+  it("flag on: registration sign-up, confirm, provision, session", async () => {
+    const cognitoSignUp = vi.fn(async () => {});
+    const cognitoConfirmSignUp = vi.fn(async () => {});
+    const cognitoWriteFetch = vi.fn(async () => new Response(
+      JSON.stringify({ registration: { status: "registered", replayed: false } }),
+      { status: 201, headers: { "content-type": "application/json" } },
+    ));
+    const client = createHttpUserPortalClient({
+      cognitoLoginEnabled: true,
+      cognitoSignUp,
+      cognitoConfirmSignUp,
+      cognitoLogin: async () => ({ accessToken: "tok", expiresAtMs: 1_900_000_000_000 }),
+      cognitoReadFetch: async () => meResponse(),
+      cognitoWriteFetch,
+    });
+    const challenge = await client.requestRegistrationEmailVerification({
+      email: "new@example.com", password: "Pw123456!",
+    });
+    expect(cognitoSignUp).toHaveBeenCalledWith("new@example.com", "Pw123456!");
+    expect(challenge.status).toBe("requested");
+    const result = await client.registerTrialAccount({
+      email: "new@example.com",
+      password: "Pw123456!",
+      legalAgreement: {
+        termsAccepted: true, privacyAccepted: true,
+        termsVersion: "2026-07-02", privacyVersion: "2026-07-02",
+      },
+      emailVerification: { verificationRef: challenge.verificationRef, code: "123456" },
+    });
+    expect(cognitoConfirmSignUp).toHaveBeenCalledWith("new@example.com", "123456");
+    expect(cognitoWriteFetch).toHaveBeenCalledWith(
+      "/api/write/v1/me/registration/provision", "tok",
+      expect.stringMatching(/^registration-provision-/),
+      { email: "new@example.com" },
+    );
+    expect(result.status).toBe("registered");
+    expect(result.session.userRef).toBe("acct-synth-1");
   });
 
   it("flag on: restore uses refresh + /me; logout clears without BWH", async () => {
@@ -251,7 +291,7 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
     await expect(client.fetchCurrentResource!({ sessionRef: ref })).rejects.toThrow(/暂不可用/);
     await expect(client.adsConsent!.setConsent({ sessionRef: ref, adUserData: true }))
       .rejects.toThrow(/暂不可用/);
-    await expect(client.registerTrialAccount!({} as never)).rejects.toThrow(/注册暂未开放/);
+    await expect(client.registerTrialAccount!({} as never)).rejects.toThrow();
     // Referral link is a mapped money write: it reaches the BFF write
     // proxy (mocked fetch rejects), never a BWH referral path.
     await expect(client.referral.createLink({ sessionRef: ref })).rejects.toThrow();

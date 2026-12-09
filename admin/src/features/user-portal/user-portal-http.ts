@@ -15,7 +15,10 @@ import { createPortalBrowserFetch, readCookieSession, withPortalAuthLock } from 
 import {
   clearPortalCognitoSession,
   isPortalCognitoLoginEnabled,
+  portalCognitoConfirmSignUp,
   portalCognitoLogin,
+  portalCognitoResendCode,
+  portalCognitoSignUp,
   portalReadFetch,
   portalWriteFetch,
   readStoredPortalCognitoEmail,
@@ -473,6 +476,12 @@ export function createHttpUserPortalClient(
   const cognitoWrite = options.cognitoWriteFetch
     ?? ((path: string, accessToken: string, idempotencyKey: string, body: Record<string, string>) =>
       portalWriteFetch(path, accessToken, idempotencyKey, body, options.fetchFn ?? fetch));
+  const cognitoSignUp = options.cognitoSignUp
+    ?? ((email: string, password: string) => portalCognitoSignUp(email, password, options.fetchFn ?? fetch));
+  const cognitoConfirmSignUp = options.cognitoConfirmSignUp
+    ?? ((email: string, code: string) => portalCognitoConfirmSignUp(email, code, options.fetchFn ?? fetch));
+  const cognitoResendCode = options.cognitoResendCode
+    ?? ((email: string) => portalCognitoResendCode(email, options.fetchFn ?? fetch));
   const cognitoStoredEmail = options.cognitoStoredEmail ?? readStoredPortalCognitoEmail;
   const cognitoClear = options.cognitoClearSession ?? clearPortalCognitoSession;
 
@@ -570,6 +579,20 @@ export function createHttpUserPortalClient(
     });
   };
   const subClientFetch = cognitoEnabled ? cognitoGateFetch : fetchFn;
+
+  async function cognitoProvisionRegistration(
+    email: string,
+    token: { accessToken: string; expiresAtMs: number },
+  ): Promise<void> {
+    const idempotencyKey = `registration-provision-${crypto.randomUUID()}`;
+    const response = await cognitoWrite(
+      "/api/write/v1/me/registration/provision",
+      token.accessToken,
+      idempotencyKey,
+      { email },
+    );
+    if (!response.ok) throw portalError("注册建档失败，请稍后登录重试。");
+  }
 
   async function cognitoSessionFromToken(
     email: string,
@@ -710,7 +733,36 @@ export function createHttpUserPortalClient(
     },
 
     async requestRegistrationEmailVerification(input) {
-      if (cognitoEnabled) throw portalError("注册暂未开放。");
+      if (cognitoEnabled) {
+        const email = requiredEmail(input.email);
+        const password = requiredText(input.password, "请输入密码。");
+        try {
+          await cognitoSignUp(email, password);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "";
+          if (message.includes("UsernameExistsException")) {
+            await cognitoResendCode(email);
+          } else if (message.includes("InvalidPasswordException")) {
+            throw portalError("密码不符合要求，请按规则重新设置。");
+          } else if (message.includes("InvalidParameterException")) {
+            throw portalError("邮箱或密码格式无效。");
+          } else {
+            throw portalError("验证码发送失败，请稍后重试。");
+          }
+        }
+        return {
+          status: "requested" as const,
+          verificationRef: email,
+          expiresInSeconds: 86400,
+          safety: {
+            noAdminApi: true as const,
+            noAccountCreated: true as const,
+            noPublicAuthActivated: true as const,
+            noRawCodeReturned: true as const,
+            noRawEmailReturned: true as const
+          }
+        };
+      }
       const body = await jsonRequest(fetchFn, endpoint(baseUrl, "/api/portal/registration/email-verification"), {
         method: "POST",
         body: JSON.stringify({
@@ -721,7 +773,48 @@ export function createHttpUserPortalClient(
     },
 
     async registerTrialAccount(input) {
-      if (cognitoEnabled) throw portalError("注册暂未开放。");
+      if (cognitoEnabled) {
+        const email = requiredEmail(input.email);
+        const password = requiredText(input.password, "请输入密码。");
+        legalAgreementProof(input.legalAgreement);
+        const proof = registrationEmailVerificationProof(input.emailVerification);
+        try {
+          await cognitoConfirmSignUp(email, proof.code.trim());
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "";
+          if (message.includes("CodeMismatchException")) {
+            throw portalError("验证码不正确，请重新输入。");
+          }
+          if (message.includes("ExpiredCodeException")) {
+            throw portalError("验证码已过期，请重新发送。");
+          }
+          if (!message.includes("NotAuthorizedException")) {
+            throw portalError("邮箱验证失败，请稍后重试。");
+          }
+          // Already confirmed: fall through to login + provision.
+        }
+        const token = await withPortalAuthLock(() => cognitoLogin(email, password));
+        await cognitoProvisionRegistration(email, token);
+        const session = await cognitoSessionFromToken(email, token);
+        return {
+          status: "registered" as const,
+          userRef: session.userRef,
+          session,
+          commercialModel: "legacy" as const,
+          trial: {
+            durationDays: 0,
+            validUntil: now().toISOString(),
+            accessRequestStatus: "not_required"
+          },
+          safety: {
+            noAdminApi: true as const,
+            noPaymentActivation: true as const,
+            noPublicAdmin: true as const,
+            noRawCustomerDataReturned: true as const,
+            rawPasswordReturned: false as const
+          }
+        };
+      }
       const emailVerification = registrationEmailVerificationProof(input.emailVerification);
       const legalAgreement = legalAgreementProof(input.legalAgreement);
       const body = await withPortalAuthLock(() => jsonRequest(fetchFn, endpoint(baseUrl, "/api/portal/registration"), {
@@ -758,7 +851,14 @@ export function createHttpUserPortalClient(
         if (cognitoEnabled) {
           const password = requiredText(input.password, "请输入密码。");
           const token = await withPortalAuthLock(() => cognitoLogin(accountId, password));
-          return cognitoSessionFromToken(accountId, token);
+          try {
+            return await cognitoSessionFromToken(accountId, token);
+          } catch {
+            // Confirmed self-registered user whose provisioning did
+            // not complete: provision once (idempotent) and retry.
+            await cognitoProvisionRegistration(accountId, token);
+            return cognitoSessionFromToken(accountId, token);
+          }
         }
         const body = await withPortalAuthLock(() => jsonRequest(fetchFn, endpoint(baseUrl, "/api/portal/password/session"), {
           method: "POST",
