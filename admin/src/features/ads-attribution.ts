@@ -205,10 +205,14 @@ function encodeHandoff(click: StoredAdsClick): string | null {
   }
 }
 
-const TRUSTED_PORTAL_ORIGIN = "https://portal.gccwebos.com";
+const TRUSTED_PORTAL_ORIGINS = new Set([
+  "https://portal.gccwebos.com",
+  "https://mobile.gccwebos.com",
+  "https://web.gccwebos.com"
+]);
 
 function isTrustedPortalTarget(target: URL): boolean {
-  return target.origin === window.location.origin || target.origin === TRUSTED_PORTAL_ORIGIN;
+  return target.origin === window.location.origin || TRUSTED_PORTAL_ORIGINS.has(target.origin);
 }
 
 function buildPortalAdsConsentDenialUrl(baseUrl: string): string {
