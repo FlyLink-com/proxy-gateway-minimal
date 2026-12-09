@@ -172,21 +172,55 @@ function creditStatements(f, {
   };
 }
 
-// POST-equivalent: create a recharge payment order from the synthetic
-// offer catalog. Amounts never come from the request body.
+function orderProjection(row, nextAction = null) {
+  return {
+    orderRef: row.payment_order_ref, offerRef: row.offer_ref,
+    quoteVersion: Number(row.quote_version),
+    expectedPaidCoinUnits: Number(row.expected_paid_coin_units),
+    amountMinor: Number(row.amount_minor), currency: row.currency,
+    currencyExponent: Number(row.currency_exponent),
+    adapterKey: row.adapter_key, paymentMethod: row.payment_method,
+    status: row.status, providerOrderRef: row.provider_order_ref ?? null,
+    nextAction, walletOperationRef: row.wallet_operation_ref ?? null,
+    walletLotRef: row.wallet_lot_ref ?? null, expiresAt: row.expires_at,
+    createdAt: row.created_at, updatedAt: row.updated_at,
+  };
+}
+
+// POST-equivalent: create a recharge payment order. Synthetic mode
+// reads the fixture catalog; production mode reads only the injected
+// catalog offer and immediately obtains the XSD payment entry
+// (BWH coordinator semantics: created -> entry_ready with a create
+// receipt; entry URL is returned transiently, D1 stores only
+// next_action_type/expires). Amounts never come from the body.
 export async function createRechargeOrderIsolated({
   db, epoch, accountId, offerRef, idempotencyKey, identity = null, gateMode = "synthetic",
   receiptCodec = null, paymentConfig: config = null,
+  catalogOffer = null, createEntry = null,
 }) {
   await assertIsolated(db, epoch, gateMode);
   if (typeof idempotencyKey !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey)) {
     reject("invalid_idempotency_key");
   }
-  const offer = await db.prepare(
-    "SELECT * FROM checkout_fixture_recharge_offers WHERE offer_ref=? AND status='published'")
-    .bind(offerRef).first().catch(() => null);
-  if (!offer) reject("offer_unavailable");
-  if (offer.currency !== "CNY") reject("offer_unavailable");
+  let offer;
+  if (gateMode === "production") {
+    if (!catalogOffer || catalogOffer.offerRef !== offerRef
+        || !Number.isSafeInteger(catalogOffer.coinUnits) || catalogOffer.coinUnits <= 0
+        || !Number.isSafeInteger(catalogOffer.amountMinor) || catalogOffer.amountMinor <= 0
+        || catalogOffer.currency !== "CNY" || catalogOffer.provider !== "xsd"
+        || typeof createEntry !== "function") {
+      reject("payment_config_invalid");
+    }
+    offer = { offer_ref: catalogOffer.offerRef,
+      paid_coin_units: catalogOffer.coinUnits,
+      amount_minor: catalogOffer.amountMinor, currency: "CNY" };
+  } else {
+    offer = await db.prepare(
+      "SELECT * FROM checkout_fixture_recharge_offers WHERE offer_ref=? AND status='published'")
+      .bind(offerRef).first().catch(() => null);
+    if (!offer) reject("offer_unavailable");
+    if (offer.currency !== "CNY") reject("offer_unavailable");
+  }
   const pay = paymentConfig(config, gateMode);
   const requestDigest = digest("create_recharge_order", accountId + "\0" + offerRef);
   const keys = await digestKeys(receiptCodec, "paymentOrder",
@@ -197,7 +231,8 @@ export async function createRechargeOrderIsolated({
     .bind(accountId, keys.readJson).first();
   if (existing) {
     if (existing.create_request_digest !== requestDigest) reject("idempotency_key_reused");
-    return { paymentOrderRef: existing.payment_order_ref, status: existing.status, replayed: true };
+    return { paymentOrderRef: existing.payment_order_ref, status: existing.status,
+      order: orderProjection(existing), replayed: true };
   }
   const ident = identityGuard(identity, accountId);
   const at = new Date().toISOString();
@@ -216,16 +251,18 @@ export async function createRechargeOrderIsolated({
         SELECT ?,?,?,?,?,1,?,?,?,2,?,?,?,?,CASE WHEN ${markerGuard(gateMode)}
         AND EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')
         AND (${ident.sql})
-        AND EXISTS(SELECT 1 FROM checkout_fixture_recharge_offers
+        ${gateMode === "production" ? "" : `AND EXISTS(SELECT 1 FROM checkout_fixture_recharge_offers
           WHERE offer_ref=? AND status='published'
-            AND paid_coin_units=? AND amount_minor=? AND currency=?)
+            AND paid_coin_units=? AND amount_minor=? AND currency=?)`}
         THEN 'created' ELSE NULL END,NULL,NULL,NULL,NULL,?,?,?`,
         paymentOrderRef, accountId, offerRef, keys.write, requestDigest,
         offer.paid_coin_units, offer.amount_minor, offer.currency,
         quoteDigest(offer, gateMode), pay.adapterKey, pay.paymentMethod,
         pay.merchantBindingRef,
-        accountId, ...ident.args, offerRef, offer.paid_coin_units,
-        offer.amount_minor, offer.currency, expiresAt, at, at),
+        accountId, ...ident.args,
+        ...(gateMode === "production" ? []
+          : [offerRef, offer.paid_coin_units, offer.amount_minor, offer.currency]),
+        expiresAt, at, at),
     ]);
   } catch (error) {
     if (error instanceof WriterAuthorityError) throw error;
@@ -234,11 +271,59 @@ export async function createRechargeOrderIsolated({
          AND create_idempotency_key_digest IN (SELECT value FROM json_each(?))`)
       .bind(accountId, keys.readJson).first();
     if (replay && replay.create_request_digest === requestDigest) {
-      return { paymentOrderRef: replay.payment_order_ref, status: replay.status, replayed: true };
+      return { paymentOrderRef: replay.payment_order_ref, status: replay.status,
+        order: orderProjection(replay), replayed: true };
     }
     reject("recharge_order_not_created");
   }
-  return { paymentOrderRef, status: "created", replayed: false };
+  const createdRow = await db.prepare(
+    "SELECT * FROM platform_payment_orders WHERE payment_order_ref=?")
+    .bind(paymentOrderRef).first();
+  if (gateMode !== "production") {
+    return { paymentOrderRef, status: "created",
+      order: orderProjection(createdRow), replayed: false };
+  }
+  // Production: obtain the XSD entry now (BWH create semantics).
+  // Failure leaves the order 'created' with no receipt; replay of
+  // the same key returns it without re-calling the provider
+  // (repeatCreateIdempotent=false on BWH).
+  const entry = await createEntry({ paymentOrderRef, amountMinor: offer.amount_minor });
+  if (!entry || typeof entry.url !== "string" || !entry.url.startsWith("https://")) {
+    reject("recharge_order_not_created");
+  }
+  const receiptRef = ref("payreceipt");
+  const attemptRef = "attempt_create:" + sha256(JSON.stringify(paymentOrderRef)).slice(0, 48);
+  const providerRequestRef = "provider_create:" + sha256(JSON.stringify(paymentOrderRef)).slice(0, 48);
+  const acceptedAt = new Date().toISOString();
+  await f.batch([
+    s(`INSERT INTO platform_payment_receipts(receipt_ref,payment_order_ref,
+      attempt_ref,provider_request_ref,receipt_type,canonical_state,
+      charge_certainty,provider_order_ref,provider_capture_ref,
+      provider_event_ref,event_dedupe_key_digest,merchant_scope_digest,
+      payload_digest,next_action_type,next_action_expires_at,
+      verification_result,amount_minor,currency,currency_exponent,
+      expected_paid_coin_units,accepted_at)
+      SELECT ?,?,?,?,'create','entry_ready','possibly_charged',?,
+      NULL,NULL,NULL,NULL,NULL,'redirect',?,'not_applicable',?,?,2,?,?
+      WHERE ${markerGuard(gateMode)}
+        AND EXISTS(SELECT 1 FROM platform_payment_orders
+          WHERE payment_order_ref=? AND status='created')`,
+      receiptRef, paymentOrderRef, attemptRef, providerRequestRef,
+      paymentOrderRef, expiresAt, offer.amount_minor, offer.currency,
+      offer.paid_coin_units, acceptedAt, paymentOrderRef),
+    s(`UPDATE platform_payment_orders SET status='entry_ready',
+      latest_receipt_ref=?,provider_order_ref=?,updated_at=?
+      WHERE payment_order_ref=? AND status='created'`,
+      receiptRef, paymentOrderRef, acceptedAt, paymentOrderRef),
+  ]);
+  const readyRow = await db.prepare(
+    "SELECT * FROM platform_payment_orders WHERE payment_order_ref=?")
+    .bind(paymentOrderRef).first();
+  if (readyRow?.status !== "entry_ready") reject("recharge_order_not_created");
+  return { paymentOrderRef, status: "entry_ready",
+    order: orderProjection(readyRow,
+      { type: "redirect", url: entry.url, expiresAt }),
+    replayed: false };
 }
 
 export function syntheticCallbackSignature(secret, fields) {

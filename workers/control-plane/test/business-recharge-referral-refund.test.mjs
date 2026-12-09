@@ -205,13 +205,13 @@ test("recharge order + synthetic callback credits once; replay and bad signature
   const created = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, "recharge-key-001"), env, options);
   assert.equal(created.status, 201);
-  const { paymentOrder } = await created.json();
+  const paymentOrder = (await created.json()).recharge.order;
   const replay = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, "recharge-key-001"), env, options);
   assert.equal(replay.status, 200);
 
   const fields = {
-    paymentOrderRef: paymentOrder.ref, providerEventRef: "evt-0001",
+    paymentOrderRef: paymentOrder.orderRef, providerEventRef: "evt-0001",
     amountMinor: 1000, currency: "CNY",
   };
   const bad = await handleRechargeCallback(callbackRequest(fields, "0".repeat(64)), env);
@@ -232,16 +232,16 @@ test("recharge order + synthetic callback credits once; replay and bad signature
   // rehearsal is labelled synthetic_fixture, never production.
   const orderRow = await db.prepare(
     "SELECT * FROM platform_payment_orders WHERE payment_order_ref=?")
-    .bind(paymentOrder.ref).first();
+    .bind(paymentOrder.orderRef).first();
   assert.equal(orderRow.quote_version, 1);
   assert.equal(orderRow.currency_exponent, 2);
   assert.match(orderRow.quote_digest, /^[a-f0-9]{64}$/);
   assert.equal(orderRow.adapter_key, "synthetic_fixture");
   assert.equal(orderRow.merchant_binding_ref, "synthetic_fixture");
-  assert.equal(orderRow.provider_order_ref, paymentOrder.ref);
+  assert.equal(orderRow.provider_order_ref, paymentOrder.orderRef);
   const receiptRow = await db.prepare(
     "SELECT * FROM platform_payment_receipts WHERE payment_order_ref=?")
-    .bind(paymentOrder.ref).first();
+    .bind(paymentOrder.orderRef).first();
   assert.match(receiptRow.attempt_ref, /^attempt_callback:/);
   assert.match(receiptRow.provider_request_ref, /^synthetic_callback_[a-f0-9]{64}$/);
   assert.equal(receiptRow.charge_certainty, "confirmed_charged");
@@ -256,9 +256,9 @@ test("first-recharge referral accrues pending, settles available, refund reverse
   const { env, db } = await setup(t);
   const created = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, "recharge-key-002"), env, options);
-  const { paymentOrder } = await created.json();
+  const paymentOrder = (await created.json()).recharge.order;
   const fields = {
-    paymentOrderRef: paymentOrder.ref, providerEventRef: "evt-0002",
+    paymentOrderRef: paymentOrder.orderRef, providerEventRef: "evt-0002",
     amountMinor: 1000, currency: "CNY",
   };
   await handleRechargeCallback(
@@ -357,7 +357,7 @@ test("legacy loaded order and receipt digests replay-hit under production codec"
     userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, "recharge-key-legacy"),
     env, options);
   assert.equal(replay.status, 200);
-  assert.equal((await replay.json()).paymentOrder.ref, "payorder_legacy");
+  assert.equal((await replay.json()).recharge.order.orderRef, "payorder_legacy");
   assert.equal(replay.headers.get("idempotency-replayed"), "true");
 
   const receiptDigest = await legacyLoadDigest({
@@ -390,4 +390,58 @@ test("legacy loaded order and receipt digests replay-hit under production codec"
     `SELECT coalesce(sum(available_units),0) AS units FROM platform_coin_lots
      WHERE wallet_ref='wallet' AND coin_type='paid_coins'`).first();
   assert.equal(after.units, before.units);
+});
+
+test("production recharge create: injected catalog + XSD entry, replay no re-call, missing config zero writes", async (t) => {
+  const { env, db } = await setup(t);
+  await db.prepare("DELETE FROM checkout_candidate_marker").run();
+  const prod = { ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
+    RECHARGE_OFFER_CATALOG_JSON: JSON.stringify([
+      { offerRef: "coins_10", coinUnits: 100, currency: "CNY", amountMinor: 1000, provider: "xsd" }]),
+    XSD_MERCHANT_ID: "synthetic-merchant-1",
+    XSD_CALLBACK_SECRET: "synthetic-xsd-secret-0001",
+    XSD_PAYMENT_METHOD: "alipay",
+    XSD_NOTIFY_URL: "https://agent-control.example.test/api/callback/v1/recharge/xsd",
+    XSD_RETURN_URL: "https://portal.example.test/wallet",
+  };
+  let calls = 0; let seenBody = "";
+  const fetchImpl = async (url, init) => {
+    calls += 1; seenBody = init.body;
+    assert.equal(url, "https://www.xsd8866.com/api/gaia/unifiedorder");
+    return new Response(JSON.stringify({ code: "200", error: "ok",
+      datas: { code_url: "https://www.xsd8866.com/pay/synthetic-1" } }),
+      { headers: { "content-type": "application/json" } });
+  };
+  const created = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-prod-001"),
+    prod, { ...options, fetchImpl });
+  assert.equal(created.status, 201);
+  const order = (await created.json()).recharge.order;
+  assert.equal(order.status, "entry_ready");
+  assert.equal(order.adapterKey, "xsd_v1");
+  assert.equal(order.nextAction.url, "https://www.xsd8866.com/pay/synthetic-1");
+  assert.equal(Object.keys(order).length, 17);
+  assert.match(seenBody, /channel=1917/);
+  assert.match(seenBody, /amount=10\.00/);
+  const receipt = await db.prepare(
+    "SELECT * FROM platform_payment_receipts WHERE payment_order_ref=?")
+    .bind(order.orderRef).first();
+  assert.equal(receipt.receipt_type, "create");
+  assert.equal(receipt.canonical_state, "entry_ready");
+  assert.equal(receipt.next_action_type, "redirect");
+  const replay = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-prod-001"),
+    prod, { ...options, fetchImpl });
+  assert.equal(replay.status, 200);
+  assert.equal(calls, 1);
+  const before = (await db.prepare(
+    "SELECT count(*) AS n FROM platform_payment_orders").first()).n;
+  const unconfigured = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-prod-002"),
+    { ...prod, RECHARGE_OFFER_CATALOG_JSON: undefined }, { ...options, fetchImpl });
+  assert.equal(unconfigured.status, 503);
+  assert.equal((await db.prepare(
+    "SELECT count(*) AS n FROM platform_payment_orders").first()).n, before);
 });
