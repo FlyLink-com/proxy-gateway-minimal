@@ -144,6 +144,16 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
         totalBytes: 3072, lastObservedAt: "2026-12-09T12:54:32.000Z",
       }], quotas: [] },
       "/api/read/v1/me/ads-consent": { consent: null },
+      "/api/read/v1/me/subscription/requests": { items: [{
+        id: "req-1", portalUserRef: "acct-synth-1", plan: "monthly",
+        clientTarget: "clash", durationDays: 30, quantity: 1,
+        status: "delivered", nextAction: "user_can_use_access",
+        submittedAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+        expiresAt: "2027-01-01T00:00:00.000Z",
+        validUntil: "2027-01-01T00:00:00.000Z",
+        entitlementRef: "ent-1", accessGrantRef: "grant-1",
+      }] },
       "/api/read/v1/me/wallet": {
         wallet: { ref: "w-1", status: "active", version: 2, createdAt: "x", updatedAt: "y" },
         balances: [
@@ -162,11 +172,15 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
     expect(session.sessionRef).toBe("cognito_read_only");
     const state = await client.fetchCurrentState({ userRef: session.userRef, sessionRef: session.sessionRef });
     expect(state.accountEntitlements?.[0]).toMatchObject({ entitlementRef: "ent-1", usable: true });
+    expect(state.subscriptionRequests!).toHaveLength(1);
+    expect(state.subscriptionRequests![0]).toMatchObject({
+      requestRef: "req-1", lifecycle: "active",
+    });
+    expect(state.subscriptionRequests![0].subscriptionUrl).toBeUndefined();
     expect(state.accountEntitlements?.[0]?.usage).toEqual({
       uploadBytes: 1024, downloadBytes: 2048, usedBytes: 3072,
       updatedAt: "2026-12-09T12:54:32.000Z",
     });
-    expect(state.subscriptionRequests).toEqual([]);
     const consent = await client.adsConsent!.getConsent({ sessionRef: session.sessionRef! });
     expect(consent.decision).toBe("unknown");
     const wallet = await client.wallet.getSummary({ sessionRef: session.sessionRef! });
@@ -245,6 +259,48 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
     expect((fetchFn.mock.calls as unknown[][]).map((call) => call[0])).toEqual(["/api/write/v1/me/referral/link"]);
     // Only the login /me read reached the BFF.
     expect(cognitoReadFetch.mock.calls.map((call) => call[0])).toEqual(["/api/read/v1/me"]);
+  });
+
+  it("subscription generate/reveal go through BFF write proxy, no BWH", async () => {
+    const fetchFn = vi.fn(async () => { throw new Error("bwh_must_not_be_called"); });
+    const cognitoWriteFetch = vi.fn(async (path: string) => new Response(
+      JSON.stringify({ request: {
+        id: "req-1", portalUserRef: "acct-synth-1", plan: "monthly",
+        clientTarget: "clash", durationDays: 30, quantity: 1,
+        status: "delivered", nextAction: "user_can_use_access",
+        submittedAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+        expiresAt: "2027-01-01T00:00:00.000Z",
+        validUntil: "2027-01-01T00:00:00.000Z",
+        entitlementRef: "ent-1", accessGrantRef: "grant-1",
+        subscriptionUrl: "https://sub.example.test/sub/a/synthetic",
+      } }),
+      { status: 200, headers: { "content-type": "application/json" } }));
+    const client = createHttpUserPortalClient({
+      fetchFn: fetchFn as never,
+      cognitoLoginEnabled: true,
+      cognitoLogin: async () => ({ accessToken: "tok", expiresAtMs: 1_900_000_000_000 }),
+      cognitoReadFetch: async () => meResponse(),
+      cognitoWriteFetch,
+    });
+    const session = await login(client);
+    const generated = await client.applyForSubscription({
+      userRef: session.userRef, sessionRef: session.sessionRef,
+      planId: "monthly_basic", clientTarget: "clash",
+      durationDays: 30, quantity: 1,
+    });
+    expect(generated.lifecycle).toBe("active");
+    expect(generated.subscriptionUrl).toContain("/sub/a/");
+    const revealed = await client.revealSubscription({
+      userRef: session.userRef, sessionRef: session.sessionRef,
+      requestRef: "req-1",
+    });
+    expect(revealed.subscriptionUrl).toBe(generated.subscriptionUrl);
+    expect(cognitoWriteFetch.mock.calls.map((call) => call[0])).toEqual([
+      "/api/write/v1/me/subscription/generate",
+      "/api/write/v1/me/subscription/reveal",
+    ]);
+    expect(fetchFn).not.toHaveBeenCalled();
   });
 
   it("human challenge is local in flag-on mode", async () => {
