@@ -122,7 +122,7 @@ function syncXray(text, byRef) {
 }
 
 function applyConfig(path, nextText, validate) {
-  const candidate = `${path}.candidate-credential-sync`;
+  const candidate = path.replace(/(\.[^.]+)$/, ".candidate-credential-sync$1");
   writeFileSync(candidate, nextText, { mode: 0o600 });
   const { uid, gid } = statSync(path);
   chownSync(candidate, uid, gid);
