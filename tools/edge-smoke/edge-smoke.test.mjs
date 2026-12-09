@@ -1,0 +1,39 @@
+import { test } from 'node:test';
+import assert from 'node:assert';
+import { createServer } from 'node:http';
+import { runChecks } from './edge-smoke.mjs';
+
+function serve(html, bundle) {
+  return new Promise((resolve) => {
+    const s = createServer((req, res) => {
+      if (req.url.endsWith('.js')) { res.end(bundle); }
+      else if (req.url.startsWith('/api/')) { res.statusCode = 404; res.end('not found'); }
+      else res.end(html);
+    });
+    s.listen(0, '127.0.0.1', () => resolve({ s, base: `http://127.0.0.1:${s.address().port}` }));
+  });
+}
+const quiet = () => {};
+
+test('catches rolled-back bundle and missing markers', async () => {
+  const { s, base } = await serve('<script src="/assets/index-BdjMLooj.js"></script>', 'old package');
+  const failures = await runChecks([{ name: 'mobile', url: `${base}/`, expect: [200],
+    bundle: { denylist: ['index-BdjMLooj.js'], markers: ['subscription/requests'] } }], quiet);
+  s.close();
+  assert.equal(failures, 1);
+});
+
+test('catches api interface anomaly (404 instead of 401)', async () => {
+  const { s, base } = await serve('ok', '');
+  const failures = await runChecks([{ name: 'api', url: `${base}/api/read/v1/me/usage`, expect: [401] }], quiet);
+  s.close();
+  assert.equal(failures, 1);
+});
+
+test('passes healthy target', async () => {
+  const { s, base } = await serve('<script src="/assets/index-New123.js"></script>', 'x subscription/requests y');
+  const failures = await runChecks([{ name: 'mobile', url: `${base}/`, expect: [200],
+    bundle: { denylist: ['index-BdjMLooj.js'], markers: ['subscription/requests'] } }], quiet);
+  s.close();
+  assert.equal(failures, 0);
+});
