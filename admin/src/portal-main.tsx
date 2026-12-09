@@ -4,7 +4,10 @@ import { UserRegistrationPage } from "./features/user-portal/user-registration-p
 import { UserPortalPage } from "./features/user-portal/user-portal-page";
 import { AdsConsentPreferencePanel } from "./features/ads-consent-preference-panel";
 import { consumePortalAdsClickHandoff } from "./features/ads-attribution";
-import { isPortalRegistrationPath } from "./features/user-portal/portal-entry";
+import {
+  isPortalRegistrationPath,
+  portalDeviceRedirectTarget,
+} from "./features/user-portal/portal-entry";
 import { createHttpUserPortalClient } from "./features/user-portal/user-portal-client";
 import "./portal-static-preserve.css";
 
@@ -60,8 +63,18 @@ function PortalOnlyApp() {
 const portalRoot = document.getElementById("root")!;
 portalRoot.dataset.portalRechargeConfigSha256 = rechargeConfigSha256;
 
-createRoot(portalRoot).render(
-  <StrictMode>
-    <PortalOnlyApp />
-  </StrictMode>
+// Device routing before first render: phones stay on the mobile entry,
+// desktop browsers go to /web/ (explicit display choice wins).
+const deviceRedirect = portalDeviceRedirectTarget(
+  window.navigator.userAgent,
+  window.location,
 );
+if (deviceRedirect) {
+  window.location.replace(deviceRedirect);
+} else {
+  createRoot(portalRoot).render(
+    <StrictMode>
+      <PortalOnlyApp />
+    </StrictMode>
+  );
+}
