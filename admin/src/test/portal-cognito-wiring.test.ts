@@ -354,6 +354,64 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
     expect(fetchFn).not.toHaveBeenCalled();
   });
 
+  it("coins checkout: Worker 201 quote / replayed 200 confirm / domain error normalize", async () => {
+    const offer = {
+      offerRef: "offer_monthly_50gb", offerVersionRef: "offerversion_1",
+      category: "plan", title: { zh: "月付", en: "Monthly" },
+      summary: { zh: "每月", en: "Monthly" },
+      importantNotices: { zh: ["须知"], en: ["Notice"] }, baseCoinUnits: 20,
+      referencePrice: { currency: "CNY", amountMinor: 2000 },
+      acceptedCoinTypes: ["paid_coins"],
+      delivery: { kind: "subscription_plan", durationDays: 30,
+        monthlyTrafficGb: 50, trafficGb: null, neverExpires: false,
+        discountBasisPoints: 0 },
+    };
+    const balances = { bonusCoins: 0, paidCoins: 100, rewardCoins: 0, heldCoins: 0 };
+    const quote = { quoteRef: "quote_1", offer, amountUnits: 20,
+      appliedDiscountBasisPoints: 0, purchaseAvailability: "available",
+      shortfallUnits: 0, allocation: [{ coinType: "paid_coins", amountUnits: 20 }],
+      balances: { before: balances,
+        after: { ...balances, paidCoins: 80, heldCoins: 20 } },
+      expiresAt: "2026-12-09T00:01:00.000Z" };
+    const order = { orderRef: "order_1", offer, amountUnits: 20,
+      allocation: [{ coinType: "paid_coins", amountUnits: 20 }],
+      paymentStatus: "held", cancelUntil: "2026-12-09T00:00:03.000Z",
+      fulfillment: { status: "not_requested", safeCode: null },
+      createdAt: "2026-12-09T00:00:00.000Z",
+      updatedAt: "2026-12-09T00:00:00.000Z" };
+    let confirmCalls = 0;
+    const cognitoWriteFetch = vi.fn(async (path: string) => {
+      if (path.endsWith("/checkout/quote")) {
+        return new Response(JSON.stringify({ quote }), { status: 201 });
+      }
+      confirmCalls += 1;
+      if (confirmCalls === 1) {
+        return new Response(JSON.stringify({ order }), { status: 200 });
+      }
+      return new Response(JSON.stringify(
+        { error: { code: "insufficient_coins", message: "x" } }),
+        { status: 409 });
+    });
+    const client = createHttpUserPortalClient({
+      cognitoLoginEnabled: true,
+      cognitoLogin: async () => ({ accessToken: "tok", expiresAtMs: 1_900_000_000_000 }),
+      cognitoReadFetch: async () => meResponse(),
+      cognitoWriteFetch,
+    });
+    const session = await login(client);
+    const preview = await client.commerce.previewCheckout({
+      sessionRef: session.sessionRef!, offerRef: "offer_monthly_50gb" });
+    expect(preview.quoteRef).toBe("quote_1");
+    const created = await client.commerce.createOrder({
+      sessionRef: session.sessionRef!, quoteRef: "quote_1",
+      idempotencyKey: "checkout-key-123456" });
+    expect(created.orderRef).toBe("order_1");
+    await expect(client.commerce.createOrder({
+      sessionRef: session.sessionRef!, quoteRef: "quote_1",
+      idempotencyKey: "checkout-key-123456" }))
+      .rejects.toMatchObject({ code: "insufficient_coins", retryable: false });
+  });
+
   it("human challenge is local in flag-on mode", async () => {
     const { client, fetchFn } = flagOnClient({});
     const challenge = await client.issueHumanChallenge();

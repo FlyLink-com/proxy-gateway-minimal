@@ -377,8 +377,7 @@ function adaptCognitoReadBody(path: string, body: unknown): unknown {
 
 // Flag-on money-write routing (money batch): exactly four user
 // writes map to the BFF write proxy. Anything else (Admin money
-// writes, refund, subscription delivery, adsClick-bearing confirm,
-// malformed body/key) returns null and fails closed locally.
+// writes, refund, subscription delivery, malformed body/key) returns null and fails closed locally.
 function mapCognitoMoneyWrite(
   path: string,
   init: RequestInit,
@@ -404,8 +403,11 @@ function mapCognitoMoneyWrite(
       body: { offerRef: record.offerRef },
     };
   }
-  if (path === "/api/portal/commerce/orders" && keys === "quoteRef"
+  if (path === "/api/portal/commerce/orders"
+      && (keys === "quoteRef" || keys === "adsClick,quoteRef")
       && refOk(record.quoteRef) && keyOk(headerKey)) {
+    // adsClick attribution has no Worker surface (server-side switch
+    // off); it must not block the purchase itself.
     return {
       path: "/api/write/v1/me/checkout/confirm",
       idempotencyKey: headerKey,
@@ -437,6 +439,82 @@ function mapCognitoMoneyWrite(
     };
   }
   return null;
+}
+
+// Worker checkout writes answer 201 (new quote/order) or 200
+// (idempotent replay) with {error:{code,message}} failures; the
+// commerce client contract expects preview 200, confirm 201 and
+// {error:{code,retryable}}. Normalize at this gate so a created
+// quote/order is an explicit success and a domain rejection is an
+// explicit failure, never the generic "result unconfirmed".
+const CHECKOUT_ERROR_CODE_MAP: Record<string, string> = {
+  business_write_unavailable: "commerce_unavailable",
+  business_write_not_enabled: "commerce_unavailable",
+  business_write_gate_mismatch: "commerce_unavailable",
+  checkout_isolation_required: "commerce_unavailable",
+  write_proxy_not_configured: "commerce_unavailable",
+  write_proxy_upstream_failed: "commerce_unavailable",
+  business_unavailable: "commerce_unavailable",
+  invalid_idempotency_key: "idempotency_key_required",
+  order_not_found: "commerce_not_found",
+  checkout_reconciliation_required: "reconciliation_required",
+  checkout_not_confirmed: "reconciliation_required",
+  wallet_unavailable: "wallet_not_active",
+  invalid_body: "commerce_request_invalid",
+  invalid_ref: "commerce_request_invalid",
+  unauthorized: "commerce_session_invalid",
+  checkout_identity_required: "commerce_session_invalid",
+  checkout_identity_changed: "commerce_session_invalid",
+  checkout_actor_denied: "commerce_session_invalid",
+};
+const CHECKOUT_KNOWN_ERROR_CODES = new Set([
+  "cancel_window_closed", "capture_in_progress", "commerce_not_found",
+  "commerce_rate_limited", "commerce_request_invalid",
+  "commerce_session_invalid", "commerce_unavailable",
+  "idempotency_key_required", "idempotency_key_reused",
+  "insufficient_coins", "offer_unavailable",
+  "plan_switch_already_scheduled", "plan_switch_application_pending",
+  "plan_switch_authority_mode_unsupported",
+  "plan_switch_authority_row_present",
+  "plan_switch_commerce_model_unsupported",
+  "plan_switch_credit_exceeds_price", "plan_switch_precheck_unavailable",
+  "plan_switch_state_changed", "plan_switch_upgrade_window_closed",
+  "plan_switch_cycle_misaligned", "quote_expired", "quote_stale",
+  "reconciliation_required", "deferred_transition_conflict",
+  "wallet_first_deferred_required", "wallet_not_active",
+]);
+const CHECKOUT_RETRYABLE_CODES = new Set([
+  "capture_in_progress", "commerce_rate_limited", "commerce_unavailable",
+]);
+
+async function normalizeCheckoutWriteResponse(
+  writePath: string,
+  response: Response,
+): Promise<Response> {
+  const text = await response.text().catch(() => "");
+  const jsonHeaders = { "content-type": "application/json" };
+  if (response.ok) {
+    const status = writePath.endsWith("/checkout/quote") ? 200
+      : writePath.endsWith("/checkout/confirm") ? 201
+      : response.status;
+    return new Response(text, { status, headers: jsonHeaders });
+  }
+  let rawCode: unknown = null;
+  try {
+    const body = JSON.parse(text) as { error?: unknown };
+    rawCode = typeof body.error === "string" ? body.error
+      : (body.error as { code?: unknown } | null)?.code;
+  } catch { /* non-JSON upstream failure maps by status below */ }
+  const mapped = typeof rawCode === "string"
+    ? CHECKOUT_ERROR_CODE_MAP[rawCode]
+      ?? (CHECKOUT_KNOWN_ERROR_CODES.has(rawCode) ? rawCode : null)
+    : null;
+  const code = mapped
+    ?? (response.status >= 500 ? "commerce_unavailable" : "commerce_request_invalid");
+  return new Response(
+    JSON.stringify({ error: { code, retryable: CHECKOUT_RETRYABLE_CODES.has(code) } }),
+    { status: response.status, headers: jsonHeaders },
+  );
 }
 
 export function createHttpUserPortalClient(
@@ -551,9 +629,12 @@ export function createHttpUserPortalClient(
     if (method === "POST") {
       const mappedWrite = mapCognitoMoneyWrite(url.pathname, init);
       if (!mappedWrite) return unavailable();
-      return cognitoWrite(
+      const writeResponse = await cognitoWrite(
         mappedWrite.path, await cognitoAccessToken(),
         mappedWrite.idempotencyKey, mappedWrite.body);
+      return mappedWrite.path.startsWith("/api/write/v1/me/checkout/")
+        ? normalizeCheckoutWriteResponse(mappedWrite.path, writeResponse)
+        : writeResponse;
     }
     if (method !== "GET") return unavailable();
     // Commerce model is config-derived and deliberately not on the Worker
