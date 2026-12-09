@@ -234,7 +234,7 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
     // proxy (mocked fetch rejects), never a BWH referral path.
     await expect(client.referral.createLink({ sessionRef: ref })).rejects.toThrow();
     await expect(client.commerce.createOrder({ sessionRef: ref } as never)).rejects.toThrow();
-    expect(fetchFn.mock.calls.map((call) => call[0])).toEqual(["/api/write/v1/me/referral/link"]);
+    expect((fetchFn.mock.calls as unknown[][]).map((call) => call[0])).toEqual(["/api/write/v1/me/referral/link"]);
     // Only the login /me read reached the BFF.
     expect(cognitoReadFetch.mock.calls.map((call) => call[0])).toEqual(["/api/read/v1/me"]);
   });
