@@ -206,17 +206,16 @@ describe("Portal recharge interaction recovery through the real HTTP client", ()
     },
   );
 
-  test("an explicit continue can reopen the same order after its automatic first handoff", async () => {
+  test("Alipay stays in the dialog for QR payment until an explicit continue", async () => {
     const server = fixture();
     const ui = await mount(server.client);
     await act(async () => { await ui.model().createOrder(OFFER.offerRef); });
     const order = ui.model().activeOrder;
     expect(order).not.toBeNull();
-    expect(ui.paymentRedirect).toHaveBeenCalledTimes(1);
+    expect(ui.paymentRedirect).not.toHaveBeenCalled();
     act(() => { ui.model().continueOrderPayment(order!); });
-    expect(ui.paymentRedirect).toHaveBeenCalledTimes(2);
+    expect(ui.paymentRedirect).toHaveBeenCalledTimes(1);
     expect(ui.paymentRedirect.mock.calls.map(([url]) => url)).toEqual([
-      order!.nextAction!.url,
       order!.nextAction!.url,
     ]);
     expect(server.attempts).toHaveLength(1);
@@ -244,7 +243,7 @@ describe("Portal recharge interaction recovery through the real HTTP client", ()
       expect(server.attempts[1]).toEqual(server.attempts[0]);
       expect(server.durable.size).toBe(1);
       expect(ui.model().activeOrder?.orderRef).toBe("recovery_order_1");
-      expect(ui.paymentRedirect).toHaveBeenCalledTimes(1);
+      expect(ui.paymentRedirect).not.toHaveBeenCalled();
     },
   );
 
@@ -286,7 +285,7 @@ describe("Portal recharge interaction recovery through the real HTTP client", ()
     });
     expect(server.attempts).toHaveLength(1);
     expect(server.durable.size).toBe(1);
-    expect(ui.paymentRedirect).toHaveBeenCalledTimes(1);
+    expect(ui.paymentRedirect).not.toHaveBeenCalled();
   });
 
   test("closing and reopening an unknown attempt keeps its original key and offers explicit recovery", async () => {
@@ -310,7 +309,7 @@ describe("Portal recharge interaction recovery through the real HTTP client", ()
     expect(server.attempts).toHaveLength(2);
     expect(server.attempts[1]).toEqual(server.attempts[0]);
     expect(server.durable.size).toBe(1);
-    expect(ui.paymentRedirect).toHaveBeenCalledTimes(1);
+    expect(ui.paymentRedirect).not.toHaveBeenCalled();
   });
 
   test.each(["view_toggle", "offers_refresh"] as const)(
@@ -377,7 +376,7 @@ describe("Portal recharge interaction recovery through the real HTTP client", ()
     expect(server.attempts).toHaveLength(2);
     expect(server.attempts[1]).toEqual(server.attempts[0]);
     expect(server.durable.size).toBe(1);
-    expect(ui.paymentRedirect).toHaveBeenCalledTimes(1);
+    expect(ui.paymentRedirect).not.toHaveBeenCalled();
   });
 
   test.each(["session", "client", "generation"] as const)(
@@ -411,7 +410,7 @@ describe("Portal recharge interaction recovery through the real HTTP client", ()
       expect(ui.model().activeOrder?.orderRef).toBe(newOrderRef);
       expect(ui.model().busy).toBe(false);
       expect(ui.model().error).toBeNull();
-      expect(ui.paymentRedirect).toHaveBeenCalledTimes(1);
+      expect(ui.paymentRedirect).not.toHaveBeenCalled();
     },
   );
 
@@ -470,7 +469,7 @@ describe("Portal recharge interaction recovery through the real HTTP client", ()
       expect(ui.model().busy).toBe(false);
       expect(ui.model().error).toBeNull();
       expect(ui.model().unresolvedCreateOfferRef).toBeNull();
-      expect(ui.paymentRedirect).toHaveBeenCalledTimes(1);
+      expect(ui.paymentRedirect).not.toHaveBeenCalled();
       expect(server.durable.size).toBe(1);
     },
   );
@@ -510,6 +509,6 @@ describe("Portal recharge interaction recovery through the real HTTP client", ()
     act(() => { current.openDialog(); });
     await act(async () => { await current.createOrder(OFFER.offerRef); });
     expect(server.attempts).toHaveLength(1);
-    expect(paymentRedirect).toHaveBeenCalledTimes(1);
+    expect(paymentRedirect).not.toHaveBeenCalled();
   });
 });

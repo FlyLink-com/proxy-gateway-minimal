@@ -1920,7 +1920,7 @@ describe("Portal recharge interaction", () => {
     }
   });
 
-  test("hands off an unresolved created claim when a redirect becomes ready exactly once", async () => {
+  test("shows the Alipay QR entry in the dialog when a created claim becomes ready, without redirecting", async () => {
     vi.useFakeTimers();
     try {
       const unresolvedOrder: PortalRechargeOrder = {
@@ -1969,17 +1969,10 @@ describe("Portal recharge interaction", () => {
 
       expect(client.createOrder).toHaveBeenCalledTimes(1);
       expect(client.captureOrder).not.toHaveBeenCalled();
-      expect(paymentRedirect).toHaveBeenCalledTimes(1);
-      expect(paymentRedirect).toHaveBeenCalledWith(
-        "https://cashier.example.com/checkout?token=delayed_safe",
-      );
-      expect(JSON.parse(String(window.sessionStorage.getItem(
-        "gccwebos-portal-recharge-return-v1",
-      )))).toEqual({
-        version: 1,
-        orderRef: "payment_order_1",
-        captureIdempotencyKey: expect.stringMatching(/^portal_capture_/),
-      });
+      expect(paymentRedirect).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", {
+        name: "Pay with Alipay, continue this recharge",
+      })).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }
