@@ -507,6 +507,24 @@ export function createHttpUserPortalClient(
       ? body : {}) as Record<string, unknown>;
   }
 
+  async function cognitoSubscriptionWrite(
+    path: string,
+    idempotencyKey: string,
+    body: Record<string, string>,
+  ) {
+    const response = await cognitoWrite(
+      path, await cognitoAccessToken(), idempotencyKey, body);
+    const payload = await response.json().catch(() => ({})) as {
+      request?: Record<string, unknown>; error?: unknown;
+    };
+    if (!response.ok || !payload.request) {
+      throw portalError(payload.error === "subscription_not_active"
+        ? "当前套餐未开通或已到期，无法生成订阅链接。"
+        : "订阅链接生成失败，请稍后重试。");
+    }
+    return mapAccessRequest(payload.request as never);
+  }
+
   // Fetch handed to the commerce/wallet/referral/recharge sub-clients in
   // flag-on mode. Mapped GETs go to the BFF read proxy; the four user
   // money writes go to the BFF write proxy (Worker production gate);
@@ -813,13 +831,16 @@ export function createHttpUserPortalClient(
         // Access-requests (credential delivery) and security state are
         // deliberately not on the Worker read surface; entitlements are.
         // Usage rides the rollup aggregate endpoint: without it the
-        // subscription page has no usage source in flag-on mode (the
-        // legacy path carried usage on subscription requests, which are
-        // empty here), so the meter would sit at zero forever.
-        const [body, usageBody] = await Promise.all([
+        // subscription page has no usage source in flag-on mode, so the
+        // meter would sit at zero forever.
+        const [body, requestsBody, usageBody] = await Promise.all([
           cognitoReadJson("/api/read/v1/me/entitlements"),
+          cognitoReadJson("/api/read/v1/me/subscription/requests"),
           cognitoReadJson("/api/read/v1/me/usage"),
         ]);
+        const subscriptionRequests = (Array.isArray(requestsBody.items)
+          ? requestsBody.items as Record<string, unknown>[] : [])
+          .map((item) => mapAccessRequest(item as never));
         const usageByEntitlement = new Map<string, Record<string, unknown>>();
         for (const row of Array.isArray(usageBody.usage)
           ? usageBody.usage as Record<string, unknown>[] : []) {
@@ -852,10 +873,11 @@ export function createHttpUserPortalClient(
         });
         return {
           userRef: input.userRef,
-          subscriptionRequest: null,
-          subscriptionRequests: [],
+          subscriptionRequest:
+            subscriptionRequests[subscriptionRequests.length - 1] ?? null,
+          subscriptionRequests,
           accountEntitlements,
-          historySummary: historySummaryForRequests([]),
+          historySummary: historySummaryForRequests(subscriptionRequests),
           security: fallbackHttpSecurityState(),
           updatedAt: now().toISOString(),
           safety: { noAdminApi: true, noPaymentActivation: true, noPublicAdmin: true },
@@ -1044,7 +1066,12 @@ export function createHttpUserPortalClient(
     },
 
     async applyForSubscription(input) {
-      if (cognitoEnabled) cognitoUnavailable();
+      if (cognitoEnabled) {
+        return cognitoSubscriptionWrite(
+          "/api/write/v1/me/subscription/generate",
+          `subscription-${crypto.randomUUID()}`,
+          { planId: input.planId, clientTarget: input.clientTarget });
+      }
       const body = await jsonRequest(fetchFn, endpoint(baseUrl, "/api/portal/access-requests"), {
         method: "POST",
         headers: portalSessionHeaders(input.sessionRef),
@@ -1076,7 +1103,12 @@ export function createHttpUserPortalClient(
     },
 
     async revealSubscription(input) {
-      if (cognitoEnabled) cognitoUnavailable();
+      if (cognitoEnabled) {
+        return cognitoSubscriptionWrite(
+          "/api/write/v1/me/subscription/reveal",
+          `subscription-${crypto.randomUUID()}`,
+          { requestRef: requiredText(input.requestRef, "申请记录无效。") });
+      }
       const body = await jsonRequest(fetchFn, endpoint(baseUrl, "/api/portal/access-requests/reveal"), {
         method: "POST",
         headers: portalSessionHeaders(input.sessionRef),
@@ -1103,7 +1135,12 @@ export function createHttpUserPortalClient(
     },
 
     async resetSubscriptionLink(input) {
-      if (cognitoEnabled) cognitoUnavailable();
+      if (cognitoEnabled) {
+        return cognitoSubscriptionWrite(
+          "/api/write/v1/me/subscription/reset",
+          requiredText(input.idempotencyKey, "重置请求无效。"),
+          { requestRef: requiredText(input.requestRef, "申请记录无效。") });
+      }
       const body = await jsonRequest(fetchFn, endpoint(baseUrl, "/api/portal/access-requests/reset-link"), {
         method: "POST",
         cache: "no-store",

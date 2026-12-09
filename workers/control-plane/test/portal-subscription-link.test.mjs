@@ -1,0 +1,172 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash, webcrypto } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { fixture } from "./fixtures/checkout-fixture.mjs";
+import { splitMigrationStatements } from "./helpers.mjs";
+import {
+  handleGenerateSubscriptionLink, handleMySubscriptionRequests,
+  handleResetSubscriptionLink, handleRevealSubscriptionLink,
+} from "../src/portal-subscription-routes.mjs";
+import { handleSubscriptionArtifact } from "../src/subscription-runtime-routes.mjs";
+import { resolveRelayMoneyRoute } from "../src/relay-money-entry.mjs";
+
+globalThis.crypto ??= webcrypto;
+const sha256 = (v) => createHash("sha256").update(v).digest("hex");
+const authenticator = async () => ({ account: { id: "acct", status: "active" } });
+const PROXY_CONFIG = JSON.stringify({
+  servers: [{
+    name: "node-a", id: "node-a", displayName: "Node A",
+    host: "node-a.example.com", port: 443, protocol: "hysteria2",
+    type: "hysteria2", password: "synthetic-pass",
+    sni: "node-a.example.com", status: "online", lifecycle: "active",
+    channelPool: "stable", subscriptionBundleRef: "bundle-a",
+  }],
+});
+
+async function setup(t) {
+  const f = await fixture(t);
+  for (const name of ["0009_subscription_metering_slice.sql",
+    "0010_subscription_runtime_distribution.sql"]) {
+    const sql = await readFile(new URL("../migrations/" + name, import.meta.url), "utf8");
+    await f.db.batch(splitMigrationStatements(sql).map((s) => f.db.prepare(s)));
+  }
+  await f.db.prepare(`CREATE TABLE platform_entitlements (
+    id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT NOT NULL,
+    status TEXT NOT NULL, valid_from TEXT NOT NULL, valid_until TEXT NOT NULL,
+    max_artifacts INTEGER NOT NULL, max_devices INTEGER NOT NULL,
+    traffic_limit_bytes INTEGER NOT NULL, created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL)`).run();
+  await f.db.prepare(`CREATE TABLE platform_portal_access_requests (
+    id TEXT PRIMARY KEY, portal_user_ref TEXT NOT NULL, plan TEXT NOT NULL,
+    client_target TEXT NOT NULL, duration_days INTEGER NOT NULL,
+    quantity INTEGER NOT NULL, status TEXT NOT NULL, next_action TEXT NOT NULL,
+    submitted_at TEXT NOT NULL, updated_at TEXT NOT NULL, expires_at TEXT,
+    valid_until TEXT, entitlement_ref TEXT, access_grant_ref TEXT,
+    tenant_id TEXT, artifact_id TEXT, subscription_url TEXT)`).run();
+  const now = new Date().toISOString();
+  const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
+  await f.db.batch([
+    f.db.prepare(`INSERT INTO platform_entitlements
+      (id,account_id,plan,status,valid_from,valid_until,max_artifacts,
+       max_devices,traffic_limit_bytes,created_at,updated_at)
+      VALUES ('ent1','acct','monthly','active',?,?,1,1,53687091200,?,?)`)
+      .bind(now, future, now, now),
+    f.db.prepare(`INSERT INTO subscription_tenants VALUES
+      ('tenant1','Tenant One','active',?,'','node-a','shared-node',?,'pgsub_synth',NULL,?,?)`)
+      .bind(future, sha256("pgsub_synthetic-token"), now, now),
+    f.db.prepare(`INSERT INTO subscription_artifacts
+      (id,tenant_id,artifact_hash,artifact_prefix,status,refresh_count,created_at,updated_at)
+      VALUES ('art-old','tenant1',?,'old-art','active',0,?,?)`)
+      .bind(sha256("old-artifact-secret"), now, now),
+    f.db.prepare(`INSERT INTO platform_portal_access_requests VALUES
+      ('req1','acct','monthly','clash',30,1,'delivered','user_can_use_access',
+       ?,?,?,?,'ent1','grant1','tenant1','art-old',NULL)`)
+      .bind(now, now, future, future),
+  ]);
+  const env = {
+    CONTROL_DB: f.db,
+    BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+    SUBSCRIPTION_PROXY_CONFIG_JSON: PROXY_CONFIG,
+    SUBSCRIPTION_PUBLIC_BASE_URL: "https://sub.gccwebos.com",
+  };
+  return { ...f, env };
+}
+
+const post = (path, body, headers = {}) => new Request("https://worker.test" + path, {
+  method: "POST",
+  headers: { "content-type": "application/json", ...headers },
+  body: JSON.stringify(body),
+});
+
+test("portal generate mints once, reveal returns same, list carries no URL", async (t) => {
+  const { env, db } = await setup(t);
+  const list = await handleMySubscriptionRequests(
+    new Request("https://worker.test/v1/me/subscription/requests"),
+    env, { authenticator });
+  assert.equal(list.status, 200);
+  const listBody = await list.json();
+  assert.equal(listBody.items.length, 1);
+  assert.equal(listBody.items[0].subscriptionUrl, undefined);
+
+  const generated = await handleGenerateSubscriptionLink(
+    post("/v1/me/subscription/generate",
+      { planId: "monthly_basic", clientTarget: "clash" }),
+    env, { authenticator });
+  assert.equal(generated.status, 200, await generated.clone().text());
+  const url = (await generated.json()).request.subscriptionUrl;
+  assert.match(url, /^https:\/\/sub\.gccwebos\.com\/sub\/a\/[A-Za-z0-9_-]{43}$/);
+  const secret = url.split("/").at(-1);
+
+  // The minted artifact renders through the public runtime route.
+  const rendered = await handleSubscriptionArtifact(
+    new Request(url), env, secret, "full");
+  assert.equal(rendered.status, 200, await rendered.clone().text());
+
+  const revealed = await handleRevealSubscriptionLink(
+    post("/v1/me/subscription/reveal", { requestRef: "req1" }),
+    env, { authenticator });
+  assert.equal(revealed.status, 200);
+  assert.equal((await revealed.json()).request.subscriptionUrl, url);
+  const artifacts = await db.prepare(
+    "SELECT COUNT(*) AS n FROM subscription_artifacts WHERE tenant_id='tenant1'")
+    .first();
+  assert.equal(artifacts.n, 2); // backfilled old + one minted, no rotation
+});
+
+test("portal reset rotates once per idempotency key and revokes previous", async (t) => {
+  const { env, db } = await setup(t);
+  const generated = await handleGenerateSubscriptionLink(
+    post("/v1/me/subscription/generate",
+      { planId: "monthly", clientTarget: "clash" }),
+    env, { authenticator });
+  const firstUrl = (await generated.json()).request.subscriptionUrl;
+  const resetRequest = () => post("/v1/me/subscription/reset",
+    { requestRef: "req1" }, { "idempotency-key": "reset-key-0123456789" });
+  const reset = await handleResetSubscriptionLink(
+    resetRequest(), env, { authenticator });
+  assert.equal(reset.status, 200, await reset.clone().text());
+  const resetBody = await reset.json();
+  assert.notEqual(resetBody.request.subscriptionUrl, firstUrl);
+  assert.equal(resetBody.request.event.type, "subscription_link_reset");
+  const replay = await handleResetSubscriptionLink(
+    resetRequest(), env, { authenticator });
+  assert.equal((await replay.json()).request.subscriptionUrl,
+    resetBody.request.subscriptionUrl);
+  const active = await db.prepare(
+    "SELECT COUNT(*) AS n FROM subscription_artifacts WHERE tenant_id='tenant1' AND status='active'")
+    .first();
+  assert.equal(active.n, 1);
+});
+
+test("portal generate fails closed without active entitlement or gate", async (t) => {
+  const { env, db } = await setup(t);
+  await db.prepare(
+    "UPDATE platform_entitlements SET status='expired' WHERE id='ent1'").run();
+  const denied = await handleGenerateSubscriptionLink(
+    post("/v1/me/subscription/generate",
+      { planId: "monthly", clientTarget: "clash" }),
+    env, { authenticator });
+  assert.equal(denied.status, 403);
+  assert.deepEqual(await denied.json(), { error: "subscription_not_active" });
+
+  const closed = await handleGenerateSubscriptionLink(
+    post("/v1/me/subscription/generate",
+      { planId: "monthly", clientTarget: "clash" }),
+    { ...env, BUSINESS_WRITE_ISOLATION_MODE: "production" },
+    { authenticator });
+  assert.equal(closed.status, 503);
+
+  const other = await handleRevealSubscriptionLink(
+    post("/v1/me/subscription/reveal", { requestRef: "req1" }),
+    env, { authenticator: async () => ({ account: { id: "other", status: "active" } }) });
+  assert.equal(other.status, 403);
+});
+
+test("relay whitelist covers portal subscription writes", async () => {
+  for (const name of ["generate", "reveal", "reset"]) {
+    assert.deepEqual(
+      resolveRelayMoneyRoute(`/api/write/v1/me/subscription/${name}`),
+      { workerPath: `/v1/me/subscription/${name}`, kind: "user_write", method: "POST" });
+  }
+});

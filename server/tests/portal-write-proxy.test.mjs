@@ -138,3 +138,32 @@ test("referral link, admin money writes and touch forward on their own contracts
   assert.equal(isPortalWriteProxyPath(
     "/api/write/v1/admin/user-commerce/settlement-rate"), true);
 });
+
+test("portal subscription generate/reveal/reset forward exact bodies", async () => {
+  const seen = [];
+  const handler = createPortalWriteProxyHandler({
+    env,
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init });
+      return Response.json({ request: { id: "req1" } });
+    },
+  });
+  for (const [url, body] of [
+    ["/api/write/v1/me/subscription/generate",
+      { planId: "monthly_basic", clientTarget: "clash" }],
+    ["/api/write/v1/me/subscription/reveal", { requestRef: "req1" }],
+    ["/api/write/v1/me/subscription/reset", { requestRef: "req1" }],
+  ]) {
+    const res = mockRes();
+    await handler(req({ url, body }), res);
+    assert.equal(res.status, 200, url);
+    assert.deepEqual(JSON.parse(seen.at(-1).init.body), body);
+    assert.equal(isPortalWriteProxyPath(url), true);
+  }
+  const bad = mockRes();
+  await handler(req({
+    url: "/api/write/v1/me/subscription/generate",
+    body: { planId: "monthly_basic" },
+  }), bad);
+  assert.equal(bad.status, 400);
+});
