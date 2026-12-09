@@ -47,7 +47,8 @@ function unprotect(value, key) {
 }
 
 async function fetchMaterials() {
-  const origin = required("PLATFORM_METERING_WORKER_ORIGIN").replace(/\/$/, "");
+  const origin = required("PLATFORM_METERING_WORKER_ORIGIN")
+    .replace(/\/$/, "").replace(/\/api\/write$/, "");
   const response = await fetch(
     `${origin}/api/write/v1/internal/subscription/credential-materials`, {
       method: "POST",
