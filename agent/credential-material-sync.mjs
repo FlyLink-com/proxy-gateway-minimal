@@ -95,12 +95,12 @@ function syncHysteria(text, byRef) {
 function syncTuic(text, byUuid) {
   let changed = 0;
   const out = text.split("\n").map((line) => {
-    const match = /^(\s+)([0-9a-fA-F-]{36}):\s*(\S+)\s*$/.exec(line);
+    const match = /^(\s+)("?)([0-9a-fA-F-]{36})\2:\s*(\S+)\s*$/.exec(line);
     if (!match) return line;
-    const material = byUuid.get(match[2].toLowerCase());
-    if (!material || yamlUnscalar(match[3]) === material.password) return line;
+    const material = byUuid.get(match[3].toLowerCase());
+    if (!material || yamlUnscalar(match[4]) === material.password) return line;
     changed += 1;
-    return `${match[1]}${match[2]}: ${yamlScalar(material.password)}`;
+    return `${match[1]}${match[2]}${match[3]}${match[2]}: ${yamlScalar(material.password)}`;
   }).join("\n");
   return { text: out, changed };
 }
