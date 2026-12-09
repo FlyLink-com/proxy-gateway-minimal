@@ -8,6 +8,11 @@
 // double-counted. Default-off: constructed only when both
 // PLATFORM_METERING_WORKER_ORIGIN and
 // PLATFORM_METERING_WORKER_WRITE_TOKEN are configured on BWH.
+// The origin may carry a path prefix (the relay entry, e.g.
+// https://agent-control.flinkvpn.com/api/write); when
+// PLATFORM_METERING_WORKER_INGRESS_KEY is configured it is sent as
+// x-flylink-ingress-key for the relay front door. The Worker write
+// token stays the Authorization bearer either way.
 
 function clientError(code, message) {
   const error = new Error(message);
@@ -18,6 +23,7 @@ function clientError(code, message) {
 export function createMeteringWorkerRecorder({
   origin,
   writeToken,
+  ingressKey = "",
   fetchFn = globalThis.fetch,
   timeoutMs = 10_000,
 } = {}) {
@@ -37,7 +43,11 @@ export function createMeteringWorkerRecorder({
   if (typeof fetchFn !== "function") {
     throw clientError("metering_worker_fetch_required", "fetch is required");
   }
-  const endpoint = new URL("/v1/internal/metering/cumulative", base).toString();
+  if (base.search || base.hash) {
+    throw clientError("metering_worker_origin_invalid", "metering worker origin is invalid");
+  }
+  const prefix = base.pathname.replace(/\/+$/, "");
+  const endpoint = new URL(`${prefix}/v1/internal/metering/cumulative`, base).toString();
 
   // record: { sourceRef, channelRef, edgeCredentialRef, accountId,
   // entitlementId, requestId, observedAt, uploadBytes (cumulative),
@@ -57,6 +67,7 @@ export function createMeteringWorkerRecorder({
           "content-type": "application/json",
           authorization: `Bearer ${writeToken}`,
           "idempotency-key": idempotencyKey,
+          ...(ingressKey ? { "x-flylink-ingress-key": ingressKey } : {}),
         },
         body: JSON.stringify({
           sourceRef: record.sourceRef,
@@ -107,8 +118,10 @@ export function meteringWorkerRecorderFromEnv(env, fetchFn) {
     ? env.PLATFORM_METERING_WORKER_ORIGIN.trim() : "";
   const writeToken = typeof env?.PLATFORM_METERING_WORKER_WRITE_TOKEN === "string"
     ? env.PLATFORM_METERING_WORKER_WRITE_TOKEN.trim() : "";
-  if (!origin && !writeToken) return null;
+  const ingressKey = typeof env?.PLATFORM_METERING_WORKER_INGRESS_KEY === "string"
+    ? env.PLATFORM_METERING_WORKER_INGRESS_KEY.trim() : "";
+  if (!origin && !writeToken && !ingressKey) return null;
   // Half-open configuration fails closed at startup, never silently
   // falls back to local metering writes.
-  return createMeteringWorkerRecorder({ origin, writeToken, fetchFn });
+  return createMeteringWorkerRecorder({ origin, writeToken, ingressKey, fetchFn });
 }
