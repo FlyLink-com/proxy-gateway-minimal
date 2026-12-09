@@ -161,6 +161,16 @@ export async function distributeSubscriptionIsolated({
       s(`INSERT INTO platform_issued_subscription_links(id,request_id,tenant_ref,
         artifact_ref,status,created_at,updated_at) VALUES(?,?,?,?,'active',?,?)`,
         linkId, requestId, accountId, digestRef("artifact", requestId), at, at),
+      // BWH issuance parity: quota counters count artifact issuance
+      // per month (metric artifact_issuance), never traffic bytes;
+      // traffic quota reads rollups. Replay returns before this
+      // batch, so the increment lands exactly once per issuance.
+      s(`INSERT INTO platform_quota_counters(account_id,entitlement_id,
+        metric,period,amount,updated_at) VALUES(?,?,'artifact_issuance',?,1,?)
+        ON CONFLICT(account_id,entitlement_id,metric,period) DO UPDATE SET
+          amount=platform_quota_counters.amount+1,
+          updated_at=excluded.updated_at`,
+        accountId, entitlementId, at.slice(0, 7), at),
       s(`INSERT INTO agent_nodes(node_ref,status,created_at,updated_at)
         VALUES(?,'active',?,?) ON CONFLICT(node_ref) DO NOTHING`, nodeRef, at, at),
       s(`INSERT INTO agent_node_channels(node_ref,channel_ref,status)
