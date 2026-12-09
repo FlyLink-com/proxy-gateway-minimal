@@ -250,11 +250,8 @@ describe("admin navigation", () => {
     expect(screen.queryByRole("heading", { name: "Connect Admin API" })).toBeNull();
     expect(screen.queryByLabelText(/console token/i)).toBeNull();
     expect(screen.queryByText("Connect Admin API")).toBeNull();
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    const [input, init] = fetcher.mock.calls[0] as [RequestInfo | URL, RequestInit | undefined];
-    expect(String(input)).toBe("/api/admin-auth/session");
-    expect((init?.method ?? "GET").toUpperCase()).toBe("GET");
-    expect(init?.credentials).toBe("same-origin");
+    // Cognito login: no same-origin session probe is fetched.
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
   test("allows the fixture preview route to render Admin pages without a configured API", async () => {
