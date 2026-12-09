@@ -124,6 +124,19 @@ describe("portal entry boundaries", () => {
     expect(shouldForceMobileLayout(desktop, { pathname: "/", search: "?display=mobile" })).toBe(true);
   });
 
+  test("routes between mobile and web hosts by device", () => {
+    const phone = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148 Safari/604.1";
+    const desktop = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36";
+    expect(portalDeviceRedirectTarget(phone, { hostname: "web.gccwebos.com", pathname: "/" }))
+      .toBe("https://mobile.gccwebos.com/");
+    expect(portalDeviceRedirectTarget(desktop, { hostname: "mobile.gccwebos.com", pathname: "/" }))
+      .toBe("https://web.gccwebos.com/");
+    expect(portalDeviceRedirectTarget(phone, { hostname: "mobile.gccwebos.com", pathname: "/" })).toBeNull();
+    expect(portalDeviceRedirectTarget(desktop, { hostname: "web.gccwebos.com", pathname: "/" })).toBeNull();
+    expect(shouldForceMobileLayout(desktop, { hostname: "mobile.gccwebos.com", pathname: "/" })).toBe(true);
+    expect(shouldForceMobileLayout(phone, { hostname: "web.gccwebos.com", pathname: "/" })).toBe(false);
+  });
+
   test("prefixes public assets only for the desktop artifact", () => {
     expect(portalAssetPath("payment-alipay-icon.png", { pathname: "/web/" })).toBe(
       "/web/payment-alipay-icon.png"
