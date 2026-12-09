@@ -15,8 +15,8 @@ enabling business writes, production data changes, or real payment.
 Money switch remains NO-GO until every blocker below is cleared and Yi
 gives a separate explicit go for the switch step itself.
 
-Baseline: master `2b6c360c` (#1017 recharge insert-column completion)
-deployed 2026-12-09 (Worker version 16;
+Baseline: master `1e31c808` (#1018 production recharge order creation port)
+deployed 2026-12-09 (Worker version 17;
 BWH/frontends/relay had no runtime diff). Business writes remain
 closed at every layer (Worker production gate, BFF write proxy,
 relay write whitelist, XSD callback ingress).
@@ -58,6 +58,13 @@ relay write whitelist, XSD callback ingress).
   BWH event dedupe key; missing scope digest fails closed.
   Synthetic tests run against the real column set with the
   credited/verified CHECK constraints.
+- Production recharge order creation port (#1018 merged, deployed
+  closed): create route reads the injected catalog (not the
+  synthetic fixture table), XSD create-entry client, production
+  gate for the create route, Portal 17-field order projection;
+  entry URL returned transiently only, D1 stores only
+  next_action_type/expires, replay does not re-call the provider,
+  missing catalog/config fails closed 503 with zero order rows.
 
 ## Blockers before switch
 
@@ -110,15 +117,10 @@ relay write whitelist, XSD callback ingress).
    `currency_exponent`, `expected_paid_coin_units` and the
    verified fields `provider_order_ref` / `provider_capture_ref`
    / `merchant_scope_digest` / `payload_digest`; credited orders
-   set `provider_order_ref`. Remaining production gap beyond
-   inserts: recharge order creation still reads the synthetic
-   fixture offer table under the synthetic-only gate and the
-   Worker has no XSD create-entry client (BWH adapter create
-   returns the payment entry URL), so post-switch new orders
-   cannot yet be created or entered from the Worker. That port
-   (injected catalog + XSD create client + production gate for
-   the create route) is its own preparation step; do not open
-   the create route on fixture data.
+   set `provider_order_ref`. Production order creation port is
+   done in #1018 (merged, deployed closed, see above); the
+   create route stays closed until catalog/config injection and
+   the switch step itself.
 7. Decisions: all four plus the digest construction decided by Yi
    2026-12-09 (next section); no decision blocker remains.
 
@@ -364,7 +366,7 @@ contents read or copied.
       and discards the load; after D1 money writes, forward repair
       only.
 
-## Appendix G: remaining go checklist (prep10, 2026-12-09)
+## Appendix G: remaining go checklist (prep12, 2026-12-09)
 
 No item below is executed by preparation. Each needs Yi's
 separate explicit go for that step; business writes stay closed
@@ -374,14 +376,15 @@ until the switch step itself.
       Worker version 15, writes still closed, probes closed).
 - [x] Merge + deploy prep9 insert-column completion (#1017,
       Worker version 16, writes still closed, probes closed).
-- [ ] Merge + deploy prep10 production recharge order creation
+- [x] Merge + deploy prep10 production recharge order creation
       port (writes still closed): injected catalog (not fixture
       table), XSD create-entry client
       (`xsd-create-client.mjs`), production gate for the create
       route, Portal 17-field order projection; entry URL returned
       transiently, D1 stores only next_action_type/expires, replay
       does not re-call the provider. Synthetic production-gate
-      test against the real column set.
+      test against the real column set. Done: #1018 merged
+      `1e31c808`, Worker version 17, writes still closed.
 - [ ] Relay本体部署: adopt `relay-money-handler.mjs` in the
       Vercel relay project per Appendix D; probe matrix closed
       (non-whitelist/query/GET 404, bad ingress 401, whitelisted
@@ -413,7 +416,7 @@ until the switch step itself.
       three-way reconciliation. After D1 money writes, forward
       repair only.
 
-Decision needed from Yi: none new in prep10. Insert-column values
+Decision needed from Yi: none new in prep12. Insert-column values
 are an engineering contract read from BWH code; the payment
 method and merchant scope digest are config values copied from
 BWH at landing, not product decisions and never guessed.
