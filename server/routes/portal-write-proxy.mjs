@@ -21,8 +21,8 @@
 // Fail-closed, no BWH fallback, no dual write: unless
 // PORTAL_MONEY_WRITE_ENABLED="true" AND
 // PORTAL_WRITE_RELAY_INGRESS_KEY are configured, every request is
-// 503. Only the whitelisted routes below are proxied; refund,
-// referral lifecycle steps and internal surfaces are not.
+// 503. Only the whitelisted routes below are proxied; referral
+// lifecycle steps and internal surfaces are not.
 // Upstream failure is 502, never a BWH retry.
 
 export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
@@ -37,6 +37,9 @@ export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
   }),
   "/api/write/v1/me/recharge/orders": Object.freeze({
     kind: "user_write", method: "POST", field: "offerRef",
+  }),
+  "/api/write/v1/me/checkout/refund": Object.freeze({
+    kind: "user_write", method: "POST", field: "orderRef",
   }),
   "/api/write/v1/me/referral/link": Object.freeze({
     kind: "user_write", method: "POST", field: null,

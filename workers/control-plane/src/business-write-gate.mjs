@@ -66,12 +66,13 @@ export async function assertGateMarker(db, gateMode) {
 }
 
 // Resolve { mode, epoch } or throw. allowProduction=false keeps a
-// route synthetic-only even when the deployment is production
-// (subscription distribution and refund). productionFlag names an
+// route synthetic-only even when the deployment is production.
+// productionFlag names an
 // additional per-domain env switch that must also be exactly
 // "true" in production mode (referral batch:
 // REFERRAL_WRITE_PRODUCTION_ENABLED; metering takeover:
-// METERING_WRITE_PRODUCTION_ENABLED; default unset = closed even
+// METERING_WRITE_PRODUCTION_ENABLED; refund:
+// REFUND_WRITE_PRODUCTION_ENABLED; default unset = closed even
 // while the money gate is open).
 export async function resolveMoneyWriteGate(
   env, { allowProduction = false, productionFlag = null } = {}) {

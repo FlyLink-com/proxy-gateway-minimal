@@ -1181,3 +1181,38 @@ test("G4 Agent signing fails closed when the Worker signing secret is absent", a
   assert.equal(response.status, 503);
   assert.equal((await response.json()).error.code, "signing_unavailable");
 });
+
+test("Agent epoch injection is production-only; stale header still rejected", async (t) => {
+  const { mf, agent } = await createWorker();
+  t.after(() => mf.dispose());
+  const noEpoch = headersFor(agent);
+  delete noEpoch["x-writer-epoch"];
+  const legacy = await fetchDesired(mf, agent, noEpoch);
+  assert.equal(legacy.status, 400);
+  assert.equal((await legacy.json()).error.code, "writer_epoch_required");
+  const stale = await fetchDesired(mf, agent, headersFor(agent, { writerEpoch: "2" }));
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).error.code, "writer_epoch_stale");
+});
+
+test("Agent production gate fails closed in production mode until explicitly enabled", async (t) => {
+  const closed = await createWorker({
+    extraBindings: { BUSINESS_WRITE_ISOLATION_MODE: "production" },
+  });
+  t.after(() => closed.mf.dispose());
+  const denied = await fetchDesired(closed.mf, closed.agent);
+  assert.equal(denied.status, 503);
+  assert.equal((await denied.json()).error.code, "agent_write_not_enabled");
+
+  const open = await createWorker({
+    extraBindings: {
+      BUSINESS_WRITE_ISOLATION_MODE: "production",
+      AGENT_WRITE_PRODUCTION_ENABLED: "true",
+    },
+  });
+  t.after(() => open.mf.dispose());
+  const noEpoch = headersFor(open.agent);
+  delete noEpoch["x-writer-epoch"];
+  const ok = await fetchDesired(open.mf, open.agent, noEpoch);
+  assert.equal(ok.status, 200);
+});

@@ -43,6 +43,9 @@ export const MONEY_DIGEST_MAPPINGS = Object.freeze({
   platform_portal_registration_welcome_coin_grants: Object.freeze({
     idempotency_key: "idempotency_key_digest",
   }),
+  platform_coin_commerce_refunds: Object.freeze({
+    idempotency_key: "idempotency_key_digest",
+  }),
 });
 
 async function hmacHex(key, preimage) {
@@ -129,6 +132,11 @@ const CODEC_DOMAINS = Object.freeze({
     table: "platform_payment_receipts",
     column: "event_dedupe_key",
   }),
+  refund: Object.freeze({
+    kind: "refund_captured_order",
+    table: "platform_coin_commerce_refunds",
+    column: "idempotency_key",
+  }),
 });
 
 export function createMoneyReceiptCodec({ key } = {}) {
@@ -146,6 +154,7 @@ export function createMoneyReceiptCodec({ key } = {}) {
     capture: dual(CODEC_DOMAINS.capture),
     paymentOrder: dual(CODEC_DOMAINS.paymentOrder),
     paymentReceipt: dual(CODEC_DOMAINS.paymentReceipt),
+    refund: dual(CODEC_DOMAINS.refund),
     wallet: async (scope, raw) => runtimeDigest({
       key, kind: "create_coin_hold", scope, raw,
     }),

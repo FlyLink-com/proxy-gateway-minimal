@@ -48,7 +48,7 @@ test("whitelisted money write forwards bearer, idempotency key and ingress key",
   assert.equal(seen.init.headers["x-flylink-ingress-key"], "test-write-ingress-key");
   assert.deepEqual(JSON.parse(seen.init.body), { quoteRef: "quote1" });
   assert.equal(isPortalWriteProxyPath("/api/write/v1/me/recharge/orders"), true);
-  assert.equal(isPortalWriteProxyPath("/api/write/v1/me/checkout/refund"), false);
+  assert.equal(isPortalWriteProxyPath("/api/write/v1/me/checkout/refund"), true);
 });
 
 test("fail-closed: disabled, unconfigured, bad shape, upstream failure (no BWH fallback)", async () => {
@@ -58,7 +58,7 @@ test("fail-closed: disabled, unconfigured, bad shape, upstream failure (no BWH f
     [{ env: {}, fetchImpl }, req(), 503],
     [{ env: { PORTAL_WRITE_RELAY_INGRESS_KEY: "k" }, fetchImpl }, req(), 503],
     [{ env: { PORTAL_MONEY_WRITE_ENABLED: "true" }, fetchImpl }, req(), 503],
-    [{ env, fetchImpl }, req({ url: "/api/write/v1/me/checkout/refund" }), 404],
+    [{ env, fetchImpl }, req({ url: "/api/write/v1/internal/referral/settle" }), 404],
     [{ env, fetchImpl }, req({ method: "GET" }), 405],
     [{ env, fetchImpl }, req({ headers: {} }), 401],
     [{ env, fetchImpl }, req({ headers: { authorization: "Bearer t" } }), 400],
