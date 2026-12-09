@@ -4,7 +4,19 @@ export type PortalEntryLocation = {
   pathname?: string;
   search?: string;
   hash?: string;
+  hostname?: string;
 };
+
+export const PORTAL_MOBILE_ORIGIN = "https://mobile.gccwebos.com";
+export const PORTAL_WEB_ORIGIN = "https://web.gccwebos.com";
+
+export function isPortalMobileHost(hostname = currentLocation()?.hostname) {
+  return hostname === "mobile.gccwebos.com";
+}
+
+export function isPortalWebHost(hostname = currentLocation()?.hostname) {
+  return hostname === "web.gccwebos.com";
+}
 
 function currentLocation(): PortalEntryLocation | null {
   return typeof window === "undefined" ? null : window.location;
@@ -15,14 +27,17 @@ function normalizedPathname(pathname: string | undefined) {
   return normalized || "/";
 }
 
-export function isPortalWebPath(pathname = currentLocation()?.pathname) {
+export function isPortalWebPath(
+  pathname = currentLocation()?.pathname,
+  hostname = currentLocation()?.hostname,
+) {
   const normalized = normalizedPathname(pathname);
-  return normalized === "/web" || normalized.startsWith("/web/");
+  return normalized === "/web" || normalized.startsWith("/web/") || isPortalWebHost(hostname);
 }
 
 export function isPortalRegistrationPath(pathname = currentLocation()?.pathname) {
   const normalized = normalizedPathname(pathname);
-  return normalized === "/portal/register" || normalized === "/web/register";
+  return normalized === "/portal/register" || normalized === "/web/register" || normalized === "/register";
 }
 
 export function portalRoutePath(
@@ -97,13 +112,26 @@ export function portalDeviceRedirectTarget(
 ): string | null {
   const pathname = normalizedPathname(location?.pathname);
   const entryPaths = new Set([
-    "/", "/m", "/portal", "/portal/register", "/web", "/web/register",
+    "/", "/m", "/portal", "/portal/register", "/web", "/web/register", "/register",
   ]);
   if (!entryPaths.has(pathname)) return null;
 
   const params = new URLSearchParams(location?.search || "");
   const display = params.get("display");
   const mobile = isMobileDevice(userAgent, signals);
+  const registrationPath = isPortalRegistrationPath(pathname);
+  // Dedicated device hosts: phones belong on mobile.*, desktops on web.*.
+  if (isPortalMobileHost(location?.hostname) && !mobile && display !== "mobile") {
+    const query = params.toString();
+    return `${PORTAL_WEB_ORIGIN}${registrationPath ? "/web/register/" : "/"}${query ? `?${query}` : ""}${location?.hash || ""}`;
+  }
+  if (isPortalWebHost(location?.hostname) && mobile && display !== "desktop") {
+    const query = params.toString();
+    return `${PORTAL_MOBILE_ORIGIN}${registrationPath ? "/portal/register" : "/"}${query ? `?${query}` : ""}${location?.hash || ""}`;
+  }
+  if (isPortalMobileHost(location?.hostname) || isPortalWebHost(location?.hostname)) {
+    return null;
+  }
   const registration = isPortalRegistrationPath(pathname);
   const build = (targetPath: string, nextDisplay: string | null) => {
     const next = new URLSearchParams(params);
@@ -153,6 +181,8 @@ export function shouldForceMobileLayout(
   const params = new URLSearchParams(location?.search || "");
   if (params.get("display") === "desktop") return false;
   if (params.get("display") === "mobile") return true;
+  if (isPortalMobileHost(location?.hostname)) return true;
+  if (isPortalWebHost(location?.hostname)) return false;
   return isMobileDevice(userAgent, signals);
 }
 
