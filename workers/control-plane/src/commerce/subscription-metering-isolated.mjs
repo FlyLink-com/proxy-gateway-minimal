@@ -521,6 +521,100 @@ export async function recordCumulativeUsageIsolated({
   }
 }
 
+// Delta (read-and-clear) observation -> sample + rollup, mirroring
+// BWH recordUsageSample. Idempotent by the BWH sample-digest
+// formula: replaying the same delta returns already_recorded and
+// never double-counts the rollup.
+export async function recordDeltaUsageIsolated({
+  db, epoch, sourceRef, channelRef, edgeCredentialRef, accountId,
+  entitlementId, requestId, observedAt, intervalStartedAt,
+  intervalEndedAt, uploadBytes, downloadBytes, gateMode = "synthetic",
+}) {
+  await assertIsolated(db, epoch, gateMode);
+  for (const value of [sourceRef, channelRef, edgeCredentialRef, accountId,
+    entitlementId, requestId]) assertRef(value);
+  for (const value of [uploadBytes, downloadBytes]) {
+    if (!Number.isSafeInteger(value) || value < 0) reject("invalid_usage_counter");
+  }
+  for (const value of [observedAt, intervalStartedAt, intervalEndedAt]) {
+    if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) {
+      reject("invalid_observed_at");
+    }
+  }
+  const binding = await db.prepare(
+    `SELECT 1 AS ok FROM platform_issuance_requests
+     WHERE id=? AND account_id=? AND entitlement_id=?`)
+    .bind(requestId, accountId, entitlementId).first().catch(() => null);
+  const material = await db.prepare(
+    `SELECT 1 AS ok FROM agent_desired_state_materials
+     WHERE channel_ref=? AND edge_credential_ref=? LIMIT 1`)
+    .bind(channelRef, edgeCredentialRef).first().catch(() => null);
+  if (!binding || !material) {
+    const rollupScope = gateMode === "production" ? await db.prepare(
+      `SELECT account_id, entitlement_id, request_id, channel_ref
+       FROM platform_usage_rollups WHERE edge_credential_ref=?`)
+      .bind(edgeCredentialRef).first().catch(() => null) : null;
+    if (!rollupScope || rollupScope.account_id !== accountId
+        || rollupScope.entitlement_id !== entitlementId
+        || rollupScope.request_id !== requestId
+        || rollupScope.channel_ref !== channelRef) {
+      reject("metering_scope_denied");
+    }
+  }
+  const sampleDigest = "sha256:" + sha256([sourceRef, channelRef,
+    edgeCredentialRef, observedAt, intervalStartedAt, intervalEndedAt,
+    String(uploadBytes), String(downloadBytes)].join("\0"));
+  const sampleId = "usage_" + sampleDigest.slice(7, 31);
+  const finish = async (status, inserted, id = null) => ({
+    status, inserted, sampleId: id,
+    ...(await quotaView(db, entitlementId, edgeCredentialRef)),
+  });
+  const prior = await db.prepare(
+    "SELECT id FROM platform_usage_samples WHERE sample_digest=?")
+    .bind(sampleDigest).first().catch(() => null);
+  if (prior) return finish("already_recorded", false, prior.id);
+  if (uploadBytes === 0 && downloadBytes === 0) {
+    return finish("no_delta", false);
+  }
+  const at = new Date().toISOString();
+  const f = createEpochFencedD1(db, epoch);
+  const s = (sql, ...args) => f.prepare(sql).bind(...args);
+  try {
+    await f.batch([
+      s(`INSERT INTO platform_usage_samples(id,source_ref,channel_ref,
+        edge_credential_ref,account_id,entitlement_id,request_id,observed_at,
+        interval_started_at,interval_ended_at,upload_bytes,download_bytes,
+        total_bytes,sample_digest,created_at)
+        SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,CASE WHEN ${markerGuard(gateMode)}
+        THEN ? ELSE NULL END,?`,
+        sampleId, sourceRef, channelRef, edgeCredentialRef, accountId,
+        entitlementId, requestId, observedAt, intervalStartedAt,
+        intervalEndedAt, uploadBytes, downloadBytes,
+        uploadBytes + downloadBytes, sampleDigest, at),
+      s(`INSERT INTO platform_usage_rollups(edge_credential_ref,account_id,
+        entitlement_id,request_id,channel_ref,upload_bytes,download_bytes,
+        total_bytes,last_observed_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(edge_credential_ref) DO UPDATE SET
+          upload_bytes=platform_usage_rollups.upload_bytes+excluded.upload_bytes,
+          download_bytes=platform_usage_rollups.download_bytes+excluded.download_bytes,
+          total_bytes=platform_usage_rollups.total_bytes+excluded.total_bytes,
+          last_observed_at=excluded.last_observed_at,
+          updated_at=excluded.updated_at`,
+        edgeCredentialRef, accountId, entitlementId, requestId, channelRef,
+        uploadBytes, downloadBytes, uploadBytes + downloadBytes, observedAt, at),
+    ]);
+    return finish("calculated", true, sampleId);
+  } catch (error) {
+    if (error instanceof WriterAuthorityError) throw error;
+    if (error?.code) throw error;
+    const replay = await db.prepare(
+      "SELECT id FROM platform_usage_samples WHERE sample_digest=?")
+      .bind(sampleDigest).first().catch(() => null);
+    if (replay) return finish("already_recorded", false, replay.id);
+    reject("metering_not_recorded");
+  }
+}
+
 // Usage sample retention: 90 days default, configurable. Only
 // samples age out; rollups (the cumulative projection) and cursors
 // (the delta baseline) are retained, matching the migration policy

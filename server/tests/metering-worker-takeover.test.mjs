@@ -102,3 +102,38 @@ test("relay origin prefix + ingress key ride the metering write", async () => {
     () => meteringWorkerRecorderFromEnv({ PLATFORM_METERING_WORKER_INGRESS_KEY: "x".repeat(16) }),
     (e) => e.code === "metering_worker_origin_invalid");
 });
+
+test("remote delta recorder: hysteria2 delta records only on Worker, no local write", async () => {
+  const localWrites = [];
+  const calls = [];
+  const recorder = createMeteringWorkerRecorder({
+    origin: "https://relay.example.test/api/write",
+    writeToken: "synthetic-write-token",
+    ingressKey: "synthetic-ingress-key",
+    fetchFn: async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ metering: {
+        status: "calculated", inserted: true, sampleId: "usage_d",
+        quotaBytes: 1000, usedBytes: 300, remainingBytes: 700,
+        exhausted: false, quotaEnforcement: "within_quota",
+        rollup: { uploadBytes: 100, downloadBytes: 200, totalBytes: 300,
+          lastObservedAt: observation.observedAt },
+      } }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  const accounting = createTrafficAccountingService({
+    controlStore: store(localWrites), remoteCumulativeRecorder: recorder,
+  });
+  const result = await accounting.recordUsageObservation({
+    ...observation, accountingMode: "delta",
+    sourceRef: "hysteria2_traffic_stats", uploadBytes: 100, downloadBytes: 200,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.sampleInserted, true);
+  assert.deepEqual(localWrites, []);
+  assert.equal(calls[0].url,
+    "https://relay.example.test/api/write/v1/internal/metering/delta");
+  const sent = JSON.parse(calls[0].init.body);
+  assert.equal(sent.uploadBytes, 100);
+  assert.equal(sent.intervalStartedAt, observation.intervalStartedAt);
+});

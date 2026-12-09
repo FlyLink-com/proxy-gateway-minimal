@@ -50,6 +50,10 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
     workerPath: "/v1/internal/metering/cumulative",
     kind: "metering_write", method: "POST",
   }),
+  "/api/write/v1/internal/metering/delta": Object.freeze({
+    workerPath: "/v1/internal/metering/delta",
+    kind: "metering_write", method: "POST",
+  }),
   "/api/callback/v1/recharge/xsd": Object.freeze({
     workerPath: "/v1/internal/recharge/callback/xsd",
     kind: "provider_callback", method: "POST",
