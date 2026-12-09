@@ -1,7 +1,9 @@
 // Relay money-entry contract (money batch remaining prep).
 // The relay (Vercel project flylink-agent-control-relay) is the only
 // public entry that may reach the Worker money surface: it checks
-// x-flylink-ingress-key, injects Cloudflare Access credentials and
+// x-flylink-ingress-key on user writes (the provider callback
+// cannot carry it; the Worker verifies the XSD signature instead),
+// injects Cloudflare Access credentials and
 // forwards an exact whitelist. This module is the in-repo contract
 // the relay deployment must implement verbatim; it is not itself
 // deployed here and business writes stay closed until Yi switches.

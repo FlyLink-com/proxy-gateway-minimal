@@ -7,7 +7,10 @@
 // time with a separate go.
 //
 // Env (names only; values never logged or returned):
-//   AGENT_FRONT_SECRET        ingress key checked on every request
+//   AGENT_FRONT_SECRET        ingress key checked on user writes
+//                             only; the provider callback cannot
+//                             carry it and is authenticated by the
+//                             XSD signature verified in the Worker
 //   CF_ACCESS_CLIENT_ID       Cloudflare Access service token id
 //   CF_ACCESS_CLIENT_SECRET   Cloudflare Access service token secret
 //   WORKER_ORIGIN             https origin of the production Worker
@@ -41,14 +44,19 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
     const url = new URL(request.url);
     const route = resolveRelayMoneyRoute(url.pathname, url.search);
     if (!route || request.method !== "POST") return notFound();
-    if (!env?.AGENT_FRONT_SECRET || !env?.CF_ACCESS_CLIENT_ID ||
-        !env?.CF_ACCESS_CLIENT_SECRET || !env?.WORKER_ORIGIN) {
+    if (!env?.CF_ACCESS_CLIENT_ID ||
+        !env?.CF_ACCESS_CLIENT_SECRET || !env?.WORKER_ORIGIN ||
+        (route.kind === "user_write" && !env?.AGENT_FRONT_SECRET)) {
       return Response.json(
         { error: { code: "relay_unavailable", message: "relay is not configured" } },
         { status: 503, headers: { "cache-control": "no-store" } },
       );
     }
-    if (!timingSafeEqual(request.headers.get("x-flylink-ingress-key"), env.AGENT_FRONT_SECRET)) {
+    // Provider callbacks carry no ingress key (the provider cannot
+    // send one); authenticity is the XSD signature the Worker
+    // verifies, and the production gate still fails closed.
+    if (route.kind === "user_write" &&
+        !timingSafeEqual(request.headers.get("x-flylink-ingress-key"), env.AGENT_FRONT_SECRET)) {
       return Response.json(
         { error: { code: "unauthorized", message: "unauthorized" } },
         { status: 401, headers: { "cache-control": "no-store" } },
