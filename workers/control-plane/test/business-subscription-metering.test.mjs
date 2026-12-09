@@ -93,6 +93,14 @@ test("distribution writes issuance/link/desired/notification once, replay-safe",
     "platform_edge_desired_state_notifications"]) {
     assert.equal(await count(db, `SELECT count(*) AS n FROM ${table}`), 1, table);
   }
+  // Quota counter parity with BWH issuance: one artifact_issuance
+  // increment for the current month, replay does not double-count.
+  const quota = await db.prepare(
+    `SELECT metric, period, amount FROM platform_quota_counters
+     WHERE account_id='acct' AND entitlement_id='ent1'`).first();
+  assert.equal(quota.metric, "artifact_issuance");
+  assert.equal(quota.period, new Date().toISOString().slice(0, 7));
+  assert.equal(quota.amount, 1);
 
   const conflict = await handleSubscriptionDistribute(
     req("/v1/internal/subscription/distribute",
