@@ -957,8 +957,11 @@ export function createHttpUserPortalClient(
             ? usageByEntitlement.get(record.id) : undefined;
           return mapAccountEntitlement({
             ...record,
+            // trafficLimitBytes 0 means unlimited, not unusable: most
+            // rollup rows sit on limit-0 entitlements, and gating usable
+            // on a positive limit hid their usage entirely.
             usable: record.status === "active" && !!validUntil
-              && Date.parse(validUntil) > now().getTime() && trafficLimitBytes > 0,
+              && Date.parse(validUntil) > now().getTime(),
             quota: { trafficGb: trafficLimitBytes / (1024 ** 3) },
             ...(usageRow ? { usage: {
               uploadBytes: usageRow.uploadBytes,
