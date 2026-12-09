@@ -350,6 +350,18 @@ test("identity-sync reads return bound-account projections, no subject leak", as
   assert.deepEqual(recharges, { recharges: [expectedOrder] });
   const detail = await (await handleMyRechargeOrder(request(jwt()), env, options, "pay-1")).json();
   assert.deepEqual(detail, { recharge: { order: expectedOrder } });
+  // Historical unpaid order past expires_at reads as expired, not
+  // entry_ready forever (which wedged the Portal recharge dialog).
+  const staleEnv = envWith(syncDb({
+    ...syncRows,
+    platform_payment_orders: [{
+      ...syncRows.platform_payment_orders[0], status: "entry_ready",
+      wallet_operation_ref: null, wallet_lot_ref: null,
+    }],
+  }));
+  const stale = await (await handleMyRechargeOrders(request(jwt()), staleEnv, options)).json();
+  assert.equal(stale.recharges[0].status, "expired");
+  assert.equal(stale.recharges[0].nextAction, null);
 });
 
 test("identity-sync reads fail closed: unbound/revoked/disabled/anon/write-method", async () => {

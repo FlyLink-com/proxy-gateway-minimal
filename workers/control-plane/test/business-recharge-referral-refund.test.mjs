@@ -208,7 +208,7 @@ test("recharge order + synthetic callback credits once; replay and bad signature
   const paymentOrder = (await created.json()).recharge.order;
   const replay = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, "recharge-key-001"), env, options);
-  assert.equal(replay.status, 200);
+  assert.equal(replay.status, 201);
 
   const fields = {
     paymentOrderRef: paymentOrder.orderRef, providerEventRef: "evt-0001",
@@ -356,8 +356,10 @@ test("legacy loaded order and receipt digests replay-hit under production codec"
   const replay = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, "recharge-key-legacy"),
     env, options);
-  assert.equal(replay.status, 200);
-  assert.equal((await replay.json()).recharge.order.orderRef, "payorder_legacy");
+  assert.equal(replay.status, 201);
+  const legacyOrder = (await replay.json()).recharge.order;
+  assert.equal(legacyOrder.orderRef, "payorder_legacy");
+  assert.equal(legacyOrder.status, "expired");
   assert.equal(replay.headers.get("idempotency-replayed"), "true");
 
   const receiptDigest = await legacyLoadDigest({
@@ -434,7 +436,7 @@ test("production recharge create: injected catalog + XSD entry, replay no re-cal
   const replay = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-prod-001"),
     prod, { ...options, fetchImpl });
-  assert.equal(replay.status, 200);
+  assert.equal(replay.status, 201);
   assert.equal(calls, 1);
   const before = (await db.prepare(
     "SELECT count(*) AS n FROM platform_payment_orders").first()).n;

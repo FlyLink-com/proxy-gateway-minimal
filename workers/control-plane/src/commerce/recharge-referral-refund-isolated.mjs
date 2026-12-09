@@ -173,6 +173,11 @@ function creditStatements(f, {
 }
 
 function orderProjection(row, nextAction = null) {
+  // BWH coordinator publicOrder: an unpaid order past expires_at
+  // reads as expired. A replayed historical order must not come back
+  // as entry_ready/pending forever and block a fresh recharge.
+  const expired = ["created", "entry_ready", "pending"].includes(row.status)
+    && Date.parse(row.expires_at) <= Date.now();
   return {
     orderRef: row.payment_order_ref, offerRef: row.offer_ref,
     quoteVersion: Number(row.quote_version),
@@ -180,8 +185,8 @@ function orderProjection(row, nextAction = null) {
     amountMinor: Number(row.amount_minor), currency: row.currency,
     currencyExponent: Number(row.currency_exponent),
     adapterKey: row.adapter_key, paymentMethod: row.payment_method,
-    status: row.status, providerOrderRef: row.provider_order_ref ?? null,
-    nextAction, walletOperationRef: row.wallet_operation_ref ?? null,
+    status: expired ? "expired" : row.status, providerOrderRef: row.provider_order_ref ?? null,
+    nextAction: expired ? null : nextAction, walletOperationRef: row.wallet_operation_ref ?? null,
     walletLotRef: row.wallet_lot_ref ?? null, expiresAt: row.expires_at,
     createdAt: row.created_at, updatedAt: row.updated_at,
   };
@@ -231,8 +236,9 @@ export async function createRechargeOrderIsolated({
     .bind(accountId, keys.readJson).first();
   if (existing) {
     if (existing.create_request_digest !== requestDigest) reject("idempotency_key_reused");
-    return { paymentOrderRef: existing.payment_order_ref, status: existing.status,
-      order: orderProjection(existing), replayed: true };
+    const order = orderProjection(existing);
+    return { paymentOrderRef: existing.payment_order_ref, status: order.status,
+      order, replayed: true };
   }
   const ident = identityGuard(identity, accountId);
   const at = new Date().toISOString();
@@ -271,8 +277,9 @@ export async function createRechargeOrderIsolated({
          AND create_idempotency_key_digest IN (SELECT value FROM json_each(?))`)
       .bind(accountId, keys.readJson).first();
     if (replay && replay.create_request_digest === requestDigest) {
-      return { paymentOrderRef: replay.payment_order_ref, status: replay.status,
-        order: orderProjection(replay), replayed: true };
+      const order = orderProjection(replay);
+      return { paymentOrderRef: replay.payment_order_ref, status: order.status,
+        order, replayed: true };
     }
     reject("recharge_order_not_created");
   }

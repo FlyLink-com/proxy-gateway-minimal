@@ -414,7 +414,10 @@ export async function handleCreateRechargeOrder(request, env, options) {
       paymentConfig: xsdPaymentConfig(env),
       catalogOffer, createEntry,
     });
-    return jsonResponse(result.replayed ? 200 : 201,
+    // BWH portal route answers 201 for create and idempotent replay
+    // alike; the Portal client only accepts 201, so a 200 replay
+    // would fail recovery and wedge the unresolved-create UI.
+    return jsonResponse(201,
       { recharge: { order: result.order } },
       result.replayed ? { "idempotency-replayed": "true" } : {});
   } catch (error) {

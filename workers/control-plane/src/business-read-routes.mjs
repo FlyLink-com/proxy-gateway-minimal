@@ -381,7 +381,13 @@ const RECHARGE_COLUMNS = `payment_order_ref, offer_ref, quote_version,
 // Full Portal recharge order contract: the client parses list/detail
 // orders with the same strict projection as create/capture responses.
 // nextAction stays null on reads (entry URLs are transient, never stored).
+// Historical unpaid orders past expires_at read as expired (BWH
+// coordinator publicOrder semantics); without this a loaded
+// entry_ready/pending row stays non-terminal forever and blocks a
+// fresh recharge in the Portal dialog.
 function projectRechargeRow(r) {
+  const expired = ["created", "entry_ready", "pending"].includes(r.status)
+    && Date.parse(r.expires_at) <= Date.now();
   return {
     orderRef: r.payment_order_ref, offerRef: r.offer_ref,
     quoteVersion: num(r.quote_version),
@@ -389,7 +395,7 @@ function projectRechargeRow(r) {
     amountMinor: num(r.amount_minor), currency: r.currency,
     currencyExponent: num(r.currency_exponent),
     adapterKey: r.adapter_key, paymentMethod: r.payment_method,
-    status: r.status, providerOrderRef: r.provider_order_ref ?? null,
+    status: expired ? "expired" : r.status, providerOrderRef: r.provider_order_ref ?? null,
     nextAction: null, walletOperationRef: r.wallet_operation_ref ?? null,
     walletLotRef: r.wallet_lot_ref ?? null,
     expiresAt: r.expires_at, createdAt: r.created_at, updatedAt: r.updated_at,

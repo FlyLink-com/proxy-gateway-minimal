@@ -342,14 +342,14 @@ async function request<T>(
   fetchFn: typeof fetch,
   url: string,
   init: RequestInit,
-  status: number,
+  status: number | readonly number[],
   project: (value: unknown) => T,
 ) {
   let response: Response;
   try { response = await fetchFn(url, init); } catch {
     throw new PortalRechargeClientError("payment_recharge_request_failed", true);
   }
-  if (response.status !== status) {
+  if (!(Array.isArray(status) ? status : [status]).includes(response.status)) {
     if (response.status === 401) {
       throw new PortalRechargeClientError("payment_recharge_session_invalid", false);
     }
@@ -407,7 +407,10 @@ export function createPortalRechargeClient({
           headers: headers(sessionRef, true),
           body: JSON.stringify({ offerRef: reference(offerRef), idempotencyKey: reference(idempotencyKey) }),
         },
-        201,
+        // Create answers 201; an idempotent replay of a historical
+        // order may answer 200. Both carry the same order projection;
+        // rejecting 200 wedges recovery on the unresolved attempt.
+        [200, 201],
         (body) => orderProjection(
           exactObject(exactObject(body, ["recharge"]).recharge, ["order"]).order,
           trustedOrigins,
