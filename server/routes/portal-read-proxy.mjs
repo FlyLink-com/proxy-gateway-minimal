@@ -12,7 +12,7 @@
 //
 // The whitelist mirrors the Worker read surface exactly
 // (workers/control-plane/src/business-read-routes.mjs, #1003 + #1007):
-// 13 fixed paths + 4 single-ref parameterized paths. List routes accept
+// 14 fixed paths + 4 single-ref parameterized paths. List routes accept
 // only the Worker's own `limit` query (1-100); any other query key is
 // rejected here instead of being forwarded.
 
@@ -30,6 +30,7 @@ export const PORTAL_READ_PROXY_PATHS = Object.freeze([
   "/api/read/v1/me/plan-switches",
   "/api/read/v1/me/deferred/transitions",
   "/api/read/v1/me/usage",
+  "/api/read/v1/recharge/offers",
 ]);
 
 // Same ref charset the Worker handlers validate (REF_RE there).
@@ -51,10 +52,21 @@ export function isPortalReadProxyPath(pathname) {
 function forwardableQuery(url) {
   const keys = [...url.searchParams.keys()];
   if (keys.length === 0) return "";
-  if (keys.length !== 1 || keys[0] !== "limit") return null;
   const raw = url.searchParams.get("limit");
-  if (!/^[1-9]\d{0,2}$/.test(raw) || Number(raw) > 100) return null;
-  return `?limit=${raw}`;
+  if (raw === null || !/^[1-9]\d{0,2}$/.test(raw) || Number(raw) > 100) return null;
+  if (keys.length === 1 && keys[0] === "limit") return `?limit=${raw}`;
+  // Wallet ledger cursor pages: limit + afterOccurredAt + afterEntryRef.
+  if (url.pathname === "/api/read/v1/me/wallet/ledger" && keys.length === 3
+      && keys.includes("afterOccurredAt") && keys.includes("afterEntryRef")) {
+    const afterOccurredAt = url.searchParams.get("afterOccurredAt");
+    const afterEntryRef = url.searchParams.get("afterEntryRef");
+    if (Number.isNaN(Date.parse(afterOccurredAt))
+        || new Date(afterOccurredAt).toISOString() !== afterOccurredAt
+        || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(afterEntryRef)) return null;
+    const query = new URLSearchParams({ limit: raw, afterOccurredAt, afterEntryRef });
+    return `?${query.toString()}`;
+  }
+  return null;
 }
 
 const DEFAULT_RELAY_ORIGIN = "https://agent-control.flinkvpn.com";

@@ -221,29 +221,59 @@ const num = (v) => (v === null || v === undefined ? null : Number(v));
 
 export async function handleMyWalletLedger(request, env, options) {
   return readRoute(request, env, options, async (auth) => {
-    const limit = parseListQuery(request);
-    if (limit === null) return jsonError(400, "invalid_query", "query is invalid");
+    const url = new URL(request.url);
+    const keys = [...url.searchParams.keys()];
+    if (keys.some((k) => !["limit", "afterOccurredAt", "afterEntryRef"].includes(k))) {
+      return jsonError(400, "invalid_query", "query is invalid");
+    }
+    const rawLimit = url.searchParams.get("limit");
+    const limit = rawLimit === null ? 50
+      : /^[1-9]\d{0,2}$/.test(rawLimit) && Number(rawLimit) <= 100
+        ? Number(rawLimit) : null;
+    const afterOccurredAt = url.searchParams.get("afterOccurredAt");
+    const afterEntryRef = url.searchParams.get("afterEntryRef");
+    if (limit === null || (afterOccurredAt === null) !== (afterEntryRef === null)
+        || (afterOccurredAt !== null
+          && (Number.isNaN(Date.parse(afterOccurredAt))
+            || new Date(afterOccurredAt).toISOString() !== afterOccurredAt
+            || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(afterEntryRef)))) {
+      return jsonError(400, "invalid_query", "query is invalid");
+    }
     const wallet = await env.CONTROL_DB
       .prepare(`SELECT wallet_ref FROM platform_coin_wallets WHERE account_id = ?`)
       .bind(auth.account.id).first();
-    if (!wallet) return jsonResponse(200, { entries: [] });
+    if (!wallet) return jsonResponse(200, { entries: [], nextCursor: null });
+    const cursorClause = afterOccurredAt === null ? ""
+      : `AND (ledger.occurred_at < ? OR (ledger.occurred_at = ? AND ledger.entry_ref < ?))`;
+    const binds = afterOccurredAt === null
+      ? [wallet.wallet_ref, limit + 1]
+      : [wallet.wallet_ref, afterOccurredAt, afterOccurredAt, afterEntryRef, limit + 1];
     const { results } = await env.CONTROL_DB
       .prepare(
-        `SELECT entry_ref, operation, amount_units, order_ref, source_type,
-                resulting_wallet_version, resulting_wallet_status, occurred_at
-           FROM platform_coin_ledger_entries
-          WHERE wallet_ref = ?
-          ORDER BY occurred_at DESC, entry_ref DESC LIMIT ?`,
-      ).bind(wallet.wallet_ref, limit).all();
+        `SELECT ledger.entry_ref, ledger.operation, ledger.amount_units,
+                ledger.order_ref, ledger.source_type,
+                ledger.resulting_wallet_version, ledger.resulting_wallet_status,
+                ledger.occurred_at, lot.coin_type
+           FROM platform_coin_ledger_entries ledger
+           JOIN platform_coin_lots lot ON lot.lot_ref = ledger.lot_ref
+          WHERE ledger.wallet_ref = ? ${cursorClause}
+          ORDER BY ledger.occurred_at DESC, ledger.entry_ref DESC LIMIT ?`,
+      ).bind(...binds).all();
+    const page = results.slice(0, limit);
+    const last = page[page.length - 1];
     return jsonResponse(200, {
-      entries: results.map((r) => ({
+      entries: page.map((r) => ({
         entryRef: r.entry_ref, operation: r.operation,
+        coinType: r.coin_type,
         amountUnits: num(r.amount_units), orderRef: r.order_ref,
         sourceType: r.source_type,
         resultingWalletVersion: num(r.resulting_wallet_version),
         resultingWalletStatus: r.resulting_wallet_status,
         occurredAt: r.occurred_at,
       })),
+      nextCursor: results.length > limit && last
+        ? { afterOccurredAt: last.occurred_at, afterEntryRef: last.entry_ref }
+        : null,
     });
   });
 }

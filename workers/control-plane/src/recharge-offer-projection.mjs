@@ -23,7 +23,14 @@ export function projectRechargeOffers(rawCatalog) {
     if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0) return null;
     if (provider !== "xsd") return null;
     seen.add(offerRef);
-    offers.push({ offerRef, coinUnits, currency, amountMinor, provider });
+    offers.push({
+      offerRef, coinUnits, currency, amountMinor, provider,
+      // Portal client contract fields (quoteVersion/currencyExponent are
+      // the production recharge constants used at order creation; XSD
+      // production payment method is alipay).
+      quoteVersion: 1, paidCoinUnits: coinUnits, currencyExponent: 2,
+      paymentMethods: ["alipay"],
+    });
   }
   return offers;
 }

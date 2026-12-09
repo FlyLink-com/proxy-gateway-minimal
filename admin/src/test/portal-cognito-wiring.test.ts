@@ -171,6 +171,40 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
     expect(cognitoReadFetch.mock.calls.map((call) => call[0])).toContain("/api/read/v1/me/wallet");
   });
 
+  it("recharge offers and wallet ledger load through BFF projections", async () => {
+    const { client, fetchFn, cognitoReadFetch } = flagOnClient({
+      "/api/read/v1/recharge/offers": { offers: [{
+        offerRef: "recharge-10", coinUnits: 10, currency: "CNY", amountMinor: 1000,
+        provider: "xsd", quoteVersion: 1, paidCoinUnits: 10, currencyExponent: 2,
+        paymentMethods: ["alipay"],
+      }] },
+      "/api/read/v1/me/wallet/ledger?limit=25": {
+        entries: [{
+          entryRef: "led-1", operation: "credit", coinType: "paid_coins",
+          amountUnits: 10, orderRef: "ord-1", sourceType: "recharge",
+          resultingWalletVersion: 2, resultingWalletStatus: "active",
+          occurredAt: "2026-12-09T00:00:00.000Z",
+        }],
+        nextCursor: null,
+      },
+    });
+    const session = await login(client);
+    const offers = await client.recharge.listOffers({ sessionRef: session.sessionRef! });
+    expect(offers).toEqual([{
+      offerRef: "recharge-10", quoteVersion: 1, paidCoinUnits: 10,
+      amountMinor: 1000, currency: "CNY", currencyExponent: 2,
+      paymentMethods: ["alipay"],
+    }]);
+    const ledger = await client.wallet.listLedger({ sessionRef: session.sessionRef!, limit: 25 });
+    expect(ledger.entries[0]).toMatchObject({
+      entryRef: "led-1", category: "credit", coinType: "paid_coins",
+      amountUnits: 10, totalDeltaUnits: 10, relatedOrderRef: "ord-1",
+    });
+    expect(ledger.nextCursor).toBeNull();
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(cognitoReadFetch.mock.calls.map((call) => call[0])).toContain("/api/read/v1/recharge/offers");
+  });
+
   it("writes and unmapped reads fail closed locally, no BWH call", async () => {
     const { client, fetchFn, cognitoReadFetch } = flagOnClient({});
     const session = await login(client);
