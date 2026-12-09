@@ -1,0 +1,45 @@
+name: Edge Smoke
+
+# Post-deploy / scheduled production probes: official site, mobile, web,
+# portal, subscription entry. Read-only GETs, no credentials. A red run
+# means production is not done (rollback bundle, missing API markers,
+# or interface anomaly). Also runs the self-test proving the probes
+# catch a rolled-back bundle and a broken API route.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/30 * * * *"
+  pull_request:
+    paths:
+      - "tools/edge-smoke/**"
+      - ".github/workflows/edge-smoke.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  self-test:
+    name: Probe self-test (catches rollback / API anomaly)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test tools/edge-smoke/edge-smoke.test.mjs
+
+  smoke:
+    name: Production edge probes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node tools/edge-smoke/edge-smoke.mjs
