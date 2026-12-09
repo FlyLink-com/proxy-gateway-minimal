@@ -61,6 +61,7 @@ import {
   handleMyDeferredTransition, handleMyUsage,
 } from "./business-read-routes.mjs";
 import { handleRechargeOffers } from "./recharge-offer-projection.mjs";
+import { handleAdminRewardClawback, handleAdminSettlementRate } from "./admin-money-routes.mjs";
 import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
@@ -367,6 +368,8 @@ export default {
       if (pathname === "/v1/internal/referral/accrue") return await handleReferralStep(request, env, "accrue");
       if (pathname === "/v1/internal/referral/settle") return await handleReferralStep(request, env, "settle");
       if (pathname === "/v1/internal/referral/reverse") return await handleReferralStep(request, env, "reverse");
+      if (pathname === "/v1/admin/user-commerce/settlement-rate") return await handleAdminSettlementRate(request, env);
+      if (pathname === "/v1/admin/user-commerce/reward-clawbacks") return await handleAdminRewardClawback(request, env);
       if (pathname === "/v1/internal/subscription/distribute") return await handleSubscriptionDistribute(request, env);
       if (pathname === "/v1/internal/subscription/lease") return await handleSubscriptionLease(request, env);
       if (pathname === "/v1/internal/subscription/receipt") return await handleSubscriptionReceipt(request, env);
@@ -427,6 +430,27 @@ export default {
   // with no desired-state notifier composed, fulfillment commands
   // stay pending. Not a production scheduler takeover.
   async scheduled(event, env, ctx) {
+    // Referral batch tick: production mode + referral domain switch
+    // open -> accrue missed first recharges and settle due rewards.
+    // Gate resolution fails closed; no cron trigger is configured
+    // until the batch switch is separately approved.
+    if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
+        && env.REFERRAL_WRITE_PRODUCTION_ENABLED === "true"
+        && env.CONTROL_DB) {
+      try {
+        const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
+        const gate = await resolveMoneyWriteGate(env, {
+          allowProduction: true,
+          productionFlag: "REFERRAL_WRITE_PRODUCTION_ENABLED",
+        });
+        const { runReferralTickIsolated } = await import(
+          "./commerce/recharge-referral-refund-isolated.mjs");
+        ctx.waitUntil(runReferralTickIsolated({
+          db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
+        }));
+      } catch { /* fail closed: no tick on gate mismatch */ }
+      return;
+    }
     if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only"
         || !env.CONTROL_DB) return;
     let epoch;
