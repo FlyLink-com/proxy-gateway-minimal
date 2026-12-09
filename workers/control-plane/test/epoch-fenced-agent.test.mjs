@@ -35,11 +35,10 @@ test("G4 desired-state GET is write-bearing: BWH/FROZEN/RECOVERY reject before n
   }
 });
 
-test("G4 missing/stale/invalid epoch reject before Agent nonce consumption", async (t) => {
+test("G4 stale/invalid epoch reject before Agent nonce consumption; missing epoch is server-injected", async (t) => {
   const { mf, db, agent } = await createWorker();
   t.after(() => mf.dispose());
   for (const [epoch, status, code] of [
-    [null,400,"writer_epoch_required"],
     ["0",400,"writer_epoch_required"],
     ["2",409,"writer_epoch_stale"],
     ["4",409,"writer_epoch_stale"],
@@ -50,6 +49,11 @@ test("G4 missing/stale/invalid epoch reject before Agent nonce consumption", asy
     assert.equal((await response.json()).error.code,code);
   }
   assert.equal((await find(db,stateSql)).n,0);
+  // No x-writer-epoch header: the Worker injects the live D1 epoch
+  // server-side (never hardcoded on the node) and the claim succeeds.
+  const injected = await mf.dispatchFetch(desiredUrl, {headers:agentHeaders(agent,null)});
+  assert.equal(injected.status,200);
+  assert.equal((await find(db,stateSql)).n,1);
 });
 
 test("G4 checks bearer and scope before exposing an epoch error", async (t) => {
@@ -194,8 +198,9 @@ test("G4 BWH fence rejects before desired-state lookup when the desired state is
   assert.ok(Date.parse(expired.expires_at) < Date.now());
 
   const noEpoch = await mf.dispatchFetch(desiredUrl, { headers: agentHeaders(agent, null) });
-  assert.equal(noEpoch.status, 400);
-  assert.equal((await noEpoch.json()).error.code, "writer_epoch_required");
+  // Server-side injection fails closed when D1 is not the writer.
+  assert.equal(noEpoch.status, 503);
+  assert.equal((await noEpoch.json()).error.code, "writer_authority_not_d1");
 
   const epochOne = await mf.dispatchFetch(desiredUrl, { headers: agentHeaders(agent, "1") });
   assert.equal(epochOne.status, 503);
@@ -213,8 +218,9 @@ test("G4 BWH fence rejects before desired-state lookup when no desired state exi
   assert.equal((await find(db, "SELECT COUNT(*) AS n FROM agent_desired_states")).n, 0);
 
   const noEpoch = await mf.dispatchFetch(desiredUrl, { headers: agentHeaders(agent, null) });
-  assert.equal(noEpoch.status, 400);
-  assert.equal((await noEpoch.json()).error.code, "writer_epoch_required");
+  // Server-side injection fails closed when D1 is not the writer.
+  assert.equal(noEpoch.status, 503);
+  assert.equal((await noEpoch.json()).error.code, "writer_authority_not_d1");
 
   const epochOne = await mf.dispatchFetch(desiredUrl, { headers: agentHeaders(agent, "1") });
   assert.equal(epochOne.status, 503);
