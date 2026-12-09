@@ -8,6 +8,10 @@
 // the relay deployment must implement verbatim; it is not itself
 // deployed here and business writes stay closed until Yi switches.
 //
+// Metering cumulative (BWH collector -> Worker/D1) rides the same
+// ingress-checked write entry: kind metering_write forwards only
+// Authorization (Worker write token) + Idempotency-Key, like a
+// user write; the Worker metering production gate still applies.
 // Rules: exact path whitelist only (the referral touch code is the
 // one pattern segment, exactly 32 code characters), the route's
 // own method only, no query string, Authorization/Idempotency-Key
@@ -44,6 +48,10 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
   "/api/write/v1/admin/user-commerce/reward-clawbacks": Object.freeze({
     workerPath: "/v1/admin/user-commerce/reward-clawbacks",
     kind: "admin_write", method: "POST",
+  }),
+  "/api/write/v1/internal/metering/cumulative": Object.freeze({
+    workerPath: "/v1/internal/metering/cumulative",
+    kind: "metering_write", method: "POST",
   }),
   "/api/callback/v1/recharge/xsd": Object.freeze({
     workerPath: "/v1/internal/recharge/callback/xsd",

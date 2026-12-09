@@ -78,3 +78,27 @@ test("remote failure throws with no local fallback; half-open env fails closed",
     () => meteringWorkerRecorderFromEnv({ PLATFORM_METERING_WORKER_ORIGIN: "https://w.example.test" }),
     (e) => e.code === "metering_worker_token_required");
 });
+
+test("relay origin prefix + ingress key ride the metering write", async () => {
+  const calls = [];
+  const recorder = meteringWorkerRecorderFromEnv({
+    PLATFORM_METERING_WORKER_ORIGIN: "https://relay.example.test/api/write",
+    PLATFORM_METERING_WORKER_WRITE_TOKEN: "synthetic-write-token",
+    PLATFORM_METERING_WORKER_INGRESS_KEY: "synthetic-ingress-key",
+  }, async (url, init) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ metering: {
+      status: "duplicate", inserted: false, quotaBytes: 1000,
+      usedBytes: 0, remainingBytes: 1000, exhausted: false,
+      quotaEnforcement: "within_quota", rollup: null,
+    } }), { status: 200, headers: { "content-type": "application/json" } });
+  });
+  await recorder({ ...observation, accountId: "acct", entitlementId: "ent1", requestId: "req1" });
+  assert.equal(calls[0].url,
+    "https://relay.example.test/api/write/v1/internal/metering/cumulative");
+  assert.equal(calls[0].init.headers["x-flylink-ingress-key"], "synthetic-ingress-key");
+  assert.equal(calls[0].init.headers.authorization, "Bearer synthetic-write-token");
+  assert.throws(
+    () => meteringWorkerRecorderFromEnv({ PLATFORM_METERING_WORKER_INGRESS_KEY: "x".repeat(16) }),
+    (e) => e.code === "metering_worker_origin_invalid");
+});
