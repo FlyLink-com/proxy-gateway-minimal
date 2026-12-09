@@ -1,5 +1,7 @@
 // Local integration candidate. No route, timer, network transport or live binding.
+import {createHash} from "node:crypto";
 import {createEpochFencedD1} from "../epoch-fenced-d1.mjs";
+const leaseHash=t=>createHash("sha256").update(t).digest("hex");
 import {WriterAuthorityRepository,WriterAuthorityError} from "../writer-authority.mjs";
 import {deriveCommerceOperationRefs} from "../../../../server/services/platform/coin-commerce-domain.mjs";
 import {PLAN50,PLAN50_ID} from "./checkout-plan50-scope.mjs";
@@ -25,7 +27,7 @@ const scope=`AND payload_json=?
       AND (SELECT count(*) FROM ${events} e WHERE e.order_ref=o.order_ref AND e.event_type='payment_captured')=1)`;
 const scopeArgs=[PLAN50_PAYLOAD,PLAN50.baseCoinUnits,PLAN50_ID,JSON.stringify(PLAN50)];
 const leaseWhere=`c.command_ref=? AND c.order_ref=? AND c.account_id=? AND c.status='processing'
-  AND c.lease_token=? AND c.lease_generation=? AND c.lease_until>${clock} ${scope}`;
+  AND c.lease_token_hash=? AND c.lease_generation=? AND c.lease_until>${clock} ${scope}`;
 const ref=p=>p+"_"+crypto.randomUUID().replaceAll("-","");
 const permits="checkout_plan50_permits";
 const resourceMatch=`FROM checkout_plan50_order_resources b
@@ -86,7 +88,7 @@ const statusFields=`c.order_ref,c.command_ref,c.status,c.attempt_count AS attemp
     EXISTS(SELECT 1 FROM ${events} y WHERE y.order_ref=c.order_ref AND y.event_ref=p.event_ref AND y.occurred_at=p.recorded_at
       AND y.event_type='fulfillment_delivered' AND y.actor_type='commerce_system'
       AND y.actor_ref='coin_commerce_reconciliation') AS supplement_link,
-    (c.lease_generation=c.attempt_count AND c.lease_token IS NULL AND c.lease_until IS NULL) AS no_lease
+    (c.lease_generation=c.attempt_count AND c.lease_token_hash IS NULL AND c.lease_until IS NULL) AS no_lease
     FROM ${commands} c LEFT JOIN ${supplements} p ON p.command_ref=c.command_ref`;
 
 async function classifyFulfillment(row) {
@@ -158,7 +160,7 @@ const queueJoin=`FROM ${commands} c
     JOIN ${events} x ON x.order_ref=c.order_ref AND x.event_type='reconciliation_required' AND x.safe_code=?
     WHERE c.order_ref=? AND c.command_ref=? AND c.status='failed' AND c.safe_failure_code=?
       AND c.attempt_count=${maxAttempts} AND c.lease_generation=c.attempt_count
-      AND c.lease_token IS NULL AND c.lease_until IS NULL
+      AND c.lease_token_hash IS NULL AND c.lease_until IS NULL
       AND e.status='active' AND e.plan=? ${scope}
       AND (SELECT count(*) FROM ${events} y WHERE y.order_ref=c.order_ref AND y.event_type='reconciliation_required')=1
       AND NOT EXISTS(SELECT 1 FROM ${receipts} r WHERE r.command_ref=c.command_ref)
@@ -260,14 +262,14 @@ export async function dispatchPlan50FulfillmentIsolated({db,epoch,orderRef,bwh})
   if(await readDelivered())return delivered(true);
   const leaseToken=crypto.randomUUID().replaceAll("-","")+crypto.randomUUID().replaceAll("-","");
   const claimed=await s(`UPDATE ${commands} AS c SET status='processing',attempt_count=attempt_count+1,
-    lease_generation=lease_generation+1,lease_token=?,lease_until=strftime('%Y-%m-%dT%H:%M:%fZ',${clock},'+60 seconds'),updated_at=${clock}
+    lease_generation=lease_generation+1,lease_token_hash=?,lease_until=strftime('%Y-%m-%dT%H:%M:%fZ',${clock},'+60 seconds'),updated_at=${clock}
     WHERE c.command_ref=? AND c.order_ref=? ${scope}
       AND NOT EXISTS(SELECT 1 FROM ${receipts} r WHERE r.command_ref=c.command_ref)
       AND NOT EXISTS(SELECT 1 FROM ${events} e WHERE e.order_ref=c.order_ref AND e.event_type='fulfillment_delivered')
       AND ((status='pending' AND attempt_count=0 AND lease_generation=0) OR (status='processing' AND lease_until<=${clock}))
       AND lease_generation=attempt_count AND attempt_count<${maxAttempts}
       AND NOT EXISTS(SELECT 1 FROM checkout_plan50_handoffs WHERE epoch=?)
-    RETURNING account_id,lease_generation`,leaseToken,commandRef,orderRef,...scopeArgs,epoch).run();
+    RETURNING account_id,lease_generation`,leaseHash(leaseToken),commandRef,orderRef,...scopeArgs,epoch).run();
   const claim=claimed.results?.[0];
   if(!claim){
     if(await readDelivered())return delivered(true);
@@ -295,7 +297,7 @@ export async function dispatchPlan50FulfillmentIsolated({db,epoch,orderRef,bwh})
           AND NOT EXISTS(SELECT 1 FROM ${events} e WHERE e.order_ref=c.order_ref
             AND e.event_type IN ('reconciliation_required','fulfillment_delivered'))`,
           event,exhaustion,orderRef,commandRef,...scopeArgs),
-        s(`UPDATE ${commands} SET status='failed',safe_failure_code=?,lease_token=NULL,lease_until=NULL,updated_at=${clock}
+        s(`UPDATE ${commands} SET status='failed',safe_failure_code=?,lease_token_hash=NULL,lease_until=NULL,updated_at=${clock}
           WHERE command_ref=? AND EXISTS(SELECT 1 FROM ${events} WHERE event_ref=? AND order_ref=?)`,
           exhaustion,commandRef,event,orderRef)
       ]);
@@ -307,7 +309,7 @@ export async function dispatchPlan50FulfillmentIsolated({db,epoch,orderRef,bwh})
     if(await readDelivered())return delivered(true);
     throw new Error("fulfillment_exhaustion_unconfirmed");
   }
-  const leaseArgs=[commandRef,orderRef,claim.account_id,leaseToken,claim.lease_generation,...scopeArgs];
+  const leaseArgs=[commandRef,orderRef,claim.account_id,leaseHash(leaseToken),claim.lease_generation,...scopeArgs];
   const validateClaim=async()=>{
     await authority.assertWritable(epoch);
     return !!await s(`SELECT 1 FROM ${commands} c WHERE ${leaseWhere}`,...leaseArgs).first();
@@ -364,7 +366,7 @@ export async function dispatchPlan50FulfillmentIsolated({db,epoch,orderRef,bwh})
           AND NOT EXISTS(SELECT 1 FROM ${receipts} r WHERE r.command_ref=c.command_ref)
           AND NOT EXISTS(SELECT 1 FROM ${events} e WHERE e.order_ref=c.order_ref AND e.event_type='fulfillment_delivered'))
           THEN ? ELSE NULL END,?,'delivered',${clock})`,ref("receipt"),...leaseArgs,...completionArgs,commandRef,effectRef),
-      s(`UPDATE ${commands} AS c SET status='delivered',lease_token=NULL,lease_until=NULL,updated_at=${clock} WHERE command_ref=? AND status='processing' AND lease_token=? AND lease_generation=?`,commandRef,leaseToken,claim.lease_generation),
+      s(`UPDATE ${commands} AS c SET status='delivered',lease_token_hash=NULL,lease_until=NULL,updated_at=${clock} WHERE command_ref=? AND status='processing' AND lease_token_hash=? AND lease_generation=?`,commandRef,leaseHash(leaseToken),claim.lease_generation),
       s(`INSERT INTO ${events}(event_ref,order_ref,event_type,actor_type,actor_ref,occurred_at)
         VALUES(?,?,'fulfillment_delivered','commerce_system','coin_commerce_fulfillment',${clock})`,ref("event"),orderRef),
     ]);

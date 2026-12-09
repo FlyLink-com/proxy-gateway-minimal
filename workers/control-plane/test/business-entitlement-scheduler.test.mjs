@@ -131,10 +131,10 @@ test("tick: capture -> entitlement -> desired-state applied -> delivered receipt
   assert.equal(entitlement.traffic_limit_bytes, 1024 ** 3);
   assert.equal(calls[0].entitlementRef, entitlement.id);
   const command = await db.prepare(
-    "SELECT status,attempt_count,lease_token FROM platform_coin_commerce_fulfillment_commands").first();
+    "SELECT status,attempt_count,lease_token_hash FROM platform_coin_commerce_fulfillment_commands").first();
   assert.equal(command.status, "delivered");
   assert.equal(command.attempt_count, 1);
-  assert.equal(command.lease_token, null);
+  assert.equal(command.lease_token_hash, null);
   assert.equal(await count(db,
     "SELECT count(*) AS n FROM platform_coin_commerce_fulfillment_receipts WHERE status='delivered'"), 1);
   assert.equal(await count(db,
@@ -158,10 +158,10 @@ test("desired-state pending defers without receipt; retry delivers, entitlement 
   assert.equal(first.commandsDeferred, 1);
   assert.equal(first.commandsDelivered, 0);
   const pending = await db.prepare(
-    "SELECT status,attempt_count,lease_token FROM platform_coin_commerce_fulfillment_commands").first();
+    "SELECT status,attempt_count,lease_token_hash FROM platform_coin_commerce_fulfillment_commands").first();
   assert.equal(pending.status, "pending");
   assert.equal(pending.attempt_count, 1);
-  assert.equal(pending.lease_token, null);
+  assert.equal(pending.lease_token_hash, null);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_entitlements"), 1);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_coin_commerce_fulfillment_receipts"), 0);
 
@@ -238,10 +238,10 @@ test("notifier failure fails the command with a safe code and event, no receipt"
   const summary = await runSchedulerTickIsolated({ db, epoch: 3, notifier });
   assert.equal(summary.commandsFailed, 1);
   const command = await db.prepare(
-    "SELECT status,safe_failure_code,lease_token FROM platform_coin_commerce_fulfillment_commands").first();
+    "SELECT status,safe_failure_code,lease_token_hash FROM platform_coin_commerce_fulfillment_commands").first();
   assert.equal(command.status, "failed");
   assert.equal(command.safe_failure_code, "fulfillment_handler_failed");
-  assert.equal(command.lease_token, null);
+  assert.equal(command.lease_token_hash, null);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_coin_commerce_fulfillment_receipts"), 0);
   assert.equal(await count(db,
     "SELECT count(*) AS n FROM platform_coin_commerce_order_events WHERE event_type='fulfillment_failed'"), 1);

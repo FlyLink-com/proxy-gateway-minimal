@@ -38,6 +38,8 @@ const TECHNICAL_VALID_UNTIL = "9999-12-31T23:59:59.999Z"; // mirrors BWH data-pa
 const ref = (prefix) => prefix + "_" + crypto.randomUUID().replaceAll("-", "");
 const digestRef = (prefix, value) => prefix + "_" +
   createHash("sha256").update(value).digest("hex").slice(0, 32);
+// Production D1 column is lease_token_hash: only the hash is stored.
+const leaseHash = (token) => createHash("sha256").update(token).digest("hex");
 function reject(code) { throw Object.assign(new Error(code), { code }); }
 
 async function assertIsolated(db, epoch, gateMode = "synthetic") {
@@ -189,7 +191,7 @@ export async function claimNextFulfillmentCommandIsolated({
   }
   const p = (sql, ...args) => db.prepare(sql).bind(...args);
   const candidate = await p(`SELECT c.command_ref,c.order_ref,c.account_id,c.payload_json,
-      c.status,c.attempt_count,c.lease_generation,c.lease_token,c.lease_until
+      c.status,c.attempt_count,c.lease_generation,c.lease_token_hash AS lease_token,c.lease_until
     FROM platform_coin_commerce_fulfillment_commands c
     JOIN platform_coin_commerce_orders o ON o.order_ref=c.order_ref
       AND o.account_id=c.account_id AND o.payment_status='captured'
@@ -218,20 +220,20 @@ export async function claimNextFulfillmentCommandIsolated({
   const f = createEpochFencedD1(db, epoch);
   const results = await f.batch([
     f.prepare(`UPDATE platform_coin_commerce_fulfillment_commands
-      SET status='processing',attempt_count=?,lease_generation=?,lease_token=?,
+      SET status='processing',attempt_count=?,lease_generation=?,lease_token_hash=?,
         lease_until=strftime('%Y-%m-%dT%H:%M:%fZ','now',?),
         safe_failure_code=NULL,updated_at=${clock}
       WHERE command_ref=? AND status=? AND lease_generation=?
-        AND lease_token IS ? AND lease_until IS ?
+        AND lease_token_hash IS ? AND lease_until IS ?
         AND ${markerGuardSql(gateMode)}`)
-      .bind(candidate.attempt_count + 1, leaseGeneration, leaseToken,
+      .bind(candidate.attempt_count + 1, leaseGeneration, leaseHash(leaseToken),
         `+${leaseMs / 1000} seconds`, candidate.command_ref, candidate.status,
         candidate.lease_generation, candidate.lease_token, candidate.lease_until),
   ]);
   if (results[0]?.meta?.changes !== 1) return null; // lost the claim race
   const leased = await p(`SELECT lease_until FROM platform_coin_commerce_fulfillment_commands
-    WHERE command_ref=? AND status='processing' AND lease_generation=? AND lease_token=?`,
-    candidate.command_ref, leaseGeneration, leaseToken).first();
+    WHERE command_ref=? AND status='processing' AND lease_generation=? AND lease_token_hash=?`,
+    candidate.command_ref, leaseGeneration, leaseHash(leaseToken)).first();
   if (!leased) return null;
   return {
     commandRef: candidate.command_ref, orderRef: candidate.order_ref,
@@ -279,7 +281,7 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
   await assertIsolated(db, epoch, gateMode);
   if (typeof notifier?.notify !== "function") reject("fulfillment_notifier_unavailable");
   const p = (sql, ...args) => db.prepare(sql).bind(...args);
-  const row = await p(`SELECT c.status,c.lease_generation,c.lease_token,c.lease_until,
+  const row = await p(`SELECT c.status,c.lease_generation,c.lease_token_hash AS lease_token,c.lease_until,
       o.offer_version_ref,o.payment_status
     FROM platform_coin_commerce_fulfillment_commands c
     JOIN platform_coin_commerce_orders o ON o.order_ref=c.order_ref AND o.account_id=c.account_id
@@ -295,8 +297,8 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
 
   const leaseGuard = `EXISTS(SELECT 1 FROM platform_coin_commerce_fulfillment_commands
     WHERE command_ref=? AND status='processing' AND lease_generation=?
-      AND lease_token=? AND lease_until>${clock})`;
-  const leaseArgs = [command.commandRef, command.leaseGeneration, command.leaseToken];
+      AND lease_token_hash=? AND lease_until>${clock})`;
+  const leaseArgs = [command.commandRef, command.leaseGeneration, leaseHash(command.leaseToken)];
   const f = createEpochFencedD1(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
 
@@ -391,10 +393,10 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
           AND NOT EXISTS(SELECT 1 FROM platform_coin_commerce_order_events WHERE event_ref=?)`,
         eventRef, command.orderRef, doneAt, receiptRef, command.commandRef, eventRef),
       s(`UPDATE platform_coin_commerce_fulfillment_commands
-        SET status='delivered',lease_token=NULL,lease_until=NULL,
+        SET status='delivered',lease_token_hash=NULL,lease_until=NULL,
           safe_failure_code=NULL,updated_at=?
         WHERE command_ref=? AND status='processing' AND lease_generation=?
-          AND lease_token=? AND lease_until>${clock}
+          AND lease_token_hash=? AND lease_until>${clock}
           AND EXISTS(SELECT 1 FROM platform_coin_commerce_fulfillment_receipts
             WHERE receipt_ref=? AND command_ref=?)`,
         doneAt, ...leaseArgs, receiptRef, command.commandRef),
@@ -420,11 +422,11 @@ async function releaseLease(db, epoch, command) {
   const f = createEpochFencedD1(db, epoch);
   await f.batch([
     f.prepare(`UPDATE platform_coin_commerce_fulfillment_commands
-      SET status='pending',lease_token=NULL,lease_until=NULL,
+      SET status='pending',lease_token_hash=NULL,lease_until=NULL,
         safe_failure_code=NULL,updated_at=${clock}
       WHERE command_ref=? AND status='processing' AND lease_generation=?
-        AND lease_token=?`)
-      .bind(command.commandRef, command.leaseGeneration, command.leaseToken),
+        AND lease_token_hash=?`)
+      .bind(command.commandRef, command.leaseGeneration, leaseHash(command.leaseToken)),
   ]);
 }
 
@@ -435,11 +437,11 @@ async function failCommand(db, epoch, command, safeCode) {
   const eventRef = digestRef("event", command.commandRef + "\0failed\0" + command.leaseGeneration);
   await f.batch([
     s(`UPDATE platform_coin_commerce_fulfillment_commands
-      SET status='failed',lease_token=NULL,lease_until=NULL,
+      SET status='failed',lease_token_hash=NULL,lease_until=NULL,
         safe_failure_code=?,updated_at=?
       WHERE command_ref=? AND status='processing' AND lease_generation=?
-        AND lease_token=?`,
-      safeCode, at, command.commandRef, command.leaseGeneration, command.leaseToken),
+        AND lease_token_hash=?`,
+      safeCode, at, command.commandRef, command.leaseGeneration, leaseHash(command.leaseToken)),
     s(`INSERT INTO platform_coin_commerce_order_events(event_ref,order_ref,event_type,safe_code,
         actor_type,actor_ref,occurred_at)
       SELECT ?,?,'fulfillment_failed',?,'commerce_system','coin_commerce_fulfillment',?
