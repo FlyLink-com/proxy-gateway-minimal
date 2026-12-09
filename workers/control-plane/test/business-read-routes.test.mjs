@@ -198,6 +198,7 @@ import {
   handleMyRechargeOrder, handleMyReferralProfile,
   handleMyReferralPerformance, handleMyAdsConsent, handleMyPlanSwitches,
   handleMyDeferredTransitions, handleMyDeferredTransition, handleMyUsage,
+  handleMyPlanSwitchState,
 } from "../src/business-read-routes.mjs";
 
 // Table-keyed fake: first()/all() dispatch on the SQL table name; a table
@@ -469,4 +470,47 @@ test("catalog and commerce orders carry the full Portal contract", async () => {
   ]);
   assert.ok(!("version" in orders.orders[0].offer));
   assert.deepEqual(orders.orders[0].fulfillment, { status: "delivered", safeCode: null });
+});
+
+test("plan-switch state: current renew at catalog price, others ordinary", async () => {
+  resetCognitoJwksCacheForTests();
+  const rows = {
+    ...syncRows,
+    platform_entitlements: [{
+      plan: "offerv_plan_365d_200gb_monthly_v1",
+      valid_until: "2027-09-05T00:00:00.000Z",
+    }],
+    platform_scheduled_plan_switches: [{
+      to_offer_version_ref: "offerv_plan_30d_50gb_monthly_v1",
+      effective_at: "2027-09-05T00:00:00.000Z", status: "scheduled",
+    }],
+    platform_coin_commerce_offer_versions: [
+      { offer_ref: "offer_plan_30d_50gb_monthly", base_coin_units: 20 },
+      { offer_ref: "offer_plan_30d_100gb_monthly", base_coin_units: 30 },
+      { offer_ref: "offer_plan_365d_200gb_monthly", base_coin_units: 200 },
+    ],
+  };
+  const env = envWith(syncDb(rows));
+  const res = await handleMyPlanSwitchState(request(jwt()), env, options);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {
+    current: { offerRef: "offer_plan_365d_200gb_monthly", validUntil: "2027-09-05T00:00:00.000Z" },
+    pendingSwitch: { toOfferRef: "offer_plan_30d_50gb_monthly", effectiveAt: "2027-09-05T00:00:00.000Z" },
+    offers: [
+      { offerRef: "offer_plan_30d_50gb_monthly", action: "unavailable", chargeUnits: null, creditUnits: null, effectiveAt: null, reasonCode: null },
+      { offerRef: "offer_plan_30d_100gb_monthly", action: "unavailable", chargeUnits: null, creditUnits: null, effectiveAt: null, reasonCode: null },
+      { offerRef: "offer_plan_365d_200gb_monthly", action: "current_renew", chargeUnits: 200, creditUnits: 0, effectiveAt: null, reasonCode: null },
+    ],
+  });
+  // No entitlement: current/pending null, all ordinary, never an error.
+  const empty = envWith(syncDb({
+    ...rows, platform_entitlements: [], platform_scheduled_plan_switches: [],
+  }));
+  const res2 = await handleMyPlanSwitchState(request(jwt()), empty, options);
+  assert.equal(res2.status, 200);
+  const body2 = await res2.json();
+  assert.equal(body2.current, null);
+  assert.equal(body2.pendingSwitch, null);
+  assert.ok(body2.offers.every((o) => o.action === "unavailable" && o.reasonCode === null));
+  assert.equal((await handleMyPlanSwitchState(request(null), env, options)).status, 401);
 });
