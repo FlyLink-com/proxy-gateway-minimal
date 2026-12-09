@@ -474,4 +474,42 @@ describe("Portal recharge interaction recovery through the real HTTP client", ()
       expect(server.durable.size).toBe(1);
     },
   );
+
+  test("a historical expired unpaid order does not reopen or block a fresh recharge", async () => {
+    const server = fixture();
+    const stale = {
+      ...orderFor(9),
+      status: "entry_ready" as const,
+      nextAction: null,
+      expiresAt: "2020-01-01T00:00:00.000Z",
+    };
+    server.durable.set("synthetic_recovery_session:stale", stale);
+    window.sessionStorage.setItem(
+      "gccwebos-portal-recharge-return-v1",
+      JSON.stringify({
+        version: 1,
+        orderRef: stale.orderRef,
+        captureIdempotencyKey: "portal_capture_stale",
+      }),
+    );
+    const paymentRedirect = vi.fn();
+    let current!: PortalRechargeModel;
+    render(
+      <Harness
+        client={server.client}
+        paymentRedirect={paymentRedirect}
+        publishModel={(model) => { current = model; }}
+      />,
+    );
+    await act(async () => undefined);
+    expect(current.offersState.status).toBe("ready");
+    // No auto-opened dialog wedged on the stale order.
+    expect(current.dialogOpen).toBe(false);
+    expect(current.activeOrder).toBeNull();
+    expect(window.sessionStorage.getItem("gccwebos-portal-recharge-return-v1")).toBeNull();
+    act(() => { current.openDialog(); });
+    await act(async () => { await current.createOrder(OFFER.offerRef); });
+    expect(server.attempts).toHaveLength(1);
+    expect(paymentRedirect).toHaveBeenCalledTimes(1);
+  });
 });
