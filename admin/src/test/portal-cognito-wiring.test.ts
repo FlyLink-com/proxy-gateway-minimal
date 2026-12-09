@@ -168,11 +168,11 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
     expect(session.sessionRef).toBe("cognito_read_only");
     const state = await client.fetchCurrentState({ userRef: session.userRef, sessionRef: session.sessionRef });
     expect(state.accountEntitlements?.[0]).toMatchObject({ entitlementRef: "ent-1", usable: true });
-    expect(state.subscriptionRequests).toHaveLength(1);
-    expect(state.subscriptionRequests[0]).toMatchObject({
+    expect(state.subscriptionRequests!).toHaveLength(1);
+    expect(state.subscriptionRequests![0]).toMatchObject({
       requestRef: "req-1", lifecycle: "active",
     });
-    expect(state.subscriptionRequests[0].subscriptionUrl).toBeUndefined();
+    expect(state.subscriptionRequests![0].subscriptionUrl).toBeUndefined();
     const consent = await client.adsConsent!.getConsent({ sessionRef: session.sessionRef! });
     expect(consent.decision).toBe("unknown");
     const wallet = await client.wallet.getSummary({ sessionRef: session.sessionRef! });
