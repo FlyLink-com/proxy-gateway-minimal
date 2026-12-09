@@ -101,26 +101,38 @@ function xsdBody(over = {}) {
 }
 
 test("xsd callback verification: good sign, bad sign, pending, wrong merchant", () => {
+  const scope = "d".repeat(64);
   const fact = verifyXsdCallback({
-    rawBody: xsdBody(), merchantId: MERCHANT, merchantSecret: SECRET });
-  assert.deepEqual(fact, {
-    paymentOrderRef: "payorder_test1",
-    providerEventRef: "xsd_callback_xsd-event-1",
-    amountMinor: 1000, currency: "CNY",
-  });
+    rawBody: xsdBody(), merchantId: MERCHANT, merchantSecret: SECRET,
+    merchantScopeDigest: scope });
+  assert.equal(fact.paymentOrderRef, "payorder_test1");
+  assert.equal(fact.providerOrderRef, "payorder_test1");
+  assert.equal(fact.providerCaptureRef, "xsd-event-1");
+  assert.equal(fact.providerEventRef, "xsd-event-1");
+  assert.match(fact.eventDedupeKey, /^xsd_[a-f0-9]{64}$/);
+  assert.equal(fact.merchantScopeDigest, scope);
+  assert.match(fact.payloadDigest, /^[a-f0-9]{64}$/);
+  assert.equal(fact.amountMinor, 1000);
+  assert.equal(fact.currency, "CNY");
+  assert.equal(fact.currencyExponent, 2);
+  // Missing merchant scope digest fails closed before crediting.
+  assert.throws(
+    () => verifyXsdCallback({
+      rawBody: xsdBody(), merchantId: MERCHANT, merchantSecret: SECRET }),
+    (error) => error.code === "callback_secret_required");
   const tampered = xsdBody().replace("amount=10.00", "amount=99.00");
   assert.throws(
-    () => verifyXsdCallback({ rawBody: tampered, merchantId: MERCHANT, merchantSecret: SECRET }),
+    () => verifyXsdCallback({ rawBody: tampered, merchantId: MERCHANT, merchantSecret: SECRET, merchantScopeDigest: scope }),
     (error) => error.code === "callback_signature_invalid");
   assert.throws(
-    () => verifyXsdCallback({ rawBody: xsdBody({ status: "-1" }), merchantId: MERCHANT, merchantSecret: SECRET }),
+    () => verifyXsdCallback({ rawBody: xsdBody({ status: "-1" }), merchantId: MERCHANT, merchantSecret: SECRET, merchantScopeDigest: scope }),
     (error) => error.code === "payment_not_succeeded");
   // Query-interface success status "3" is not a callback success.
   assert.throws(
-    () => verifyXsdCallback({ rawBody: xsdBody({ status: "3" }), merchantId: MERCHANT, merchantSecret: SECRET }),
+    () => verifyXsdCallback({ rawBody: xsdBody({ status: "3" }), merchantId: MERCHANT, merchantSecret: SECRET, merchantScopeDigest: scope }),
     (error) => error.code === "payment_reconciliation_required");
   assert.throws(
-    () => verifyXsdCallback({ rawBody: xsdBody({ mchId: "other-merchant" }), merchantId: MERCHANT, merchantSecret: SECRET }),
+    () => verifyXsdCallback({ rawBody: xsdBody({ mchId: "other-merchant" }), merchantId: MERCHANT, merchantSecret: SECRET, merchantScopeDigest: scope }),
     (error) => error.code === "callback_body_invalid");
   assert.throws(
     () => verifyXsdCallback({ rawBody: xsdBody(), merchantId: MERCHANT, merchantSecret: "short" }),
@@ -133,28 +145,72 @@ async function paymentFixture(t) {
   for (const sql of [
     `CREATE TABLE platform_payment_orders (
       payment_order_ref TEXT PRIMARY KEY, account_id TEXT NOT NULL, offer_ref TEXT NOT NULL,
-      create_idempotency_key_digest TEXT NOT NULL, create_request_digest TEXT NOT NULL,
-      expected_paid_coin_units INTEGER NOT NULL, amount_minor INTEGER NOT NULL,
-      currency TEXT NOT NULL, status TEXT NOT NULL, latest_receipt_ref TEXT,
-      wallet_operation_ref TEXT, wallet_lot_ref TEXT,
+      create_idempotency_key_digest TEXT NOT NULL, create_request_digest TEXT NOT NULL
+        CHECK (length(create_request_digest)=64),
+      quote_version INTEGER NOT NULL CHECK (quote_version>0),
+      expected_paid_coin_units INTEGER NOT NULL CHECK (expected_paid_coin_units>0),
+      amount_minor INTEGER NOT NULL CHECK (amount_minor>0),
+      currency TEXT NOT NULL CHECK (length(currency)=3 AND currency=upper(currency)),
+      currency_exponent INTEGER NOT NULL CHECK (currency_exponent BETWEEN 0 AND 9),
+      quote_digest TEXT NOT NULL CHECK (length(quote_digest)=64),
+      adapter_key TEXT NOT NULL, payment_method TEXT NOT NULL,
+      merchant_binding_ref TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('created','entry_ready','pending',
+        'payment_verified','credited','failed_no_charge',
+        'reconciliation_required','expired')),
+      latest_receipt_ref TEXT, wallet_operation_ref TEXT, wallet_lot_ref TEXT,
+      provider_order_ref TEXT,
       expires_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-      UNIQUE(account_id, create_idempotency_key_digest))`,
+      UNIQUE(account_id, create_idempotency_key_digest),
+      CHECK (status<>'credited' OR (latest_receipt_ref IS NOT NULL
+        AND wallet_operation_ref IS NOT NULL AND wallet_lot_ref IS NOT NULL
+        AND provider_order_ref IS NOT NULL)))`,
     `CREATE TABLE platform_payment_receipts (
       receipt_ref TEXT PRIMARY KEY, payment_order_ref TEXT NOT NULL,
-      receipt_type TEXT NOT NULL, canonical_state TEXT NOT NULL,
-      provider_event_ref TEXT, event_dedupe_key_digest TEXT UNIQUE,
-      amount_minor INTEGER NOT NULL, currency TEXT NOT NULL, accepted_at TEXT NOT NULL)`,
+      attempt_ref TEXT NOT NULL, provider_request_ref TEXT NOT NULL,
+      receipt_type TEXT NOT NULL CHECK (receipt_type IN
+        ('create','query','capture','callback')),
+      canonical_state TEXT NOT NULL CHECK (canonical_state IN
+        ('entry_ready','pending','payment_succeeded','failed_no_charge',
+         'reconciliation_required')),
+      charge_certainty TEXT NOT NULL CHECK (charge_certainty IN
+        ('unknown','possibly_charged','confirmed_no_charge','confirmed_charged')),
+      provider_order_ref TEXT, provider_capture_ref TEXT, provider_event_ref TEXT,
+      event_dedupe_key_digest TEXT UNIQUE, merchant_scope_digest TEXT,
+      payload_digest TEXT, next_action_type TEXT, next_action_expires_at TEXT,
+      verification_result TEXT NOT NULL CHECK (verification_result IN
+        ('not_applicable','verified')),
+      amount_minor INTEGER NOT NULL CHECK (amount_minor>0),
+      currency TEXT NOT NULL, currency_exponent INTEGER NOT NULL,
+      expected_paid_coin_units INTEGER NOT NULL CHECK (expected_paid_coin_units>0),
+      accepted_at TEXT NOT NULL,
+      UNIQUE(provider_request_ref, receipt_type),
+      CHECK ((verification_result='not_applicable'
+          AND event_dedupe_key_digest IS NULL AND merchant_scope_digest IS NULL
+          AND payload_digest IS NULL)
+        OR (verification_result='verified'
+          AND canonical_state='payment_succeeded'
+          AND provider_order_ref IS NOT NULL AND provider_capture_ref IS NOT NULL
+          AND event_dedupe_key_digest IS NOT NULL
+          AND length(merchant_scope_digest)=64 AND length(payload_digest)=64)))`,
   ]) await f.db.prepare(sql).run();
   await f.db.prepare(
-    `INSERT INTO platform_payment_orders VALUES
-     ('payorder_test1','acct','offer1','key-1','digest',100,1000,'CNY','created',
-      NULL,NULL,NULL,?,?,?)`).bind(now, now, now).run();
+    `INSERT INTO platform_payment_orders(payment_order_ref,account_id,offer_ref,
+       create_idempotency_key_digest,create_request_digest,quote_version,
+       expected_paid_coin_units,amount_minor,currency,currency_exponent,
+       quote_digest,adapter_key,payment_method,merchant_binding_ref,status,
+       expires_at,created_at,updated_at)
+     VALUES('payorder_test1','acct','offer1','key-1',?,1,100,1000,'CNY',2,?,
+       'xsd_v1','alipay','xsd_production_primary','created',?,?,?)`)
+    .bind("e".repeat(64), "f".repeat(64), now, now, now).run();
   // Production-bound D1 carries no synthetic marker.
   await f.db.prepare("DELETE FROM checkout_candidate_marker").run();
   return f;
 }
 const xsdEnv = (db, over = {}) => prodEnv(db, {
-  XSD_MERCHANT_ID: MERCHANT, XSD_CALLBACK_SECRET: SECRET, ...over });
+  XSD_MERCHANT_ID: MERCHANT, XSD_CALLBACK_SECRET: SECRET,
+  XSD_MERCHANT_SCOPE_DIGEST: "d".repeat(64), XSD_PAYMENT_METHOD: "alipay",
+  ...over });
 const xsdRequest = (body) => new Request(
   "https://worker.invalid/v1/internal/recharge/callback/xsd",
   { method: "POST", body, headers: { "content-type": "application/x-www-form-urlencoded" } });
@@ -170,9 +226,26 @@ test("xsd callback credits once in production gate; replay and bad sign credit z
   assert.equal(bad.status, 401);
   assert.equal(await paidUnits(f.db), before);
 
+  const noScope = await handleXsdRechargeCallback(
+    xsdRequest(xsdBody()), xsdEnv(f.db, { XSD_MERCHANT_SCOPE_DIGEST: "" }));
+  assert.equal(noScope.status, 503);
+  assert.equal(await paidUnits(f.db), before);
+
   const ok = await handleXsdRechargeCallback(xsdRequest(xsdBody()), xsdEnv(f.db));
   assert.equal(ok.status, 200);
   assert.equal(await paidUnits(f.db), before + 100);
+  const receiptRow = await f.db.prepare(
+    "SELECT * FROM platform_payment_receipts WHERE payment_order_ref='payorder_test1'")
+    .first();
+  assert.equal(receiptRow.provider_capture_ref, "xsd-event-1");
+  assert.equal(receiptRow.verification_result, "verified");
+  assert.equal(receiptRow.charge_certainty, "confirmed_charged");
+  assert.equal(receiptRow.expected_paid_coin_units, 100);
+  assert.match(receiptRow.provider_request_ref, /^xsd_callback_[a-f0-9]{64}$/);
+  const orderRow = await f.db.prepare(
+    "SELECT provider_order_ref FROM platform_payment_orders WHERE payment_order_ref='payorder_test1'")
+    .first();
+  assert.equal(orderRow.provider_order_ref, "payorder_test1");
 
   const replay = await handleXsdRechargeCallback(xsdRequest(xsdBody()), xsdEnv(f.db));
   assert.equal(replay.status, 200);

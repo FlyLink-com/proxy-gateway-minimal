@@ -57,17 +57,54 @@ async function setup(t) {
       amount_minor INTEGER NOT NULL, currency TEXT NOT NULL, status TEXT NOT NULL)`,
     `CREATE TABLE platform_payment_orders (
       payment_order_ref TEXT PRIMARY KEY, account_id TEXT NOT NULL, offer_ref TEXT NOT NULL,
-      create_idempotency_key_digest TEXT NOT NULL, create_request_digest TEXT NOT NULL,
-      expected_paid_coin_units INTEGER NOT NULL, amount_minor INTEGER NOT NULL,
-      currency TEXT NOT NULL, status TEXT NOT NULL, latest_receipt_ref TEXT,
-      wallet_operation_ref TEXT, wallet_lot_ref TEXT,
+      create_idempotency_key_digest TEXT NOT NULL, create_request_digest TEXT NOT NULL
+        CHECK (length(create_request_digest)=64),
+      quote_version INTEGER NOT NULL CHECK (quote_version>0),
+      expected_paid_coin_units INTEGER NOT NULL CHECK (expected_paid_coin_units>0),
+      amount_minor INTEGER NOT NULL CHECK (amount_minor>0),
+      currency TEXT NOT NULL CHECK (length(currency)=3 AND currency=upper(currency)),
+      currency_exponent INTEGER NOT NULL CHECK (currency_exponent BETWEEN 0 AND 9),
+      quote_digest TEXT NOT NULL CHECK (length(quote_digest)=64),
+      adapter_key TEXT NOT NULL, payment_method TEXT NOT NULL,
+      merchant_binding_ref TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('created','entry_ready','pending',
+        'payment_verified','credited','failed_no_charge',
+        'reconciliation_required','expired')),
+      latest_receipt_ref TEXT, wallet_operation_ref TEXT, wallet_lot_ref TEXT,
+      provider_order_ref TEXT,
       expires_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-      UNIQUE(account_id, create_idempotency_key_digest))`,
+      UNIQUE(account_id, create_idempotency_key_digest),
+      CHECK (status<>'credited' OR (latest_receipt_ref IS NOT NULL
+        AND wallet_operation_ref IS NOT NULL AND wallet_lot_ref IS NOT NULL
+        AND provider_order_ref IS NOT NULL)))`,
     `CREATE TABLE platform_payment_receipts (
       receipt_ref TEXT PRIMARY KEY, payment_order_ref TEXT NOT NULL,
-      receipt_type TEXT NOT NULL, canonical_state TEXT NOT NULL,
-      provider_event_ref TEXT, event_dedupe_key_digest TEXT UNIQUE,
-      amount_minor INTEGER NOT NULL, currency TEXT NOT NULL, accepted_at TEXT NOT NULL)`,
+      attempt_ref TEXT NOT NULL, provider_request_ref TEXT NOT NULL,
+      receipt_type TEXT NOT NULL CHECK (receipt_type IN
+        ('create','query','capture','callback')),
+      canonical_state TEXT NOT NULL CHECK (canonical_state IN
+        ('entry_ready','pending','payment_succeeded','failed_no_charge',
+         'reconciliation_required')),
+      charge_certainty TEXT NOT NULL CHECK (charge_certainty IN
+        ('unknown','possibly_charged','confirmed_no_charge','confirmed_charged')),
+      provider_order_ref TEXT, provider_capture_ref TEXT, provider_event_ref TEXT,
+      event_dedupe_key_digest TEXT UNIQUE, merchant_scope_digest TEXT,
+      payload_digest TEXT, next_action_type TEXT, next_action_expires_at TEXT,
+      verification_result TEXT NOT NULL CHECK (verification_result IN
+        ('not_applicable','verified')),
+      amount_minor INTEGER NOT NULL CHECK (amount_minor>0),
+      currency TEXT NOT NULL, currency_exponent INTEGER NOT NULL,
+      expected_paid_coin_units INTEGER NOT NULL CHECK (expected_paid_coin_units>0),
+      accepted_at TEXT NOT NULL,
+      UNIQUE(provider_request_ref, receipt_type),
+      CHECK ((verification_result='not_applicable'
+          AND event_dedupe_key_digest IS NULL AND merchant_scope_digest IS NULL
+          AND payload_digest IS NULL)
+        OR (verification_result='verified'
+          AND canonical_state='payment_succeeded'
+          AND provider_order_ref IS NOT NULL AND provider_capture_ref IS NOT NULL
+          AND event_dedupe_key_digest IS NOT NULL
+          AND length(merchant_scope_digest)=64 AND length(payload_digest)=64)))`,
     `CREATE TABLE platform_referral_policies (
       policy_ref TEXT NOT NULL, version INTEGER NOT NULL, effective_at TEXT NOT NULL UNIQUE,
       policy_json TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(policy_ref, version))`,
@@ -191,6 +228,28 @@ test("recharge order + synthetic callback credits once; replay and bad signature
     `SELECT sum(available_units) AS units FROM platform_coin_lots
      WHERE wallet_ref='wallet' AND coin_type='paid_coins'`).first();
   assert.equal(paid.units, 130); // 30 fixture + 100 credited, once
+  // Real D1 column set is filled (runbook blocker 6): synthetic
+  // rehearsal is labelled synthetic_fixture, never production.
+  const orderRow = await db.prepare(
+    "SELECT * FROM platform_payment_orders WHERE payment_order_ref=?")
+    .bind(paymentOrder.ref).first();
+  assert.equal(orderRow.quote_version, 1);
+  assert.equal(orderRow.currency_exponent, 2);
+  assert.match(orderRow.quote_digest, /^[a-f0-9]{64}$/);
+  assert.equal(orderRow.adapter_key, "synthetic_fixture");
+  assert.equal(orderRow.merchant_binding_ref, "synthetic_fixture");
+  assert.equal(orderRow.provider_order_ref, paymentOrder.ref);
+  const receiptRow = await db.prepare(
+    "SELECT * FROM platform_payment_receipts WHERE payment_order_ref=?")
+    .bind(paymentOrder.ref).first();
+  assert.match(receiptRow.attempt_ref, /^attempt_callback:/);
+  assert.match(receiptRow.provider_request_ref, /^synthetic_callback_[a-f0-9]{64}$/);
+  assert.equal(receiptRow.charge_certainty, "confirmed_charged");
+  assert.equal(receiptRow.verification_result, "verified");
+  assert.equal(receiptRow.currency_exponent, 2);
+  assert.equal(receiptRow.expected_paid_coin_units, 100);
+  assert.match(receiptRow.merchant_scope_digest, /^[a-f0-9]{64}$/);
+  assert.match(receiptRow.payload_digest, /^[a-f0-9]{64}$/);
 });
 
 test("first-recharge referral accrues pending, settles available, refund reverses", async (t) => {
@@ -286,10 +345,14 @@ test("legacy loaded order and receipt digests replay-hit under production codec"
     key, table: "platform_payment_orders",
     column: "create_idempotency_key", raw: "recharge-key-legacy",
   });
-  await db.prepare(`INSERT INTO platform_payment_orders VALUES
-    ('payorder_legacy','acct','recharge100',?,?,100,1000,'CNY','created',
-     NULL,NULL,NULL,?,?,?)`)
-    .bind(orderDigest, requestDigest, now, now, now).run();
+  await db.prepare(`INSERT INTO platform_payment_orders(payment_order_ref,
+      account_id,offer_ref,create_idempotency_key_digest,create_request_digest,
+      quote_version,expected_paid_coin_units,amount_minor,currency,
+      currency_exponent,quote_digest,adapter_key,payment_method,
+      merchant_binding_ref,status,expires_at,created_at,updated_at)
+    VALUES('payorder_legacy','acct','recharge100',?,?,1,100,1000,'CNY',2,?,
+      'xsd_v1','alipay','xsd_production_primary','created',?,?,?)`)
+    .bind(orderDigest, requestDigest, "a".repeat(64), now, now, now).run();
   const replay = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, "recharge-key-legacy"),
     env, options);
@@ -301,9 +364,17 @@ test("legacy loaded order and receipt digests replay-hit under production codec"
     key, table: "platform_payment_receipts",
     column: "event_dedupe_key", raw: "evt-legacy",
   });
-  await db.prepare(`INSERT INTO platform_payment_receipts VALUES
-    ('payreceipt_legacy','payorder_legacy','callback','payment_succeeded',
-     'evt-legacy',?,1000,'CNY',?)`).bind(receiptDigest, now).run();
+  await db.prepare(`INSERT INTO platform_payment_receipts(receipt_ref,
+      payment_order_ref,attempt_ref,provider_request_ref,receipt_type,
+      canonical_state,charge_certainty,provider_order_ref,provider_capture_ref,
+      provider_event_ref,event_dedupe_key_digest,merchant_scope_digest,
+      payload_digest,verification_result,amount_minor,currency,
+      currency_exponent,expected_paid_coin_units,accepted_at)
+    VALUES('payreceipt_legacy','payorder_legacy','attempt_callback:legacy',
+      'xsd_callback_legacy','callback','payment_succeeded','confirmed_charged',
+      'payorder_legacy','evt-legacy','evt-legacy',?,?,?,'verified',
+      1000,'CNY',2,100,?)`)
+    .bind(receiptDigest, "b".repeat(64), "c".repeat(64), now).run();
   const fields = {
     paymentOrderRef: "payorder_legacy", providerEventRef: "evt-legacy",
     amountMinor: 1000, currency: "CNY",

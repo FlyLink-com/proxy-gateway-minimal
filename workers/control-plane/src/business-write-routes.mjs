@@ -100,6 +100,7 @@ const DOMAIN_STATUS = new Map([
   ["payment_not_succeeded", 409],
   ["payment_reconciliation_required", 409],
   ["receipt_codec_invalid", 503],
+  ["payment_config_invalid", 503],
   ["invalid_quote_request", 400],
   ["order_not_found", 404],
   ["order_scope_denied", 403],
@@ -371,6 +372,18 @@ export async function handleSchedulerTick(request, env, options) {
   }
 }
 
+
+// XSD payment config from env (names only; values are non-secret
+// config mirroring BWH state.mjs assembly). Payment method must
+// match BWH PLATFORM_XSD_PAYMENT_METHOD; never guessed. Absent
+// method leaves synthetic rehearsal labelled synthetic_fixture.
+function xsdPaymentConfig(env) {
+  const method = env?.XSD_PAYMENT_METHOD;
+  if (method === undefined || method === null || method === "") return null;
+  return { adapterKey: "xsd_v1", paymentMethod: method,
+    merchantBindingRef: "xsd_production_primary" };
+}
+
 // POST /v1/me/recharge/orders { offerRef } — synthetic catalog only.
 export async function handleCreateRechargeOrder(request, env, options) {
   const gate = await gatedWrite(request, env, options, "offerRef");
@@ -383,6 +396,7 @@ export async function handleCreateRechargeOrder(request, env, options) {
       offerRef: gate.value, idempotencyKey: gate.idempotencyKey,
       identity: gate.identity,
       receiptCodec: moneyReceiptCodecFromEnv(env),
+      paymentConfig: xsdPaymentConfig(env),
     });
     return jsonResponse(result.replayed ? 200 : 201,
       { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
@@ -653,6 +667,7 @@ export async function handleXsdRechargeCallback(request, env) {
       rawBody,
       merchantId: env.XSD_MERCHANT_ID,
       merchantSecret: env.XSD_CALLBACK_SECRET,
+      merchantScopeDigest: env.XSD_MERCHANT_SCOPE_DIGEST,
     });
     const { acceptRechargeCallbackIsolated } = await import(
       "./commerce/recharge-referral-refund-isolated.mjs");
@@ -663,6 +678,8 @@ export async function handleXsdRechargeCallback(request, env) {
       amountMinor: fact.amountMinor, currency: fact.currency,
       verifiedBy: "xsd",
       receiptCodec: moneyReceiptCodecFromEnv(env),
+      verifiedFact: fact,
+      paymentConfig: xsdPaymentConfig(env),
     });
     return jsonResponse(200,
       { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
