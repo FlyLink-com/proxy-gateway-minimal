@@ -53,7 +53,7 @@ export function parseXsdAmountMinor(value) {
 
 // Verify a raw form body. Returns the crediting fact for a
 // succeeded payment; throws a coded error otherwise (zero credit).
-export function verifyXsdCallback({ rawBody, merchantId, merchantSecret }) {
+export function verifyXsdCallback({ rawBody, merchantId, merchantSecret, merchantScopeDigest }) {
   if (typeof merchantSecret !== "string" || merchantSecret.length < 16) {
     reject("callback_secret_required");
   }
@@ -91,13 +91,30 @@ export function verifyXsdCallback({ rawBody, merchantId, merchantSecret }) {
     // Pending / failed / unknown: verified but not creditable.
     reject(fields.status === "-1" ? "payment_not_succeeded" : "payment_reconciliation_required");
   }
+  // Verified fact mirrors BWH decodeVerifiedXsdCallback: provider
+  // order ref is our order ref, capture ref is partnerorderid,
+  // event dedupe key is xsd_sha256(scope + NUL + capture) so a
+  // pre-switch loaded receipt replay-hits under the legacy digest,
+  // payload digest is sha256 of the raw form body. The merchant
+  // scope digest is injected config (BWH
+  // PLATFORM_XSD_MERCHANT_SCOPE_DIGEST); absent/invalid fails
+  // closed before any crediting.
+  if (typeof merchantScopeDigest !== "string"
+      || !/^[a-f0-9]{64}$/.test(merchantScopeDigest)) {
+    reject("callback_secret_required");
+  }
   return {
     paymentOrderRef: fields.mch_order_no,
-    // Dedupe key: provider order id is unique per payment; replaying
-    // the same callback returns the credited result, a conflicting
-    // amount under the same event conflicts in the crediting batch.
-    providerEventRef: `xsd_callback_${fields.partnerorderid}`,
+    providerOrderRef: fields.mch_order_no,
+    providerCaptureRef: fields.partnerorderid,
+    providerEventRef: fields.partnerorderid,
+    eventDedupeKey: "xsd_" + createHash("sha256")
+      .update(`${merchantScopeDigest}\0${fields.partnerorderid}`, "utf8")
+      .digest("hex"),
+    merchantScopeDigest,
+    payloadDigest: createHash("sha256").update(rawBody, "utf8").digest("hex"),
     amountMinor,
     currency: "CNY",
+    currencyExponent: 2,
   };
 }

@@ -15,8 +15,8 @@ enabling business writes, production data changes, or real payment.
 Money switch remains NO-GO until every blocker below is cleared and Yi
 gives a separate explicit go for the switch step itself.
 
-Baseline: master `8f9f1ddd` (#1014 runbook + #1015 relay handler /
-digest wiring) deployed 2026-12-09 (Worker version 14;
+Baseline: master `56e7592e` (#1016 recharge digest-column switch)
+deployed 2026-12-09 (Worker version 15;
 BWH/frontends/relay had no runtime diff). Business writes remain
 closed at every layer (Worker production gate, BFF write proxy,
 relay write whitelist, XSD callback ingress).
@@ -44,18 +44,27 @@ relay write whitelist, XSD callback ingress).
   `appliedDiscountBasisPoints=0`.
 - Key custody rules in `docs/MONEY_BATCH_KEY_CUSTODY_2026-12-08.md`.
   Document only; production keys are not placed by it.
-- Recharge digest-column switch (prep6 Draft): payment order and
-  receipt runtime queries/inserts use
+- Recharge digest-column switch (#1016 merged, deployed closed):
+  payment order and receipt runtime queries/inserts use
   `create_idempotency_key_digest` / `event_dedupe_key_digest`
   with codec dual-read [runtime, legacy]; synthetic fallback
   writes the fixture digest. Plaintext keys no longer enter D1
-  payment tables from this code path. Not merged, not deployed.
+  payment tables from this code path.
+- Recharge insert-column completion (prep9 Draft): order/receipt
+  inserts fill the full real D1 column set (blocker 6 values from
+  the BWH payment-store contract; synthetic rehearsal labelled
+  `synthetic_fixture`). XSD verified fact carries provider
+  order/capture refs, merchant-scope + payload digests and the
+  BWH event dedupe key; missing scope digest fails closed.
+  Synthetic tests run against the real column set with the
+  credited/verified CHECK constraints. Not merged, not deployed.
 
 ## Blockers before switch
 
 1. Deploy latest master with writes still closed: DONE
-   2026-12-09 (`8f9f1ddd`, Worker version 14, bindings preserved,
-   probes closed). No longer a blocker.
+   2026-12-09 (`56e7592e`, Worker version 15, bindings preserved,
+   probes closed). No longer a blocker. Each later prep merge
+   repeats this step with writes still closed.
 2. Relay deployment implements the money-entry contract verbatim
    (write + callback ingress). Today relay write path returns 404.
    Deploying it still does not open writes while the Worker gate and
@@ -88,20 +97,28 @@ relay write whitelist, XSD callback ingress).
    Preserve NULL payment-receipt keys (118/133 NULL); lease
    columns are all NULL and load directly; D1 coin-receipt 2 rows
    stay isolated, BWH rows are source of truth, key overlap is 0.
-   Remaining code gap before recharge writes can cut over: the
-   isolated recharge inserts do not yet fill every NOT NULL
-   column of the real D1 payment tables (orders:
-   `quote_version`, `currency_exponent`, `quote_digest`,
-   `adapter_key`, `payment_method`, `merchant_binding_ref`;
-   receipts: `attempt_ref`, `provider_request_ref`,
-   `charge_certainty`, `verification_result`,
-   `currency_exponent`, `expected_paid_coin_units`, plus the
-   verified-receipt check fields `provider_order_ref` /
-   `provider_capture_ref` / `merchant_scope_digest` /
-   `payload_digest`, and credited orders require
-   `provider_order_ref`). Values/semantics come from the BWH
-   payment store contract; do not fabricate merchant binding or
-   provider refs in preparation.
+   Insert-column completion is prepared in the prep9 Draft:
+   order inserts fill `quote_version` 1, `currency_exponent` 2,
+   canonical `quote_digest`, `adapter_key` `xsd_v1`,
+   `merchant_binding_ref` `xsd_production_primary` and a
+   configured `payment_method` (BWH
+   `PLATFORM_XSD_PAYMENT_METHOD`, alipay or wechat_pay; never
+   guessed, synthetic rehearsal labelled `synthetic_fixture`);
+   receipt inserts fill `attempt_ref`, `provider_request_ref`
+   (`xsd_callback_` + payload digest), `charge_certainty`
+   `confirmed_charged`, `verification_result` `verified`,
+   `currency_exponent`, `expected_paid_coin_units` and the
+   verified fields `provider_order_ref` / `provider_capture_ref`
+   / `merchant_scope_digest` / `payload_digest`; credited orders
+   set `provider_order_ref`. Remaining production gap beyond
+   inserts: recharge order creation still reads the synthetic
+   fixture offer table under the synthetic-only gate and the
+   Worker has no XSD create-entry client (BWH adapter create
+   returns the payment entry URL), so post-switch new orders
+   cannot yet be created or entered from the Worker. That port
+   (injected catalog + XSD create client + production gate for
+   the create route) is its own preparation step; do not open
+   the create route on fixture data.
 7. Decisions: all four plus the digest construction decided by Yi
    2026-12-09 (next section); no decision blocker remains.
 
@@ -246,6 +263,14 @@ only; values never enter chat, files, logs or receipts.
       sourced from 1Password `gccltd.co` by pipe only; 1Password
       service account is read-only, new entries are created by Yi
       interactively.
+- [ ] `XSD_MERCHANT_SCOPE_DIGEST`: Worker env, 64 lowercase hex,
+      same value as BWH `PLATFORM_XSD_MERCHANT_SCOPE_DIGEST`
+      (pipe only, presence/length in reports). Absent/invalid
+      XSD callback fails closed with zero credit (prep9).
+- [ ] `XSD_PAYMENT_METHOD`: Worker env, `alipay` or
+      `wechat_pay`, same value as BWH
+      `PLATFORM_XSD_PAYMENT_METHOD`; non-secret config, read
+      from BWH config at landing, never guessed.
 - [ ] Receipt HMAC key: production key generated and custodied
       per `docs/MONEY_BATCH_KEY_CUSTODY_2026-12-08.md`, wired as
       the Worker receipt codec with dual-read list (write new,
@@ -299,13 +324,15 @@ or logs) and Worker receipt codec. Rotation: write new key, read
 old+new; historical digest columns are never rewritten. Never
 load plaintext into a digest column, never load the synthetic
 stand-in expecting runtime replay to hit. Recharge query switch
-prepared in the prep6 Draft: order create/replay and callback
-prior/guard/replay all read the digest columns via the codec
-read list, inserts write the runtime digest, routes inject
+merged in #1016 and deployed closed: order create/replay and
+callback prior/guard/replay all read the digest columns via the
+codec read list, inserts write the runtime digest, routes inject
 `moneyReceiptCodecFromEnv(env)`; legacy loaded order/receipt
-replay-hit is covered by a synthetic test. Still not merged or
-deployed, and the NOT NULL insert-column gap in blocker 6
-remains.
+replay-hit is covered by a synthetic test. The NOT NULL
+insert-column gap is prepared in the prep9 Draft (blocker 6);
+the XSD event dedupe raw key there is the BWH
+`xsd_sha256(scope + NUL + capture)` value, so loaded receipts
+replay-hit under the legacy digest.
 
 ## Appendix F: freeze and load rehearsal checklist (not executed)
 
@@ -332,14 +359,21 @@ contents read or copied.
       and discards the load; after D1 money writes, forward repair
       only.
 
-## Appendix G: remaining go checklist (prep6, 2026-12-09)
+## Appendix G: remaining go checklist (prep9, 2026-12-09)
 
 No item below is executed by preparation. Each needs Yi's
 separate explicit go for that step; business writes stay closed
 until the switch step itself.
 
-- [ ] Merge + deploy prep6 recharge digest-column switch (writes
+- [x] Merge + deploy prep6 recharge digest-column switch (#1016,
+      Worker version 15, writes still closed, probes closed).
+- [ ] Merge + deploy prep9 insert-column completion (writes
       still closed), then re-probe closed state.
+- [ ] Production recharge order creation port: injected catalog
+      (not fixture table), XSD create-entry client, production
+      gate for the create route; synthetic test against the real
+      column set. Until then new post-switch orders cannot be
+      created/entered from the Worker.
 - [ ] Relay本体部署: adopt `relay-money-handler.mjs` in the
       Vercel relay project per Appendix D; probe matrix closed
       (non-whitelist/query/GET 404, bad ingress 401, whitelisted
@@ -354,13 +388,14 @@ until the switch step itself.
       `MONEY_DIGEST_HMAC_KEY` (>=32 chars, custodied, same key
       to load transform by pipe and Worker codec),
       `XSD_MERCHANT_ID` / `XSD_CALLBACK_SECRET` from 1Password
-      `gccltd.co` by pipe; relay ingress + Access token in Vercel
+      `gccltd.co` by pipe, `XSD_MERCHANT_SCOPE_DIGEST` +
+      `XSD_PAYMENT_METHOD` matching BWH config by pipe; relay
+      ingress + Access token in Vercel
       env. 1Password service account is read-only; new entries
       are Yi interactive. Values never in chat/files/logs.
-- [ ] Recharge insert-column completion (blocker 6): fill real
-      D1 NOT NULL payment order/receipt columns from the BWH
-      payment-store contract semantics; synthetic test against
-      the real column set before any production gate opening.
+- [ ] Recharge insert-column completion (blocker 6): prepared
+      in prep9 Draft with synthetic tests against the real
+      column set; merge + deploy closed is the remaining step.
 - [ ] 冻结装载: Appendix F verbatim. Freeze BWH money writes
       AND expiry scheduler, probe both, drain, recount (708
       last count; recount governs), load with Appendix E
@@ -371,7 +406,7 @@ until the switch step itself.
       three-way reconciliation. After D1 money writes, forward
       repair only.
 
-Decision needed from Yi: none new in prep6. The insert-column
-values are an engineering contract read from BWH code, not a
-product decision; if any value cannot be sourced from that
-contract, stop and list it rather than fabricating it.
+Decision needed from Yi: none new in prep9. Insert-column values
+are an engineering contract read from BWH code; the payment
+method and merchant scope digest are config values copied from
+BWH at landing, not product decisions and never guessed.

@@ -20,7 +20,7 @@
 // batch. Callback verification is a synthetic HMAC fixture scheme,
 // not a payment provider integration.
 
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
 import { WriterAuthorityRepository, WriterAuthorityError } from "../writer-authority.mjs";
 import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
@@ -48,6 +48,46 @@ async function digestKeys(codec, method, scope, raw, fallbackKind) {
   }
   return { write: keys.write, readJson: JSON.stringify(keys.read) };
 }
+
+
+// Real D1 payment-table column completion (runbook blocker 6).
+// Values mirror the BWH payment-store contract
+// (server/services/platform/payment-store.mjs +
+// payment-recharge-offer-catalog.mjs + state.mjs XSD assembly):
+// quote_version 1 / currency_exponent 2 from the production CNY
+// price book, quote_digest = sha256 of the canonical offer JSON,
+// adapter xsd_v1, merchant binding xsd_production_primary, and a
+// payment method that must come from configuration
+// (PLATFORM_XSD_PAYMENT_METHOD on BWH) -- never guessed here.
+// Synthetic rehearsal without injected config is labelled
+// synthetic_fixture so a fixture row can never pose as production.
+const SAFE_REF = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const sha256 = (value) => createHash("sha256").update(value, "utf8").digest("hex");
+function paymentConfig(config, gateMode) {
+  if (config === null || config === undefined) {
+    if (gateMode === "production") reject("payment_config_invalid");
+    return { adapterKey: "synthetic_fixture", paymentMethod: "alipay",
+      merchantBindingRef: "synthetic_fixture" };
+  }
+  const { adapterKey, paymentMethod, merchantBindingRef } = config;
+  if (!SAFE_REF.test(adapterKey ?? "") || !SAFE_REF.test(merchantBindingRef ?? "")
+      || !["alipay", "wechat_pay"].includes(paymentMethod)) {
+    reject("payment_config_invalid");
+  }
+  return { adapterKey, paymentMethod, merchantBindingRef };
+}
+function quoteDigest(offer, gateMode) {
+  return sha256(JSON.stringify({
+    offerRef: offer.offer_ref, quoteVersion: 1,
+    paidCoinUnits: offer.paid_coin_units, amountMinor: offer.amount_minor,
+    currency: offer.currency, currencyExponent: 2,
+    environment: gateMode === "production" ? "production" : "sandbox",
+  }));
+}
+// BWH coordinator providerRef: kind + ":" + sha256(JSON.stringify(
+// orderRef)).slice(0,48).
+const attemptRefFor = (orderRef) =>
+  "attempt_callback:" + sha256(JSON.stringify(orderRef)).slice(0, 48);
 
 async function assertIsolated(db, epoch, gateMode = "synthetic") {
   try { await assertGateMarker(db, gateMode); }
@@ -136,7 +176,7 @@ function creditStatements(f, {
 // offer catalog. Amounts never come from the request body.
 export async function createRechargeOrderIsolated({
   db, epoch, accountId, offerRef, idempotencyKey, identity = null, gateMode = "synthetic",
-  receiptCodec = null,
+  receiptCodec = null, paymentConfig: config = null,
 }) {
   await assertIsolated(db, epoch, gateMode);
   if (typeof idempotencyKey !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey)) {
@@ -146,6 +186,8 @@ export async function createRechargeOrderIsolated({
     "SELECT * FROM checkout_fixture_recharge_offers WHERE offer_ref=? AND status='published'")
     .bind(offerRef).first().catch(() => null);
   if (!offer) reject("offer_unavailable");
+  if (offer.currency !== "CNY") reject("offer_unavailable");
+  const pay = paymentConfig(config, gateMode);
   const requestDigest = digest("create_recharge_order", accountId + "\0" + offerRef);
   const keys = await digestKeys(receiptCodec, "paymentOrder",
     "portal:" + accountId, idempotencyKey, "create_recharge_order_key");
@@ -166,17 +208,22 @@ export async function createRechargeOrderIsolated({
   try {
     await f.batch([
       s(`INSERT INTO platform_payment_orders(payment_order_ref,account_id,offer_ref,
-        create_idempotency_key_digest,create_request_digest,expected_paid_coin_units,
-        amount_minor,currency,status,expires_at,created_at,updated_at)
-        SELECT ?,?,?,?,?,?,?,?,CASE WHEN ${markerGuard(gateMode)}
+        create_idempotency_key_digest,create_request_digest,quote_version,
+        expected_paid_coin_units,amount_minor,currency,currency_exponent,
+        quote_digest,adapter_key,payment_method,merchant_binding_ref,status,
+        latest_receipt_ref,wallet_operation_ref,wallet_lot_ref,provider_order_ref,
+        expires_at,created_at,updated_at)
+        SELECT ?,?,?,?,?,1,?,?,?,2,?,?,?,?,CASE WHEN ${markerGuard(gateMode)}
         AND EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')
         AND (${ident.sql})
         AND EXISTS(SELECT 1 FROM checkout_fixture_recharge_offers
           WHERE offer_ref=? AND status='published'
             AND paid_coin_units=? AND amount_minor=? AND currency=?)
-        THEN 'created' ELSE NULL END,?,?,?`,
+        THEN 'created' ELSE NULL END,NULL,NULL,NULL,NULL,?,?,?`,
         paymentOrderRef, accountId, offerRef, keys.write, requestDigest,
         offer.paid_coin_units, offer.amount_minor, offer.currency,
+        quoteDigest(offer, gateMode), pay.adapterKey, pay.paymentMethod,
+        pay.merchantBindingRef,
         accountId, ...ident.args, offerRef, offer.paid_coin_units,
         offer.amount_minor, offer.currency, expiresAt, at, at),
     ]);
@@ -208,7 +255,7 @@ export function syntheticCallbackSignature(secret, fields) {
 export async function acceptRechargeCallbackIsolated({
   db, epoch, paymentOrderRef, providerEventRef, amountMinor, currency,
   signature, secret, gateMode = "synthetic", verifiedBy = null,
-  receiptCodec = null,
+  receiptCodec = null, verifiedFact = null, paymentConfig: config = null,
 }) {
   await assertIsolated(db, epoch, gateMode);
   // verifiedBy="xsd": the route already verified the XSD MD5 form
@@ -229,8 +276,47 @@ export async function acceptRechargeCallbackIsolated({
     "SELECT * FROM platform_payment_orders WHERE payment_order_ref=?")
     .bind(paymentOrderRef).first();
   if (!order) reject("payment_order_not_found");
+  // Verified-fact completion (BWH acceptVerifiedPayment contract):
+  // provider order/capture refs, merchant scope + payload digests.
+  // XSD fact comes from verifyXsdCallback + injected scope digest;
+  // missing/invalid fact in production fails closed, zero credit.
+  // Synthetic rehearsal derives labelled synthetic digests only.
+  let fact = verifiedFact;
+  if (verifiedBy === "xsd") {
+    const hex64 = /^[a-f0-9]{64}$/;
+    if (!fact || !SAFE_REF.test(fact.providerOrderRef ?? "")
+        || !SAFE_REF.test(fact.providerCaptureRef ?? "")
+        || !hex64.test(fact.merchantScopeDigest ?? "")
+        || !hex64.test(fact.payloadDigest ?? "")
+        || typeof fact.eventDedupeKey !== "string" || !fact.eventDedupeKey) {
+      reject("callback_secret_required");
+    }
+    if (order.adapter_key && order.adapter_key !== "xsd_v1") reject("payment_event_conflict");
+    if (order.merchant_binding_ref
+        && order.merchant_binding_ref !== "xsd_production_primary") {
+      reject("payment_event_conflict");
+    }
+    if (config && order.payment_method
+        && order.payment_method !== paymentConfig(config, gateMode).paymentMethod) {
+      reject("payment_event_conflict");
+    }
+  } else if (!fact) {
+    fact = {
+      providerOrderRef: paymentOrderRef,
+      providerCaptureRef: providerEventRef,
+      merchantScopeDigest: sha256("synthetic-merchant-scope"),
+      payloadDigest: sha256([paymentOrderRef, providerEventRef,
+        amountMinor, currency].join("\0")),
+      eventDedupeKey: providerEventRef,
+    };
+  }
+  if (order.provider_order_ref
+      && order.provider_order_ref !== fact.providerOrderRef) {
+    reject("payment_event_conflict");
+  }
+  const dedupeRaw = fact.eventDedupeKey;
   const keys = await digestKeys(receiptCodec, "paymentReceipt",
-    "provider-event", providerEventRef, "payment_event");
+    "provider-event", dedupeRaw, "payment_event");
   const prior = await db.prepare(
     `SELECT * FROM platform_payment_receipts
        WHERE event_dedupe_key_digest IN (SELECT value FROM json_each(?))`)
@@ -251,7 +337,7 @@ export async function acceptRechargeCallbackIsolated({
   }
   const wallet = await walletOf(db, order.account_id);
   const at = new Date().toISOString();
-  const settlementRef = "payment_settlement_" + digest("settlement", providerEventRef).slice(0, 32);
+  const settlementRef = "payment_settlement_" + digest("settlement", dedupeRaw).slice(0, 32);
   const f = createEpochFencedD1(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   const credit = creditStatements(f, {
@@ -276,15 +362,26 @@ export async function acceptRechargeCallbackIsolated({
     await f.batch([
       ...credit.statements,
       s(`INSERT INTO platform_payment_receipts(receipt_ref,payment_order_ref,
-        receipt_type,canonical_state,provider_event_ref,event_dedupe_key_digest,
-        amount_minor,currency,accepted_at)
-        VALUES(?,?,'callback','payment_succeeded',?,?,?,?,?)`,
-        receiptRef, paymentOrderRef, providerEventRef, keys.write,
-        amountMinor, currency, at),
+        attempt_ref,provider_request_ref,receipt_type,canonical_state,
+        charge_certainty,provider_order_ref,provider_capture_ref,
+        provider_event_ref,event_dedupe_key_digest,merchant_scope_digest,
+        payload_digest,next_action_type,next_action_expires_at,
+        verification_result,amount_minor,currency,currency_exponent,
+        expected_paid_coin_units,accepted_at)
+        VALUES(?,?,?,?,'callback','payment_succeeded','confirmed_charged',
+          ?,?,?,?,?,?,NULL,NULL,'verified',?,?,2,?,?)`,
+        receiptRef, paymentOrderRef, attemptRefFor(paymentOrderRef),
+        (verifiedBy === "xsd" ? "xsd_callback_" : "synthetic_callback_")
+          + fact.payloadDigest,
+        fact.providerOrderRef, fact.providerCaptureRef, providerEventRef,
+        keys.write, fact.merchantScopeDigest, fact.payloadDigest,
+        amountMinor, currency, order.expected_paid_coin_units, at),
       s(`UPDATE platform_payment_orders SET status='credited',latest_receipt_ref=?,
-        wallet_operation_ref=?,wallet_lot_ref=?,updated_at=?
+        wallet_operation_ref=?,wallet_lot_ref=?,
+        provider_order_ref=COALESCE(provider_order_ref,?),updated_at=?
         WHERE payment_order_ref=?`,
-        receiptRef, credit.operationRef, credit.lotRef, at, paymentOrderRef),
+        receiptRef, credit.operationRef, credit.lotRef,
+        fact.providerOrderRef, at, paymentOrderRef),
     ]);
   } catch (error) {
     if (error instanceof WriterAuthorityError) throw error;
