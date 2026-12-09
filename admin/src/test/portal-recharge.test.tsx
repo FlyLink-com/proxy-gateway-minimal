@@ -1736,6 +1736,64 @@ describe("Portal recharge interaction", () => {
     }
   });
 
+  test("keeps the Alipay payment entry across settlement polls whose readback omits it", async () => {
+    vi.useFakeTimers();
+    try {
+      const createdOrder: PortalRechargeOrder = {
+        ...rechargeOrder("entry_ready"),
+        adapterKey: "xsd_v1",
+        paymentMethod: "alipay",
+        currency: "CNY",
+        nextAction: {
+          type: "redirect",
+          url: "https://www.xsd8866.com/pay/example",
+          expiresAt: "2026-08-01T00:10:00.000Z",
+        },
+      };
+      // Read projections never carry the transient entry URL.
+      const readbackOrder: PortalRechargeOrder = { ...createdOrder, nextAction: null };
+      const paymentRedirect = vi.fn();
+      const client: PortalRechargeClient = {
+        listOffers: vi.fn(async () => [OFFER]),
+        listOrders: vi.fn(async () => []),
+        createOrder: vi.fn(async () => createdOrder),
+        getOrder: vi.fn(async () => readbackOrder),
+        captureOrder: vi.fn(async () => rechargeOrder("pending")),
+      };
+
+      render(createElement(RechargeHarness, {
+        client,
+        paymentRedirect,
+        refreshWallet: vi.fn(),
+      }));
+
+      await act(async () => { await Promise.resolve(); });
+      fireEvent.click(screen.getByRole("button", { name: "Recharge Coins" }));
+      fireEvent.click(screen.getByRole("button", {
+        name: "Create order and pay for 30 Coins, USD 1.00, option 1",
+      }));
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.getByRole("button", {
+        name: "Pay with Alipay, continue this recharge",
+      })).toBeInTheDocument();
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(4_100); });
+
+      expect(client.getOrder).toHaveBeenCalledTimes(2);
+      expect(paymentRedirect).not.toHaveBeenCalled();
+      // The QR code is gated on the same canPay entry; it must not
+      // vanish (or degrade to "start a new recharge") after polling.
+      expect(screen.getByRole("button", {
+        name: "Pay with Alipay, continue this recharge",
+      })).toBeInTheDocument();
+      expect(screen.queryByRole("button", {
+        name: "Start a new recharge",
+      })).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("stops successful non-terminal settlement polling at the two minute deadline", async () => {
     vi.useFakeTimers();
     try {
