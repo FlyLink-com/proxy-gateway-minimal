@@ -450,21 +450,37 @@ export default {
     // open -> accrue missed first recharges and settle due rewards.
     // Gate resolution fails closed; no cron trigger is configured
     // until the batch switch is separately approved.
-    if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
-        && env.REFERRAL_WRITE_PRODUCTION_ENABLED === "true"
-        && env.CONTROL_DB) {
-      try {
-        const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
-        const gate = await resolveMoneyWriteGate(env, {
-          allowProduction: true,
-          productionFlag: "REFERRAL_WRITE_PRODUCTION_ENABLED",
-        });
-        const { runReferralTickIsolated } = await import(
-          "./commerce/recharge-referral-refund-isolated.mjs");
-        ctx.waitUntil(runReferralTickIsolated({
-          db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
-        }));
-      } catch { /* fail closed: no tick on gate mismatch */ }
+    if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production" && env.CONTROL_DB) {
+      const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
+      if (env.REFERRAL_WRITE_PRODUCTION_ENABLED === "true") {
+        try {
+          const gate = await resolveMoneyWriteGate(env, {
+            allowProduction: true,
+            productionFlag: "REFERRAL_WRITE_PRODUCTION_ENABLED",
+          });
+          const { runReferralTickIsolated } = await import(
+            "./commerce/recharge-referral-refund-isolated.mjs");
+          ctx.waitUntil(runReferralTickIsolated({
+            db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
+          }));
+        } catch { /* fail closed: no tick on gate mismatch */ }
+      }
+      if (env.CHECKOUT_WRITE_PRODUCTION_ENABLED === "true") {
+        try {
+          const gate = await resolveMoneyWriteGate(env, {
+            allowProduction: true,
+            productionFlag: "CHECKOUT_WRITE_PRODUCTION_ENABLED",
+          });
+          const { runSchedulerTickIsolated } = await import(
+            "./commerce/checkout-entitlement-scheduler-isolated.mjs");
+          // No notifier in production: capture creates the pending
+          // fulfillment command only; subscription delivery is a
+          // separate batch and is never faked as delivered.
+          ctx.waitUntil(runSchedulerTickIsolated({
+            db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode, notifier: null,
+          }));
+        } catch { /* fail closed: no tick on gate mismatch */ }
+      }
       return;
     }
     if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only"

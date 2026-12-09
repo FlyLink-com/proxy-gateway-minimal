@@ -230,10 +230,11 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
     await expect(client.adsConsent!.setConsent({ sessionRef: ref, adUserData: true }))
       .rejects.toThrow(/暂不可用/);
     await expect(client.registerTrialAccount!({} as never)).rejects.toThrow(/注册暂未开放/);
-    // Sub-client write: local 503 from the gate, never the network.
+    // Referral link is a mapped money write: it reaches the BFF write
+    // proxy (mocked fetch rejects), never a BWH referral path.
     await expect(client.referral.createLink({ sessionRef: ref })).rejects.toThrow();
     await expect(client.commerce.createOrder({ sessionRef: ref } as never)).rejects.toThrow();
-    expect(fetchFn).not.toHaveBeenCalled();
+    expect((fetchFn.mock.calls as unknown[][]).map((call) => call[0])).toEqual(["/api/write/v1/me/referral/link"]);
     // Only the login /me read reached the BFF.
     expect(cognitoReadFetch.mock.calls.map((call) => call[0])).toEqual(["/api/read/v1/me"]);
   });

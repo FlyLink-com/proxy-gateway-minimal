@@ -83,6 +83,11 @@ export async function confirmCheckoutIsolated({db,epoch,accountId,quoteRef,idemp
   if (plan50Renewal===true) {
     if(identity===null||l1Policy!==null)reject("checkout_identity_required");
     purchaseGuard=await readPlan50RenewalGuard(db,{accountId,quoteRef,offerVersionRef:q.offer_version_ref});
+  } else if (gateMode==="production") {
+    purchaseGuard={sql:`EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')
+      AND NOT EXISTS(SELECT 1 FROM platform_coin_commerce_plan_switch_quotes WHERE quote_ref=?)`,
+      args:[accountId,quoteRef]};
+    if(!await p("SELECT 1 WHERE "+purchaseGuard.sql,...purchaseGuard.args).first())reject("purchase_eligibility_denied");
   } else if (l1Policy!==null) {
     if (identity===null) reject("checkout_identity_required");
     purchaseGuard=await readL1QuoteAuthority(db,{quoteRef,accountId,offerVersionRef:q.offer_version_ref,policy:l1Policy});
@@ -99,7 +104,7 @@ export async function confirmCheckoutIsolated({db,epoch,accountId,quoteRef,idemp
     !Number.isSafeInteger(w.version)||w.version<0||w.version>=Number.MAX_SAFE_INTEGER)reject("quote_stale");
   const o=await p("SELECT * FROM platform_coin_commerce_offer_versions WHERE offer_version_ref=?",q.offer_version_ref).first();
   if(o?.status!=="published")reject("offer_unavailable");
-  const {offer,cancelUntil,holdExpiresAt}=projectDataPackQuote({quote:q,row:o,at,pinnedPlan:plan50Renewal===true?PLAN50:null});
+  const {offer,cancelUntil,holdExpiresAt}=projectDataPackQuote({quote:q,row:o,at,pinnedPlan:plan50Renewal===true?PLAN50:null,allowPlan:gateMode==="production"});
   const lot=await readCheckoutLotPlan(db,{walletRef:w.wallet_ref,amountUnits:q.amount_units,
     acceptedCoinTypes:offer.acceptedCoinTypes,quotedAllocation:JSON.parse(q.allocation_json),at});
   const [order,hold,commerceOp,walletOp,event]=["order","hold","commerceop","walletop","event"].map(ref);

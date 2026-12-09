@@ -149,15 +149,42 @@ export async function issueQuoteIsolated({
 
   const offerRow = await p(`SELECT * FROM platform_coin_commerce_offer_versions
     WHERE offer_ref=? AND status='published'`, offerRef).first();
-  if (!offerRow || offerRow.category !== "data_pack" || offerRow.delivery_kind !== "data_pack") {
+  const production = gateMode === "production";
+  if (!offerRow || (production
+      ? !((offerRow.category === "plan" && offerRow.delivery_kind === "subscription_plan")
+        || (offerRow.category === "data_pack" && offerRow.delivery_kind === "data_pack"))
+      : offerRow.category !== "data_pack" || offerRow.delivery_kind !== "data_pack")) {
     reject("offer_unavailable");
   }
   const offer = offerFromRow(offerRow);
-  const access = await p(`SELECT a.* FROM checkout_fixture_account_access a
-    JOIN checkout_fixture_purchase_catalog c ON c.offer_version_ref=?
-    WHERE a.account_id=? AND a.activated=1 AND c.eligible=1 AND a.valid_until>${clock}`,
-    offer.offerVersionRef, accountId).first();
-  if (!access) reject("purchase_eligibility_denied");
+  // Production eligibility reads production tables only (no fixture
+  // tables exist in the production D1): active account + active
+  // wallet (checked below) and, for plans, no nonterminal plan order
+  // (held/capture_pending/captured-but-undelivered) that would make
+  // this a second concurrent plan delivery. Plan-switch priced
+  // quotes are never minted here; switch quotes stay BWH-issued and
+  // confirm refuses them (see checkout-confirm-isolated).
+  let access = null;
+  if (production) {
+    const account = await p(
+      "SELECT 1 AS ok FROM platform_accounts WHERE id=? AND status='active'", accountId).first();
+    if (!account) reject("purchase_eligibility_denied");
+    if (offer.category === "plan") {
+      const conflict = await p(`SELECT 1 AS ok FROM platform_coin_commerce_orders o
+        LEFT JOIN platform_coin_commerce_fulfillment_commands f ON f.order_ref=o.order_ref
+        WHERE o.account_id=? AND json_extract(o.offer_snapshot_json,'$.category')='plan'
+          AND (o.payment_status IN ('held','capture_pending','capture_failed','reconciliation_required')
+            OR (o.payment_status='captured' AND (f.command_ref IS NULL OR f.status<>'delivered')))
+        LIMIT 1`, accountId).first();
+      if (conflict) reject("purchase_eligibility_denied");
+    }
+  } else {
+    access = await p(`SELECT a.* FROM checkout_fixture_account_access a
+      JOIN checkout_fixture_purchase_catalog c ON c.offer_version_ref=?
+      WHERE a.account_id=? AND a.activated=1 AND c.eligible=1 AND a.valid_until>${clock}`,
+      offer.offerVersionRef, accountId).first();
+    if (!access) reject("purchase_eligibility_denied");
+  }
   const wallet = await p("SELECT wallet_ref,status,version FROM platform_coin_wallets WHERE account_id=?",
     accountId).first();
   if (wallet?.status !== "active" || !Number.isSafeInteger(wallet.version) || wallet.version < 0) {
@@ -215,17 +242,18 @@ export async function issueQuoteIsolated({
             ${offerFields.map((k) => "o." + k + " IS ?").join(" AND ")})
           AND EXISTS(SELECT 1 FROM platform_coin_wallets
             WHERE wallet_ref=? AND account_id=? AND status='active' AND version=?)
-          AND EXISTS(SELECT 1 FROM checkout_fixture_account_access a
+          AND ${production ? `EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')` : `EXISTS(SELECT 1 FROM checkout_fixture_account_access a
             JOIN checkout_fixture_purchase_catalog c ON c.offer_version_ref=?
             WHERE a.account_id=? AND a.activated=1 AND c.eligible=1 AND a.valid_until>${clock}
               AND a.authority_ref IS ? AND a.authority_version IS ? AND a.resource_request_id IS ?
-              AND a.entitlement_id IS ? AND a.issued_link_id IS ? AND a.valid_until IS ?)
+              AND a.entitlement_id IS ? AND a.issued_link_id IS ? AND a.valid_until IS ?)`}
           AND (${lot.guard.sql})
           THEN ? ELSE NULL END,'started',?`,
         commerceOp, accountId, scope, keys.write, accountId, ...ident.args, scope, keys.readJson,
         ...offerFields.map((k) => offerRow[k]), wallet.wallet_ref, accountId, wallet.version,
-        offer.offerVersionRef, accountId, access.authority_ref, access.authority_version,
-        access.resource_request_id, access.entitlement_id, access.issued_link_id, access.valid_until,
+        ...(production ? [accountId]
+          : [offer.offerVersionRef, accountId, access.authority_ref, access.authority_version,
+            access.resource_request_id, access.entitlement_id, access.issued_link_id, access.valid_until]),
         ...lot.guard.args, digest, at),
       s(`INSERT INTO platform_coin_commerce_quotes(quote_ref,account_id,offer_version_ref,wallet_version,
           amount_units,applied_discount_basis_points,purchase_availability,shortfall_units,allocation_json,
@@ -234,9 +262,9 @@ export async function issueQuoteIsolated({
         quoteRef, accountId, offer.offerVersionRef, wallet.version, amountUnits, discountBasisPoints,
         available ? "available" : "insufficient_balance", shortfallUnits, JSON.stringify(allocation),
         JSON.stringify(before), JSON.stringify(after), at, expiresAt),
-      s(`INSERT INTO checkout_fixture_quote_grants VALUES(?,?,?,?,?,?,?,?,?)`,
+      ...(production ? [] : [s(`INSERT INTO checkout_fixture_quote_grants VALUES(?,?,?,?,?,?,?,?,?)`,
         quoteRef, accountId, offer.offerVersionRef, access.authority_ref, access.authority_version,
-        access.resource_request_id, access.entitlement_id, access.issued_link_id, expiresAt),
+        access.resource_request_id, access.entitlement_id, access.issued_link_id, expiresAt)]),
       s(`UPDATE platform_coin_commerce_operation_receipts SET status='succeeded',result_ref=?,completed_at=?
         WHERE operation_ref=?`, quoteRef, at, commerceOp),
     ]);
@@ -279,7 +307,8 @@ async function readOrder(db, orderRef) {
   if (!r) reject("order_not_found");
   let snapshot;
   try { snapshot = JSON.parse(r.offer_snapshot_json); } catch { reject("order_scope_denied"); }
-  if (snapshot?.category !== "data_pack" || snapshot?.delivery?.kind !== "data_pack"
+  if (!((snapshot?.category === "data_pack" && snapshot?.delivery?.kind === "data_pack")
+        || (snapshot?.category === "plan" && snapshot?.delivery?.kind === "subscription_plan"))
       || snapshot?.offerVersionRef !== r.offer_version_ref) reject("order_scope_denied");
   const observed = (await p(`SELECT (${lotsSnapshot}) AS value`, r.wallet_ref, r.hold_ref).first()).value;
   const rows = JSON.parse(observed);
@@ -425,7 +454,7 @@ export async function claimDueCapturesIsolated({ db, epoch, limit = 8, gateMode 
   await assertIsolated(db, epoch, gateMode);
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) reject("claim_limit_invalid");
   const { results } = await db.prepare(`SELECT o.order_ref ${orderRoot.replace("WHERE o.order_ref=?",
-    `WHERE json_extract(o.offer_snapshot_json,'$.category')='data_pack'
+    `WHERE json_extract(o.offer_snapshot_json,'$.category') IN (${gateMode === "production" ? "'data_pack','plan'" : "'data_pack'"})
       AND o.payment_status='held' AND h.status='active' AND w.status='active'
       AND o.cancel_until<=${clock} AND h.expires_at>${clock}`)}
     ORDER BY o.cancel_until,o.order_ref LIMIT ?`).bind(limit).all();
@@ -438,7 +467,7 @@ export async function claimDueCapturesIsolated({ db, epoch, limit = 8, gateMode 
       await f.batch([
         s(`INSERT INTO platform_coin_commerce_order_events(event_ref,order_ref,event_type,actor_type,actor_ref,occurred_at)
           SELECT ?,o.order_ref,'capture_claimed','commerce_system','coin_commerce_capture',${clock} ${orderRoot}
-            AND json_extract(o.offer_snapshot_json,'$.category')='data_pack'
+            AND json_extract(o.offer_snapshot_json,'$.category') IN (${gateMode === "production" ? "'data_pack','plan'" : "'data_pack'"})
             AND o.payment_status='held' AND h.status='active' AND w.status='active'
             AND o.cancel_until<=${clock} AND h.expires_at>${clock}
             AND ${markerGuardSql(gateMode)}`,
@@ -500,8 +529,11 @@ export async function captureClaimedIsolated({ db, epoch, orderRef, receiptCodec
       || r.cancel_until > at || r.expires_at <= at) reject("capture_not_claimed_or_expired");
   // Capture does not re-check grant expiry: the quote was consumed at
   // confirm; only the grant's account/offer binding must still match.
-  const grantExists = `EXISTS(SELECT 1 FROM checkout_fixture_quote_grants
-    WHERE quote_ref=? AND account_id=? AND offer_version_ref=?)`;
+  const grantExists = gateMode === "production"
+    ? `EXISTS(SELECT 1 FROM platform_coin_commerce_quotes
+        WHERE quote_ref=? AND account_id=? AND offer_version_ref=? AND status='consumed')`
+    : `EXISTS(SELECT 1 FROM checkout_fixture_quote_grants
+        WHERE quote_ref=? AND account_id=? AND offer_version_ref=?)`;
   if (!await p("SELECT 1 WHERE " + grantExists, r.quote_ref, r.account_id, r.offer_version_ref).first()) {
     reject("purchase_eligibility_denied");
   }

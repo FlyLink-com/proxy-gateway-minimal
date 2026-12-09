@@ -199,7 +199,7 @@ export async function handleConfirmCheckout(request, env, options) {
   if (request.method !== "POST") {
     return jsonError(405, "method_not_allowed", "method not allowed");
   }
-  const gated = await gateOrResponse(env, false);
+  const gated = await gateOrResponse(env, true, "CHECKOUT_WRITE_PRODUCTION_ENABLED");
   if (gated.response) return gated.response;
   const epoch = gated.gate.epoch;
   const idempotencyKey = request.headers.get("idempotency-key");
@@ -256,11 +256,11 @@ export async function handleConfirmCheckout(request, env, options) {
 // Shared gate for the generic segments: same isolation mode,
 // idempotency-key and epoch requirements as confirm, single-field
 // JSON body, account only from the verified token binding.
-async function gatedWrite(request, env, options, field, allowProduction = false) {
+async function gatedWrite(request, env, options, field, allowProduction = false, productionFlag = null) {
   if (request.method !== "POST") {
     return { response: jsonError(405, "method_not_allowed", "method not allowed") };
   }
-  const gated = await gateOrResponse(env, allowProduction);
+  const gated = await gateOrResponse(env, allowProduction, productionFlag);
   if (gated.response) return { response: gated.response };
   const epoch = gated.gate.epoch;
   const idempotencyKey = request.headers.get("idempotency-key");
@@ -301,7 +301,7 @@ async function gatedWrite(request, env, options, field, allowProduction = false)
 // issuance. Discount is not taken from the body (no discount reader
 // ported; isolated slice issues at base price).
 export async function handleIssueQuote(request, env, options) {
-  const gate = await gatedWrite(request, env, options, "offerRef");
+  const gate = await gatedWrite(request, env, options, "offerRef", true, "CHECKOUT_WRITE_PRODUCTION_ENABLED");
   if (gate.response) return gate.response;
   try {
     const { issueQuoteIsolated } = await import("./commerce/checkout-generic-isolated.mjs");
@@ -326,7 +326,7 @@ export async function handleIssueQuote(request, env, options) {
 // POST /v1/me/checkout/cancel { orderRef } — release the hold inside
 // the cancel window; replaying the same key returns the same result.
 export async function handleCancelCheckout(request, env, options) {
-  const gate = await gatedWrite(request, env, options, "orderRef");
+  const gate = await gatedWrite(request, env, options, "orderRef", true, "CHECKOUT_WRITE_PRODUCTION_ENABLED");
   if (gate.response) return gate.response;
   try {
     const { cancelOrderIsolated } = await import("./commerce/checkout-generic-isolated.mjs");
@@ -356,7 +356,7 @@ export async function handleSchedulerTick(request, env, options) {
   if (request.method !== "POST") {
     return jsonError(405, "method_not_allowed", "method not allowed");
   }
-  const gated = await gateOrResponse(env, false);
+  const gated = await gateOrResponse(env, true, "CHECKOUT_WRITE_PRODUCTION_ENABLED");
   if (gated.response) return gated.response;
   if (!(await isWriteAuthorized(request, env))) {
     return jsonError(401, "unauthorized", "a valid write token is required");
