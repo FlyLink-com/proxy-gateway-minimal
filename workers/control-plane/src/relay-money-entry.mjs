@@ -48,6 +48,9 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
   "/api/write/v1/me/referral/link": Object.freeze({
     workerPath: "/v1/me/referral/link", kind: "user_write", method: "POST",
   }),
+  "/api/write/v1/me/registration/provision": Object.freeze({
+    workerPath: "/v1/me/registration/provision", kind: "user_write", method: "POST",
+  }),
   "/api/write/v1/me/subscription/generate": Object.freeze({
     workerPath: "/v1/me/subscription/generate", kind: "user_write", method: "POST",
   }),
@@ -153,5 +156,9 @@ export function relayForwardHeaders(kind, headers = {}) {
   const idempotencyKey = get("idempotency-key");
   if (typeof authorization === "string" && authorization) out.authorization = authorization;
   if (typeof idempotencyKey === "string" && idempotencyKey) out["idempotency-key"] = idempotencyKey;
+  const referralToken = get("x-referral-token");
+  if (typeof referralToken === "string" && /^[A-Za-z0-9_-]{32}$/.test(referralToken)) {
+    out["x-referral-token"] = referralToken;
+  }
   return out;
 }
