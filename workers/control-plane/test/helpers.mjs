@@ -183,8 +183,9 @@ export async function createWorker({
   withAgent = true,
   withAgentSigning = true,
   writerPhase = "D1_ACTIVE",
+  extraBindings = {},
 } = {}) {
-  const bindings = {};
+  const bindings = { ...extraBindings };
   if (withToken) bindings.CONTROL_PLANE_READ_TOKEN = READ_TOKEN;
   if (withWriteToken) bindings.CONTROL_PLANE_WRITE_TOKEN = WRITE_TOKEN;
 
