@@ -8,45 +8,89 @@
 // the relay deployment must implement verbatim; it is not itself
 // deployed here and business writes stay closed until Yi switches.
 //
-// Rules: exact path whitelist only, POST only, no query string,
-// Authorization/Idempotency-Key forwarded only on user writes,
-// callback carries no Authorization (provider signature instead),
-// ingress/Access credentials never forwarded to the browser and
-// never logged. Anything else is 404 at the relay.
+// Rules: exact path whitelist only (the referral touch code is the
+// one pattern segment, exactly 32 code characters), the route's
+// own method only, no query string, Authorization/Idempotency-Key
+// forwarded only on user writes, the Admin session cookie + Origin
+// forwarded only on Admin money writes (the Worker verifies the
+// session, fresh MFA and wallet.write scope), callback carries no
+// Authorization (provider signature instead), ingress/Access
+// credentials never forwarded to the browser and never logged.
+// Anything else is 404 at the relay.
 
 export const RELAY_MONEY_ROUTES = Object.freeze({
   "/api/write/v1/me/checkout/quote": Object.freeze({
-    workerPath: "/v1/me/checkout/quote", kind: "user_write",
+    workerPath: "/v1/me/checkout/quote", kind: "user_write", method: "POST",
   }),
   "/api/write/v1/me/checkout/confirm": Object.freeze({
-    workerPath: "/v1/me/checkout/confirm", kind: "user_write",
+    workerPath: "/v1/me/checkout/confirm", kind: "user_write", method: "POST",
   }),
   "/api/write/v1/me/checkout/cancel": Object.freeze({
-    workerPath: "/v1/me/checkout/cancel", kind: "user_write",
+    workerPath: "/v1/me/checkout/cancel", kind: "user_write", method: "POST",
   }),
   "/api/write/v1/me/recharge/orders": Object.freeze({
-    workerPath: "/v1/me/recharge/orders", kind: "user_write",
+    workerPath: "/v1/me/recharge/orders", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/referral/link": Object.freeze({
+    workerPath: "/v1/me/referral/link", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/admin/user-commerce/settlement-rate": Object.freeze({
+    workerPath: "/v1/admin/user-commerce/settlement-rate",
+    kind: "admin_write", method: "PUT",
+  }),
+  "/api/write/v1/admin/user-commerce/reward-clawbacks": Object.freeze({
+    workerPath: "/v1/admin/user-commerce/reward-clawbacks",
+    kind: "admin_write", method: "POST",
   }),
   "/api/callback/v1/recharge/xsd": Object.freeze({
-    workerPath: "/v1/internal/recharge/callback/xsd", kind: "provider_callback",
+    workerPath: "/v1/internal/recharge/callback/xsd",
+    kind: "provider_callback", method: "POST",
   }),
 });
 
+const REFERRAL_TOUCH_PATH = /^\/api\/write\/v1\/referral\/touch\/([A-Za-z0-9_-]{32})$/;
+
 export function resolveRelayMoneyRoute(pathname, search = "") {
   if (search !== "") return null;
-  return Object.hasOwn(RELAY_MONEY_ROUTES, pathname)
-    ? RELAY_MONEY_ROUTES[pathname] : null;
+  if (Object.hasOwn(RELAY_MONEY_ROUTES, pathname)) {
+    return RELAY_MONEY_ROUTES[pathname];
+  }
+  const touch = REFERRAL_TOUCH_PATH.exec(pathname);
+  if (touch) {
+    return Object.freeze({
+      workerPath: `/r/${touch[1]}`, kind: "referral_touch", method: "GET",
+    });
+  }
+  return null;
 }
 
 // Headers the relay may forward to the Worker per route kind.
-// Everything else (cookies, ingress key, Access secrets are added
-// by the relay itself) is stripped.
+// Everything else (cookies on user writes, ingress key, Access
+// secrets are added by the relay itself) is stripped. Admin money
+// writes forward only the session cookie and Origin the Worker
+// session check requires; referral touch forwards only the
+// prefetch hints so scanners create no attribution state.
 export function relayForwardHeaders(kind, headers = {}) {
   const get = (name) => headers[name] ?? headers[name.toLowerCase()] ?? null;
   if (kind === "provider_callback") {
     return { "content-type": "application/x-www-form-urlencoded" };
   }
+  if (kind === "referral_touch") {
+    const out = {};
+    const purpose = get("purpose");
+    const secPurpose = get("sec-purpose");
+    if (typeof purpose === "string" && purpose) out.purpose = purpose;
+    if (typeof secPurpose === "string" && secPurpose) out["sec-purpose"] = secPurpose;
+    return out;
+  }
   const out = { "content-type": "application/json" };
+  if (kind === "admin_write") {
+    const cookie = get("cookie");
+    const origin = get("origin");
+    if (typeof cookie === "string" && cookie) out.cookie = cookie;
+    if (typeof origin === "string" && origin) out.origin = origin;
+    return out;
+  }
   const authorization = get("authorization");
   const idempotencyKey = get("idempotency-key");
   if (typeof authorization === "string" && authorization) out.authorization = authorization;

@@ -76,3 +76,65 @@ test("fail-closed: disabled, unconfigured, bad shape, upstream failure (no BWH f
   assert.equal(res.status, 502);
   assert.equal(calls, 1);
 });
+
+test("referral link, admin money writes and touch forward on their own contracts", async () => {
+  const seen = [];
+  const handler = createPortalWriteProxyHandler({
+    env,
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init });
+      if (url.includes("/referral/touch/")) {
+        return new Response(null, {
+          status: 303,
+          headers: {
+            location: "https://gccwebos.com/#new-user",
+            "set-cookie": "__Host-PortalReferral=token; Path=/",
+          },
+        });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  let res = mockRes();
+  await handler(req({
+    url: "/api/write/v1/me/referral/link", body: {},
+  }), res);
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(seen.at(-1).init.body), {});
+
+  res = mockRes();
+  await handler({
+    url: "/api/write/v1/admin/user-commerce/settlement-rate",
+    method: "PUT",
+    headers: { cookie: "session=1", origin: "https://admin.example.test" },
+    body: { ratePercent: 12.5, effectiveAt: "2026-12-10" },
+  }, res);
+  assert.equal(res.status, 200);
+  assert.equal(seen.at(-1).init.method, "PUT");
+  assert.equal(seen.at(-1).init.headers.cookie, "session=1");
+  assert.equal(seen.at(-1).init.headers.authorization, undefined);
+  assert.deepEqual(JSON.parse(seen.at(-1).init.body),
+    { ratePercent: 12.5, effectiveAt: "2026-12-10" });
+
+  res = mockRes();
+  await handler({
+    url: "/api/write/v1/admin/user-commerce/reward-clawbacks",
+    method: "POST",
+    headers: { cookie: "session=1" },
+    body: { accountId: "acct", coins: "4", reason: "test", extra: 1 },
+  }, res);
+  assert.equal(res.status, 400);
+
+  res = mockRes();
+  await handler({
+    url: `/api/write/v1/referral/touch/${"A".repeat(32)}`,
+    method: "GET",
+    headers: {},
+  }, res);
+  assert.equal(res.status, 303);
+  assert.equal(res.headers.location, "https://gccwebos.com/#new-user");
+  assert.match(res.headers["set-cookie"], /^__Host-PortalReferral=/);
+  assert.equal(isPortalWriteProxyPath("/api/write/v1/me/referral/link"), true);
+  assert.equal(isPortalWriteProxyPath(
+    "/api/write/v1/admin/user-commerce/settlement-rate"), true);
+});
