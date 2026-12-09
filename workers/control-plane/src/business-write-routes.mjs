@@ -32,10 +32,12 @@
 // accept the production gate (explicit production switch + XSD
 // provider pin + D1 authority/epoch verification, no synthetic
 // marker). Mis-opened/half-open/authority-mismatch fails closed
-// 503 with zero writes. Subscription distribution/metering,
-// refund and referral steps stay synthetic-only: capture leaves
-// the entitlement command pending until the subscription batch,
-// and Admin money writes are outside this batch.
+// 503 with zero writes. Subscription distribution/metering and
+// refund stay synthetic-only: capture leaves the entitlement
+// command pending until the subscription batch. Referral steps
+// and Admin money writes (admin-money-routes.mjs) additionally
+// require REFERRAL_WRITE_PRODUCTION_ENABLED="true" in production
+// mode (default closed; referral batch).
 //
 // Epoch: resolved server-side from the D1 writer authority row on
 // every request (Yi 2026-12-08 recommended path). Callers do not
@@ -168,10 +170,11 @@ function domainError(error) {
 // checkout quote/confirm/cancel and scheduler capture still read
 // synthetic fixture access/catalog/grant tables, so they stay
 // synthetic-only rather than reading a second data truth in
-// production. Subscription/refund/referral likewise.
-async function gateOrResponse(env, allowProduction) {
+// production. Subscription/refund likewise; referral steps pass
+// their domain switch as productionFlag.
+async function gateOrResponse(env, allowProduction, productionFlag = null) {
   try {
-    return { gate: await resolveMoneyWriteGate(env, { allowProduction }) };
+    return { gate: await resolveMoneyWriteGate(env, { allowProduction, productionFlag }) };
   } catch (error) {
     return { response: domainError(error) };
   }
@@ -480,6 +483,8 @@ export async function handleRechargeCallback(request, env) {
   try {
     const { acceptRechargeCallbackIsolated } = await import(
       "./commerce/recharge-referral-refund-isolated.mjs");
+    const { accrueReferralIsolated } = await import(
+      "./commerce/recharge-referral-refund-isolated.mjs");
     const result = await acceptRechargeCallbackIsolated({
       db: env.CONTROL_DB, epoch,
       paymentOrderRef: parsed.paymentOrderRef,
@@ -498,12 +503,15 @@ export async function handleRechargeCallback(request, env) {
 }
 
 // POST /v1/internal/referral/{accrue,settle,reverse} — internal
-// write-token surface for referral lifecycle steps.
+// write-token surface for referral lifecycle steps. Production mode
+// additionally requires the referral domain switch
+// REFERRAL_WRITE_PRODUCTION_ENABLED="true" (default closed).
 export async function handleReferralStep(request, env, step) {
   if (request.method !== "POST") {
     return jsonError(405, "method_not_allowed", "method not allowed");
   }
-  const gated = await gateOrResponse(env, false);
+  const gated = await gateOrResponse(
+    env, true, "REFERRAL_WRITE_PRODUCTION_ENABLED");
   if (gated.response) return gated.response;
   if (!(await isWriteAuthorized(request, env))) {
     return jsonError(401, "unauthorized", "a valid write token is required");
@@ -524,12 +532,13 @@ export async function handleReferralStep(request, env, step) {
   }
   try {
     const mod = await import("./commerce/recharge-referral-refund-isolated.mjs");
+    const gateMode = gated.gate.mode;
     const result = step === "accrue"
-      ? await mod.accrueReferralIsolated({ db: env.CONTROL_DB, epoch, accountId: parsed.accountId })
+      ? await mod.accrueReferralIsolated({ db: env.CONTROL_DB, epoch, gateMode, accountId: parsed.accountId })
       : step === "settle"
-        ? await mod.settleReferralIsolated({ db: env.CONTROL_DB, epoch, accountId: parsed.accountId })
+        ? await mod.settleReferralIsolated({ db: env.CONTROL_DB, epoch, gateMode, accountId: parsed.accountId })
         : await mod.reverseReferralForRefundIsolated({
-          db: env.CONTROL_DB, epoch, accountId: parsed.accountId,
+          db: env.CONTROL_DB, epoch, gateMode, accountId: parsed.accountId,
           cumulativeRefundedPaidUnits: parsed.cumulativeRefundedPaidUnits,
           observationRef: parsed.observationRef,
         });
@@ -690,6 +699,8 @@ export async function handleXsdRechargeCallback(request, env) {
     });
     const { acceptRechargeCallbackIsolated } = await import(
       "./commerce/recharge-referral-refund-isolated.mjs");
+    const { accrueReferralIsolated } = await import(
+      "./commerce/recharge-referral-refund-isolated.mjs");
     const result = await acceptRechargeCallbackIsolated({
       db: env.CONTROL_DB, epoch: gated.gate.epoch, gateMode: gated.gate.mode,
       paymentOrderRef: fact.paymentOrderRef,
@@ -700,6 +711,29 @@ export async function handleXsdRechargeCallback(request, env) {
       verifiedFact: fact,
       paymentConfig: xsdPaymentConfig(env),
     });
+    // Referral batch: after a credited callback, accrue the
+    // first-recharge reward in the same request when the referral
+    // domain switch is open. Accrue is idempotent; a failure here
+    // never un-credits the payment (the referral tick reconciles),
+    // and only the error code is logged.
+    if (gated.gate.mode === "production"
+        && env.REFERRAL_WRITE_PRODUCTION_ENABLED === "true"
+        && result.status === "credited") {
+      try {
+        const order = await env.CONTROL_DB.prepare(
+          "SELECT account_id FROM platform_payment_orders WHERE payment_order_ref=?")
+          .bind(result.paymentOrderRef).first();
+        if (order?.account_id) {
+          await accrueReferralIsolated({
+            db: env.CONTROL_DB, epoch: gated.gate.epoch,
+            gateMode: gated.gate.mode, accountId: order.account_id,
+          });
+        }
+      } catch (error) {
+        console.error("referral_accrue_after_callback_failed",
+          typeof error?.code === "string" ? error.code : "unknown");
+      }
+    }
     return jsonResponse(200,
       { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
       result.replayed ? { "idempotency-replayed": "true" } : {});

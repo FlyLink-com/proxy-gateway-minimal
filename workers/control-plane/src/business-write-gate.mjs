@@ -67,9 +67,13 @@ export async function assertGateMarker(db, gateMode) {
 
 // Resolve { mode, epoch } or throw. allowProduction=false keeps a
 // route synthetic-only even when the deployment is production
-// (subscription distribution/metering, refund, referral steps and
-// Admin money writes are outside the money batch).
-export async function resolveMoneyWriteGate(env, { allowProduction = false } = {}) {
+// (subscription distribution/metering and refund are outside the
+// money/referral batches). productionFlag names an additional
+// per-domain env switch that must also be exactly "true" in
+// production mode (referral batch: REFERRAL_WRITE_PRODUCTION_ENABLED,
+// default unset = closed even while the money gate is open).
+export async function resolveMoneyWriteGate(
+  env, { allowProduction = false, productionFlag = null } = {}) {
   const mode = env?.BUSINESS_WRITE_ISOLATION_MODE;
   let gateMode;
   if (mode === "synthetic_only") {
@@ -77,7 +81,8 @@ export async function resolveMoneyWriteGate(env, { allowProduction = false } = {
   } else if (mode === "production") {
     if (!allowProduction
         || env.BUSINESS_WRITE_PRODUCTION_ENABLED !== "true"
-        || env.MONEY_PAYMENT_PROVIDER !== MONEY_PAYMENT_PROVIDER) {
+        || env.MONEY_PAYMENT_PROVIDER !== MONEY_PAYMENT_PROVIDER
+        || (productionFlag !== null && env[productionFlag] !== "true")) {
       fail("business_write_not_enabled");
     }
     gateMode = "production";

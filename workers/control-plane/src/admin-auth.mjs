@@ -319,6 +319,37 @@ export async function logoutAdminSession(request, env) {
   return response(200, { ok: true }, { "set-cookie": clearCookie(SESSION_COOKIE, "Strict") });
 }
 
+// Admin money-write authorization (referral batch): a valid Admin
+// session with fresh MFA and the wallet.write scope (BWH
+// admin-authorization capability of the same name, super_admin
+// only). Returns { actor } or { response } fail-closed.
+export async function requireAdminMoneySession(request, env, { now = Date.now() } = {}) {
+  let cfg;
+  try { cfg = config(env); } catch {
+    return { response: response(503, { error: { code: "admin_auth_unavailable" } }) };
+  }
+  if (!originAllowed(request, cfg.appOrigin, true)) {
+    return { response: response(403, { error: { code: "origin_denied" } }) };
+  }
+  const token = cookieValue(request, SESSION_COOKIE);
+  if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) {
+    return { response: response(401, { error: { code: "unauthorized" } }) };
+  }
+  let result;
+  try {
+    const hash = await sha256(token);
+    result = await stateCall(env, `session:${hash}`, "/session/validate", { now });
+  } catch {
+    return { response: response(401, { error: { code: "unauthorized" } }) };
+  }
+  const actor = result?.actor;
+  if (!actor || actor.surface !== "admin" || result.mfaFresh !== true
+      || !Array.isArray(actor.scopes) || !actor.scopes.includes("wallet.write")) {
+    return { response: response(403, { error: { code: "admin_money_forbidden" } }) };
+  }
+  return { actor };
+}
+
 export const ADMIN_AUTH_POLICY = Object.freeze({
   transactionTtlMs: TX_TTL_MS,
   sessionTtlMs: SESSION_TTL_MS,
