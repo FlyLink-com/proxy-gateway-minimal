@@ -437,9 +437,11 @@ export default {
     // Metering prune tick: production mode + metering domain switch
     // open -> prune usage samples past retention (90d default).
     // Independent of the referral tick; gate fails closed.
+    // Cron fires every minute; prune at most hourly (minute 0).
     if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
         && env.METERING_WRITE_PRODUCTION_ENABLED === "true"
-        && env.CONTROL_DB) {
+        && env.CONTROL_DB
+        && new Date(event?.scheduledTime ?? Date.now()).getUTCMinutes() === 0) {
       try {
         const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
         const gate = await resolveMoneyWriteGate(env, {
