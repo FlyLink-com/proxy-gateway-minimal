@@ -223,7 +223,7 @@ const EXPECTED_VITE_LOCAL_IMPORTS = {
 
 const EXPECTED_VITE_CONFIG_SHA256 = {
   "admin/vite.config.ts":
-    "0e01c02bc34d25324e9432a36118097c98e6e28c74d9a25baddfab9e3273b5f7",
+    "7a89949323232f66e513747324d4f8f440630c6456f6a39df8a32a99e50b6915",
   "admin/vite.portal.config.ts":
     "c201626c1679453ca4545a96950021bbbf900dfe1f5ece471b75b070c3fe26d0",
   "admin/vite.portal-web.config.ts":
