@@ -231,6 +231,9 @@ export const PORTAL_WRITE_PATHS = [
   "/api/write/v1/me/checkout/cancel",
   "/api/write/v1/me/recharge/orders",
   "/api/write/v1/me/referral/link",
+  "/api/write/v1/me/subscription/generate",
+  "/api/write/v1/me/subscription/reveal",
+  "/api/write/v1/me/subscription/reset",
 ] as const;
 
 export async function portalWriteFetch(
