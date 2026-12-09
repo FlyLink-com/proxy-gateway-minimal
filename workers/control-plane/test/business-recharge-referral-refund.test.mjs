@@ -447,3 +447,47 @@ test("production recharge create: injected catalog + XSD entry, replay no re-cal
   assert.equal((await db.prepare(
     "SELECT count(*) AS n FROM platform_payment_orders").first()).n, before);
 });
+
+test("production recharge recovery: failed XSD entry leaves created, same-key replay obtains entry", async (t) => {
+  const { env, db } = await setup(t);
+  await db.prepare("DELETE FROM checkout_candidate_marker").run();
+  const prod = { ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
+    RECHARGE_OFFER_CATALOG_JSON: JSON.stringify([
+      { offerRef: "coins_10", coinUnits: 10, currency: "CNY", amountMinor: 1000, provider: "xsd" }]),
+    XSD_MERCHANT_ID: "synthetic-merchant-1",
+    XSD_CALLBACK_SECRET: "synthetic-xsd-secret-0001",
+    XSD_PAYMENT_METHOD: "alipay",
+    XSD_NOTIFY_URL: "https://agent-control.example.test/api/callback/v1/recharge/xsd",
+    XSD_RETURN_URL: "https://portal.example.test/wallet",
+  };
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response(JSON.stringify({ code: "500", error: "synthetic provider failure", datas: {} }),
+        { headers: { "content-type": "application/json" } });
+    }
+    return new Response(JSON.stringify({ code: "200", error: "ok",
+      datas: { code_url: "https://www.xsd8866.com/pay/synthetic-recovery" } }),
+      { headers: { "content-type": "application/json" } });
+  };
+  const first = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-prod-recovery"),
+    prod, { ...options, fetchImpl });
+  assert.notEqual(first.status, 201);
+  const stuck = await db.prepare(
+    "SELECT status FROM platform_payment_orders").first();
+  assert.equal(stuck.status, "created");
+  const replay = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-prod-recovery"),
+    prod, { ...options, fetchImpl });
+  assert.equal(replay.status, 201);
+  assert.equal(calls, 2);
+  const order = (await replay.json()).recharge.order;
+  assert.equal(order.status, "entry_ready");
+  assert.equal(order.nextAction.url, "https://www.xsd8866.com/pay/synthetic-recovery");
+  assert.equal((await db.prepare(
+    "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 1);
+});

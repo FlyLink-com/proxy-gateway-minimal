@@ -14,6 +14,19 @@ export const XSD_ACTION_ORIGIN = "https://www.xsd8866.com";
 
 function reject(code) { throw Object.assign(new Error(code), { code }); }
 
+// Sanitized provider failure evidence for Worker logs: code/error
+// only, never credentials, order refs, or the entry URL. Without
+// this every provider rejection collapses into one generic code
+// and the failure layer cannot be identified from logs.
+function logEntryFailure(stage, body) {
+  const clean = (value) => typeof value === "string"
+    ? value.replace(/[^\x20-\x7e]/gu, "").slice(0, 120) : null;
+  console.error(JSON.stringify({
+    event: "xsd_create_entry_failed", stage,
+    providerCode: clean(body?.code), providerError: clean(body?.error),
+  }));
+}
+
 function httpsUrl(value) {
   if (typeof value !== "string" || value.length > 2048) return null;
   let url;
@@ -60,14 +73,19 @@ export function xsdCreateEntryFromEnv(env, fetchImpl = fetch) {
         body: new URLSearchParams(fields).toString(),
         redirect: "error",
       });
-    } catch { reject("recharge_order_not_created"); }
+    } catch { logEntryFailure("fetch", null); reject("recharge_order_not_created"); }
     if (!response || response.status < 200 || response.status > 299) {
+      logEntryFailure(`http_${response?.status ?? "none"}`, null);
       reject("recharge_order_not_created");
     }
     let body;
-    try { body = await response.json(); } catch { reject("recharge_order_not_created"); }
+    try { body = await response.json(); } catch {
+      logEntryFailure("invalid_json", null);
+      reject("recharge_order_not_created");
+    }
     const url = httpsUrl(body?.datas?.code_url);
     if (body?.code !== "200" || !url || new URL(url).origin !== XSD_ACTION_ORIGIN) {
+      logEntryFailure("provider_rejected", body);
       reject("recharge_order_not_created");
     }
     return { url };
