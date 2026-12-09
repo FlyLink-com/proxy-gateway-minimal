@@ -44,7 +44,7 @@ function isFreezeConflict(error) {
   return code.startsWith("freeze_") || code.startsWith("writer_authority_");
 }
 
-function sendFreezeError(res, error) {
+export function sendD1FreezeError(res, error) {
   const code = error?.code;
   const evidence = error?.executionEvidence;
   const body = { error: "internal_error" };
@@ -64,7 +64,7 @@ function sendFreezeError(res, error) {
   res.status(500).json(body);
 }
 
-function validateBody(body) {
+export function validateD1FreezeBody(body) {
   if (body !== undefined && body !== null && (typeof body !== "object" || Array.isArray(body))) {
     return "request body must be a JSON object";
   }
@@ -142,7 +142,7 @@ export function adminD1FreezeRoutes(state) {
       });
       return;
     }
-    const validationError = validateBody(req.body);
+    const validationError = validateD1FreezeBody(req.body);
     if (validationError) {
       res.status(400).json({ error: "validation_error", message: validationError });
       return;
@@ -175,7 +175,7 @@ export function adminD1FreezeRoutes(state) {
       });
       res.json(result);
     } catch (error) {
-      sendFreezeError(res, error);
+      sendD1FreezeError(res, error);
     }
   });
 

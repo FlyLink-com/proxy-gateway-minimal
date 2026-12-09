@@ -230,6 +230,38 @@ export function listSourceValidationTestFiles({
     .map((name) => join("server", "tests", name));
 }
 
+// Keep every spawned command comfortably below the Windows CreateProcess
+// limit (32,767 characters), including room for a longer runtime path and
+// caller-supplied test-runner arguments. The inventory is split into
+// sequential batches instead of weakening that bound as tests are added.
+const SOURCE_VALIDATION_COMMAND_CHARACTER_LIMIT = 24_000;
+
+function sourceValidationTestBatches(files, argv) {
+  const prefix = [process.execPath, "--test", "--test-concurrency=4", ...argv];
+  const prefixCharacters = prefix.reduce(
+    (total, value) => total + value.length + 1,
+    0
+  );
+  const batches = [];
+  let batch = [];
+  let batchCharacters = prefixCharacters;
+  for (const file of files) {
+    const fileCharacters = file.length + 1;
+    if (
+      batch.length > 0
+      && batchCharacters + fileCharacters >= SOURCE_VALIDATION_COMMAND_CHARACTER_LIMIT
+    ) {
+      batches.push(batch);
+      batch = [];
+      batchCharacters = prefixCharacters;
+    }
+    batch.push(file);
+    batchCharacters += fileCharacters;
+  }
+  if (batch.length > 0) batches.push(batch);
+  return batches;
+}
+
 export function runSourceValidationTests({
   argv = process.argv.slice(2),
   repositoryRoot = resolve(MODULE_DIRECTORY, ".."),
@@ -253,25 +285,35 @@ export function runSourceValidationTests({
     return 1;
   }
   let temporaryDirectory;
-  let result;
+  let firstNonzeroStatus = 0;
   try {
     const temporaryParent = sourceValidationTemporaryParent(repositoryRoot);
     temporaryDirectory = mkdtempSync(join(temporaryParent.path, "gccgw-source-validation-"));
-    result = spawn(process.execPath, [
-      "--test",
-      "--test-concurrency=4",
-      ...argv,
-      ...files
-    ], {
-      cwd: repositoryRoot,
-      env: buildSourceValidationTestEnvironment(environment, {
-        repositoryRoot,
-        temporaryDirectory,
-        ...(temporaryParent.secure ? { secureTemporaryDirectory: temporaryDirectory } : {})
-      }),
-      stdio: "inherit",
-      windowsHide: true
+    const childEnvironment = buildSourceValidationTestEnvironment(environment, {
+      repositoryRoot,
+      temporaryDirectory,
+      ...(temporaryParent.secure ? { secureTemporaryDirectory: temporaryDirectory } : {})
     });
+    for (const batch of sourceValidationTestBatches(files, argv)) {
+      const result = spawn(process.execPath, [
+        "--test",
+        "--test-concurrency=4",
+        ...argv,
+        ...batch
+      ], {
+        cwd: repositoryRoot,
+        env: childEnvironment,
+        stdio: "inherit",
+        windowsHide: true
+      });
+      if (result.error || !Number.isInteger(result.status)) {
+        stderr.write("source_validation_test_runner_failed\n");
+        return 1;
+      }
+      if (firstNonzeroStatus === 0 && result.status !== 0) {
+        firstNonzeroStatus = result.status;
+      }
+    }
   } catch {
     stderr.write("source_validation_test_runner_failed\n");
     return 1;
@@ -280,11 +322,7 @@ export function runSourceValidationTests({
       rmSync(temporaryDirectory, { recursive: true, force: true });
     }
   }
-  if (result.error || !Number.isInteger(result.status)) {
-    stderr.write("source_validation_test_runner_failed\n");
-    return 1;
-  }
-  return result.status;
+  return firstNonzeroStatus;
 }
 
 function isDirectExecution() {

@@ -17,6 +17,11 @@ export const AGENT_NODE_REF = "node-synth-01";
 export const AGENT_CHANNEL_REFS = ["chan-synth-hy2", "chan-synth-vless"];
 
 const workerEntrypoint = fileURLToPath(new URL("../src/index.mjs", import.meta.url));
+// The business write route lazily imports the commerce confirm module,
+// whose graph reaches server/services/platform via relative paths.
+// Pin the module root to the repository root (same precedent as
+// crypto-service-binding.test.mjs) so Workerd accepts the graph.
+const repoModulesRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const migrationPaths = [
   fileURLToPath(new URL("../migrations/0001_accounts_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0002_write_idempotency.sql", import.meta.url)),
@@ -24,7 +29,24 @@ const migrationPaths = [
   fileURLToPath(new URL("../migrations/0004_identity_bindings_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0005_writer_authority_guard_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0006_writer_authority_insert_guard_slice.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0007_c1_delta_progress_guard_slice.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0008_cognito_identity_bindings_slice.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0009_subscription_metering_slice.sql", import.meta.url)),
 ];
+
+// Split a migration file into statements the same way applyMigration does.
+// Exported so the G2 test can re-apply one migration file verbatim and
+// prove re-running it is a no-op, without re-running the whole list
+// (0001-0006 use plain CREATE TABLE and are not re-runnable raw).
+export function splitMigrationStatements(sql) {
+  return sql
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("--"))
+    .join("\n")
+    .split(/;\s*(?:\n|$)/)
+    .map((statement) => statement.trim())
+    .filter((statement) => statement.length > 0);
+}
 
 export async function applyMigration(db) {
   for (const migrationPath of migrationPaths) {
@@ -32,13 +54,7 @@ export async function applyMigration(db) {
     // Apply statement-by-statement through prepared statements: the local
     // Miniflare D1 exec() path mishandles these multi-statement files,
     // while batch() applies the identical statements atomically.
-    const statements = sql
-      .split("\n")
-      .filter((line) => !line.trimStart().startsWith("--"))
-      .join("\n")
-      .split(/;\s*(?:\n|$)/)
-      .map((statement) => statement.trim())
-      .filter((statement) => statement.length > 0);
+    const statements = splitMigrationStatements(sql);
     if (statements.length === 0) throw new Error("migration file has no statements");
     await db.batch(statements.map((statement) => db.prepare(statement)));
   }
@@ -183,7 +199,9 @@ export async function createWorker({
   const mf = new Miniflare({
     modules: true,
     scriptPath: workerEntrypoint,
+    modulesRoot: repoModulesRoot,
     compatibilityDate: "2025-06-01",
+    compatibilityFlags: ["nodejs_compat"],
     d1Databases: { CONTROL_DB: "flylink-control-dev-test" },
     bindings,
   });

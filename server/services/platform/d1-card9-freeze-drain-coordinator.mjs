@@ -34,28 +34,11 @@
 // basis citing the inventory). The coordinator records dispositions; it
 // does not fence anything itself and does not grant waivers.
 //
-// Known limitation, stated plainly: the freeze receipt and the FROZEN
-// transition run as two separate immediate transactions. The receipt
-// proves quiescence only while its own read lock was held. A write
-// landing between the receipt and the transition would not be caught
-// here; it is caught later by the T2 verification gate (V-4 scheduler
-// still quiet, V-5 HWM matches the freeze receipt), which fails closed
-// and leaves the coordinator in FROZEN. The coordinator therefore
-// requires drain + scheduler quiescence before the receipt, and never
-// treats the receipt as proof that the switch is safe.
-//
-// N5 (PR #932 r4701898636): the A3 -> T1 window IS guarded at the
-// receipt, not only at T2. freeze() re-reads the credential manifest
-// under the same immediate transaction that builds the T1 freeze
-// receipt and refuses when it moved away from the bundle's
-// credentialManifestHash (an in-place rotation is invisible to the
-// HWM), and refuses when the fresh receipt's HWM moved away from the
-// bundle's write-lock receipt HWM. The residual gap is receipt ->
-// transition only (synchronous, in-process, no await in between);
-// a write landing there is still caught by the T2 verification gate.
-// The phase transition and the coordinator-log entry for that same
-// transition ARE one atomic transaction (see transitionWithReceipt):
-// if the log write fails, the phase does not move.
+// T1 runs after the drain and rechecks the A3 bundle's credential
+// manifest and HWM under one immediate transaction. That transaction
+// holds the writer lock through the FROZEN transition and the T1 log
+// append. A failed log write rolls back the phase move as well.
+// T2 still requires its own verification of the frozen source.
 // Known limitation, also stated plainly (F6): a C1 approval ref and a
 // staged-handover ref are caller-supplied evidence strings. The
 // coordinator checks only that they are present and well-formed and
@@ -66,7 +49,9 @@
 import { createHash } from "node:crypto";
 
 import {
+  WRITER_AUTHORITY_TABLE,
   WRITER_PHASES,
+  configureT6WriterAuthority,
   readWriterAuthority,
   transitionWriterAuthority,
 } from "./single-writer-authority.mjs";
@@ -80,7 +65,10 @@ import {
   buildCredentialVersionManifest,
   isCredentialReconciliationError,
 } from "./d1-stage2-credential-reconciliation.mjs";
-import { verifyFreezeReceipt, buildFreezeReceipt } from "./writer-freeze-receipt.mjs";
+import { verifyFreezeReceipt, buildFreezeReceipt, verifyV5CommitGate, verifyV5ResumeGate, HWM_DEFINITION as OWN_HWM_DEFINITION } from "./writer-freeze-receipt.mjs";
+import { HWM_DEFINITION as C1_HWM_DEFINITION } from "./c1/writer-freeze-receipt.mjs";
+import { ensureDeltaJournal } from "./d1-card8-delta-journal.mjs";
+import { createT6SourceReturn } from "./t6-source-return.mjs";
 
 export const FREEZE_DRAIN_COORDINATOR_VERSION = 1;
 export const COORDINATOR_RECEIPT_TYPE = "d1_freeze_drain_coordinator_receipt";
@@ -98,6 +86,7 @@ export const FREEZE_DRAIN_TRANSITIONS = Object.freeze([
   { id: "T3", from: "D1_ACTIVE", to: "RECOVERY", gates: ["rollback-trigger"] },
   { id: "T4", from: "RECOVERY", to: "BWH_ACTIVE", gates: ["reverse-reconciliation", "yi-approval"], blocked: true },
   { id: "T5", from: "FROZEN", to: "BWH_ACTIVE", gates: ["unfreeze-receipt"] },
+  { id: "T6", from: "RECOVERY", to: "BWH_ACTIVE", gates: ["yi-approval", "rejection-receipt", "difference-explanations", "d1-disposition", "credential-manifest-disposition", "target-readback"] },
   { id: "R1", from: "RECOVERY", to: "D1_ACTIVE", gates: ["reverification"] },
 ]);
 
@@ -134,6 +123,17 @@ export function isFreezeDrainCoordinatorError(error) {
 
 function coordinatorError(code, message, detail) {
   return new FreezeDrainCoordinatorError(code, message, detail);
+}
+
+// Load-time self-check (hwm-v2, G1 §6.2, fail-closed): the two receipt
+// builders must carry one HWM definition. If they ever drift, this
+// coordinator refuses to load at all (freeze_v5_hwm_definition_mismatch)
+// instead of freezing under a definition the other side would refuse.
+if (OWN_HWM_DEFINITION !== C1_HWM_DEFINITION) {
+  throw coordinatorError(
+    "freeze_v5_hwm_definition_mismatch",
+    `freeze receipt hwm definition mismatch: master builder carries ${OWN_HWM_DEFINITION}, c1 builder carries ${C1_HWM_DEFINITION}`,
+  );
 }
 
 function sha256Hex(value) {
@@ -674,6 +674,16 @@ export function verifyTwoSidedVerificationReport(report) {
   if (expected !== report.reportDigest) {
     throw coordinatorError("freeze_verification_digest_mismatch", "two-sided verification report digest does not match its contents");
   }
+  // G2 §3.1 (PR-5), placement note: the V-5 detail requirement
+  // (detail === `v5:<evidenceDigest>`) is enforced in switchToD1 by
+  // check #2 (verifyV5CommitGate), NOT here. verify() runs before the
+  // context and verdict checks, so a shape error raised here would
+  // mask the existing freeze_verification_context_mismatch /
+  // freeze_verification_failed refusals. The commit gate's equality
+  // check is strictly stronger than a shape check (exact digest
+  // match, not just `v5:<hex>` form), and it runs after context and
+  // verdict have passed — so every report that reaches T2 is held to
+  // it, and no existing refusal code changes.
   return { valid: true, verdict: recomputed.verdict, failedIds: recomputed.failedIds, context: normalizedContext };
 }
 
@@ -1136,7 +1146,7 @@ function describeSchedulerWiring(schedulerRefs) {
   return Object.freeze(description);
 }
 
-export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new Date(), scheduler = null } = {}) {
+export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new Date(), scheduler = null, readT6Target } = {}) {
   assertDbHandle(db);
   assertSnapshotId(snapshotId);
   ensureCoordinatorLog(db);
@@ -1186,7 +1196,15 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
     return sha256Hex(canonicalJson({ version: FREEZE_DRAIN_COORDINATOR_VERSION, transition: transitionId, snapshotId, gateRefs }));
   }
 
+  const t6Return = createT6SourceReturn({
+    db, authorityTable: WRITER_AUTHORITY_TABLE, snapshotId, now, readWriterAuthority, readT6Target,
+    readVerifiedLog: () => readVerifiedCoordinatorLog(db),
+    installGuard: configureT6WriterAuthority,
+    issueReceipt: input => issueCoordinatorReceipt(db, input),
+  });
+
   return {
+    ...t6Return,
     snapshotId,
     currentAuthority,
     // Live-process scheduler references supplied at construction (P-2),
@@ -1227,52 +1245,58 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
       if (typeof baselineCredentialManifestHash !== "string" || !/^[0-9a-f]{64}$/.test(baselineCredentialManifestHash)) {
         throw coordinatorError("freeze_readiness_bundle_credential_manifest_missing", "freeze (T1) requires the readiness bundle to carry the A2/A3 credential manifest hash (credentialManifestHash); a bundle without it cannot prove no credential rotation happened after A3 — refusing the freeze");
       }
-      // The manifest re-read, the T1 receipt build and the HWM
-      // comparison run under one immediate transaction, so no
-      // concurrent writer can land between the re-read and the
-      // receipt. Belt-and-braces HWM check: the fresh receipt's HWM
-      // must still equal the bundle's write-lock receipt HWM, so a
-      // non-credential write landing in the A3 -> T1 window refuses
-      // the freeze here instead of leaking into the snapshot.
-      const { freezeReceipt, t1CredentialManifestHash } = underWriterLock(() => {
-        const observedManifestHash = assertCredentialManifestUnmoved(db, snapshotId, baselineCredentialManifestHash);
-        const receipt = buildFreezeReceipt(db, { snapshotId, checkpointId, outstandingJobs });
-        verifyFreezeReceipt(receipt);
+      // D-3 option 1 (FL-005, G1 §5.5): stabilize the journal table
+      // set before the T1 receipt scans it. ensureDeltaJournal is
+      // idempotent (CREATE TABLE IF NOT EXISTS); on the normal path
+      // the executor A2 already created these tables, so this is a
+      // no-op. This only fixes gap J (the T1 side missing the journal
+      // tables). It does NOT fix gap C (the bundle built before this
+      // coordinator was constructed, so the bundle side lacks the
+      // coordinator log tables) — gap C stays an exercise-order
+      // constraint: construct the coordinator before building the
+      // bundle. Do not add further table-creation calls here.
+      ensureDeltaJournal(db);
+      // Keep the fresh evidence, authority transition, and T1 log append
+      // in one immediate transaction. The receipt builder and transition
+      // helpers nest under this write lock until the coordinator commits.
+      return underWriterLock(() => {
+        const t1CredentialManifestHash = assertCredentialManifestUnmoved(db, snapshotId, baselineCredentialManifestHash);
+        const freezeReceipt = buildFreezeReceipt(db, { snapshotId, checkpointId, outstandingJobs, now });
+        verifyFreezeReceipt(freezeReceipt);
         const bundleHwm = readinessBundle.receipts.writeLock.receipt.highWaterMark;
-        if (JSON.stringify(receipt.highWaterMark) !== JSON.stringify(bundleHwm)) {
-          throw coordinatorError("freeze_t1_hwm_moved", "a write landed between the A3 bundle and the T1 freeze: the fresh freeze receipt's high-water mark does not match the bundle's write-lock receipt HWM — stop and report, do not freeze on a moved HWM");
+        if (JSON.stringify(freezeReceipt.highWaterMark) !== JSON.stringify(bundleHwm)) {
+          throw coordinatorError("freeze_t1_hwm_moved", "a write landed between the A3 bundle and the T1 freeze: the fresh freeze receipt's high-water mark does not match the bundle's write-lock receipt HWM — stop and report, do not freeze on a moved HWM. Note: this error can also be triggered by a table-set mismatch (tables present on one side only), not only by a data write.");
         }
-        return { freezeReceipt: receipt, t1CredentialManifestHash: observedManifestHash };
+        // U-F11 J2/J5: when the caller supplies the measurement drain
+        // counts, they must be equal non-negative integers (the queue
+        // length before freeze and the number discarded at freeze). A
+        // mismatch refuses the freeze; omitting the counts keeps the
+        // existing T1 signature compatible and records nothing.
+        let measurementGateRefs = {};
+        if (measurementDrain !== undefined) {
+          const { queueLengthBefore, discardedMeasurementEnqueues } = measurementDrain ?? {};
+          if (!Number.isInteger(queueLengthBefore) || queueLengthBefore < 0
+            || !Number.isInteger(discardedMeasurementEnqueues) || discardedMeasurementEnqueues < 0
+            || queueLengthBefore !== discardedMeasurementEnqueues) {
+            throw coordinatorError("freeze_measurement_drain_mismatch", "freeze (T1) measurement drain counts must be equal non-negative integers (queueLengthBefore === discardedMeasurementEnqueues)");
+          }
+          measurementGateRefs = { measurementQueueLengthBefore: queueLengthBefore, discardedMeasurementEnqueues };
+        }
+        const gateRefs = {
+          bundleHash: readinessBundle.bundleHash,
+          credentialManifestHash: t1CredentialManifestHash,
+          coverageDigest: coverageMatrix.matrixDigest,
+          freezeReceiptDigest: freezeReceipt.receiptDigest,
+          drain: { inflightWrites: drainStatus.inflightWrites, inflightCallbacks: drainStatus.inflightCallbacks, hwmStable: drainStatus.hwmStable },
+          ...measurementGateRefs,
+        };
+        const receiptRef = transitionReceiptRef("T1", gateRefs);
+        const { next, coordinatorReceipt } = transitionWithReceipt(db, {
+          transitionId: "T1", from: current.phase, to: WRITER_PHASES.FROZEN,
+          fromEpoch: current.epoch, snapshotId, receiptRef, gateRefs, now,
+        });
+        return { transitionId: "T1", authority: next, freezeReceipt, coordinatorReceipt };
       })();
-      // U-F11 J2/J5: when the caller supplies the measurement drain
-      // counts, they must be equal non-negative integers (the queue
-      // length before freeze and the number discarded at freeze). A
-      // mismatch refuses the freeze; omitting the counts keeps the
-      // existing T1 signature compatible and records nothing.
-      let measurementGateRefs = {};
-      if (measurementDrain !== undefined) {
-        const { queueLengthBefore, discardedMeasurementEnqueues } = measurementDrain ?? {};
-        if (!Number.isInteger(queueLengthBefore) || queueLengthBefore < 0
-          || !Number.isInteger(discardedMeasurementEnqueues) || discardedMeasurementEnqueues < 0
-          || queueLengthBefore !== discardedMeasurementEnqueues) {
-          throw coordinatorError("freeze_measurement_drain_mismatch", "freeze (T1) measurement drain counts must be equal non-negative integers (queueLengthBefore === discardedMeasurementEnqueues)");
-        }
-        measurementGateRefs = { measurementQueueLengthBefore: queueLengthBefore, discardedMeasurementEnqueues };
-      }
-      const gateRefs = {
-        bundleHash: readinessBundle.bundleHash,
-        credentialManifestHash: t1CredentialManifestHash,
-        coverageDigest: coverageMatrix.matrixDigest,
-        freezeReceiptDigest: freezeReceipt.receiptDigest,
-        drain: { inflightWrites: drainStatus.inflightWrites, inflightCallbacks: drainStatus.inflightCallbacks, hwmStable: drainStatus.hwmStable },
-        ...measurementGateRefs,
-      };
-      const receiptRef = transitionReceiptRef("T1", gateRefs);
-      const { next, coordinatorReceipt } = transitionWithReceipt(db, {
-        transitionId: "T1", from: current.phase, to: WRITER_PHASES.FROZEN,
-        fromEpoch: current.epoch, snapshotId, receiptRef, gateRefs, now,
-      });
-      return { transitionId: "T1", authority: next, freezeReceipt, coordinatorReceipt };
     },
 
     // U-F10 D-2: issue a snapshot-gate run instruction. G1 requires
@@ -1447,7 +1471,7 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
       return verifySnapshotGateLog(db);
     },
 
-    switchToD1: underWriterLock(({ deltaReport, verificationReport, c1ApprovalRef, handover = {} } = {}) => {
+    switchToD1: underWriterLock(({ deltaReport, verificationReport, c1ApprovalRef, handover = {}, freezeReceipt, v5PrepareEvidence } = {}) => {
       const current = requirePhase(WRITER_PHASES.FROZEN, "switch to D1 (T2)");
       verifyDeltaCatchupReport(deltaReport);
       const boundFreezeDigest = requireCurrentFreeze();
@@ -1464,6 +1488,25 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
       if (verification.verdict !== "pass") {
         throw coordinatorError("freeze_verification_failed", `two-sided verification failed: ${verification.failedIds.join(", ")}; staying in FROZEN`, { failedIds: verification.failedIds });
       }
+      // G2 check #2 (PR-5): T2 submits only on a fresh in-transaction
+      // V-5 re-read. verifyV5CommitGate cross-checks the report's V-5
+      // claim against the prepare evidence, then re-reads the HWM from
+      // this same BEGIN IMMEDIATE transaction and compares it with the
+      // T1 receipt. The report and the evidence agreeing with each
+      // other is never enough: a drift after prepare still refuses
+      // here with freeze_v5_hwm_mismatch, the transaction rolls back,
+      // and phase stays FROZEN. frozenEpoch is the live FROZEN epoch
+      // (B4-F1); the receipt's epoch is one lower.
+      const { commitEvidence: v5CommitEvidence, prepareEvidenceDigest: v5PrepareEvidenceDigest } = verifyV5CommitGate(db, {
+        snapshotId,
+        frozenEpoch: current.epoch,
+        freezeReceipt,
+        v5PrepareEvidence,
+        verificationReport,
+        evidenceKind: "master",
+        expectedReceiptDigest: boundFreezeDigest,
+        now,
+      });
       // F6 (recorded limitation): these refs are checked only for
       // presence / form and are recorded verbatim in the coordinator
       // log, so a real approval can be audited against its own record
@@ -1503,6 +1546,7 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
         freezeReceiptDigest: boundFreezeDigest,
         deltaDigest: deltaReport.reportDigest,
         verificationDigest: verificationReport.reportDigest,
+        v5CommitHwmDigest: v5CommitEvidence.freshHwmDigest,
         snapshotBindingDigest: binding.receiptDigest,
         snapshotManifestDigest: binding.gateRefs.manifestDigest,
         c1ApprovalRef,
@@ -1560,7 +1604,7 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
       };
     }),
 
-    resumeToD1: underWriterLock(({ reverificationReport } = {}) => {
+    resumeToD1: underWriterLock(({ reverificationReport, freezeReceipt, v5R1Evidence } = {}) => {
       const current = requirePhase(WRITER_PHASES.RECOVERY, "resume to D1 (R1)");
       // Gate on the verdict recomputed from the checks by verify(),
       // never on the verdict string the report itself carries (C1).
@@ -1583,18 +1627,45 @@ export function createFreezeDrainCoordinator(db, { snapshotId, now = () => new D
         || context.recoveryReceiptDigest !== recoveryEntry.receiptDigest) {
         throw coordinatorError("freeze_reverification_context_mismatch", "R1 report does not match the current recovery snapshot, epoch, trigger and T3 receipt");
       }
+      // G2 check #3 (PR-6, Q-8 sync): the master side carries the
+      // same R1 protection as the c1 side — same verifyV5FreezeHwm,
+      // same T1 baseline, same hwm-v2, same BEGIN IMMEDIATE
+      // transaction, observedBy "v5-r1". The T1 lineage is scanned
+      // from the log by transitionId (H1 §8 5.2): at R1 the log tip
+      // is T3, so requireCurrentFreeze() is unusable here.
+      // frozenEpoch is the FROZEN epoch from the T1 log entry
+      // (B4-F1); the receipt's epoch is one lower. B4-D4 option A:
+      // master evidence carries no intent/drainDigest. B4-D5: no
+      // master production caller is invented here; the gate is
+      // defensive and test-driven until one is determined.
+      const t1Entry = entries.findLast((entry) => entry.transitionId === "T1");
+      if (t1Entry?.snapshotId !== snapshotId) {
+        throw coordinatorError("freeze_v5_receipt_unavailable", "R1 requires a T1 log entry for this snapshot");
+      }
+      const { r1Evidence, r1EvidenceDigest } = verifyV5ResumeGate(db, {
+        snapshotId,
+        frozenEpoch: t1Entry.toEpoch,
+        freezeReceipt,
+        v5R1Evidence,
+        reverificationReport,
+        evidenceKind: "master",
+        expectedReceiptDigest: t1Entry.gateRefs?.freezeReceiptDigest,
+        now,
+      });
       const gateRefs = {
         reverificationDigest: reverificationReport.reportDigest,
         recoveryEpoch: current.epoch,
         recoveryReceiptDigest: recoveryEntry.receiptDigest,
         trigger: expectedTrigger,
+        v5R1HwmDigest: r1Evidence.freshHwmDigest,
+        v5R1EvidenceDigest: r1EvidenceDigest,
       };
       const receiptRef = transitionReceiptRef("R1", gateRefs);
       const { next, coordinatorReceipt } = transitionWithReceipt(db, {
         transitionId: "R1", from: current.phase, to: WRITER_PHASES.D1_ACTIVE,
         fromEpoch: current.epoch, snapshotId, receiptRef, gateRefs, now,
       });
-      return { transitionId: "R1", authority: next, coordinatorReceipt };
+      return { transitionId: "R1", authority: next, coordinatorReceipt, v5R1Evidence: r1Evidence };
     }),
 
     // T4 is intentionally sealed: RECOVERY -> BWH_ACTIVE is blocked

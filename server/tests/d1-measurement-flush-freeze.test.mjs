@@ -55,6 +55,7 @@ import {
   ensureCredentialVersionTracking,
   buildCredentialVersionManifest,
 } from "../services/platform/d1-stage2-credential-reconciliation.mjs";
+import { ensureDeltaJournal } from "../services/platform/d1-card8-delta-journal.mjs";
 
 const FLAG = "ADS_CLICK_BINDING_ENABLED";
 const SNAPSHOT = "s2s-measurement-flush-001";
@@ -291,6 +292,11 @@ function codeOf(fn) {
 
 // Coordinator helpers (same synthetic bundle shape as the Card 9 tests).
 function buildBundle(db) {
+  // A2 step (production executor d1-freeze-executor.mjs:830): the
+  // journal tables must exist before the bundle's write-lock receipt
+  // scans the table set — the reverse-direction gap (D-3 §4.1), which
+  // only the bundle side can guarantee.
+  ensureDeltaJournal(db);
   const writeLock = buildWriteLockReceipt(db, { snapshotId: SNAPSHOT, checkpointId: CHECKPOINT, outstandingJobs: [] });
   const schedulerQuiescence = buildSchedulerQuiescenceReceipt({
     snapshotId: SNAPSHOT,

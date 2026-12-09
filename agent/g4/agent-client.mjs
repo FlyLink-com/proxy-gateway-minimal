@@ -498,19 +498,26 @@ export function createAgentClient({
         nodeRef,
         channelRefs: [...channelRefs].sort(),
       });
-      let claimIdempotencyKey = state.pendingClaim?.idempotencyKey;
-      let claimEpoch = state.pendingClaim?.writerEpoch;
+      // S8: reuse the in-flight pending claim, or the last completed
+      // claim (lastClaim) so an unchanged poll replays the same
+      // server-side claim instead of leasing a duplicate. lastClaim
+      // is deliberately separate from pendingClaim: a completed claim
+      // is not pending work for epoch reconciliation.
+      const reusableClaim = state.pendingClaim ?? state.lastClaim;
+      let claimIdempotencyKey = reusableClaim?.idempotencyKey;
+      let claimEpoch = reusableClaim?.writerEpoch;
       let desired;
       try {
         if (
           typeof claimIdempotencyKey !== "string"
           || !claimKeyPattern.test(claimIdempotencyKey)
-          || state.pendingClaim?.scopeFingerprint !== claimScopeFingerprint
+          || reusableClaim?.scopeFingerprint !== claimScopeFingerprint
         ) {
           claimEpoch = writerEpochForwarding ? coordinatorWriterEpoch() : undefined;
           claimIdempotencyKey = "claim:" + nodeRef + ":" + randomUUID();
           state = {
             ...state,
+            lastClaim: null,
             pendingClaim: {
               idempotencyKey: claimIdempotencyKey,
               scopeFingerprint: claimScopeFingerprint,
@@ -546,7 +553,7 @@ export function createAgentClient({
           };
         }
         if (error?.code === "claim_expired" || error?.statusCode === 410) {
-          state = { ...state, pendingClaim: null };
+          state = { ...state, pendingClaim: null, lastClaim: null };
           try {
             await stateStore.save(state);
           } catch (saveError) {
@@ -572,6 +579,18 @@ export function createAgentClient({
         return { status: "rejected", stage: "data_boundary", code: error.code ?? "data_boundary_violation" };
       }
 
+      // Move the claim that produced this envelope to lastClaim:
+      // reusable next poll (S8), no longer pending work.
+      const settledClaim = {
+        idempotencyKey: claimIdempotencyKey,
+        scopeFingerprint: claimScopeFingerprint,
+        ...(writerEpochForwarding ? { writerEpoch: claimEpoch } : {}),
+      };
+      const settleClaim = async () => {
+        state = { ...state, pendingClaim: null, lastClaim: settledClaim };
+        await stateStore.save(state);
+      };
+
       let manifest;
       try {
         manifest = verifier.verify(desired.manifest, desired.signature, {
@@ -579,6 +598,37 @@ export function createAgentClient({
           expectedChannelRefs: channelRefs,
         });
       } catch (error) {
+        // S8: reusing the pending claim replays the exact envelope the
+        // server leased for that claim, anti-replay id included. The
+        // verifier raises replay_detected only after the signature,
+        // binding, and validity window have all passed, so a replay
+        // that still matches the applied generation + digest is the
+        // unchanged case, not a new claim and not an attack surface:
+        // it can never trigger an apply. Anything else stays rejected.
+        if (
+          error?.code === "replay_detected"
+          && desired.manifest?.generation === state.generation
+          && desired.manifest?.desiredStateDigest === state.desiredStateDigest
+          && desiredStateDigest({
+            nodeRef: desired.manifest.nodeRef,
+            channelRefs: desired.manifest.channelRefs,
+            generation: desired.manifest.generation,
+            desiredStateRef: desired.manifest.desiredStateRef,
+            materials: desired.materials,
+          }) === desired.manifest.desiredStateDigest
+        ) {
+          try {
+            await settleClaim();
+          } catch (saveError) {
+            return { status: "retry_later", stage: "state", error: String(saveError?.message ?? saveError) };
+          }
+          return {
+            status: "unchanged",
+            generation: state.generation,
+            receiptsRecovered,
+            receiptsDeferred,
+          };
+        }
         return { status: "rejected", stage: "manifest", code: error.code ?? "manifest_invalid" };
       }
 
@@ -593,17 +643,25 @@ export function createAgentClient({
         return { status: "rejected", stage: "digest", code: "digest_mismatch" };
       }
 
-      state = { ...state, pendingClaim: null };
-      try {
-        await stateStore.save(state);
-      } catch (error) {
-        return { status: "retry_later", stage: "state", error: String(error?.message ?? error) };
-      }
+      // S8: do NOT discard the claim on success. Discarding it here
+      // made the next poll mint a fresh claim key, so an unchanged
+      // desired state leased a brand-new claim every cycle (duplicate
+      // leased claims for a generation that was already applied).
+      // The claim moves to lastClaim (see settleClaim / appliedState)
+      // so the next fetch replays the same server-side claim; it is
+      // dropped only when the server reports claim_expired (410),
+      // which bounds how long a newer generation can wait behind the
+      // reused lease.
 
       if (
         state.generation === manifest.generation
         && state.desiredStateDigest === manifest.desiredStateDigest
       ) {
+        try {
+          await settleClaim();
+        } catch (error) {
+          return { status: "retry_later", stage: "state", error: String(error?.message ?? error) };
+        }
         return {
           status: "unchanged",
           generation: manifest.generation,
@@ -652,6 +710,11 @@ export function createAgentClient({
       );
 
       if (effectiveDryRun) {
+        try {
+          await settleClaim();
+        } catch (error) {
+          return { status: "retry_later", stage: "state", error: String(error?.message ?? error) };
+        }
         return { status: "dry_run", generation: manifest.generation, receipts, receiptsDeferred };
       }
 
@@ -691,7 +754,12 @@ export function createAgentClient({
         generation: manifest.generation,
         desiredStateDigest: manifest.desiredStateDigest,
         desiredStateRef: manifest.desiredStateRef,
+        // S8: keep the claim that produced this generation as
+        // lastClaim so the next poll replays it (unchanged) instead
+        // of leasing a duplicate claim. Dropped only on
+        // claim_expired.
         pendingClaim: null,
+        lastClaim: settledClaim,
         // The epoch belongs to the durable queue entry, not the wire receipt.
         // Every receipt for a claim keeps the epoch used to obtain that claim.
         pendingReceipts: writerEpochForwarding

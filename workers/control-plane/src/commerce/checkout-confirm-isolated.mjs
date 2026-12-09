@@ -4,6 +4,7 @@ import {readL1QuoteAuthority} from "./checkout-l1-authority.mjs";
 import {createHmac} from "node:crypto";
 import {createEpochFencedD1} from "../epoch-fenced-d1.mjs";
 import {WriterAuthorityRepository, WriterAuthorityError} from "../writer-authority.mjs";
+import {assertGateMarker, markerGuardSql} from "../business-write-gate.mjs";
 import {readCheckoutLotPlan} from "./checkout-lot-parity.mjs";
 import {projectDataPackQuote} from "./checkout-quote-parity.mjs";
 import {canonicalCommerceRequestDigest, deriveCommerceOperationRefs, normalizeConfirmOrderRequest} from "../../../../server/services/platform/coin-commerce-domain.mjs";
@@ -31,10 +32,9 @@ const activeGrant=`
   AND a.activated=1 AND c.eligible=1`;
 function reject(code){ throw Object.assign(new Error(code),{code}); }
 
-export async function confirmCheckoutIsolated({db,epoch,accountId,quoteRef,idempotencyKey,actor,identity=null,receiptCodec=null,l1Policy=null,plan50Renewal=false}) {
+export async function confirmCheckoutIsolated({db,epoch,accountId,quoteRef,idempotencyKey,actor,identity=null,receiptCodec=null,l1Policy=null,plan50Renewal=false,gateMode="synthetic"}) {
   const p=(sql,...args)=>db.prepare(sql).bind(...args);
-  const marker=await p("SELECT mode FROM checkout_candidate_marker WHERE singleton=1").first().catch(()=>null);
-  if(marker?.mode!=="synthetic_only")reject("checkout_isolation_required");
+  try{await assertGateMarker(db,gateMode);}catch(e){reject(e?.code??"checkout_isolation_required");}
   ({accountId,quoteRef}=normalizeConfirmOrderRequest({accountId,quoteRef}));
   if(actor?.accountId!==accountId||actor?.type!=="portal_user")reject("checkout_actor_denied");
   if(typeof idempotencyKey!=="string"||!/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey))reject("invalid_idempotency_key");
@@ -46,10 +46,15 @@ export async function confirmCheckoutIsolated({db,epoch,accountId,quoteRef,idemp
       new Set(keys.read).size!==keys.read.length || !keys.read.includes(keys.write) ||
       keys.read.some(x=>typeof x!=="string"||x.length>120)) reject("receipt_codec_invalid");
   const idem=keys.write, readKeys=JSON.stringify(keys.read);
+  // Identity re-check inside the write batch. Default issuer is the
+  // legacy Auth0 'portal' surface; the Cognito-direct Worker route
+  // passes issuerRef 'cognito-portal'. Anything else fails closed.
+  const identityIssuer = identity===null ? null : (identity.issuerRef ?? "portal");
+  if(identity!==null && !["portal","cognito-portal"].includes(identityIssuer))reject("checkout_identity_changed");
   const identityClause=identity===null ? "1" : `EXISTS(SELECT 1 FROM platform_identity_bindings
-    WHERE id=? AND issuer_ref='portal' AND subject_ref=? AND account_id=? AND status='active'
+    WHERE id=? AND issuer_ref=? AND subject_ref=? AND account_id=? AND status='active'
     AND ?>CAST(unixepoch('subsec')*1000 AS INTEGER))`;
-  const identityArgs=identity===null ? [] : [identity.bindingId,identity.subjectRef,accountId,identity.expiresAtMs];
+  const identityArgs=identity===null ? [] : [identity.bindingId,identityIssuer,identity.subjectRef,accountId,identity.expiresAtMs];
   const digest=canonicalCommerceRequestDigest("confirm_order",{accountId,quoteRef});
   async function readback(replayed){
     if(identity!==null && !await p("SELECT 1 WHERE "+identityClause,...identityArgs).first()) {
@@ -110,8 +115,7 @@ export async function confirmCheckoutIsolated({db,epoch,accountId,quoteRef,idemp
   const statements=[
     s(`INSERT INTO platform_coin_commerce_operation_receipts(operation_ref,account_id,actor_scope,
       operation_type,idempotency_key_digest,request_digest,status,created_at)
-      SELECT ?,?,?,'confirm_order',?,CASE WHEN EXISTS(
-        SELECT 1 FROM checkout_candidate_marker WHERE singleton=1 AND mode='synthetic_only')
+      SELECT ?,?,?,'confirm_order',?,CASE WHEN ${markerGuardSql(gateMode)}
       AND EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')
       AND (${identityClause})
       AND NOT EXISTS(SELECT 1 FROM platform_coin_commerce_operation_receipts

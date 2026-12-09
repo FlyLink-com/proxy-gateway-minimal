@@ -121,3 +121,14 @@ test('identity proof HTTP route returns non-PII context and generic unauthorized
   const wrongMethod=await handleAuth0IdentityProof(new Request('https://worker.test/',{method:'POST'}),env,'portal');
   assert.equal(wrongMethod.status,405);
 });
+
+test('accepts standard-base64 kid containing + / and = padding',async()=>{
+  resetOidcJwksCacheForTests();
+  const b64Kid=makeKeys('ab+cd/ef==');
+  const actor=await verify('portal',token(b64Kid,P),{fetcher:fixtureFetch([b64Kid.jwk])});
+  assert.equal(actor.subject,P.sub);
+  for(const kid of ['bad kid','bad.kid','bad!kid']){
+    resetOidcJwksCacheForTests();
+    await rejected(verify('portal',token({...b64Kid,kid},P),{fetcher:fixtureFetch([b64Kid.jwk])}),kid);
+  }
+});

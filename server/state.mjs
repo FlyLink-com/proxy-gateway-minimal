@@ -1615,11 +1615,20 @@ export function createRuntimeState(options = {}) {
     env
   });
   const userPortalRoutesEnabled = envFlag(env.USER_PORTAL_ROUTES_ENABLED);
+  // Registration A (identity cutover): unset/false keeps self-service
+  // registration exactly as before. When true, Portal self-service
+  // registration is refused before any account/session/referral/
+  // welcome-coin write; administrator account creation is unaffected.
+  const portalRegistrationDisabled = envFlag(env.USER_PORTAL_REGISTRATION_DISABLED);
   const adminAuthRoutesEnabled = envFlag(env.ADMIN_AUTH_ROUTES_ENABLED || env.ADMIN_PROTECTED_ROUTE_AUTH_ENABLED);
   const adminPublicLoginEnabled = envFlag(env.ADMIN_PUBLIC_LOGIN_ENABLED);
   const adminBrowserOrigin = env.ADMIN_BROWSER_ORIGIN || undefined;
   validateAdminPublicLogin({ enabled: adminPublicLoginEnabled, authEnabled: adminAuthRoutesEnabled, origin: adminBrowserOrigin });
   const adminAuthorizationEnabled = envFlag(env.ADMIN_AUTHORIZATION_ENABLED);
+  // Dedicated local key for the loopback freeze entries. Unset/short
+  // means those entries refuse every request (default closed); the
+  // value itself is never logged or returned.
+  const freezeLocalKey = optionalEnvText(env.FREEZE_LOCAL_KEY);
   const coinsWalletEnabled = envFlag(env.COINS_WALLET_ENABLED);
   const coinsCommerceEnabled = envFlag(env.COINS_COMMERCE_ENABLED);
   const dataPackRuntimeEnabled = envFlag(env.COINS_COMMERCE_DATA_PACK_RUNTIME_ENABLED);
@@ -2600,6 +2609,7 @@ export function createRuntimeState(options = {}) {
       portalAccessRequests: platformPortalAccessRequests,
       nowFn: options.userPortalNowFn,
       registrationWelcomeCoinsEnabled,
+      registrationDisabled: portalRegistrationDisabled,
       referralsEnabled: portalReferralsEnabled,
       ...(registrationWelcomeCoinsEnabled
         ? { registrationWelcomeCoinsCanaryEmailEligibilityReader }
@@ -3550,8 +3560,10 @@ export function createRuntimeState(options = {}) {
       adminPublicLoginEnabled,
       adminBrowserOrigin,
       adminAuthorizationEnabled,
+      freezeLocalKey,
       adminAuth: platformAdminAuth,
       userPortalRoutesEnabled,
+      portalRegistrationDisabled,
       // Explicit Portal origin only; do not infer from subscription delivery.
       portalBrowserOrigin: env.PLATFORM_PORTAL_BROWSER_ORIGIN || undefined,
       userPortalAuth: platformUserPortalAuth,

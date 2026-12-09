@@ -1,0 +1,608 @@
+// Worker business-takeover read skeleton: Cognito-authenticated
+// self-service reads served directly by the Worker against D1.
+//
+// Architecture (Yi, 2026-12-08): AWS Cognito serves the Worker control
+// plane directly — no BWH identity integration, no BWH session bridge.
+// The caller presents a Cognito access token; the Worker verifies it
+// (cognito-verifier.mjs), resolves the D1 identity binding
+// (issuer_ref 'cognito-portal', subject = Cognito sub) to the internal
+// account, and only then reads business projections for that account.
+//
+// Scope honesty: these are read-only projections. No business write path
+// is mounted here, and mounting these routes does not mean business
+// writes have taken over — writes remain wherever they are until their
+// own batch switches. If a business table is absent from the bound D1
+// (local slice schema), the route fails closed with 503 instead of
+// fabricating an empty result.
+
+import { verifyCognitoAccessToken } from "./cognito-verifier.mjs";
+import { AccountRepository } from "./repositories/account-repository.mjs";
+import { IdentityBindingRepository } from "./repositories/identity-binding-repository.mjs";
+
+function jsonResponse(status, body) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+function jsonError(status, code, message) {
+  return jsonResponse(status, { error: { code, message } });
+}
+
+// Returns { account, actor, bindingId } on success or { response }.
+// Shared by the read routes and the isolated business write routes so
+// both enforce the identical Cognito + binding + active-account gate.
+export async function authenticatePortalAccount(request, env, options) {
+  if (!env || !env.CONTROL_DB) {
+    return { response: jsonError(503, "source_unavailable", "control database binding is not configured") };
+  }
+  let actor;
+  try {
+    actor = await verifyCognitoAccessToken(request, env, "portal", options);
+  } catch {
+    return { response: jsonError(401, "unauthorized", "a valid access token is required") };
+  }
+  let resolved;
+  try {
+    resolved = await new IdentityBindingRepository(env.CONTROL_DB).resolve({
+      issuerRef: "cognito-portal",
+      subjectRef: actor.subject,
+    });
+  } catch {
+    return { response: jsonError(503, "source_unavailable", "identity binding source is unavailable") };
+  }
+  if (resolved.outcome !== "resolved") {
+    // not_found / ambiguous / account_mismatch all fail closed; the
+    // distinction is not exposed to the caller.
+    return { response: jsonError(403, "identity_not_bound", "identity is not bound to an account") };
+  }
+  let account;
+  try {
+    account = await new AccountRepository(env.CONTROL_DB).findById(resolved.accountRef);
+  } catch {
+    return { response: jsonError(503, "source_unavailable", "account source is unavailable") };
+  }
+  if (!account) {
+    return { response: jsonError(403, "identity_not_bound", "identity is not bound to an account") };
+  }
+  if (account.status !== "active") {
+    return { response: jsonError(403, "account_not_active", "account is not active") };
+  }
+  return { account, actor, bindingId: resolved.bindingId };
+}
+
+export async function handleMe(request, env, options) {
+  if (request.method !== "GET") {
+    return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  const auth = await authenticatePortalAccount(request, env, options);
+  if (auth.response) return auth.response;
+  return jsonResponse(200, { account: auth.account });
+}
+
+export async function handleMyWallet(request, env, options) {
+  if (request.method !== "GET") {
+    return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  const auth = await authenticatePortalAccount(request, env, options);
+  if (auth.response) return auth.response;
+  try {
+    const wallet = await env.CONTROL_DB
+      .prepare(
+        `SELECT wallet_ref, status, version, created_at, updated_at
+           FROM platform_coin_wallets
+          WHERE account_id = ?`,
+      )
+      .bind(auth.account.id)
+      .first();
+    if (!wallet) {
+      return jsonResponse(200, { wallet: null, balances: [] });
+    }
+    const { results } = await env.CONTROL_DB
+      .prepare(
+        `SELECT coin_type,
+                SUM(available_units) AS available_units,
+                SUM(held_units) AS held_units
+           FROM platform_coin_lots
+          WHERE wallet_ref = ?
+          GROUP BY coin_type
+          ORDER BY coin_type`,
+      )
+      .bind(wallet.wallet_ref)
+      .all();
+    return jsonResponse(200, {
+      wallet: {
+        ref: wallet.wallet_ref,
+        status: wallet.status,
+        version: Number(wallet.version),
+        createdAt: wallet.created_at,
+        updatedAt: wallet.updated_at,
+      },
+      balances: results.map((row) => ({
+        coinType: row.coin_type,
+        availableUnits: Number(row.available_units ?? 0),
+        heldUnits: Number(row.held_units ?? 0),
+      })),
+    });
+  } catch {
+    return jsonError(503, "business_source_unavailable", "wallet source is unavailable");
+  }
+}
+
+export async function handleMyEntitlements(request, env, options) {
+  if (request.method !== "GET") {
+    return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  const auth = await authenticatePortalAccount(request, env, options);
+  if (auth.response) return auth.response;
+  try {
+    const { results } = await env.CONTROL_DB
+      .prepare(
+        `SELECT id, plan, status, valid_from, valid_until,
+                max_devices, traffic_limit_bytes, created_at, updated_at
+           FROM platform_entitlements
+          WHERE account_id = ?
+          ORDER BY valid_until DESC, id DESC
+          LIMIT 50`,
+      )
+      .bind(auth.account.id)
+      .all();
+    return jsonResponse(200, {
+      entitlements: results.map((row) => ({
+        id: row.id,
+        plan: row.plan,
+        status: row.status,
+        validFrom: row.valid_from,
+        validUntil: row.valid_until,
+        maxDevices: Number(row.max_devices),
+        trafficLimitBytes: Number(row.traffic_limit_bytes),
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      })),
+    });
+  } catch {
+    return jsonError(503, "business_source_unavailable", "entitlement source is unavailable");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Identity-sync user read surface (2026-12-08, Yi: register A + sync switch,
+// stop before formal switch/deploy). Read-only projections mirroring the
+// BWH Portal GET surface that can be served from D1 tables already present
+// in the migrated schema. Every handler: GET only, same Cognito -> binding
+// -> active internal account gate as /v1/me, account-scoped SQL (catalog
+// offers are the only non-account rows and only published versions are
+// exposed), safe-column projections only (no digests, idempotency keys,
+// provider refs, lease tokens, snapshots, credential/subscription material),
+// and missing table/column fails closed 503 -- never fabricated empties.
+// Business writes, credential delivery (access-requests/resources/
+// subscription links), security/TOTP state, and config-derived offers
+// (recharge offers, commerce model) are deliberately NOT mounted here.
+// ---------------------------------------------------------------------------
+
+const REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+function parseListQuery(request) {
+  const url = new URL(request.url);
+  for (const key of url.searchParams.keys()) {
+    if (key !== "limit") return null;
+  }
+  const raw = url.searchParams.get("limit");
+  if (raw === null) return 50;
+  if (!/^[1-9]\d{0,2}$/.test(raw)) return null;
+  const limit = Number(raw);
+  return limit <= 100 ? limit : null;
+}
+
+function hasNoQuery(request) {
+  return [...new URL(request.url).searchParams.keys()].length === 0;
+}
+
+// Shared GET + auth + error shell. `run(auth)` returns a Response; any
+// thrown D1 error (missing table/column, unavailable source) is 503.
+async function readRoute(request, env, options, run) {
+  if (request.method !== "GET") {
+    return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  const auth = await authenticatePortalAccount(request, env, options);
+  if (auth.response) return auth.response;
+  try {
+    return await run(auth);
+  } catch {
+    return jsonError(503, "business_source_unavailable", "business source is unavailable");
+  }
+}
+
+const num = (v) => (v === null || v === undefined ? null : Number(v));
+
+export async function handleMyWalletLedger(request, env, options) {
+  return readRoute(request, env, options, async (auth) => {
+    const url = new URL(request.url);
+    const keys = [...url.searchParams.keys()];
+    if (keys.some((k) => !["limit", "afterOccurredAt", "afterEntryRef"].includes(k))) {
+      return jsonError(400, "invalid_query", "query is invalid");
+    }
+    const rawLimit = url.searchParams.get("limit");
+    const limit = rawLimit === null ? 50
+      : /^[1-9]\d{0,2}$/.test(rawLimit) && Number(rawLimit) <= 100
+        ? Number(rawLimit) : null;
+    const afterOccurredAt = url.searchParams.get("afterOccurredAt");
+    const afterEntryRef = url.searchParams.get("afterEntryRef");
+    if (limit === null || (afterOccurredAt === null) !== (afterEntryRef === null)
+        || (afterOccurredAt !== null
+          && (Number.isNaN(Date.parse(afterOccurredAt))
+            || new Date(afterOccurredAt).toISOString() !== afterOccurredAt
+            || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(afterEntryRef)))) {
+      return jsonError(400, "invalid_query", "query is invalid");
+    }
+    const wallet = await env.CONTROL_DB
+      .prepare(`SELECT wallet_ref FROM platform_coin_wallets WHERE account_id = ?`)
+      .bind(auth.account.id).first();
+    if (!wallet) return jsonResponse(200, { entries: [], nextCursor: null });
+    const cursorClause = afterOccurredAt === null ? ""
+      : `AND (ledger.occurred_at < ? OR (ledger.occurred_at = ? AND ledger.entry_ref < ?))`;
+    const binds = afterOccurredAt === null
+      ? [wallet.wallet_ref, limit + 1]
+      : [wallet.wallet_ref, afterOccurredAt, afterOccurredAt, afterEntryRef, limit + 1];
+    const { results } = await env.CONTROL_DB
+      .prepare(
+        `SELECT ledger.entry_ref, ledger.operation, ledger.amount_units,
+                ledger.order_ref, ledger.source_type,
+                ledger.resulting_wallet_version, ledger.resulting_wallet_status,
+                ledger.occurred_at, lot.coin_type
+           FROM platform_coin_ledger_entries ledger
+           JOIN platform_coin_lots lot ON lot.lot_ref = ledger.lot_ref
+          WHERE ledger.wallet_ref = ? ${cursorClause}
+          ORDER BY ledger.occurred_at DESC, ledger.entry_ref DESC LIMIT ?`,
+      ).bind(...binds).all();
+    const page = results.slice(0, limit);
+    const last = page[page.length - 1];
+    return jsonResponse(200, {
+      entries: page.map((r) => ({
+        entryRef: r.entry_ref, operation: r.operation,
+        coinType: r.coin_type,
+        amountUnits: num(r.amount_units), orderRef: r.order_ref,
+        sourceType: r.source_type,
+        resultingWalletVersion: num(r.resulting_wallet_version),
+        resultingWalletStatus: r.resulting_wallet_status,
+        occurredAt: r.occurred_at,
+      })),
+      nextCursor: results.length > limit && last
+        ? { afterOccurredAt: last.occurred_at, afterEntryRef: last.entry_ref }
+        : null,
+    });
+  });
+}
+
+const OFFER_COLUMNS = `offer_ref, version, category, title_zh, title_en,
+  summary_zh, summary_en, base_coin_units, reference_currency,
+  reference_amount_minor, accepted_coin_types_json, delivery_kind,
+  duration_days, monthly_traffic_gb, traffic_gb, never_expires,
+  discount_basis_points, published_at`;
+function projectOfferRow(r) {
+  let accepted = null;
+  try { accepted = JSON.parse(r.accepted_coin_types_json); } catch { accepted = null; }
+  return {
+    offerRef: r.offer_ref, version: num(r.version), category: r.category,
+    titleZh: r.title_zh, titleEn: r.title_en,
+    summaryZh: r.summary_zh, summaryEn: r.summary_en,
+    baseCoinUnits: num(r.base_coin_units),
+    referenceCurrency: r.reference_currency,
+    referenceAmountMinor: num(r.reference_amount_minor),
+    acceptedCoinTypes: Array.isArray(accepted) ? accepted : null,
+    deliveryKind: r.delivery_kind, durationDays: num(r.duration_days),
+    monthlyTrafficGb: num(r.monthly_traffic_gb), trafficGb: num(r.traffic_gb),
+    neverExpires: r.never_expires === null ? null : Boolean(r.never_expires),
+    discountBasisPoints: num(r.discount_basis_points),
+    publishedAt: r.published_at,
+  };
+}
+
+export async function handleCatalogOffers(request, env, options) {
+  return readRoute(request, env, options, async () => {
+    if (!hasNoQuery(request)) return jsonError(400, "invalid_query", "query is invalid");
+    const { results } = await env.CONTROL_DB
+      .prepare(
+        `SELECT ${OFFER_COLUMNS} FROM platform_coin_commerce_offer_versions
+          WHERE status = 'published'
+            AND version = (SELECT MAX(version)
+                             FROM platform_coin_commerce_offer_versions v2
+                            WHERE v2.offer_ref = platform_coin_commerce_offer_versions.offer_ref
+                              AND v2.status = 'published')
+          ORDER BY offer_ref LIMIT 100`,
+      ).bind().all();
+    return jsonResponse(200, { offers: results.map(projectOfferRow) });
+  });
+}
+
+export async function handleCatalogOffer(request, env, options, offerRef) {
+  return readRoute(request, env, options, async () => {
+    if (!hasNoQuery(request) || !REF_RE.test(offerRef ?? "")) {
+      return jsonError(400, "invalid_query", "query is invalid");
+    }
+    const row = await env.CONTROL_DB
+      .prepare(
+        `SELECT ${OFFER_COLUMNS} FROM platform_coin_commerce_offer_versions
+          WHERE offer_ref = ? AND status = 'published'
+          ORDER BY version DESC LIMIT 1`,
+      ).bind(offerRef).first();
+    if (!row) return jsonError(404, "offer_not_found", "offer not found");
+    return jsonResponse(200, { offer: projectOfferRow(row) });
+  });
+}
+
+const ORDER_COLUMNS = `order_ref, offer_version_ref, amount_units,
+  payment_status, cancel_until, created_at, updated_at`;
+function projectOrderRow(r) {
+  return {
+    orderRef: r.order_ref, offerVersionRef: r.offer_version_ref,
+    amountUnits: num(r.amount_units), paymentStatus: r.payment_status,
+    cancelUntil: r.cancel_until, createdAt: r.created_at, updatedAt: r.updated_at,
+  };
+}
+
+export async function handleMyCommerceOrders(request, env, options) {
+  return readRoute(request, env, options, async (auth) => {
+    const limit = parseListQuery(request);
+    if (limit === null) return jsonError(400, "invalid_query", "query is invalid");
+    const { results } = await env.CONTROL_DB
+      .prepare(
+        `SELECT ${ORDER_COLUMNS} FROM platform_coin_commerce_orders
+          WHERE account_id = ? ORDER BY created_at DESC, order_ref DESC LIMIT ?`,
+      ).bind(auth.account.id, limit).all();
+    return jsonResponse(200, { orders: results.map(projectOrderRow) });
+  });
+}
+
+export async function handleMyCommerceOrder(request, env, options, orderRef) {
+  return readRoute(request, env, options, async (auth) => {
+    if (!hasNoQuery(request) || !REF_RE.test(orderRef ?? "")) {
+      return jsonError(400, "invalid_query", "query is invalid");
+    }
+    // Account-scoped: another account's order is indistinguishable from absent.
+    const row = await env.CONTROL_DB
+      .prepare(
+        `SELECT ${ORDER_COLUMNS} FROM platform_coin_commerce_orders
+          WHERE account_id = ? AND order_ref = ?`,
+      ).bind(auth.account.id, orderRef).first();
+    if (!row) return jsonError(404, "order_not_found", "order not found");
+    return jsonResponse(200, { order: projectOrderRow(row) });
+  });
+}
+
+const RECHARGE_COLUMNS = `payment_order_ref, offer_ref, quote_version,
+  expected_paid_coin_units, amount_minor, currency, currency_exponent,
+  adapter_key, payment_method, status, provider_order_ref,
+  wallet_operation_ref, wallet_lot_ref, expires_at, created_at, updated_at`;
+// Full Portal recharge order contract: the client parses list/detail
+// orders with the same strict projection as create/capture responses.
+// nextAction stays null on reads (entry URLs are transient, never stored).
+// Historical unpaid orders past expires_at read as expired (BWH
+// coordinator publicOrder semantics); without this a loaded
+// entry_ready/pending row stays non-terminal forever and blocks a
+// fresh recharge in the Portal dialog.
+function projectRechargeRow(r) {
+  const expired = ["created", "entry_ready", "pending"].includes(r.status)
+    && Date.parse(r.expires_at) <= Date.now();
+  return {
+    orderRef: r.payment_order_ref, offerRef: r.offer_ref,
+    quoteVersion: num(r.quote_version),
+    expectedPaidCoinUnits: num(r.expected_paid_coin_units),
+    amountMinor: num(r.amount_minor), currency: r.currency,
+    currencyExponent: num(r.currency_exponent),
+    adapterKey: r.adapter_key, paymentMethod: r.payment_method,
+    status: expired ? "expired" : r.status, providerOrderRef: r.provider_order_ref ?? null,
+    nextAction: null, walletOperationRef: r.wallet_operation_ref ?? null,
+    walletLotRef: r.wallet_lot_ref ?? null,
+    expiresAt: r.expires_at, createdAt: r.created_at, updatedAt: r.updated_at,
+  };
+}
+
+export async function handleMyRechargeOrders(request, env, options) {
+  return readRoute(request, env, options, async (auth) => {
+    const limit = parseListQuery(request);
+    if (limit === null) return jsonError(400, "invalid_query", "query is invalid");
+    const { results } = await env.CONTROL_DB
+      .prepare(
+        `SELECT ${RECHARGE_COLUMNS} FROM platform_payment_orders
+          WHERE account_id = ? ORDER BY created_at DESC, payment_order_ref DESC LIMIT ?`,
+      ).bind(auth.account.id, limit).all();
+    return jsonResponse(200, { recharges: results.map(projectRechargeRow) });
+  });
+}
+
+export async function handleMyRechargeOrder(request, env, options, orderRef) {
+  return readRoute(request, env, options, async (auth) => {
+    if (!hasNoQuery(request) || !REF_RE.test(orderRef ?? "")) {
+      return jsonError(400, "invalid_query", "query is invalid");
+    }
+    const row = await env.CONTROL_DB
+      .prepare(
+        `SELECT ${RECHARGE_COLUMNS} FROM platform_payment_orders
+          WHERE account_id = ? AND payment_order_ref = ?`,
+      ).bind(auth.account.id, orderRef).first();
+    if (!row) return jsonError(404, "order_not_found", "order not found");
+    return jsonResponse(200, { recharge: { order: projectRechargeRow(row) } });
+  });
+}
+
+export async function handleMyReferralProfile(request, env, options) {
+  return readRoute(request, env, options, async (auth) => {
+    if (!hasNoQuery(request)) return jsonError(400, "invalid_query", "query is invalid");
+    const row = await env.CONTROL_DB
+      .prepare(`SELECT code, status FROM platform_referral_profiles WHERE account_id = ?`)
+      .bind(auth.account.id).first();
+    // Mirrors BWH profile(): no profile yet is eligible with no link;
+    // creating the link stays a business write and is not mounted here.
+    // Policy/attribution config is not D1-projected in this batch.
+    return jsonResponse(200, {
+      profile: {
+        eligible: row?.status !== "disabled",
+        linkPath: row?.status === "active" ? `/r/${row.code}` : null,
+      },
+    });
+  });
+}
+
+export async function handleMyReferralPerformance(request, env, options) {
+  return readRoute(request, env, options, async (auth) => {
+    if (!hasNoQuery(request)) return jsonError(400, "invalid_query", "query is invalid");
+    const reg = await env.CONTROL_DB
+      .prepare(`SELECT COUNT(*) AS n FROM platform_referral_bindings WHERE referrer_id = ?`)
+      .bind(auth.account.id).first();
+    const agg = await env.CONTROL_DB
+      .prepare(
+        `SELECT COUNT(*) AS conversions,
+                COALESCE(SUM(o.paid_units), 0) AS credited,
+                COALESCE(SUM(l.pending_units), 0) AS pending,
+                COALESCE(SUM(l.available_units), 0) AS available,
+                COALESCE(SUM(a.reversed_units), 0) AS reversed,
+                COALESCE(SUM(CASE WHEN a.status IN
+                  ('reconciliation_required', 'policy_missing') THEN 1 ELSE 0 END), 0)
+                  AS reconciliation
+           FROM platform_referral_origins o
+           JOIN platform_referral_accruals a ON a.account_id = o.account_id
+           LEFT JOIN platform_coin_lots l ON l.lot_ref = a.reward_lot_ref
+          WHERE o.referrer_id = ?`,
+      ).bind(auth.account.id).first();
+    const registrations = num(reg?.n) ?? 0;
+    const conversions = num(agg?.conversions) ?? 0;
+    return jsonResponse(200, {
+      performance: {
+        registrations,
+        firstRechargeConversions: conversions,
+        creditedFirstRechargeCoins: num(agg?.credited) ?? 0,
+        pendingRewardCoins: num(agg?.pending) ?? 0,
+        availableRewardCoins: num(agg?.available) ?? 0,
+        reversedRewardCoins: num(agg?.reversed) ?? 0,
+        conversionRate: registrations ? conversions / registrations : 0,
+        reconciliationRequired: (num(agg?.reconciliation) ?? 0) > 0,
+      },
+    });
+  });
+}
+
+export async function handleMyAdsConsent(request, env, options) {
+  return readRoute(request, env, options, async (auth) => {
+    if (!hasNoQuery(request)) return jsonError(400, "invalid_query", "query is invalid");
+    const row = await env.CONTROL_DB
+      .prepare(
+        `SELECT decision, ad_user_data, ad_personalization, updated_at
+           FROM platform_ads_consent_decisions WHERE account_ref = ?`,
+      ).bind(auth.account.id).first();
+    return jsonResponse(200, {
+      consent: row ? {
+        decision: row.decision,
+        adUserData: row.ad_user_data === null ? null : Boolean(row.ad_user_data),
+        adPersonalization: row.ad_personalization === null
+          ? null : Boolean(row.ad_personalization),
+        updatedAt: row.updated_at,
+      } : null,
+    });
+  });
+}
+
+export async function handleMyPlanSwitches(request, env, options) {
+  return readRoute(request, env, options, async (auth) => {
+    const limit = parseListQuery(request);
+    if (limit === null) return jsonError(400, "invalid_query", "query is invalid");
+    const { results } = await env.CONTROL_DB
+      .prepare(
+        `SELECT switch_ref, entitlement_id, from_offer_version_ref,
+                to_offer_version_ref, effective_at, paid_units, status,
+                created_at, resolved_at
+           FROM platform_scheduled_plan_switches
+          WHERE account_id = ? ORDER BY created_at DESC, switch_ref DESC LIMIT ?`,
+      ).bind(auth.account.id, limit).all();
+    return jsonResponse(200, {
+      planSwitches: results.map((r) => ({
+        switchRef: r.switch_ref, entitlementId: r.entitlement_id,
+        fromOfferVersionRef: r.from_offer_version_ref,
+        toOfferVersionRef: r.to_offer_version_ref,
+        effectiveAt: r.effective_at, paidUnits: num(r.paid_units),
+        status: r.status, createdAt: r.created_at, resolvedAt: r.resolved_at,
+      })),
+    });
+  });
+}
+
+const TRANSITION_COLUMNS = `transition_ref, order_ref, offer_version_ref,
+  commercial_model, flow_kind, amount_units, scheduled_for,
+  expected_valid_until, state, safe_code, settled_at, created_at, updated_at`;
+function projectTransitionRow(r) {
+  return {
+    transitionRef: r.transition_ref, orderRef: r.order_ref,
+    offerVersionRef: r.offer_version_ref, commercialModel: r.commercial_model,
+    flowKind: r.flow_kind, amountUnits: num(r.amount_units),
+    scheduledFor: r.scheduled_for, expectedValidUntil: r.expected_valid_until,
+    state: r.state, safeCode: r.safe_code, settledAt: r.settled_at,
+    createdAt: r.created_at, updatedAt: r.updated_at,
+  };
+}
+
+export async function handleMyDeferredTransitions(request, env, options) {
+  return readRoute(request, env, options, async (auth) => {
+    const limit = parseListQuery(request);
+    if (limit === null) return jsonError(400, "invalid_query", "query is invalid");
+    const { results } = await env.CONTROL_DB
+      .prepare(
+        `SELECT ${TRANSITION_COLUMNS} FROM platform_deferred_resource_transitions
+          WHERE account_id = ? ORDER BY created_at DESC, transition_ref DESC LIMIT ?`,
+      ).bind(auth.account.id, limit).all();
+    return jsonResponse(200, { transitions: results.map(projectTransitionRow) });
+  });
+}
+
+export async function handleMyDeferredTransition(request, env, options, transitionRef) {
+  return readRoute(request, env, options, async (auth) => {
+    if (!hasNoQuery(request) || !REF_RE.test(transitionRef ?? "")) {
+      return jsonError(400, "invalid_query", "query is invalid");
+    }
+    const row = await env.CONTROL_DB
+      .prepare(
+        `SELECT ${TRANSITION_COLUMNS} FROM platform_deferred_resource_transitions
+          WHERE account_id = ? AND transition_ref = ?`,
+      ).bind(auth.account.id, transitionRef).first();
+    if (!row) return jsonError(404, "transition_not_found", "transition not found");
+    return jsonResponse(200, { transition: projectTransitionRow(row) });
+  });
+}
+
+export async function handleMyUsage(request, env, options) {
+  return readRoute(request, env, options, async (auth) => {
+    if (!hasNoQuery(request)) return jsonError(400, "invalid_query", "query is invalid");
+    // Aggregated per entitlement only: credential/channel/request refs in
+    // the rollup rows are delivery material and never leave the Worker.
+    const { results: usage } = await env.CONTROL_DB
+      .prepare(
+        `SELECT entitlement_id, SUM(upload_bytes) AS upload_bytes,
+                SUM(download_bytes) AS download_bytes,
+                SUM(total_bytes) AS total_bytes,
+                MAX(last_observed_at) AS last_observed_at
+           FROM platform_usage_rollups
+          WHERE account_id = ? GROUP BY entitlement_id
+          ORDER BY entitlement_id LIMIT 100`,
+      ).bind(auth.account.id).all();
+    const { results: quotas } = await env.CONTROL_DB
+      .prepare(
+        `SELECT entitlement_id, metric, period, amount, updated_at
+           FROM platform_quota_counters
+          WHERE account_id = ? ORDER BY entitlement_id, metric, period LIMIT 100`,
+      ).bind(auth.account.id).all();
+    return jsonResponse(200, {
+      usage: usage.map((r) => ({
+        entitlementId: r.entitlement_id, uploadBytes: num(r.upload_bytes),
+        downloadBytes: num(r.download_bytes), totalBytes: num(r.total_bytes),
+        lastObservedAt: r.last_observed_at,
+      })),
+      quotas: quotas.map((r) => ({
+        entitlementId: r.entitlement_id, metric: r.metric, period: r.period,
+        amount: num(r.amount), updatedAt: r.updated_at,
+      })),
+    });
+  });
+}

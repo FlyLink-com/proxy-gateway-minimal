@@ -291,6 +291,9 @@ test("revocation removes raw click identifiers and stops pending conversion rows
 
 test("a client-supplied consent descriptor cannot persist a click without server consent", () => {
   withDb((db) => {
+    // N-2: install the writer authority record; the production BWH
+    // database always carries it, and the phase fence reads it.
+    ensureWriterAuthority(db);
     const store = createSqliteAdsConsentStore({
       database: db,
       env: ENABLED,

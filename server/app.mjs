@@ -21,6 +21,8 @@ import { adminUserMonitorRoutes } from "./routes/admin-user-monitor.mjs";
 import { adminUserCommerceRoutes } from "./routes/admin-user-commerce.mjs";
 import { adminOrderStatusSummaryRoutes } from "./routes/admin-order-status-summary.mjs";
 import { adminD1FreezeRoutes } from "./routes/admin-d1-freeze.mjs";
+import { adminD1FreezeLocalRoutes } from "./routes/admin-d1-freeze-local.mjs";
+import { adminC1FreezeLocalRoutes } from "./routes/admin-c1-freeze-local.mjs";
 import { adminRechargeConfirmationGrossRoutes } from "./routes/admin-recharge-confirmation-gross.mjs";
 import { adminThirdPartySubscriptionRoutes } from "./routes/admin-third-party-subscriptions.mjs";
 import { adminSubscriptionDistributionRoutes } from "./routes/admin-subscription-distribution.mjs";
@@ -32,6 +34,8 @@ import {
 import { subscriptionRoutes } from "./routes/subscription.mjs";
 import { publicLeadRoutes } from "./routes/public-leads.mjs";
 import { userPortalRoutes } from "./routes/user-portal.mjs";
+import { createPortalReadProxyHandler, isPortalReadProxyPath } from "./routes/portal-read-proxy.mjs";
+import { createPortalWriteProxyHandler, isPortalWriteProxyPath } from "./routes/portal-write-proxy.mjs";
 import { createPortalBrowserSessionTransport } from "./services/platform/portal-browser-session-transport.mjs";
 import { portalCoinCommerceRoutes } from "./routes/portal-coin-commerce.mjs";
 import { createPortalCoinWalletRouter } from "./routes/portal-coin-wallet.mjs";
@@ -51,7 +55,19 @@ const ADMIN_CAPABILITY_PROTECTED_PATHS = [
   "/api/admin/operations/overview",
   "/api/admin/operations/dashboard-summary",
   "/api/admin/operations/order-status-summary",
-  "/api/admin/operations/recharge-confirmation-gross"
+  "/api/admin/operations/recharge-confirmation-gross",
+  // Loopback + local-key freeze entry (C1 cutover): authorized by
+  // the route's own guard (freeze-local-auth.mjs), not by a console
+  // token. These paths must be public to the console-token gate, or
+  // a session-less loopback request is 401 before it reaches the
+  // router.
+  "/api/admin/platform/d1-freeze-local",
+  "/api/admin/platform/d1-freeze-local/status",
+  // Loopback + local-key C1 freeze entry (C1 cutover supplement):
+  // same authorization as d1-freeze-local, freezing the Agent row
+  // instead of the global row.
+  "/api/admin/platform/c1-freeze-local",
+  "/api/admin/platform/c1-freeze-local/status"
 ];
 const PORTAL_SUBSCRIPTION_LINK_RESET_PATH = "/api/portal/access-requests/reset-link";
 const USER_PORTAL_PUBLIC_PATHS = [
@@ -542,6 +558,43 @@ export function createApp(state, options = {}) {
       resolveClientIpFn: clientIpResolver
     }));
   }
+  // Identity sync-cut BFF read proxy: mounted only when the relay
+  // ingress key is configured (switch-time server env). Unconfigured =
+  // routes absent, existing behavior unchanged. The handler enforces
+  // its own Bearer + GET whitelist; Worker verifies the Cognito token.
+  const portalReadProxyEnv = options.portalReadProxyEnv ?? process.env;
+  if (portalReadProxyEnv.PORTAL_READ_RELAY_INGRESS_KEY) {
+    const portalReadProxy = createPortalReadProxyHandler({
+      env: portalReadProxyEnv,
+      fetchImpl: options.portalReadProxyFetch,
+    });
+    app.use((req, res, next) => {
+      if (isPortalReadProxyPath(req.path)) {
+        void portalReadProxy(req, res);
+        return;
+      }
+      next();
+    });
+  }
+  // Money-batch BFF write proxy: mounted only when explicitly
+  // enabled with its relay ingress key. Unconfigured = routes
+  // absent and flag-on writes fail closed in the client; there is
+  // no BWH fallback and no dual write.
+  const portalWriteProxyEnv = options.portalWriteProxyEnv ?? process.env;
+  if (portalWriteProxyEnv.PORTAL_MONEY_WRITE_ENABLED === "true"
+      && portalWriteProxyEnv.PORTAL_WRITE_RELAY_INGRESS_KEY) {
+    const portalWriteProxy = createPortalWriteProxyHandler({
+      env: portalWriteProxyEnv,
+      fetchImpl: options.portalWriteProxyFetch,
+    });
+    app.use((req, res, next) => {
+      if (isPortalWriteProxyPath(req.path)) {
+        void portalWriteProxy(req, res);
+        return;
+      }
+      next();
+    });
+  }
   app.use(createAuthMiddleware({
     token: state.consoleToken,
     publicPaths: authPublicPaths,
@@ -581,6 +634,8 @@ export function createApp(state, options = {}) {
     app.use(adminOrderStatusSummaryRoutes(state));
     app.use(adminRechargeConfirmationGrossRoutes(state));
     app.use(adminD1FreezeRoutes(state));
+    app.use(adminD1FreezeLocalRoutes(state));
+    app.use(adminC1FreezeLocalRoutes(state));
   }
   app.use(adminSubscriptionDistributionRoutes(state));
   app.use(adminThirdPartySubscriptionRoutes(state));

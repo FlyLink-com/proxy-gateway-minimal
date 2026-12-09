@@ -6,7 +6,7 @@ import {createD1SignedReceiptAdapter} from './c1-d1-signed-receipt.mjs';
 // Staged host entry: deliberately no commit/prepare/activate command, no
 // network, no credential reads, and no writable source DB handle.
 const cfgPath='/opt/flylink-c1-readback-fixed/config.json';
-const pinned=Object.freeze({source:'bwh-us',target:'7b8837ff-3770-46c6-817d-5f2a510134cd',
+const pinned=Object.freeze({source:'bwh-us',target:'df4416ab-a22e-4d8c-a9e0-875155c3f0d3',
  version:'f6faaf37-b16f-4498-930f-68c544484a1d',intent:'c1-agent-prod-20261129-v1'});
 try{
  if(process.argv.length!==3||process.argv[2]!=='preflight')throw Error('staged_operator_disabled');

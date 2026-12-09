@@ -1,0 +1,185 @@
+{
+  "result": {
+    "deployments": [
+      {
+        "id": "4ee1a48a-d3c2-446d-b366-f227f44f847e",
+        "source": "api",
+        "strategy": "percentage",
+        "author_email": "gccltd.co2026@gmail.com",
+        "annotations": {
+          "workers/message": "Restore original sole 100% version after authorized C1 smoke probe",
+          "workers/triggered_by": "deployment"
+        },
+        "versions": [
+          {
+            "version_id": "7bec79b6-300e-4b19-a484-debacfcd50d6",
+            "percentage": 100
+          }
+        ],
+        "created_on": "2026-11-30T07:59:23.751657Z"
+      },
+      {
+        "id": "25812536-889b-4492-9e51-74bfef1115ae",
+        "source": "api",
+        "strategy": "percentage",
+        "author_email": "gccltd.co2026@gmail.com",
+        "annotations": {
+          "workers/message": "Authorized C1 single protected 0% readback probe",
+          "workers/triggered_by": "deployment"
+        },
+        "versions": [
+          {
+            "version_id": "7bec79b6-300e-4b19-a484-debacfcd50d6",
+            "percentage": 100
+          },
+          {
+            "version_id": "e5aa6718-c594-4bb3-9041-195ce1534f0e",
+            "percentage": 0
+          }
+        ],
+        "created_on": "2026-11-30T07:59:09.759202Z"
+      },
+      {
+        "id": "34a6bf2f-4ebd-4769-ae76-3f6cbb9bb6bc",
+        "source": "dash",
+        "strategy": "percentage",
+        "author_email": "gccltd.co2026@gmail.com",
+        "annotations": {
+          "workers/message": "Protected C1 fixed readback probe, unchanged default traffic",
+          "workers/triggered_by": "deployment"
+        },
+        "versions": [
+          {
+            "version_id": "7bec79b6-300e-4b19-a484-debacfcd50d6",
+            "percentage": 100
+          }
+        ],
+        "created_on": "2026-11-29T06:49:58.875736Z"
+      },
+      {
+        "id": "a3089013-b049-4015-828f-6df437b7e4a7",
+        "source": "dash",
+        "strategy": "percentage",
+        "author_email": "gccltd.co2026@gmail.com",
+        "annotations": {
+          "workers/message": "Protected C1 fixed readback probe, unchanged default traffic",
+          "workers/triggered_by": "deployment"
+        },
+        "versions": [
+          {
+            "version_id": "7bec79b6-300e-4b19-a484-debacfcd50d6",
+            "percentage": 100
+          },
+          {
+            "version_id": "f6faaf37-b16f-4498-930f-68c544484a1d",
+            "percentage": 0
+          }
+        ],
+        "created_on": "2026-11-29T06:49:41.220375Z"
+      },
+      {
+        "id": "cebaafbe-c34b-4e53-8857-d3d62309035d",
+        "source": "dash",
+        "strategy": "percentage",
+        "author_email": "gccltd.co2026@gmail.com",
+        "annotations": {
+          "workers/message": "Protected C1 readback probe, unchanged default traffic",
+          "workers/triggered_by": "deployment"
+        },
+        "versions": [
+          {
+            "version_id": "7bec79b6-300e-4b19-a484-debacfcd50d6",
+            "percentage": 100
+          }
+        ],
+        "created_on": "2026-11-29T06:43:24.576445Z"
+      },
+      {
+        "id": "68cfe859-e6dd-44a4-b627-c7c47d78650a",
+        "source": "dash",
+        "strategy": "percentage",
+        "author_email": "gccltd.co2026@gmail.com",
+        "annotations": {
+          "workers/message": "Protected C1 readback probe, unchanged default traffic",
+          "workers/triggered_by": "deployment"
+        },
+        "versions": [
+          {
+            "version_id": "7bec79b6-300e-4b19-a484-debacfcd50d6",
+            "percentage": 100
+          },
+          {
+            "version_id": "fe68dd23-e672-4554-a3ed-95386f80c2f0",
+            "percentage": 0
+          }
+        ],
+        "created_on": "2026-11-29T06:43:12.889702Z"
+      },
+      {
+        "id": "dd55918d-af5d-48d3-97e4-80c8a5be28e2",
+        "source": "dash",
+        "strategy": "percentage",
+        "author_email": "gccltd.co2026@gmail.com",
+        "annotations": {
+          "workers/message": "Protected C1 readback probe; no default traffic change",
+          "workers/triggered_by": "deployment"
+        },
+        "versions": [
+          {
+            "version_id": "7bec79b6-300e-4b19-a484-debacfcd50d6",
+            "percentage": 100
+          }
+        ],
+        "created_on": "2026-11-29T06:42:34.757508Z"
+      },
+      {
+        "id": "8c1f8338-5920-4701-8784-71e329f50d91",
+        "source": "dash",
+        "strategy": "percentage",
+        "author_email": "gccltd.co2026@gmail.com",
+        "annotations": {
+          "workers/message": "Protected C1 readback probe; no default traffic change",
+          "workers/triggered_by": "deployment"
+        },
+        "versions": [
+          {
+            "version_id": "7bec79b6-300e-4b19-a484-debacfcd50d6",
+            "percentage": 100
+          },
+          {
+            "version_id": "fe68dd23-e672-4554-a3ed-95386f80c2f0",
+            "percentage": 0
+          }
+        ],
+        "created_on": "2026-11-29T06:42:30.856306Z"
+      },
+      {
+        "id": "b8ea51c5-7669-4593-bc21-b1cba41f309d",
+        "source": "wrangler",
+        "strategy": "percentage",
+        "author_email": "gccltd.co2026@gmail.com",
+        "annotations": {
+          "workers/message": "a35f3ff4; L1 only; no ingress or writer cutover",
+          "workers/triggered_by": "upload"
+        },
+        "versions": [
+          {
+            "version_id": "7bec79b6-300e-4b19-a484-debacfcd50d6",
+            "percentage": 100
+          }
+        ],
+        "created_on": "2026-11-28T18:21:02.729426Z"
+      }
+    ]
+  },
+  "success": true,
+  "errors": [],
+  "messages": [],
+  "result_info": {
+    "page": 1,
+    "per_page": 50,
+    "count": 9,
+    "total_count": 9,
+    "total_pages": 1
+  }
+}

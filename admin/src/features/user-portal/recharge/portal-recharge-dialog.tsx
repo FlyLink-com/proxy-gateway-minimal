@@ -194,6 +194,18 @@ export function PortalRechargeDialog({
                 : zh ? "继续支付" : "Continue payment"}
             </button>
           ) : null}
+          {!canPay && (order.status === "expired"
+            || order.status === "failed_no_charge"
+            || order.status === "entry_ready") ? (
+            // Historical unpaid order with no live payment entry
+            // (entry URLs are transient and never stored): never
+            // wedge the dialog on it; offer a fresh recharge.
+            <button type="button" disabled={model.busy}
+              className="portal-recharge-pay-button portal-recharge-checkout__pay"
+              onClick={model.openDialog}>
+              {zh ? "重新充值" : "Start a new recharge"}
+            </button>
+          ) : null}
         </section>
       ) : model.busy && selectedOffer ? (
         <section className="portal-recharge-order portal-recharge-checkout" aria-label={zh ? "充值摘要" : "Recharge summary"}>
