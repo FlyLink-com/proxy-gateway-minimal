@@ -411,6 +411,9 @@ test("production recharge create: injected catalog + XSD entry, replay no re-cal
   let calls = 0; let seenBody = "";
   const fetchImpl = async (url, init) => {
     calls += 1; seenBody = init.body;
+    // Workers fetch throws on redirect:"error" without the
+    // fetch_redirect_error compat flag; must stay "manual".
+    assert.equal(init.redirect, "manual");
     assert.equal(url, "https://www.xsd8866.com/api/gaia/unifiedorder");
     return new Response(JSON.stringify({ code: "200", error: "ok",
       datas: { code_url: "https://www.xsd8866.com/pay/synthetic-1" } }),

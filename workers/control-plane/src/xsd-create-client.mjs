@@ -45,10 +45,10 @@ export function xsdCreateEntryFromEnv(env, fetchImpl = fetch) {
   const paymentMethod = env?.XSD_PAYMENT_METHOD;
   const notifyUrl = httpsUrl(env?.XSD_NOTIFY_URL);
   const returnUrl = httpsUrl(env?.XSD_RETURN_URL);
-  // Optional egress bridge: direct Worker fetch to XSD throws
-  // (stage=fetch, request never reaches the provider), so when a
-  // bridge URL + ingress key are configured the signed form is
-  // POSTed to the bridge instead, which forwards it verbatim.
+  // Optional egress bridge: when a bridge URL + ingress key are
+  // configured the signed form is POSTed to the bridge instead,
+  // which forwards it verbatim. Direct fetch also works (proven
+  // 2026-12-09); the bridge stays as an optional fallback.
   const bridgeUrl = httpsUrl(env?.XSD_CREATE_BRIDGE_URL);
   const bridgeKey = env?.XSD_CREATE_BRIDGE_KEY;
   const useBridge = Boolean(bridgeUrl)
@@ -85,7 +85,12 @@ export function xsdCreateEntryFromEnv(env, fetchImpl = fetch) {
           ...(useBridge ? { "x-flylink-ingress-key": bridgeKey } : {}),
         },
         body: new URLSearchParams(fields).toString(),
-        redirect: "error",
+        // NOT "error": Workers fetch throws TypeError on
+        // redirect:"error" unless the fetch_redirect_error compat
+        // flag is set, so the request never leaves the Worker
+        // (2026-12-09 recharge outage). "manual" surfaces a 3xx
+        // response, which the non-2xx check below rejects.
+        redirect: "manual",
       });
     } catch (error) {
       logEntryFailure("fetch", { code: error?.name, error: error?.message });
