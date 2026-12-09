@@ -422,6 +422,14 @@ export type PortalAccountEntitlement = {
   quota?: {
     trafficGb?: number;
   };
+  // Worker rollup aggregate for this entitlement (Cognito read surface);
+  // absent on the legacy BWH path, where usage rides subscription requests.
+  usage?: {
+    uploadBytes: number;
+    downloadBytes: number;
+    usedBytes: number;
+    updatedAt?: string;
+  };
 };
 
 /**
