@@ -11,7 +11,7 @@
 //
 // Routes (Cognito + D1 binding, same gate as /v1/me reads; writes
 // additionally require the subscription production gate):
-//   GET  /v1/me/subscription/requests  order list, never any URL
+//   GET  /v1/me/subscription/requests  order list with current stored URL
 //   POST /v1/me/subscription/generate  {planId, clientTarget}
 //   POST /v1/me/subscription/reveal    {requestRef}
 //   POST /v1/me/subscription/reset     {requestRef} + Idempotency-Key
@@ -160,6 +160,24 @@ async function mintOrReveal(env, gate, row, atIso) {
   const url = `${publicBaseUrl(env)}/sub/a/${secret}`;
   const fenced = createEpochFencedD1(env.CONTROL_DB, gate.epoch);
   await fenced.batch([
+    // Rotate the legacy tenant token in the same batch: the old
+    // /sub/clash.yaml?token= link must die when a new link is issued,
+    // otherwise the previous subscription keeps rendering forever.
+    // Guarded on the stored URL still being empty so a concurrent
+    // first-click loser cannot rotate the token away from the winner.
+    fenced.prepare(
+      `UPDATE subscription_tenants
+          SET token_hash = ?, token_prefix = ?, updated_at = ?
+        WHERE id = ? AND EXISTS (SELECT 1 FROM platform_portal_access_requests
+                       WHERE id = ? AND (subscription_url IS NULL
+                                          OR subscription_url = ''))`)
+      .bind(sha256Hex(secret), secret.slice(0, 12), atIso, row.tenant_id, row.id),
+    fenced.prepare(
+      `DELETE FROM subscription_temp_links
+        WHERE tenant_id = ? AND EXISTS (SELECT 1 FROM platform_portal_access_requests
+                       WHERE id = ? AND (subscription_url IS NULL
+                                          OR subscription_url = ''))`)
+      .bind(row.tenant_id, row.id),
     fenced.prepare(
       `INSERT INTO subscription_artifacts
          (id, tenant_id, artifact_hash, artifact_prefix, status,
@@ -197,7 +215,9 @@ export async function handleMySubscriptionRequests(request, env, options) {
         ORDER BY p.submitted_at ASC, p.id ASC
         LIMIT 50`).bind(auth.account.id).all();
     return jsonResponse(200, {
-      items: results.map((row) => projectRequest(row, null)),
+      // Carry the currently stored URL so a page reload displays the
+      // live (post-reset) link instead of a stale in-memory one.
+      items: results.map((row) => projectRequest(row, row.subscription_url || null)),
     });
   } catch {
     return jsonError(503, "subscription_unavailable");
@@ -287,6 +307,18 @@ export async function handleResetSubscriptionLink(request, env, options) {
             SET status = 'revoked', updated_at = ?
           WHERE tenant_id = ? AND status = 'active' AND id <> ?`)
         .bind(atIso, row.tenant_id, artifactId),
+      // Revoke the legacy tenant token + temp links too: reset must
+      // kill every previous subscription link form, not only the
+      // artifact form. The new secret becomes the tenant token, so
+      // /sub/clash.yaml?token=<new> renders the new subscription.
+      fenced.prepare(
+        `UPDATE subscription_tenants
+            SET token_hash = ?, token_prefix = ?, updated_at = ?
+          WHERE id = ?`)
+        .bind(sha256Hex(secret), secret.slice(0, 12), atIso, row.tenant_id),
+      fenced.prepare(
+        "DELETE FROM subscription_temp_links WHERE tenant_id = ?")
+        .bind(row.tenant_id),
       fenced.prepare(
         `UPDATE platform_portal_access_requests
             SET subscription_url = ?, artifact_id = ?, updated_at = ?
