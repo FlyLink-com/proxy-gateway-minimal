@@ -460,7 +460,21 @@ export function usePortalRecharge({
   }, []);
 
   const applyCreditedOrder = useCallback((order: PortalRechargeOrder) => {
-    setActiveOrder(order);
+    // Read projections never carry the transient payment entry URL
+    // (it is returned once at creation and not stored), so a poll
+    // readback of the same entry_ready order arrives with
+    // nextAction=null. Keep the entry captured at creation or the
+    // in-dialog QR code vanishes on the first 2s poll. Terminal
+    // statuses still replace it, so the QR clears on credit/expiry.
+    setActiveOrder((previous) => (
+      previous
+      && previous.orderRef === order.orderRef
+      && order.status === "entry_ready"
+      && order.nextAction === null
+      && previous.nextAction !== null
+        ? { ...order, nextAction: previous.nextAction }
+        : order
+    ));
     notifyWalletIfCredited(order);
   }, [notifyWalletIfCredited]);
 
