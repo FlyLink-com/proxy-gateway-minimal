@@ -55,15 +55,20 @@ function forwardableQuery(url) {
   const raw = url.searchParams.get("limit");
   if (raw === null || !/^[1-9]\d{0,2}$/.test(raw) || Number(raw) > 100) return null;
   if (keys.length === 1 && keys[0] === "limit") return `?limit=${raw}`;
-  // Wallet ledger cursor pages: limit + afterOccurredAt + afterEntryRef.
-  if (url.pathname === "/api/read/v1/me/wallet/ledger" && keys.length === 3
-      && keys.includes("afterOccurredAt") && keys.includes("afterEntryRef")) {
-    const afterOccurredAt = url.searchParams.get("afterOccurredAt");
-    const afterEntryRef = url.searchParams.get("afterEntryRef");
-    if (Number.isNaN(Date.parse(afterOccurredAt))
-        || new Date(afterOccurredAt).toISOString() !== afterOccurredAt
-        || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(afterEntryRef)) return null;
-    const query = new URLSearchParams({ limit: raw, afterOccurredAt, afterEntryRef });
+  // Cursor pages: wallet ledger (afterOccurredAt + afterEntryRef) and
+  // commerce orders (afterCreatedAt + afterOrderRef).
+  const cursor = url.pathname === "/api/read/v1/me/wallet/ledger"
+    ? ["afterOccurredAt", "afterEntryRef"]
+    : url.pathname === "/api/read/v1/me/commerce/orders"
+      ? ["afterCreatedAt", "afterOrderRef"] : null;
+  if (cursor && keys.length === 3
+      && keys.includes(cursor[0]) && keys.includes(cursor[1])) {
+    const afterAt = url.searchParams.get(cursor[0]);
+    const afterRef = url.searchParams.get(cursor[1]);
+    if (Number.isNaN(Date.parse(afterAt))
+        || new Date(afterAt).toISOString() !== afterAt
+        || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(afterRef)) return null;
+    const query = new URLSearchParams({ limit: raw, [cursor[0]]: afterAt, [cursor[1]]: afterRef });
     return `?${query.toString()}`;
   }
   return null;
