@@ -852,10 +852,7 @@ test("G4 expired overlap revokes only the candidate and retains the current key"
   const withoutEpoch = await fetchDesired(mf, agent, missingEpochHeaders);
   assert.equal(withoutEpoch.status, 401);
   assert.equal((await withoutEpoch.json()).error.code, "credential_overlap_expired");
-  // Server-side epoch injection: a missing epoch header no longer
-  // blocks the fence, so the expired overlap is revoked immediately
-  // (same outcome as presenting the current epoch explicitly).
-  assert.equal((await repository.findCredential(nextKeyId)).status, "revoked");
+  assert.equal((await repository.findCredential(nextKeyId)).status, "overlap");
 
   const expiredResponse = await fetchDesired(
     mf,
@@ -1185,13 +1182,14 @@ test("G4 Agent signing fails closed when the Worker signing secret is absent", a
   assert.equal((await response.json()).error.code, "signing_unavailable");
 });
 
-test("Agent epoch is injected server-side when the header is absent; stale header still rejected", async (t) => {
+test("Agent epoch injection is production-only; stale header still rejected", async (t) => {
   const { mf, agent } = await createWorker();
   t.after(() => mf.dispose());
   const noEpoch = headersFor(agent);
   delete noEpoch["x-writer-epoch"];
-  const ok = await fetchDesired(mf, agent, noEpoch);
-  assert.equal(ok.status, 200);
+  const legacy = await fetchDesired(mf, agent, noEpoch);
+  assert.equal(legacy.status, 400);
+  assert.equal((await legacy.json()).error.code, "writer_epoch_required");
   const stale = await fetchDesired(mf, agent, headersFor(agent, { writerEpoch: "2" }));
   assert.equal(stale.status, 409);
   assert.equal((await stale.json()).error.code, "writer_epoch_stale");

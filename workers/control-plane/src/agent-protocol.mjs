@@ -261,7 +261,10 @@ async function authenticateAgent(request, env, {
     // on the node — and the epoch-fenced batch gate still re-checks
     // authority atomically at write time.
     const presentedEpoch = request.headers.get(WRITER_EPOCH_HEADER);
+    // Injection is production-only: isolated/staged deployments keep
+    // the exact legacy contract (missing header -> 400).
     const epoch = presentedEpoch === null
+        && env.BUSINESS_WRITE_ISOLATION_MODE === "production"
       ? await resolveServerEpoch(env.CONTROL_DB)
       : parseWriterEpoch(presentedEpoch);
     await new WriterAuthorityRepository(env.CONTROL_DB).assertWritable(epoch);
