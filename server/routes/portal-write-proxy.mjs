@@ -44,6 +44,10 @@ export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
   "/api/write/v1/me/referral/link": Object.freeze({
     kind: "user_write", method: "POST", field: null,
   }),
+  "/api/write/v1/me/registration/provision": Object.freeze({
+    kind: "user_write", method: "POST", field: "email", maxLength: 254,
+    referralCookie: true,
+  }),
   "/api/write/v1/me/subscription/generate": Object.freeze({
     kind: "user_write", method: "POST", fields: ["planId", "clientTarget"],
   }),
@@ -164,6 +168,11 @@ export function createPortalWriteProxyHandler({
         }
         upstreamHeaders.authorization = authorization;
         upstreamHeaders["idempotency-key"] = idempotencyKey;
+        if (route.referralCookie) {
+          const cookie = req.headers?.cookie || "";
+          const match = /(?:^|;\s*)__Host-PortalReferral=([A-Za-z0-9_-]{32})(?:;|$)/.exec(cookie);
+          if (match) upstreamHeaders["x-referral-token"] = match[1];
+        }
       }
       // app.mjs runs express.json() before mounting; direct unit
       // calls may still present a raw stream.
@@ -212,7 +221,7 @@ export function createPortalWriteProxyHandler({
         if (Object.keys(parsed).length !== 1
             || typeof parsed[route.field] !== "string"
             || parsed[route.field].length < 1
-            || parsed[route.field].length > 128) {
+            || parsed[route.field].length > (route.maxLength ?? 128)) {
           sendJson(res, 400, { error: "invalid_body" });
           return;
         }

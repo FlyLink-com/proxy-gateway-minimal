@@ -1973,7 +1973,8 @@ describe("user portal product surface", () => {
 
     await waitFor(() => {
       expect(requestRegistrationEmailVerification).toHaveBeenCalledWith({
-        email: "local-user@example.test"
+        email: "local-user@example.test",
+        password: registrationPassword.expected
       });
     });
     expect(screen.getByRole("button", { name: "重新发送" })).not.toBeNull();
