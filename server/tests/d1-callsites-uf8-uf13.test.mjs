@@ -4,8 +4,13 @@
 // static completeness check below that pins every definition carries the
 // fence. Behavioral tests then prove the fence refuses at runtime for a
 // sample from each group, and that reads stay available in FROZEN.
-// The 7 LATENT items (W-012/W-013/W-023/W-024/W-073/W-076/W-095) belong to
-// U-F15 and are intentionally NOT fenced until activation.
+// The 7 LATENT items (W-012/W-013/W-023/W-024/W-073/W-076/W-095) were
+// U-F15 and intentionally NOT fenced until activation. The D1
+// control-plane read work (2026-11-26) fenced all 7; they are now in
+// the lists below (W-012/W-013/W-073/W-076/W-095 in CONTROL_DB_METHODS,
+// W-023/W-024 in the authority-store behavioral tests in
+// d1-control-plane-read-fences.test.mjs, because that store is a
+// separate module with its own fence shape).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -126,19 +131,24 @@ function assertFenced(src, defPattern, dbExpr, label) {
 }
 
 const CONTROL_DB_METHODS = [
-  // U-F13 W-001..W-019 (minus LATENT W-012/W-013)
+  // U-F13 W-001..W-019 (W-012/W-013 fenced 2026-11-26, ex-LATENT)
   "upsertLead", "purgeExpiredLeads", "createAccount", "createPortalEntry",
   "markPortalEntryUsed", "createPortalTotpCredential",
   "recordPortalTotpVerificationFailure", "markPortalTotpVerified",
   "createPortalPasswordCredential", "recordPortalPasswordVerificationFailure",
-  "markPortalPasswordVerified", "createPortalSecondFactorChallenge",
+  "markPortalPasswordVerified", "createPortalPasskeyCredential",
+  "markPortalPasskeyVerified",
+  "createPortalSecondFactorChallenge",
   "markPortalSecondFactorChallengeUsed", "recordPortalSecondFactorChallengeFailure",
   "createPortalSession", "revokePortalSession", "recordPortalReferralRegistration",
-  // U-F13 W-065..W-077 (minus LATENT W-073/W-076)
+  // U-F13 W-065..W-077 (W-073/W-076 fenced 2026-11-26, ex-LATENT)
   "createEntitlement", "updateEntitlementTrafficLimit",
   "applyCoinCommerceSubscriptionFulfillment", "createIssuanceRequest",
   "setIssuanceRequestStatus", "linkIssuedSubscription",
+  "setIssuedLinkStatus", "bindDevice",
   "upsertPortalAccessRequest", "upsertQuotaCounter", "recordRevocation",
+  // U-F8 W-117/W-118 usage samples (fenced 2026-11-26)
+  "recordUsageSample", "recordCumulativeUsageSample",
   // U-F13 W-078..W-081 (NOISY W-080/W-081 resolved by dotted re-read)
   "walletFirstResourceEffectInsertInitialChain",
   "walletFirstResourceEffectSwitchCurrentChain",
@@ -156,8 +166,8 @@ const CONTROL_DB_METHODS = [
   "deletePortalCredentialsForAccount", "deletePortalSessionsForAccount",
   "deletePortalSecondFactorChallengesForAccount", "deletePortalEntriesForAccount",
   "deleteAccountRowForDeletion", "redactAccountMetadataForDeletion",
-  // U-F13 W-096..W-110 (minus LATENT W-095; NOISY W-102/W-103 resolved)
-  "insertEdgeRegisteredNodeIfAbsent", "recordEdgeApplyReceipt",
+  // U-F13 W-096..W-110 (W-095 fenced 2026-11-26, ex-LATENT; NOISY W-102/W-103 resolved)
+  "insertEdgeRegisteredNodeIfAbsent", "upsertEdgeRegisteredNode", "recordEdgeApplyReceipt",
   "syncEdgeDesiredStateNotificationFromReceipt",
   "recordEdgeDesiredStateNotification", "acquireEdgeAgentLease",
   "reserveCoinCommerceDataPackIssuance", "completeCoinCommerceDataPackIssuance",
@@ -175,6 +185,8 @@ const CONTROL_DB_METHODS = [
   "recordCoinCommerceDataPackMeteringResetReceipt",
   "deliverPlanSwitchDowngrade", "recordAuditEvent",
   // U-F8 W-112 (welcome-bonus coordinator callsites) + W-111 (fulfillment)
+  // N-3 (PR-2): enqueuePortalRegistrationWelcomeCoinGrant fenced first (fence-first).
+  "enqueuePortalRegistrationWelcomeCoinGrant",
   "deferPortalRegistrationWelcomeCoinGrant",
   "markPortalRegistrationWelcomeCoinGrantReconciliationRequired",
   "expireDuePortalRegistrationWelcomeCoinGrants",
@@ -223,7 +235,7 @@ test("U-F13/U-F8 static: every fenced definition carries the fence first", () =>
     join(HERE, "../services/platform/coin-wallet-store.mjs"), "utf8"
   );
   assert.equal(
-    wallet.split("// U-F1: phase fence").length - 1, 6
+    wallet.split("// U-F1: phase fence").length - 1, 7
   );
   // The authority install no longer needs db.exec (minimal handles).
   const authority = readFileSync(
@@ -287,6 +299,50 @@ test("U-F13 accounts: createAccount/createEntitlement/update limit refuse in FRO
     );
     assert.equal(store.getAccount("acct_1").id, "acct_1");
   });
+});
+
+// Z (#917 r4670926086): createAccount must fence the insert inside its
+// own transaction. The outer check alone is bypassable by a freeze
+// landing between it and the insert, so the test freezes the database
+// on the first transaction() call — exactly that window — and requires
+// the in-transaction fence to reject the write with no row inserted.
+test("U-F13 accounts: createAccount refuses a freeze landing immediately before its transaction", () => {
+  const database = new Database(":memory:");
+  let freezeOnce = false;
+  const freezingDb = {
+    open: true,
+    pragma: (...args) => database.pragma(...args),
+    exec: (...args) => database.exec(...args),
+    prepare: (...args) => database.prepare(...args),
+    transaction(fn) {
+      if (freezeOnce) {
+        freezeOnce = false;
+        transitionWriterAuthority(database, { to: "FROZEN", expectedEpoch: 1 });
+      }
+      return database.transaction(fn);
+    }
+  };
+  let store;
+  try {
+    store = createSqliteSubscriptionControlStore({ database: freezingDb });
+    ensureWriterAuthority(database);
+    makeAccount(store);
+    freezeOnce = true;
+    assert.equal(
+      codeOf(() => store.createAccount({
+        id: "acct_2", ownerRef: "owner_acct_2", status: "active",
+        createdAt: NOW, updatedAt: NOW
+      })),
+      "writer_authority_not_bwh"
+    );
+    assert.equal(store.getAccount("acct_1").id, "acct_1");
+    assert.equal(
+      database.prepare("select count(*) from platform_accounts").pluck().get(), 1
+    );
+  } finally {
+    store?.close?.();
+    database.close();
+  }
 });
 
 // --- Behavioral: portal ----------------------------------------------------
@@ -710,6 +766,147 @@ test("U-F8 W-112: welcome-grant claim/expire/defer/complete/mark refuse in FROZE
       })),
       "writer_authority_not_bwh"
     );
+  });
+});
+
+// --- Behavioral: N-3 enqueue fence (PR-2, fence-first) ----------------------
+// N3-7 is covered by the W-112 test above (claim/expire/defer/complete/mark
+// refuse in FROZEN) plus the static completeness list, which now also pins
+// enqueuePortalRegistrationWelcomeCoinGrant.
+const WELCOME_GRANT = {
+  grantRef: "grant_1", accountId: "acct_1", coinType: "bonus_coins",
+  amountUnits: 10, expiresAt: "2026-10-05T00:00:00.000Z",
+  sourceType: "portal_registration_welcome_bonus",
+  sourceRef: "portal_registration_welcome_acct_1",
+  sourceDigest: "a".repeat(64),
+  actorScope: "account:acct_1", idempotencyKey: "grant_1", now: NOW
+};
+
+function withWelcomeGrantDb(fn) {
+  return withControlStore(({ database, store }) => {
+    applyCoinWalletMigrations({
+      database,
+      expectedMigrationId: REQUIRED_COIN_WALLET_MIGRATION_ID,
+      expectedDdlChecksum: COIN_WALLET_MIGRATIONS[0].ddlChecksum,
+      nowFn: () => new Date(NOW)
+    });
+    applyPortalRegistrationWelcomeBonusMigrations({
+      database,
+      expectedMigrationId: REQUIRED_PORTAL_REGISTRATION_WELCOME_BONUS_MIGRATION_ID,
+      expectedDdlChecksum: PORTAL_REGISTRATION_WELCOME_BONUS_MIGRATIONS.at(-1).ddlChecksum,
+      nowFn: () => new Date(NOW)
+    });
+    ensureWriterAuthority(database);
+    return fn({ database, store });
+  });
+}
+
+function grantRowCount(database) {
+  return database.prepare(
+    "select count(*) as count from platform_portal_registration_welcome_coin_grants"
+  ).get().count;
+}
+
+function accountRowCount(database) {
+  return database.prepare(
+    "select count(*) as count from platform_accounts"
+  ).get().count;
+}
+
+function toD1Active(database) {
+  freezeDb(database);
+  transitionWriterAuthority(database, { to: "D1_ACTIVE", expectedEpoch: 2 });
+}
+
+function toRecovery(database) {
+  toD1Active(database);
+  transitionWriterAuthority(database, { to: "RECOVERY", expectedEpoch: 3 });
+}
+
+test("N-3 N3-1: enqueuePortalRegistrationWelcomeCoinGrant refuses a new grant in FROZEN", () => {
+  withWelcomeGrantDb(({ database, store }) => {
+    makeAccount(store);
+    freezeDb(database);
+    assert.equal(
+      codeOf(() => store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT })),
+      "writer_authority_not_bwh"
+    );
+    assert.equal(grantRowCount(database), 0);
+  });
+});
+
+test("N-3 N3-2: enqueuePortalRegistrationWelcomeCoinGrant refuses a new grant in D1_ACTIVE and RECOVERY", () => {
+  for (const phase of ["D1_ACTIVE", "RECOVERY"]) {
+    withWelcomeGrantDb(({ database, store }) => {
+      makeAccount(store);
+      if (phase === "D1_ACTIVE") toD1Active(database);
+      else toRecovery(database);
+      assert.equal(
+        codeOf(() => store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT })),
+        "writer_authority_not_bwh"
+      );
+      assert.equal(grantRowCount(database), 0);
+    });
+  }
+});
+
+test("N-3 N3-3: repeat enqueue of an existing grant in FROZEN throws instead of returning the row", () => {
+  withWelcomeGrantDb(({ database, store }) => {
+    makeAccount(store);
+    const created = store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT });
+    assert.equal(created.grantRef, "grant_1");
+    assert.equal(grantRowCount(database), 1);
+    freezeDb(database);
+    assert.equal(
+      codeOf(() => store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT, now: LATER })),
+      "writer_authority_not_bwh"
+    );
+    assert.equal(grantRowCount(database), 1);
+  });
+});
+
+test("N-3 N3-4: BWH_ACTIVE enqueue inserts once and repeat returns the existing row", () => {
+  withWelcomeGrantDb(({ database, store }) => {
+    makeAccount(store);
+    const first = store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT });
+    assert.equal(first.status, "pending");
+    assert.equal(grantRowCount(database), 1);
+    const replay = store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT, now: LATER });
+    assert.deepEqual(replay, first);
+    assert.equal(grantRowCount(database), 1);
+  });
+});
+
+test("N-3 N3-5: BWH_ACTIVE runInTransaction with createAccount + enqueue passes all three fences", () => {
+  withWelcomeGrantDb(({ database, store }) => {
+    const created = store.runInTransaction(() => {
+      store.createAccount({
+        id: "acct_1", ownerRef: "owner_acct_1", status: "active",
+        createdAt: NOW, updatedAt: NOW
+      });
+      return store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT });
+    });
+    assert.equal(created.grantRef, "grant_1");
+    assert.equal(accountRowCount(database), 1);
+    assert.equal(grantRowCount(database), 1);
+  });
+});
+
+test("N-3 N3-6: FROZEN runInTransaction refuses before createAccount, enqueue unreachable", () => {
+  withWelcomeGrantDb(({ database, store }) => {
+    freezeDb(database);
+    assert.equal(
+      codeOf(() => store.runInTransaction(() => {
+        store.createAccount({
+          id: "acct_1", ownerRef: "owner_acct_1", status: "active",
+          createdAt: NOW, updatedAt: NOW
+        });
+        return store.enqueuePortalRegistrationWelcomeCoinGrant({ ...WELCOME_GRANT });
+      })),
+      "writer_authority_not_bwh"
+    );
+    assert.equal(accountRowCount(database), 0);
+    assert.equal(grantRowCount(database), 0);
   });
 });
 

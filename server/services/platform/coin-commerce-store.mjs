@@ -97,6 +97,7 @@ const STORE_METHODS = [
   "listOrders",
   "claimDueCaptures",
   "captureClaimedOrder",
+  "diagnoseDanglingOrderHolds",
   "recoverNonTerminalOrders",
   "claimNextFulfillmentCommand",
   "completeFulfillmentCommand",
@@ -144,6 +145,14 @@ function commerceError(code) {
   const error = new Error("Coin commerce store operation rejected");
   error.code = code;
   return error;
+}
+
+// V-04 narrow diagnostics (2026-11-27): count-only log line. Never include
+// an identifier; the diagnostic rows themselves carry the markers.
+function logV04Diagnostic(kind, count) {
+  if (count > 0) {
+    console.warn(`v04 unmigrated diagnostic: kind=${kind} count=${count}`);
+  }
 }
 
 function isCommerceError(error) {
@@ -1056,6 +1065,58 @@ export function createSqliteCoinCommerceStore(options = {}) {
     });
   }
 
+  // FROZEN cold-start read: a bootstrap whose catalog is already published
+  // verbatim performs no write, so it must not take the writer fence.
+  // The fence guards writes; a satisfied bootstrap writes nothing and
+  // returns the already-published rows. Anything else (missing, drifted,
+  // or extra published offers) returns false and falls through to the
+  // original path, which fences first exactly as before. This is a pure
+  // read-only check: it never throws offer_unavailable and never writes.
+  function bootstrapAlreadySatisfied(normalizedOffers) {
+    const expectedPublished = new Map(normalizedOffers.map(
+      (normalizedOffer) => [
+        normalizedOffer.offerVersionRef,
+        normalizedOffer.offerRef
+      ]
+    ));
+    for (const normalizedOffer of normalizedOffers) {
+      const existing = findOfferVersion(normalizedOffer.offerVersionRef);
+      if (!existing) return false;
+      if (
+        existing.status !== "published"
+        || !offersEquivalent(offerFromRow(existing), normalizedOffer)
+      ) {
+        return false;
+      }
+      const published = findPublishedOffer(normalizedOffer.offerRef);
+      if (published?.offer_version_ref !== normalizedOffer.offerVersionRef) {
+        return false;
+      }
+    }
+    const publishedRows = db.prepare(`
+      select offer_version_ref, offer_ref
+        from platform_coin_commerce_offer_versions
+       where status = 'published'
+    `).all();
+    return publishedRows.length === expectedPublished.size
+      && publishedRows.every((row) => (
+        expectedPublished.get(row.offer_version_ref) === row.offer_ref
+      ));
+  }
+
+  // FROZEN cold-start probe (S1B-WIRE-8 literal fence-first): the
+  // satisfied check runs in a deferred read transaction, outside the
+  // write transaction, so the fence stays the write transaction's first
+  // statement. One consistent snapshot; no write lock, no fence. The
+  // probe result never enters the write transaction as an input:
+  // bootstrapTransaction re-derives everything after the fence.
+  const bootstrapProbeTransaction = db.transaction((normalizedOffers) => {
+    if (!bootstrapAlreadySatisfied(normalizedOffers)) return null;
+    return normalizedOffers.map((normalizedOffer) => (
+      offerFromRow(findOfferVersion(normalizedOffer.offerVersionRef))
+    ));
+  });
+
   const bootstrapTransaction = db.transaction((normalizedOffers) => {
     assertCommerceWritable();
     const pending = [];
@@ -1174,6 +1235,8 @@ export function createSqliteCoinCommerceStore(options = {}) {
         if (isCommerceError(error)) throw error;
         throw commerceError("invalid_store_contract");
       }
+      const probed = bootstrapProbeTransaction(normalizedOffers);
+      if (probed !== null) return probed;
       return bootstrapTransaction.immediate(normalizedOffers);
     });
   }
@@ -1960,18 +2023,26 @@ export function createSqliteCoinCommerceStore(options = {}) {
     }
     const hold = db.prepare(`
       select h.*,
+             w.wallet_ref as joined_wallet_ref,
              w.account_id as wallet_account_id,
              w.status as wallet_status,
              w.version as wallet_version,
              w.created_at as wallet_created_at,
              w.updated_at as wallet_updated_at
         from platform_coin_holds h
-        join platform_coin_wallets w on w.wallet_ref = h.wallet_ref
+        left join platform_coin_wallets w on w.wallet_ref = h.wallet_ref
        where h.hold_ref = ?
     `).get(order.hold_ref);
+    // A missing hold and a present hold whose wallet is missing are
+    // distinct diagnostic states. Both remain invalid.
+    if (!hold) {
+      return { valid: false, hold: null, holdMissing: true };
+    }
+    if (hold.joined_wallet_ref === null) {
+      return { valid: false, hold: null, walletMissing: true };
+    }
     if (
-      !hold
-      || !isSafeWalletReference(hold.hold_ref)
+      !isSafeWalletReference(hold.hold_ref)
       || !isSafeWalletReference(hold.wallet_ref)
       || hold.wallet_account_id !== order.account_id
       || !["active", "frozen", "closed"].includes(hold.wallet_status)
@@ -2929,16 +3000,30 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const planSwitchCapture = planSwitchEnabled ? createPlanSwitchCaptureParticipant(db) : null;
-  const claimCapturesTransaction = db.transaction((limit) => {
-    assertCommerceWritable();
-    const occurredAt = readDatabaseUtc(db);
-    const rows = db.prepare(`
+  function selectDueCaptureRows(occurredAt, limit) {
+    return db.prepare(`
       select order_ref
         from platform_coin_commerce_orders
        where payment_status = 'held' and cancel_until <= ?
        order by cancel_until, order_ref
        limit ?
     `).all(occurredAt, limit);
+  }
+
+  // FROZEN cold-start probe (S1B-WIRE-8 literal fence-first): the due
+  // scan runs in a deferred read transaction, outside the write
+  // transaction, so the fence stays the write transaction's first
+  // statement. Only emptiness is used by the caller; the write
+  // transaction re-selects after the fence.
+  const dueCapturesProbeTransaction = db.transaction((limit) => {
+    const occurredAt = readDatabaseUtc(db);
+    return selectDueCaptureRows(occurredAt, limit);
+  });
+
+  const claimCapturesTransaction = db.transaction((limit) => {
+    assertCommerceWritable();
+    const occurredAt = readDatabaseUtc(db);
+    const rows = selectDueCaptureRows(occurredAt, limit);
     const claimed = [];
     for (const row of rows) {
       const annual = planSwitchCapture?.inspect(row.order_ref, occurredAt);
@@ -2980,7 +3065,9 @@ export function createSqliteCoinCommerceStore(options = {}) {
       const value = assertPlainObject(claimInput);
       const fields = new Set(["limit"]);
       assertExactDataFields(value, fields);
-      return claimCapturesTransaction.immediate(normalizeLimit(value.limit));
+      const limit = normalizeLimit(value.limit);
+      if (dueCapturesProbeTransaction(limit).length === 0) return [];
+      return claimCapturesTransaction.immediate(limit);
     });
   }
 
@@ -3403,6 +3490,11 @@ export function createSqliteCoinCommerceStore(options = {}) {
     },
     complete(input) {
       return initialConfirmationAction(() => {
+        // U-F8/U-F13 (W-063): phase fence, first statement. This
+        // participant runs inside a caller's transaction; the fence is
+        // the first statement of this callback, before any of the
+        // receipt/command/order writes below.
+        assertCommerceWritable();
         const value = assertPlainObject(input);
         assertExactDataFields(value, new Set(["confirmationRef"]));
         const row = initialConfirmationRow("confirmation", normalizeReference(value.confirmationRef));
@@ -3864,9 +3956,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
     return { rows: select(null), wrapped: true };
   }
 
-  const recoverTransaction = db.transaction((request) => {
-    assertCommerceWritable();
-    const occurredAt = readDatabaseUtc(db);
+  function selectRecoveryRows(request, occurredAt) {
     let auditRows = [];
     let actionRows = [];
     let wrapped = false;
@@ -3897,7 +3987,47 @@ export function createSqliteCoinCommerceStore(options = {}) {
         wrapped = audit.wrapped;
       }
     }
-    const rows = [...actionRows, ...auditRows];
+    return { rows: [...actionRows, ...auditRows], auditRows, actionRows, wrapped };
+  }
+
+  function emptyRecoveryResult() {
+    return {
+      scanned: 0,
+      readyForCapture: 0,
+      captureRecovered: 0,
+      outboxRecovered: 0,
+      expiredHoldReleased: 0,
+      expiredLeaseObserved: 0,
+      reconciliationRequired: 0,
+      unchanged: 0
+    };
+  }
+
+  // FROZEN cold-start probe (S1B-WIRE-8 literal fence-first): the
+  // recovery scan runs in a deferred read transaction, outside the write
+  // transaction, so the fence stays the write transaction's first
+  // statement. Only emptiness is used by the caller; the write
+  // transaction re-selects after the fence.
+  const recoveryProbeTransaction = db.transaction((request) => {
+    const occurredAt = readDatabaseUtc(db);
+    return selectRecoveryRows(request, occurredAt);
+  });
+
+  const recoverTransaction = db.transaction((request) => {
+    assertCommerceWritable();
+    const occurredAt = readDatabaseUtc(db);
+    const { rows, auditRows, actionRows, wrapped } = selectRecoveryRows(request, occurredAt);
+    // An empty scan writes nothing; the empty return matches the
+    // original formulas for the empty set (cursor unchanged, audit not
+    // due: limit is always >= 1).
+    if (rows.length === 0) {
+      return {
+        result: emptyRecoveryResult(),
+        nextCursor: request.auditCursor,
+        nextAuditDue: false,
+        wrapped
+      };
+    }
     const result = {
       scanned: rows.length,
       readyForCapture: 0,
@@ -4032,6 +4162,43 @@ export function createSqliteCoinCommerceStore(options = {}) {
     };
   });
 
+  // V-04 narrow diagnostic (2026-11-27): read/audit visibility only.
+  // Reports a missing hold separately from a present hold missing its wallet.
+  // Keep this query separate from selectAuditRecoveryRows, which feeds
+  // recoverTransaction. Both missing edges stay fail-closed.
+  function diagnoseDanglingOrderHolds(diagnoseInput = {}) {
+    return execute(() => {
+      const value = assertPlainObject(diagnoseInput);
+      assertExactDataFields(value, new Set(["limit"]), new Set());
+      const limit = value.limit === undefined ? 100 : normalizeLimit(value.limit);
+      const rows = db.prepare(`
+        select o.order_ref, o.account_id, o.amount_units, o.payment_status,
+               o.hold_ref, o.updated_at,
+               h.hold_ref as joined_hold_ref
+          from platform_coin_commerce_orders o
+          left join platform_coin_holds h on h.hold_ref = o.hold_ref
+          left join platform_coin_wallets w on w.wallet_ref = h.wallet_ref
+         where o.payment_status in ('held', 'capture_pending', 'captured', 'capture_failed')
+           and (h.hold_ref is null or w.wallet_ref is null)
+         order by o.updated_at, o.order_ref
+         limit ?
+      `).all(limit);
+      const unmigratedRows = rows.map((row) => ({
+        orderRef: row.order_ref,
+        accountId: row.account_id,
+        amountUnits: row.amount_units,
+        paymentStatus: row.payment_status,
+        holdRef: row.hold_ref,
+        ...(row.joined_hold_ref === null ? { holdMissing: true } : { walletMissing: true })
+      }));
+      logV04Diagnostic("order-holds", unmigratedRows.length);
+      return {
+        unmigratedCount: unmigratedRows.length,
+        unmigratedRows
+      };
+    });
+  }
+
   function recoverNonTerminalOrders(recoverInput) {
     return execute(() => {
       const value = assertPlainObject(recoverInput);
@@ -4052,11 +4219,17 @@ export function createSqliteCoinCommerceStore(options = {}) {
           }
         }
       }
-      const recovered = recoverTransaction.immediate({
+      const request = {
         limit: normalizeLimit(value.limit),
         auditCursor: recoveryAuditCursor,
         auditDue: recoveryAuditDue
-      });
+      };
+      const probed = recoveryProbeTransaction(request);
+      if (probed.rows.length === 0) {
+        recoveryAuditDue = false;
+        return emptyRecoveryResult();
+      }
+      const recovered = recoverTransaction.immediate(request);
       recoveryAuditCursor = recovered.nextCursor;
       recoveryAuditDue = recovered.nextAuditDue;
       return recovered.result;
@@ -4076,10 +4249,8 @@ export function createSqliteCoinCommerceStore(options = {}) {
     return token;
   }
 
-  const claimCommandTransaction = db.transaction((leaseMs) => {
-    assertCommerceWritable();
-    const occurredAt = readDatabaseUtc(db);
-    const command = db.prepare(`
+  function selectClaimableCommand(occurredAt) {
+    return db.prepare(`
       select c.*
         from platform_coin_commerce_fulfillment_commands c
         join platform_coin_commerce_orders o on o.order_ref = c.order_ref
@@ -4107,6 +4278,22 @@ export function createSqliteCoinCommerceStore(options = {}) {
          c.command_ref
        limit 1
     `).get(occurredAt);
+  }
+
+  // FROZEN cold-start probe (S1B-WIRE-8 literal fence-first): the
+  // claimable-command scan runs in a deferred read transaction, outside
+  // the write transaction, so the fence stays the write transaction's
+  // first statement. Only emptiness is used by the caller; the write
+  // transaction re-selects after the fence.
+  const claimableCommandProbeTransaction = db.transaction(() => {
+    const occurredAt = readDatabaseUtc(db);
+    return selectClaimableCommand(occurredAt) ?? null;
+  });
+
+  const claimCommandTransaction = db.transaction((leaseMs) => {
+    assertCommerceWritable();
+    const occurredAt = readDatabaseUtc(db);
+    const command = selectClaimableCommand(occurredAt);
     if (!command) return null;
     const { order, payload: commandPayload } = validateCommandAndReceipt(command);
     if (!isOrderAuthorityActionable(order, commandPayload)) {
@@ -4210,6 +4397,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
       const fields = new Set(["leaseMs"]);
       assertExactDataFields(value, fields);
       const leaseMs = normalizeInterval(value.leaseMs);
+      if (claimableCommandProbeTransaction() === null) return null;
       return claimCommandTransaction.immediate(leaseMs);
     });
   }
@@ -4453,8 +4641,10 @@ export function createSqliteCoinCommerceStore(options = {}) {
     });
   }
 
-  const nextWakeTransaction = db.transaction(() => {
-    assertCommerceWritable();
+  // Read-only wake-time computation, shared by the fenced transaction and
+  // the FROZEN probe below: every statement is a SELECT
+  // (validateCommandAndReceipt / readOrderHoldInvariant are pure reads).
+  function computeNextWakeAt() {
     const occurredAt = readDatabaseUtc(db);
     const candidates = [];
     for (const command of db.prepare(`
@@ -4544,10 +4734,31 @@ export function createSqliteCoinCommerceStore(options = {}) {
     }
     candidates.sort();
     return candidates[0];
+  }
+
+  const nextWakeTransaction = db.transaction(() => {
+    assertCommerceWritable();
+    return computeNextWakeAt();
   });
 
+  // FROZEN cold-start probe (S1B-WIRE-8 literal fence-first): the same
+  // read-only computation in a deferred read transaction, outside the
+  // fenced transaction. nextWakeAt picks this probe when the writer
+  // phase forbids writes; otherwise the fenced transaction runs exactly
+  // as before. The phase read is the same read-only pattern as the
+  // U-F11 J1 ads-flush gate; a missing authority record (legacy
+  // database) takes the fenced path, which installs authority on first
+  // use, and a malformed record throws here exactly as the fence would.
+  const nextWakeReadTransaction = db.transaction(() => computeNextWakeAt());
+
   function nextWakeAt() {
-    return execute(() => nextWakeTransaction.immediate());
+    return execute(() => {
+      const current = readWriterAuthority(db);
+      if (current && current.phase !== WRITER_PHASES.BWH_ACTIVE) {
+        return nextWakeReadTransaction();
+      }
+      return nextWakeTransaction.immediate();
+    });
   }
 
   function validateStoredCommerceState() {
@@ -4603,6 +4814,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
     listOrders,
     claimDueCaptures,
     captureClaimedOrder,
+    diagnoseDanglingOrderHolds,
     recoverNonTerminalOrders,
     claimNextFulfillmentCommand,
     completeFulfillmentCommand,

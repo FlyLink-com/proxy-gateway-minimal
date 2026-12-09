@@ -70,6 +70,10 @@ function sendPortalError(res, error) {
     res.status(429).json({ error: "email_verification_rate_limited" });
     return;
   }
+  if (error.code === "registration_disabled") {
+    res.status(403).json({ error: "registration_disabled" });
+    return;
+  }
   if (error.code === "registration_rate_limited") {
     res.status(429).json({ error: "registration_rate_limited" });
     return;
@@ -187,6 +191,8 @@ export function userPortalRoutes(state, options = {}) {
   router.use(browserSessions.middleware);
   const accessRequests = options.portalAccessRequests || state.platform?.portalAccessRequests;
   const registrations = options.portalRegistrations || state.platform?.portalRegistrations;
+  const portalRegistrationDisabled = options.portalRegistrationDisabled
+    ?? (state.platform?.portalRegistrationDisabled === true);
   const registrationEmailVerifications = options.portalRegistrationEmailVerifications
     || state.platform?.portalRegistrationEmailVerifications;
   const supportRequests = options.portalSupportRequests || state.platform?.portalSupportRequests;
@@ -563,6 +569,11 @@ export function userPortalRoutes(state, options = {}) {
 
   router.post("/api/portal/registration/email-verification", async (req, res) => {
     try {
+      if (portalRegistrationDisabled) {
+        const error = new Error("registration is disabled");
+        error.code = "registration_disabled";
+        throw error;
+      }
       if (
         !registrationEmailVerifications
         || typeof registrationEmailVerifications.issueVerification !== "function"
@@ -584,6 +595,11 @@ export function userPortalRoutes(state, options = {}) {
 
   router.post("/api/portal/registration", (req, res) => {
     try {
+      if (portalRegistrationDisabled) {
+        const error = new Error("registration is disabled");
+        error.code = "registration_disabled";
+        throw error;
+      }
       if (!registrations || typeof registrations.submitRegistration !== "function") {
         const error = new Error("portal registration service is not configured");
         error.code = "validation_error";

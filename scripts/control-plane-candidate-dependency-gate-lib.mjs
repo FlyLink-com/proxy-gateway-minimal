@@ -63,6 +63,12 @@ const A3_SYSTEM_CALL_CATALOG_MAX_BYTES = 256 * 1024;
 const A3_SYSTEM_CALL_CATALOG_MAX_GROUPS = 128;
 const A3_SYSTEM_CALL_CATALOG_MAX_LINES = 8192;
 const A3_SYSTEM_CALL_CATALOG_MAX_MEMBERS = 2048;
+// BWH systemd 255 prefixes @group member lines in `systemd-analyze
+// syscall-filter` output with the SGR reset sequence ESC[0m, and no
+// environment variable disables it, so the catalog parser strips SGR
+// sequences before validation. The sequence carries no token characters,
+// so stripping cannot join or create tokens.
+const A3_SYSTEM_CALL_CATALOG_ANSI_ESCAPE = /\x1b\[[0-9;]*[A-Za-z]/gu;
 const A3_SYSTEM_CALL_EXPANSION_MAX_DEPTH = 32;
 const A3_SYSTEM_CALL_EXPANSION_MAX_MEMBERS = 4096;
 const A3_SERVICE_SMOKE_COMPLETION_POLL_ATTEMPTS = 3_000;
@@ -871,12 +877,16 @@ function parseA3SystemctlProperties(output, expected, condition = "worker_cleanu
 }
 
 function parseSystemCallFilterCatalog(output) {
-  const lines = output.split(/\r?\n/);
+  const lines = output.replace(A3_SYSTEM_CALL_CATALOG_ANSI_ESCAPE, "").split(/\r?\n/);
   if (lines.length > A3_SYSTEM_CALL_CATALOG_MAX_LINES) fail("worker_cleanup_uncertain", true);
   const groups = new Map();
   let current = null;
   for (const line of lines) {
     if (line.trim() === "") continue;
+    // Comment lines are skipped wherever they appear: systemd 255 emits a
+    // trailing "# Ungrouped System Calls ..." block whose lines are not
+    // indented, so they must not be treated as group headers.
+    if (line.trimStart().startsWith("#")) continue;
     if (!/^[ \t]/u.test(line)) {
       if (!/^@[a-z0-9][a-z0-9-]*$/u.test(line) || groups.has(line)
         || groups.size >= A3_SYSTEM_CALL_CATALOG_MAX_GROUPS) fail("worker_cleanup_uncertain", true);
@@ -886,7 +896,6 @@ function parseSystemCallFilterCatalog(output) {
     }
     if (current === null) fail("worker_cleanup_uncertain", true);
     const member = line.trim();
-    if (member.startsWith("#")) continue;
     if (!/^(?:@[a-z0-9][a-z0-9-]*|[a-z0-9_]+)$/u.test(member)
       || current.has(member) || current.size >= A3_SYSTEM_CALL_CATALOG_MAX_MEMBERS) {
       fail("worker_cleanup_uncertain", true);

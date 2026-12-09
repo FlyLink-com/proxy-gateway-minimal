@@ -1,0 +1,433 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createSign, generateKeyPairSync, webcrypto } from "node:crypto";
+import { resetCognitoJwksCacheForTests } from "../src/cognito-verifier.mjs";
+import { handleMe, handleMyWallet, handleMyEntitlements } from "../src/business-read-routes.mjs";
+
+globalThis.crypto ??= webcrypto;
+
+const now = 1796700000;
+const ISSUER = "https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_PortalPool";
+const SUB = "11111111-2222-3333-4444-555555555555";
+const claims = {
+  sub: SUB,
+  iss: ISSUER,
+  client_id: "portalclient123",
+  token_use: "access",
+  scope: "openid profile",
+  iat: now - 60,
+  exp: now + 3600,
+};
+const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const jwk = { ...publicKey.export({ format: "jwk" }), kid: "portal-key", kty: "RSA", use: "sig", alg: "RS256" };
+const b64 = (x) => Buffer.from(JSON.stringify(x)).toString("base64url");
+function jwt(overrides = {}) {
+  const h = b64({ alg: "RS256", kid: "portal-key", typ: "JWT" });
+  const p = b64({ ...claims, ...overrides });
+  const sign = createSign("RSA-SHA256");
+  sign.update(`${h}.${p}`);
+  return `${h}.${p}.${sign.sign(privateKey).toString("base64url")}`;
+}
+const fetcher = async () => new Response(JSON.stringify({ keys: [jwk] }), {
+  headers: { "content-type": "application/json" },
+});
+const options = { fetcher, nowSeconds: now };
+
+function fakeDb({ bindings = [], account = null, wallet = null, lots = [], entitlements = [], missingBusinessTables = false } = {}) {
+  return {
+    prepare(sql) {
+      return {
+        bind() {
+          return {
+            async first() {
+              if (sql.includes("platform_identity_bindings")) return bindings[0] ?? null;
+              if (sql.includes("platform_accounts")) return account;
+              if (sql.includes("platform_coin_wallets")) {
+                if (missingBusinessTables) throw new Error("no such table");
+                return wallet;
+              }
+              throw new Error(`unexpected first(): ${sql}`);
+            },
+            async all() {
+              if (sql.includes("platform_identity_bindings")) return { results: bindings };
+              if (sql.includes("platform_coin_lots")) {
+                if (missingBusinessTables) throw new Error("no such table");
+                return { results: lots };
+              }
+              if (sql.includes("platform_entitlements")) {
+                if (missingBusinessTables) throw new Error("no such table");
+                return { results: entitlements };
+              }
+              throw new Error(`unexpected all(): ${sql}`);
+            },
+          };
+        },
+      };
+    },
+  };
+}
+
+const bindingRow = {
+  id: "idb_synth0001",
+  account_id: "acct-synth-1",
+  issuer_ref: "cognito-portal",
+  subject_ref: SUB,
+  status: "active",
+  created_at_ms: 1000,
+  updated_at_ms: 1000,
+  revoked_at_ms: null,
+};
+const accountRow = {
+  id: "acct-synth-1",
+  status: "active",
+  created_at: "2026-01-01T00:00:00.000Z",
+  updated_at: "2026-01-02T00:00:00.000Z",
+};
+function envWith(db) {
+  return {
+    CONTROL_DB: db,
+    COGNITO_PORTAL_ISSUER: ISSUER,
+    COGNITO_PORTAL_CLIENT_IDS: "portalclient123",
+  };
+}
+function request(token) {
+  return new Request("https://worker.test/v1/me", {
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+  });
+}
+
+test("GET /v1/me resolves Cognito sub through D1 binding to account", async () => {
+  resetCognitoJwksCacheForTests();
+  const env = envWith(fakeDb({ bindings: [bindingRow], account: accountRow }));
+  const res = await handleMe(request(jwt()), env, options);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.account.id, "acct-synth-1");
+  assert.equal(body.account.status, "active");
+  assert.ok(!JSON.stringify(body).includes(SUB));
+});
+
+test("unbound, revoked, suspended and unauthenticated fail closed", async () => {
+  resetCognitoJwksCacheForTests();
+  const unbound = await handleMe(
+    request(jwt()), envWith(fakeDb({ bindings: [], account: accountRow })), options,
+  );
+  assert.equal(unbound.status, 403);
+  assert.equal((await unbound.json()).error.code, "identity_not_bound");
+
+  const revoked = await handleMe(
+    request(jwt()),
+    envWith(fakeDb({
+      bindings: [{ ...bindingRow, status: "revoked", revoked_at_ms: 2000, updated_at_ms: 2000000, updated_at_ms: 2000 }],
+      account: accountRow,
+    })),
+    options,
+  );
+  assert.equal(revoked.status, 403);
+
+  const suspended = await handleMe(
+    request(jwt()),
+    envWith(fakeDb({ bindings: [bindingRow], account: { ...accountRow, status: "suspended" } })),
+    options,
+  );
+  assert.equal(suspended.status, 403);
+  assert.equal((await suspended.json()).error.code, "account_not_active");
+
+  const anon = await handleMe(request(null), envWith(fakeDb({})), options);
+  assert.equal(anon.status, 401);
+  const expired = await handleMe(
+    request(jwt({ exp: now - 500, iat: now - 1000 })),
+    envWith(fakeDb({ bindings: [bindingRow], account: accountRow })),
+    options,
+  );
+  assert.equal(expired.status, 401);
+});
+
+test("wallet and entitlements return bound-account projections only", async () => {
+  resetCognitoJwksCacheForTests();
+  const env = envWith(fakeDb({
+    bindings: [bindingRow],
+    account: accountRow,
+    wallet: {
+      wallet_ref: "wallet-synth-1", status: "active", version: 3,
+      created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-03T00:00:00.000Z",
+    },
+    lots: [
+      { coin_type: "paid_coins", available_units: 120, held_units: 5 },
+      { coin_type: "bonus_coins", available_units: 10, held_units: 0 },
+    ],
+    entitlements: [{
+      id: "ent-synth-1", plan: "monthly", status: "active",
+      valid_from: "2026-01-01T00:00:00.000Z", valid_until: "2026-02-01T00:00:00.000Z",
+      max_devices: 3, traffic_limit_bytes: 107374182400,
+      created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z",
+    }],
+  }));
+  const walletRes = await handleMyWallet(request(jwt()), env, options);
+  assert.equal(walletRes.status, 200);
+  const walletBody = await walletRes.json();
+  assert.equal(walletBody.wallet.ref, "wallet-synth-1");
+  assert.deepEqual(walletBody.balances, [
+    { coinType: "paid_coins", availableUnits: 120, heldUnits: 5 },
+    { coinType: "bonus_coins", availableUnits: 10, heldUnits: 0 },
+  ]);
+
+  const entRes = await handleMyEntitlements(request(jwt()), env, options);
+  assert.equal(entRes.status, 200);
+  const entBody = await entRes.json();
+  assert.equal(entBody.entitlements.length, 1);
+  assert.equal(entBody.entitlements[0].plan, "monthly");
+});
+
+test("missing business tables fail closed 503, never fabricated empty", async () => {
+  resetCognitoJwksCacheForTests();
+  const env = envWith(fakeDb({
+    bindings: [bindingRow], account: accountRow, missingBusinessTables: true,
+  }));
+  const walletRes = await handleMyWallet(request(jwt()), env, options);
+  assert.equal(walletRes.status, 503);
+  assert.equal((await walletRes.json()).error.code, "business_source_unavailable");
+  const entRes = await handleMyEntitlements(request(jwt()), env, options);
+  assert.equal(entRes.status, 503);
+});
+
+// --- identity-sync user read surface -------------------------------------
+import {
+  handleMyWalletLedger, handleCatalogOffers, handleCatalogOffer,
+  handleMyCommerceOrders, handleMyCommerceOrder, handleMyRechargeOrders,
+  handleMyRechargeOrder, handleMyReferralProfile,
+  handleMyReferralPerformance, handleMyAdsConsent, handleMyPlanSwitches,
+  handleMyDeferredTransitions, handleMyDeferredTransition, handleMyUsage,
+} from "../src/business-read-routes.mjs";
+
+// Table-keyed fake: first()/all() dispatch on the SQL table name; a table
+// listed in `missing` throws like D1 "no such table".
+function syncDb(rows = {}, { missing = [] } = {}) {
+  const pick = (sql) => {
+    for (const table of Object.keys(rows)) {
+      if (sql.includes(table)) {
+        if (missing.includes(table)) throw new Error("no such table");
+        return rows[table];
+      }
+    }
+    for (const table of missing) {
+      if (sql.includes(table)) throw new Error("no such table");
+    }
+    throw new Error(`unexpected sql: ${sql}`);
+  };
+  return {
+    prepare(sql) {
+      return {
+        bind(...args) {
+          return {
+            async first() {
+              const v = pick(sql);
+              return typeof v === "function" ? v(args, "first") : (v[0] ?? null);
+            },
+            async all() {
+              const v = pick(sql);
+              return { results: typeof v === "function" ? v(args, "all") : v };
+            },
+          };
+        },
+      };
+    },
+  };
+}
+const syncRows = {
+  platform_identity_bindings: [bindingRow],
+  platform_accounts: [accountRow],
+  platform_coin_wallets: [{ wallet_ref: "wallet-synth-1" }],
+  platform_coin_ledger_entries: [{
+    entry_ref: "led-1", operation: "credit", amount_units: 50,
+    order_ref: "ord-1", source_type: "recharge",
+    resulting_wallet_version: 4, resulting_wallet_status: "active", coin_type: "paid_coins",
+    occurred_at: "2026-01-03T00:00:00.000Z",
+  }],
+  platform_coin_commerce_offer_versions: [{
+    offer_ref: "offer-1", version: 2, category: "data", title_zh: "t",
+    title_en: "t", summary_zh: "s", summary_en: "s", base_coin_units: 100,
+    reference_currency: "CNY", reference_amount_minor: 1000,
+    accepted_coin_types_json: '["paid_coins"]', delivery_kind: "data_pack",
+    duration_days: 30, monthly_traffic_gb: 50, traffic_gb: null,
+    never_expires: 0, discount_basis_points: 0,
+    published_at: "2026-01-01T00:00:00.000Z",
+  }],
+  platform_coin_commerce_orders: [{
+    order_ref: "ord-1", offer_version_ref: "ov-1", amount_units: 100,
+    payment_status: "captured", cancel_until: null,
+    created_at: "2026-01-02T00:00:00.000Z", updated_at: "2026-01-02T00:00:00.000Z",
+  }],
+  platform_payment_orders: [{
+    payment_order_ref: "pay-1", offer_ref: "recharge-1", quote_version: 1,
+    expected_paid_coin_units: 100, amount_minor: 1000, currency: "CNY",
+    currency_exponent: 2, adapter_key: "xsd_v1", payment_method: "alipay",
+    status: "credited", provider_order_ref: "prov-1",
+    wallet_operation_ref: "wop-1", wallet_lot_ref: "lot-1",
+    expires_at: "2026-01-02T00:15:00.000Z",
+    created_at: "2026-01-02T00:00:00.000Z",
+    updated_at: "2026-01-02T00:00:00.000Z",
+  }],
+  platform_referral_profiles: [{ code: "synthcode", status: "active" }],
+  platform_referral_bindings: [{ n: 4 }],
+  platform_referral_origins: [{
+    conversions: 1, credited: 100, pending: 0, available: 10,
+    reversed: 0, reconciliation: 0,
+  }],
+  platform_ads_consent_decisions: [{
+    decision: "granted", ad_user_data: 1, ad_personalization: 0,
+    updated_at: "2026-01-02T00:00:00.000Z",
+  }],
+  platform_scheduled_plan_switches: [{
+    switch_ref: "sw-1", entitlement_id: "ent-1",
+    from_offer_version_ref: "ov-1", to_offer_version_ref: "ov-2",
+    effective_at: "2026-02-01T00:00:00.000Z", paid_units: 20,
+    status: "scheduled", created_at: "2026-01-02T00:00:00.000Z",
+    resolved_at: null,
+  }],
+  platform_deferred_resource_transitions: [{
+    transition_ref: "tr-1", order_ref: "ord-1", offer_version_ref: "ov-1",
+    commercial_model: "wallet_first", flow_kind: "deferred",
+    amount_units: 100, scheduled_for: "2026-02-01T00:00:00.000Z",
+    expected_valid_until: null, state: "scheduled", safe_code: null,
+    settled_at: null, created_at: "2026-01-02T00:00:00.000Z",
+    updated_at: "2026-01-02T00:00:00.000Z",
+  }],
+  platform_usage_rollups: [{
+    entitlement_id: "ent-1", upload_bytes: 10, download_bytes: 90,
+    total_bytes: 100, last_observed_at: "2026-01-03T00:00:00.000Z",
+  }],
+  platform_quota_counters: [{
+    entitlement_id: "ent-1", metric: "traffic", period: "2026-01",
+    amount: 100, updated_at: "2026-01-03T00:00:00.000Z",
+  }],
+};
+const syncHandlers = [
+  ["ledger", (r, e) => handleMyWalletLedger(r, e, options), "entries"],
+  ["catalog", (r, e) => handleCatalogOffers(r, e, options), "offers"],
+  ["catalogDetail", (r, e) => handleCatalogOffer(r, e, options, "offer-1"), "offer"],
+  ["orders", (r, e) => handleMyCommerceOrders(r, e, options), "orders"],
+  ["orderDetail", (r, e) => handleMyCommerceOrder(r, e, options, "ord-1"), "order"],
+  ["recharges", (r, e) => handleMyRechargeOrders(r, e, options), "recharges"],
+  ["rechargeDetail", (r, e) => handleMyRechargeOrder(r, e, options, "pay-1"), "recharge"],
+  ["referralProfile", (r, e) => handleMyReferralProfile(r, e, options), "profile"],
+  ["referralPerformance", (r, e) => handleMyReferralPerformance(r, e, options), "performance"],
+  ["adsConsent", (r, e) => handleMyAdsConsent(r, e, options), "consent"],
+  ["planSwitches", (r, e) => handleMyPlanSwitches(r, e, options), "planSwitches"],
+  ["transitions", (r, e) => handleMyDeferredTransitions(r, e, options), "transitions"],
+  ["transitionDetail", (r, e) => handleMyDeferredTransition(r, e, options, "tr-1"), "transition"],
+  ["usage", (r, e) => handleMyUsage(r, e, options), "usage"],
+];
+
+test("identity-sync reads return bound-account projections, no subject leak", async () => {
+  resetCognitoJwksCacheForTests();
+  const env = envWith(syncDb(syncRows));
+  for (const [name, handler, key] of syncHandlers) {
+    const res = await handler(request(jwt()), env);
+    assert.equal(res.status, 200, name);
+    const body = await res.json();
+    assert.ok(key in body, `${name} missing ${key}`);
+    assert.ok(!JSON.stringify(body).includes(SUB), name);
+  }
+  const perf = await (await handleMyReferralPerformance(request(jwt()), env, options)).json();
+  assert.equal(perf.performance.registrations, 4);
+  assert.equal(perf.performance.conversionRate, 0.25);
+  const profile = await (await handleMyReferralProfile(request(jwt()), env, options)).json();
+  assert.equal(profile.profile.linkPath, "/r/synthcode");
+  // Recharge reads carry the full Portal order contract (strict client
+  // parser shares the create/capture projection); detail nests order.
+  const expectedOrder = {
+    orderRef: "pay-1", offerRef: "recharge-1", quoteVersion: 1,
+    expectedPaidCoinUnits: 100, amountMinor: 1000, currency: "CNY",
+    currencyExponent: 2, adapterKey: "xsd_v1", paymentMethod: "alipay",
+    status: "credited", providerOrderRef: "prov-1", nextAction: null,
+    walletOperationRef: "wop-1", walletLotRef: "lot-1",
+    expiresAt: "2026-01-02T00:15:00.000Z",
+    createdAt: "2026-01-02T00:00:00.000Z",
+    updatedAt: "2026-01-02T00:00:00.000Z",
+  };
+  const recharges = await (await handleMyRechargeOrders(request(jwt()), env, options)).json();
+  assert.deepEqual(recharges, { recharges: [expectedOrder] });
+  const detail = await (await handleMyRechargeOrder(request(jwt()), env, options, "pay-1")).json();
+  assert.deepEqual(detail, { recharge: { order: expectedOrder } });
+  // Historical unpaid order past expires_at reads as expired, not
+  // entry_ready forever (which wedged the Portal recharge dialog).
+  const staleEnv = envWith(syncDb({
+    ...syncRows,
+    platform_payment_orders: [{
+      ...syncRows.platform_payment_orders[0], status: "entry_ready",
+      wallet_operation_ref: null, wallet_lot_ref: null,
+    }],
+  }));
+  const stale = await (await handleMyRechargeOrders(request(jwt()), staleEnv, options)).json();
+  assert.equal(stale.recharges[0].status, "expired");
+  assert.equal(stale.recharges[0].nextAction, null);
+});
+
+test("identity-sync reads fail closed: unbound/revoked/disabled/anon/write-method", async () => {
+  resetCognitoJwksCacheForTests();
+  const variants = [
+    [{ ...syncRows, platform_identity_bindings: [] }, 403],
+    [{ ...syncRows, platform_identity_bindings: [{ ...bindingRow, status: "revoked", revoked_at_ms: 2000, updated_at_ms: 2000 }] }, 403],
+    [{ ...syncRows, platform_accounts: [{ ...accountRow, status: "disabled" }] }, 403],
+  ];
+  for (const [rows, expected] of variants) {
+    const env = envWith(syncDb(rows));
+    for (const [name, handler] of syncHandlers) {
+      const res = await handler(request(jwt()), env);
+      assert.equal(res.status, expected, name);
+      const text = JSON.stringify(await res.json());
+      assert.ok(!text.includes("ord-1") && !text.includes("synthcode"), name);
+    }
+  }
+  const env = envWith(syncDb(syncRows));
+  for (const [name, handler] of syncHandlers) {
+    assert.equal((await handler(request(null), env)).status, 401, name);
+    const post = new Request("https://worker.test/v1/me", {
+      method: "POST", headers: { authorization: `Bearer ${jwt()}` },
+    });
+    assert.equal((await handler(post, env)).status, 405, name);
+  }
+});
+
+test("identity-sync reads: missing table 503, bad query/ref 400, absent detail 404", async () => {
+  resetCognitoJwksCacheForTests();
+  const missingEnv = envWith(syncDb(syncRows, {
+    missing: ["platform_coin_commerce_orders", "platform_ads_consent_decisions"],
+  }));
+  assert.equal((await handleMyCommerceOrders(request(jwt()), missingEnv, options)).status, 503);
+  assert.equal((await handleMyAdsConsent(request(jwt()), missingEnv, options)).status, 503);
+
+  const env = envWith(syncDb(syncRows));
+  const badQuery = new Request("https://worker.test/v1/me/commerce/orders?limit=0", {
+    headers: { authorization: `Bearer ${jwt()}` },
+  });
+  assert.equal((await handleMyCommerceOrders(badQuery, env, options)).status, 400);
+  const unknownQuery = new Request("https://worker.test/v1/me/usage?accountId=other", {
+    headers: { authorization: `Bearer ${jwt()}` },
+  });
+  assert.equal((await handleMyUsage(unknownQuery, env, options)).status, 400);
+  assert.equal(
+    (await handleMyCommerceOrder(request(jwt()), env, options, "../etc")).status, 400);
+
+  const emptyEnv = envWith(syncDb({ ...syncRows, platform_coin_commerce_orders: [] }));
+  assert.equal(
+    (await handleMyCommerceOrder(request(jwt()), emptyEnv, options, "ord-x")).status, 404);
+});
+
+import worker from "../src/index.mjs";
+test("index mounts identity-sync reads GET-only behind auth", async () => {
+  resetCognitoJwksCacheForTests();
+  const env = envWith(syncDb(syncRows));
+  // No fetcher injection through index: unauthenticated must still 401
+  // before any JWKS fetch, and writes must 405 without touching D1.
+  const anon = await worker.fetch(
+    new Request("https://worker.test/v1/me/commerce/orders"), env);
+  assert.equal(anon.status, 401);
+  const post = await worker.fetch(new Request(
+    "https://worker.test/v1/me/commerce/orders", { method: "POST" }), env);
+  assert.equal(post.status, 405);
+  const unknown = await worker.fetch(
+    new Request("https://worker.test/v1/me/resources/current"), env);
+  assert.equal(unknown.status, 404);
+});

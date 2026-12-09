@@ -36,6 +36,13 @@ import {
   UNFENCED_WRITER_BASELINE,
 } from "../services/platform/d1-stage2-freeze-drain.mjs";
 import {
+  ensureCredentialVersionTracking,
+  buildCredentialVersionManifest,
+} from "../services/platform/d1-stage2-credential-reconciliation.mjs";
+import { ensureDeltaJournal } from "../services/platform/d1-card8-delta-journal.mjs";
+import { verifyV5FreezeHwm } from "../services/platform/writer-freeze-receipt.mjs";
+import { SNAPSHOT_FIXTURE_DDL } from "../services/platform/d1-stage2-source-manifest.mjs";
+import {
   buildSnapshotGateManifest,
   verifySnapshotGateManifest,
   buildWriterCoverageMatrix,
@@ -76,6 +83,10 @@ function makeDb(t) {
     create table s2s_notes (id integer primary key, body text not null);`);
   db.prepare("insert into s2s_items (id, value, updated_at) values (1, 'a', '2026-11-21T00:00:00.000Z'), (2, 'b', '2026-11-21T00:01:00.000Z')").run();
   db.prepare("insert into s2s_notes (id, body) values (1, 'n')").run();
+  // N5 (PR #932 r4701898636): the T1 freeze re-reads the credential
+  // manifest, so the fixture installs credential version tracking.
+  db.exec(SNAPSHOT_FIXTURE_DDL.platform_portal_edge_credentials);
+  ensureCredentialVersionTracking(db);
   ensureWriterAuthority(db);
   return db;
 }
@@ -88,6 +99,11 @@ function makeCoordinator(t) {
 }
 
 function buildBundle(db) {
+  // A2 step (production executor d1-freeze-executor.mjs:830): the
+  // journal tables must exist before the bundle's write-lock receipt
+  // scans the table set — the reverse-direction gap (D-3 §4.1), which
+  // only the bundle side can guarantee.
+  ensureDeltaJournal(db);
   const writeLock = buildWriteLockReceipt(db, { snapshotId: SNAPSHOT, checkpointId: CHECKPOINT, outstandingJobs: [] });
   const schedulerQuiescence = buildSchedulerQuiescenceReceipt({
     snapshotId: SNAPSHOT,
@@ -100,11 +116,18 @@ function buildBundle(db) {
     manifestSeq: 7,
     rowCounts: { s2s_items: 2 },
   });
-  return buildFreezeReadinessBundle({ snapshotId: SNAPSHOT, writeLock, schedulerQuiescence, callbackDrain, hwmCompleteness });
+  // N5: the bundle carries the A2/A3 credential manifest hash — the
+  // baseline T1 re-verifies.
+  const credentialManifestHash = buildCredentialVersionManifest(db, { snapshotId: SNAPSHOT }).manifestHash;
+  return buildFreezeReadinessBundle({ snapshotId: SNAPSHOT, writeLock, schedulerQuiescence, callbackDrain, hwmCompleteness, credentialManifestHash });
 }
 
+const FENCED_REF = "decisions/D3_28_ITEMS_DISPOSITION_R7_2026-11-24.md (R7-approved writer dispositions)";
+
 function closedCoverage() {
-  const fenced = UNFENCED_WRITER_BASELINE.map((entry) => entry.id).filter((id) => id !== "U-F17");
+  const fenced = Object.fromEntries(
+    UNFENCED_WRITER_BASELINE.map((entry) => entry.id).filter((id) => id !== "U-F17").map((id) => [id, FENCED_REF]),
+  );
   return buildWriterCoverageMatrix({ fenced });
 }
 
@@ -120,16 +143,34 @@ function drainedTracker(clock) {
   return tracker;
 }
 
-function passingVerification() {
+function passingVerification(freezeReceiptDigest, snapshotId = SNAPSHOT, manifestDigest, v5Detail) {
   return buildTwoSidedVerificationReport({
-    snapshotId: SNAPSHOT,
-    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: `synthetic ${id}` }])),
+    snapshotId,
+    context: freezeReceiptDigest ? { kind: "freeze-switch", freezeReceiptDigest, manifestDigest } : null,
+    checks: Object.fromEntries(VERIFICATION_CHECK_IDS.map((id) => [id, { passed: true, detail: id === "V-5" && v5Detail ? v5Detail : `synthetic ${id}` }])),
   });
 }
 
-function appliedDelta() {
-  return buildDeltaCatchupReport({
+// G2 check #2 (PR-5, B4-D6 option B): caller-produced precommit
+// observation; audit association only — check #2 re-reads
+// in-transaction.
+function precommitEvidence(ctx) {
+  const { evidence } = verifyV5FreezeHwm(ctx.db, {
     snapshotId: SNAPSHOT,
+    freezeReceipt: ctx.result.freezeReceipt,
+    frozenEpoch: readWriterAuthority(ctx.db).epoch,
+    observedBy: "v5-master-precommit",
+    evidenceKind: "master",
+    now: ctx.clock.now,
+  });
+  return evidence;
+}
+
+function appliedDelta(freezeReceiptDigest, snapshotId = SNAPSHOT, manifestDigest) {
+  return buildDeltaCatchupReport({
+    snapshotId,
+    freezeReceiptDigest,
+    manifestDigest,
     items: [{ table: "s2s_items", pk: "2", disposition: "applied" }],
   });
 }
@@ -167,13 +208,13 @@ function issueInstruction(ctx) {
   });
 }
 
-function syntheticManifest(ctx) {
+function syntheticManifest(ctx, fileDigest = "a".repeat(64)) {
   return buildSnapshotGateManifest({
     snapshotId: SNAPSHOT,
     checkpointId: CHECKPOINT,
     freezeReceiptDigest: ctx.result.freezeReceipt.receiptDigest,
     basename: "s2s-snapshot.sqlite",
-    sha256: "a".repeat(64),
+    sha256: fileDigest,
     byteCount: 4096,
     createdAt: WINDOW_START,
     quickCheck: true,
@@ -183,9 +224,8 @@ function syntheticManifest(ctx) {
   });
 }
 
-function bindSynthetic(ctx) {
+function bindSynthetic(ctx, manifest = syntheticManifest(ctx)) {
   const instruction = issueInstruction(ctx);
-  const manifest = syntheticManifest(ctx);
   return ctx.coordinator.bindSnapshotManifest({
     instruction,
     manifest,
@@ -193,12 +233,16 @@ function bindSynthetic(ctx) {
   });
 }
 
-function switchArgs() {
+function switchArgs(ctx, manifestDigest = syntheticManifest(ctx).manifestDigest) {
+  const digest = ctx.result.freezeReceipt.receiptDigest;
+  const evidence = precommitEvidence(ctx);
   return {
-    deltaReport: appliedDelta(),
-    verificationReport: passingVerification(),
+    deltaReport: appliedDelta(digest, SNAPSHOT, manifestDigest),
+    verificationReport: passingVerification(digest, SNAPSHOT, manifestDigest, `v5:${evidence.evidenceDigest}`),
     c1ApprovalRef: "s2s-c1-approval-001",
     handover: { verifiedBy: "s2s-reviewer-001", verifiedAt: "2026-11-21T00:05:00.000Z", receiptRef: "s2s-handover-001" },
+    freezeReceipt: ctx.result.freezeReceipt,
+    v5PrepareEvidence: evidence,
   };
 }
 
@@ -436,7 +480,7 @@ test("A4 frozen + drained + receipt issues an instruction, a real snapshot binds
   assert.deepEqual(verifySnapshotGateLog(ctx.db), { valid: true, entries: 2 });
 
   // The bound snapshot now opens T2.
-  const switched = ctx.coordinator.switchToD1(switchArgs());
+  const switched = ctx.coordinator.switchToD1(switchArgs(ctx, manifest.manifestDigest));
   assert.equal(switched.transitionId, "T2");
   assert.equal(switched.authority.phase, "D1_ACTIVE");
   assert.equal(switched.coordinatorReceipt.gateRefs.snapshotManifestDigest, manifest.manifestDigest);
@@ -447,7 +491,7 @@ test("A4 frozen + drained + receipt issues an instruction, a real snapshot binds
 
 test("A5 switch without any snapshot binding is refused and stays FROZEN", (t) => {
   const ctx = freezeHappy(t);
-  assert.equal(codeOf(() => ctx.coordinator.switchToD1(switchArgs())), "freeze_snapshot_unbound");
+  assert.equal(codeOf(() => ctx.coordinator.switchToD1(switchArgs(ctx))), "freeze_snapshot_unbound");
   assert.deepEqual([readWriterAuthority(ctx.db).phase, readWriterAuthority(ctx.db).epoch], ["FROZEN", 2]);
 });
 
@@ -473,7 +517,7 @@ test("A5 a manifest bound to a different freeze receipt cannot open T2", (t) => 
     acceptance: { quickCheck: true, foreignKeys: true },
   })), "freeze_snapshot_bind_refused");
   assert.equal(ctx.coordinator.readSnapshotGateLog().filter((entry) => entry.kind === "binding").length, 0);
-  assert.equal(codeOf(() => ctx.coordinator.switchToD1(switchArgs())), "freeze_snapshot_unbound");
+  assert.equal(codeOf(() => ctx.coordinator.switchToD1(switchArgs(ctx))), "freeze_snapshot_unbound");
   assert.equal(readWriterAuthority(ctx.db).phase, "FROZEN");
 });
 
@@ -511,7 +555,7 @@ test("A6 a snapshot that fails acceptance cannot be manifested, and a failed bin
     manifest,
     acceptance: { quickCheck: true, foreignKeys: true },
   })), "freeze_snapshot_bind_refused");
-  assert.equal(codeOf(() => ctx.coordinator.switchToD1(switchArgs())), "freeze_snapshot_unbound");
+  assert.equal(codeOf(() => ctx.coordinator.switchToD1(switchArgs(ctx))), "freeze_snapshot_unbound");
 });
 
 test("A6 an operator-voided manifest cannot open T2 even after a fresh instruction", (t) => {
@@ -522,7 +566,7 @@ test("A6 an operator-voided manifest cannot open T2 even after a fresh instructi
     manifestDigest: binding.manifestDigest,
     reason: "synthetic operator void",
   });
-  assert.equal(codeOf(() => ctx.coordinator.switchToD1(switchArgs())), "freeze_snapshot_unbound");
+  assert.equal(codeOf(() => ctx.coordinator.switchToD1(switchArgs(ctx))), "freeze_snapshot_unbound");
   assert.equal(readWriterAuthority(ctx.db).phase, "FROZEN");
 });
 
@@ -539,4 +583,58 @@ test("A7 D-1 has a written ruling taking option B (document check)", (t) => {
   assert.ok(text.includes("D-1"), "ruling covers D-1");
   assert.ok(text.includes("取选项 B"), "ruling takes option B (coordinator phase gate + drain receipt as the equivalence proof)");
   assert.ok(text.includes("不补 systemd 单元"), "ruling states this round does not add a systemd unit");
+});
+
+test("T2 uses the exact live manifest named by both reports, not the first binding", (t) => {
+  const ctx = freezeHappy(t);
+  const first = bindSynthetic(ctx);
+  const second = bindSynthetic(ctx, syntheticManifest(ctx, "c".repeat(64)));
+  const digest = ctx.result.freezeReceipt.receiptDigest;
+  const evidence = switchArgs(ctx, second.manifestDigest);
+  // The overridden reports below differ from `evidence` ONLY in the
+  // manifest they name, so the refusal under test is the manifest
+  // mismatch: each of them still cites the same V-5 evidence digest,
+  // otherwise check #2 (report mismatch) would fire first.
+  const v5Detail = `v5:${evidence.v5PrepareEvidence.evidenceDigest}`;
+  for (const reports of [
+    { deltaReport: appliedDelta(digest, SNAPSHOT, first.manifestDigest) },
+    { verificationReport: passingVerification(digest, SNAPSHOT, first.manifestDigest, v5Detail) },
+    { deltaReport: appliedDelta(digest) },
+    { verificationReport: passingVerification(digest, SNAPSHOT, undefined, v5Detail) },
+  ]) {
+    assert.equal(codeOf(() => ctx.coordinator.switchToD1({ ...evidence, ...reports })), "freeze_snapshot_report_manifest_mismatch");
+    assert.equal(ctx.coordinator.readLog().length, 1);
+    assert.equal(readWriterAuthority(ctx.db).phase, "FROZEN");
+  }
+  const unknownManifest = syntheticManifest(ctx, "d".repeat(64));
+  assert.equal(codeOf(() => ctx.coordinator.switchToD1(switchArgs(ctx, unknownManifest.manifestDigest))), "freeze_snapshot_unbound");
+  ctx.coordinator.voidSnapshotManifest({ snapshotId: SNAPSHOT, manifestDigest: first.manifestDigest, reason: "synthetic" });
+  assert.equal(codeOf(() => ctx.coordinator.switchToD1(switchArgs(ctx, first.manifestDigest))), "freeze_snapshot_unbound");
+  const switched = ctx.coordinator.switchToD1(evidence);
+  assert.equal(switched.coordinatorReceipt.gateRefs.snapshotManifestDigest, second.manifestDigest);
+  assert.equal(switched.coordinatorReceipt.gateRefs.snapshotBindingDigest, second.bindingDigest);
+});
+
+test("T2 follows the reported manifest even when an earlier binding is still live", (t) => {
+  const ctx = freezeHappy(t);
+  const first = bindSynthetic(ctx);
+  const second = bindSynthetic(ctx, syntheticManifest(ctx, "e".repeat(64)));
+  assert.notEqual(first.bindingDigest, second.bindingDigest);
+  const { coordinatorReceipt } = ctx.coordinator.switchToD1(switchArgs(ctx, second.manifestDigest));
+  assert.equal(coordinatorReceipt.gateRefs.snapshotManifestDigest, second.manifestDigest);
+  assert.equal(coordinatorReceipt.gateRefs.snapshotBindingDigest, second.bindingDigest);
+});
+
+test("a snapshot binding requires the persisted instruction fields", (t) => {
+  const ctx = freezeHappy(t);
+  const instruction = issueInstruction(ctx);
+  const manifest = syntheticManifest(ctx);
+  const acceptance = { quickCheck: true, foreignKeys: true };
+  for (const inconsistent of [{ checkpointId: "s2s-other-checkpoint" }, { freezeReceiptDigest: "f".repeat(64) }]) {
+    assert.equal(codeOf(() => ctx.coordinator.bindSnapshotManifest({
+      instruction: { ...instruction, ...inconsistent }, manifest, acceptance,
+    })), "freeze_snapshot_bind_refused");
+  }
+  assert.equal(ctx.coordinator.readSnapshotGateLog().length, 1);
+  assert.equal(ctx.coordinator.bindSnapshotManifest({ instruction, manifest, acceptance }).manifestDigest, manifest.manifestDigest);
 });

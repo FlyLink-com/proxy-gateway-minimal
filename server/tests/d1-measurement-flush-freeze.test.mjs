@@ -51,6 +51,11 @@ import {
   createDrainTracker,
   createFreezeDrainCoordinator,
 } from "../services/platform/d1-card9-freeze-drain-coordinator.mjs";
+import {
+  ensureCredentialVersionTracking,
+  buildCredentialVersionManifest,
+} from "../services/platform/d1-stage2-credential-reconciliation.mjs";
+import { ensureDeltaJournal } from "../services/platform/d1-card8-delta-journal.mjs";
 
 const FLAG = "ADS_CLICK_BINDING_ENABLED";
 const SNAPSHOT = "s2s-measurement-flush-001";
@@ -89,6 +94,10 @@ function legacyFixture({ installAuthority = true } = {}) {
   // case (A7).
   if (installAuthority) ensureWriterAuthority(database);
   const control = createSqliteSubscriptionControlStore({ database });
+  // N5 (PR #932 r4701898636): the T1 freeze re-reads the credential
+  // manifest, so the fixture installs credential version tracking
+  // (the control store creates the credentials table; zero rows).
+  ensureCredentialVersionTracking(database);
   applyCoinWalletMigrations({
     database,
     expectedMigrationId: REQUIRED_COIN_WALLET_MIGRATION_ID,
@@ -283,6 +292,11 @@ function codeOf(fn) {
 
 // Coordinator helpers (same synthetic bundle shape as the Card 9 tests).
 function buildBundle(db) {
+  // A2 step (production executor d1-freeze-executor.mjs:830): the
+  // journal tables must exist before the bundle's write-lock receipt
+  // scans the table set — the reverse-direction gap (D-3 §4.1), which
+  // only the bundle side can guarantee.
+  ensureDeltaJournal(db);
   const writeLock = buildWriteLockReceipt(db, { snapshotId: SNAPSHOT, checkpointId: CHECKPOINT, outstandingJobs: [] });
   const schedulerQuiescence = buildSchedulerQuiescenceReceipt({
     snapshotId: SNAPSHOT,
@@ -295,11 +309,19 @@ function buildBundle(db) {
     manifestSeq: 7,
     rowCounts: { platform_coin_commerce_orders: 1 },
   });
-  return buildFreezeReadinessBundle({ snapshotId: SNAPSHOT, writeLock, schedulerQuiescence, callbackDrain, hwmCompleteness });
+  // N5: the bundle carries the A2/A3 credential manifest hash — the
+  // baseline T1 re-verifies.
+  const credentialManifestHash = buildCredentialVersionManifest(db, { snapshotId: SNAPSHOT }).manifestHash;
+  return buildFreezeReadinessBundle({ snapshotId: SNAPSHOT, writeLock, schedulerQuiescence, callbackDrain, hwmCompleteness, credentialManifestHash });
 }
 
 function closedCoverage() {
-  const fenced = UNFENCED_WRITER_BASELINE.map((entry) => entry.id).filter((id) => id !== "U-F17");
+  // U (PR #906 r4662139139): every fenced claim carries the R7
+  // disposition record as its evidence ref.
+  const fenced = Object.fromEntries(
+    UNFENCED_WRITER_BASELINE.map((entry) => entry.id).filter((id) => id !== "U-F17")
+      .map((id) => [id, "decisions/D3_28_ITEMS_DISPOSITION_R7_2026-11-24.md (R7-approved writer dispositions)"]),
+  );
   return buildWriterCoverageMatrix({ fenced });
 }
 

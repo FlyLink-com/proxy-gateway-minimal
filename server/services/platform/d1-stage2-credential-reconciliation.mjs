@@ -25,8 +25,9 @@
 // Scope and honesty:
 // - This is source-side only. It detects rotations in the source
 //   database; it does not prove the target holds the same versions.
-//   Until this is independently reviewed, U-F18 stays a cutover
-//   blocker; do not claim source/target parity.
+//   Independently reviewed 2026-11-25 (PASS, no blocking defect):
+//   decisions/INDEPENDENT_REVIEW_UF18_2026-11-25.md. U-F18 stays
+//   fenced with that evidence; do not claim source/target parity.
 // - The version table itself is a writer entry point: direct writes to
 //   it bypass the triggers. The manifest is only valid when read under
 //   the same BEGIN IMMEDIATE snapshot as the freeze receipt, and the
@@ -42,6 +43,14 @@ import { createHash } from "node:crypto";
 
 export const CREDENTIALS_TABLE = "platform_portal_edge_credentials";
 export const CREDENTIAL_VERSION_TABLE = "platform_credential_versions";
+// The three maintenance triggers, as one list: the single source of
+// truth for both installation (ensureCredentialVersionTracking) and
+// the installed check (assertCredentialVersionTrackingInstalled).
+export const CREDENTIAL_VERSION_TRIGGERS = Object.freeze([
+  `${CREDENTIAL_VERSION_TABLE}_on_insert`,
+  `${CREDENTIAL_VERSION_TABLE}_on_update`,
+  `${CREDENTIAL_VERSION_TABLE}_on_delete`,
+]);
 export const CREDENTIAL_VERSION_MANIFEST_VERSION = 1;
 
 export class CredentialReconciliationError extends Error {
@@ -105,6 +114,20 @@ export function credentialVersionDigest({ pk, version, deleted, origin }) {
 // Idempotent (CREATE TABLE / TRIGGER IF NOT EXISTS). The triggers use
 // SQLite's own UTC clock for updated_at; updated_at is excluded from
 // every digest, so manifests stay deterministic.
+//
+// D1 fence note (2026-11-26, control-plane read work): no
+// assertWritable fence is added here, deliberately. This function
+// installs DDL, it is not a serving business write, and its only
+// caller is the offline source-manifest/export path
+// (d1-stage2-source-manifest.mjs), which runs against source/export
+// databases that carry no writer-authority row — fencing it would
+// install authority state onto those databases as a side effect.
+// There is also no serving method that writes the version table
+// directly (rows are trigger-derived); the fence surface for the
+// version table is therefore the credential write paths themselves
+// (upsertPortalAccessRequest / rotateCoinCommerceDataPackEdgeCredential,
+// both fenced), not this installer. If a serving writer for the
+// version table is ever added, it must carry its own fence.
 export function ensureCredentialVersionTracking(db) {
   if (!db || typeof db.exec !== "function" || typeof db.prepare !== "function") {
     throw credentialError("credential_tracking_unavailable", "credential version tracking requires a database handle");
@@ -124,10 +147,11 @@ export function ensureCredentialVersionTracking(db) {
       updated_at text not null
     );
   `);
+  const [onInsertTrigger, onUpdateTrigger, onDeleteTrigger] = CREDENTIAL_VERSION_TRIGGERS;
   // INSERT: a fresh row starts at version 1. A re-insert of a
   // previously deleted PK resumes the version instead of resetting it.
   db.exec(`
-    create trigger if not exists ${CREDENTIAL_VERSION_TABLE}_on_insert
+    create trigger if not exists ${onInsertTrigger}
     after insert on ${CREDENTIALS_TABLE}
     begin
       insert into ${CREDENTIAL_VERSION_TABLE}
@@ -145,7 +169,7 @@ export function ensureCredentialVersionTracking(db) {
   // version entry; the insert branch records it as backfilled so the
   // weak baseline is visible instead of silently versioned as 1.
   db.exec(`
-    create trigger if not exists ${CREDENTIAL_VERSION_TABLE}_on_update
+    create trigger if not exists ${onUpdateTrigger}
     after update on ${CREDENTIALS_TABLE}
     begin
       insert into ${CREDENTIAL_VERSION_TABLE}
@@ -162,7 +186,7 @@ export function ensureCredentialVersionTracking(db) {
   // DELETE: keep a tombstone with a bumped version so the deletion is
   // detectable from the manifest even though the live row is gone.
   db.exec(`
-    create trigger if not exists ${CREDENTIAL_VERSION_TABLE}_on_delete
+    create trigger if not exists ${onDeleteTrigger}
     after delete on ${CREDENTIALS_TABLE}
     begin
       insert into ${CREDENTIAL_VERSION_TABLE}
@@ -177,6 +201,37 @@ export function ensureCredentialVersionTracking(db) {
     end;
   `);
   return { tracked: true, table: CREDENTIAL_VERSION_TABLE };
+}
+
+// Prove credential version tracking is installed: the version table
+// AND all three maintenance triggers must be present. The version
+// table alone is not proof — a dropped trigger leaves a
+// consistent-looking manifest that never bumps, so a rotation during
+// a freeze drain would stay invisible. Fail closed on a missing
+// table or any missing trigger. This is a verify-only check: it never
+// installs anything (installing the triggers is a schema change the
+// operator performs before the round, with backfillCredentialVersions
+// for rows that predate tracking).
+export function assertCredentialVersionTrackingInstalled(db) {
+  if (!db || typeof db.prepare !== "function") {
+    throw credentialError("credential_tracking_unavailable", "credential version tracking requires a database handle");
+  }
+  const versionTable = db
+    .prepare(`select name from sqlite_master where type = 'table' and name = ?`)
+    .get(CREDENTIAL_VERSION_TABLE);
+  if (!versionTable) {
+    throw credentialError("credential_tracking_unavailable", "credential version table is missing; tracking is not installed");
+  }
+  const present = new Set(
+    db.prepare(`select name from sqlite_master where type = 'trigger' and name in (?, ?, ?)`)
+      .all(...CREDENTIAL_VERSION_TRIGGERS)
+      .map((row) => row.name),
+  );
+  const missing = CREDENTIAL_VERSION_TRIGGERS.filter((name) => !present.has(name));
+  if (missing.length !== 0) {
+    throw credentialError("credential_tracking_unavailable", `credential version triggers are missing: ${missing.join(", ")}; tracking is not installed`);
+  }
+  return { tracked: true, table: CREDENTIAL_VERSION_TABLE, triggers: [...CREDENTIAL_VERSION_TRIGGERS] };
 }
 
 // Backfill version entries for credential rows that predate tracking.
@@ -210,6 +265,13 @@ export function backfillCredentialVersions(db, { now = () => new Date() } = {}) 
 // no version entry is untracked (tracking was never installed or was
 // bypassed), and a version entry with deleted = 0 and no live row is
 // an orphaned version. Both are errors, not warnings.
+//
+// Error messages never carry the composite credential PK: these errors
+// are surfaced verbatim into freeze refusal responses (see the
+// coordinator's assertCredentialManifestUnmoved and the executor's
+// readCredentialManifest), so only the error code identifies the
+// failure class. Operators diagnose the affected rows by reading the
+// version table directly; the manifest itself still binds every pk.
 export function buildCredentialVersionManifest(db, { snapshotId } = {}) {
   if (typeof snapshotId !== "string" || snapshotId.length === 0) {
     throw credentialError("credential_snapshot_required", "credential version manifest requires a non-empty snapshotId");
@@ -239,10 +301,10 @@ export function buildCredentialVersionManifest(db, { snapshotId } = {}) {
       origin: row.origin,
     };
     if (entry.deleted === 0 && !livePks.has(entry.pk)) {
-      throw credentialError("credential_version_orphaned", `credential version has no live row: ${entry.pk}`);
+      throw credentialError("credential_version_orphaned", "credential version has no live row");
     }
     if (entry.deleted === 1 && livePks.has(entry.pk)) {
-      throw credentialError("credential_version_orphaned", `credential version is tombstoned but the row is live: ${entry.pk}`);
+      throw credentialError("credential_version_orphaned", "credential version is tombstoned but the row is live");
     }
     entry.versionDigest = credentialVersionDigest(entry);
     if (entry.origin === "backfilled") backfilledCount += 1;
@@ -250,7 +312,7 @@ export function buildCredentialVersionManifest(db, { snapshotId } = {}) {
   }
   for (const pk of livePks) {
     if (!entries.some((entry) => entry.pk === pk)) {
-      throw credentialError("credential_version_untracked", `live credential row has no version entry: ${pk}`);
+      throw credentialError("credential_version_untracked", "live credential row has no version entry");
     }
   }
   const manifestHash = sha256Hex(canonicalJson({

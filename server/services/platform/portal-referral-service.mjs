@@ -536,6 +536,11 @@ export function createPortalReferralService({
     units(fact.cumulativeRefundedPaidUnits);
     return db
       .transaction(() => {
+        // U-F4: phase fence, first statement inside the transaction —
+        // the outer check above is defense-in-depth only; a freeze
+        // landing between the outer check and this transaction is
+        // rejected here, before any business write.
+        assertWritable(db);
         const row = db
           .prepare(
             `select a.*,o.payment_order_ref,o.paid_units,o.policy_json from platform_referral_accruals a
@@ -561,7 +566,12 @@ export function createPortalReferralService({
             ? row.reward_units -
               rewardUnits(row.paid_units - cumulative, policy)
             : 0;
-        const difference = target - row.reversed_units;
+        // A prior admin clawback already reversed part of this reward and
+        // recorded it on the accrual (see admin-user-commerce clawback), so
+        // the remaining difference can be below the accrual's reversed
+        // total. Clamp at zero: never pass a negative amount to
+        // reverseReferralReward, and never move the accrual backwards.
+        const difference = Math.max(0, target - row.reversed_units);
         const reversed =
           difference === 0 ||
           reverseReferralReward(db, {
@@ -584,7 +594,7 @@ export function createPortalReferralService({
           "update platform_referral_accruals set refunded_paid_units=?,reversed_units=?,status=?,updated_at=? where account_id=?",
         ).run(
           cumulative,
-          reversed ? target : row.reversed_units,
+          reversed ? Math.max(target, row.reversed_units) : row.reversed_units,
           status,
           now(),
           row.account_id,

@@ -3007,6 +3007,9 @@ describe("user portal product surface", () => {
   });
 
   test("restores the payment handoff session and opens the durable returned recharge receipt", async () => {
+    // Fixture order expires 2026-08-02; pin the clock before expiry
+    // so the pending return is live (past expiry it reads expired).
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-08-01T00:00:00.000Z"));
     const session = portalWalletSession(
       "session_payment_return_001",
       "payment-return@example.test"

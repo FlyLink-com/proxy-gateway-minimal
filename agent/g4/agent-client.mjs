@@ -19,7 +19,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { canonicalJson, desiredStateDigest } from "./manifest.mjs";
 import { buildChannelReceipt, buildReceiptIdempotencyKey } from "./receipt.mjs";
 
@@ -206,19 +206,50 @@ export function createMemoryStateStore(initial = null) {
   };
 }
 
-export function createJsonStateStore(path) {
+export function createJsonStateStore(path, { durable = false } = {}) {
   return {
+    durable,
     async load() {
       try {
-        return JSON.parse(await readFile(path, "utf8"));
-      } catch {
+        const state = JSON.parse(await readFile(path, "utf8"));
+        if (durable && (!state || typeof state !== "object" || Array.isArray(state))) {
+          throw new Error("invalid durable Agent state");
+        }
+        return state;
+      } catch (error) {
+        if (durable && error?.code !== "ENOENT") throw error;
         return null;
       }
     },
     async save(next) {
-      const tmp = `${path}.tmp`;
-      await writeFile(tmp, JSON.stringify(next, null, 2));
-      await rename(tmp, path);
+      const serialized = JSON.stringify(next, null, 2);
+      if (!durable) {
+        const tmp = `${path}.tmp`;
+        await writeFile(tmp, serialized);
+        await rename(tmp, path);
+        return;
+      }
+      // The intent must be durable before apply. Use a unique sibling,
+      // sync its data, then sync the containing directory after rename.
+      const tmp = `${path}.${randomUUID()}.tmp`;
+      const file = await open(tmp, "wx", 0o600);
+      try {
+        try {
+          await file.writeFile(serialized, "utf8");
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        await rename(tmp, path);
+        const parent = await open(dirname(path), "r");
+        try {
+          await parent.sync();
+        } finally {
+          await parent.close();
+        }
+      } finally {
+        await rm(tmp, { force: true });
+      }
     },
   };
 }
@@ -305,6 +336,7 @@ export function createAgentClient({
 }) {
   const dryRun = config.dryRun !== false;
   const applyEnabled = config.applyEnabled === true;
+  const applyIntentEnabled = config.applyIntentEnabled === true;
 
   // Read and normalize the current coordinator epoch. Throws
   // AgentContractError (writer_epoch_required / writer_epoch_invalid)
@@ -372,8 +404,21 @@ export function createAgentClient({
       return { status: "skipped_locked" };
     }
     try {
-      let state = await stateStore.load();
+      if (applyIntentEnabled && (!writerEpochForwarding || stateStore.durable !== true)) {
+        return { status: "rejected", stage: "state", code: "durable_apply_intent_required" };
+      }
+      let state;
+      try {
+        state = await stateStore.load();
+      } catch {
+        return { status: "rejected", stage: "state", code: "agent_state_unreadable" };
+      }
       if (!state || typeof state !== "object" || Array.isArray(state)) state = {};
+      if (Object.hasOwn(state, "pendingApply") && state.pendingApply !== null) {
+        // No guessing whether apply ran. Block before polling or receipt
+        // recovery even if the new process uses a different epoch or scope.
+        return { status: "rejected", stage: "apply_recovery", code: "apply_reconciliation_required" };
+      }
 
       let receiptsRecovered = 0;
       let receiptsDeferred = 0;
@@ -453,19 +498,26 @@ export function createAgentClient({
         nodeRef,
         channelRefs: [...channelRefs].sort(),
       });
-      let claimIdempotencyKey = state.pendingClaim?.idempotencyKey;
-      let claimEpoch = state.pendingClaim?.writerEpoch;
+      // S8: reuse the in-flight pending claim, or the last completed
+      // claim (lastClaim) so an unchanged poll replays the same
+      // server-side claim instead of leasing a duplicate. lastClaim
+      // is deliberately separate from pendingClaim: a completed claim
+      // is not pending work for epoch reconciliation.
+      const reusableClaim = state.pendingClaim ?? state.lastClaim;
+      let claimIdempotencyKey = reusableClaim?.idempotencyKey;
+      let claimEpoch = reusableClaim?.writerEpoch;
       let desired;
       try {
         if (
           typeof claimIdempotencyKey !== "string"
           || !claimKeyPattern.test(claimIdempotencyKey)
-          || state.pendingClaim?.scopeFingerprint !== claimScopeFingerprint
+          || reusableClaim?.scopeFingerprint !== claimScopeFingerprint
         ) {
           claimEpoch = writerEpochForwarding ? coordinatorWriterEpoch() : undefined;
           claimIdempotencyKey = "claim:" + nodeRef + ":" + randomUUID();
           state = {
             ...state,
+            lastClaim: null,
             pendingClaim: {
               idempotencyKey: claimIdempotencyKey,
               scopeFingerprint: claimScopeFingerprint,
@@ -501,7 +553,7 @@ export function createAgentClient({
           };
         }
         if (error?.code === "claim_expired" || error?.statusCode === 410) {
-          state = { ...state, pendingClaim: null };
+          state = { ...state, pendingClaim: null, lastClaim: null };
           try {
             await stateStore.save(state);
           } catch (saveError) {
@@ -527,6 +579,18 @@ export function createAgentClient({
         return { status: "rejected", stage: "data_boundary", code: error.code ?? "data_boundary_violation" };
       }
 
+      // Move the claim that produced this envelope to lastClaim:
+      // reusable next poll (S8), no longer pending work.
+      const settledClaim = {
+        idempotencyKey: claimIdempotencyKey,
+        scopeFingerprint: claimScopeFingerprint,
+        ...(writerEpochForwarding ? { writerEpoch: claimEpoch } : {}),
+      };
+      const settleClaim = async () => {
+        state = { ...state, pendingClaim: null, lastClaim: settledClaim };
+        await stateStore.save(state);
+      };
+
       let manifest;
       try {
         manifest = verifier.verify(desired.manifest, desired.signature, {
@@ -534,6 +598,37 @@ export function createAgentClient({
           expectedChannelRefs: channelRefs,
         });
       } catch (error) {
+        // S8: reusing the pending claim replays the exact envelope the
+        // server leased for that claim, anti-replay id included. The
+        // verifier raises replay_detected only after the signature,
+        // binding, and validity window have all passed, so a replay
+        // that still matches the applied generation + digest is the
+        // unchanged case, not a new claim and not an attack surface:
+        // it can never trigger an apply. Anything else stays rejected.
+        if (
+          error?.code === "replay_detected"
+          && desired.manifest?.generation === state.generation
+          && desired.manifest?.desiredStateDigest === state.desiredStateDigest
+          && desiredStateDigest({
+            nodeRef: desired.manifest.nodeRef,
+            channelRefs: desired.manifest.channelRefs,
+            generation: desired.manifest.generation,
+            desiredStateRef: desired.manifest.desiredStateRef,
+            materials: desired.materials,
+          }) === desired.manifest.desiredStateDigest
+        ) {
+          try {
+            await settleClaim();
+          } catch (saveError) {
+            return { status: "retry_later", stage: "state", error: String(saveError?.message ?? saveError) };
+          }
+          return {
+            status: "unchanged",
+            generation: state.generation,
+            receiptsRecovered,
+            receiptsDeferred,
+          };
+        }
         return { status: "rejected", stage: "manifest", code: error.code ?? "manifest_invalid" };
       }
 
@@ -548,17 +643,25 @@ export function createAgentClient({
         return { status: "rejected", stage: "digest", code: "digest_mismatch" };
       }
 
-      state = { ...state, pendingClaim: null };
-      try {
-        await stateStore.save(state);
-      } catch (error) {
-        return { status: "retry_later", stage: "state", error: String(error?.message ?? error) };
-      }
+      // S8: do NOT discard the claim on success. Discarding it here
+      // made the next poll mint a fresh claim key, so an unchanged
+      // desired state leased a brand-new claim every cycle (duplicate
+      // leased claims for a generation that was already applied).
+      // The claim moves to lastClaim (see settleClaim / appliedState)
+      // so the next fetch replays the same server-side claim; it is
+      // dropped only when the server reports claim_expired (410),
+      // which bounds how long a newer generation can wait behind the
+      // reused lease.
 
       if (
         state.generation === manifest.generation
         && state.desiredStateDigest === manifest.desiredStateDigest
       ) {
+        try {
+          await settleClaim();
+        } catch (error) {
+          return { status: "retry_later", stage: "state", error: String(error?.message ?? error) };
+        }
         return {
           status: "unchanged",
           generation: manifest.generation,
@@ -607,16 +710,56 @@ export function createAgentClient({
       );
 
       if (effectiveDryRun) {
+        try {
+          await settleClaim();
+        } catch (error) {
+          return { status: "retry_later", stage: "state", error: String(error?.message ?? error) };
+        }
         return { status: "dry_run", generation: manifest.generation, receipts, receiptsDeferred };
       }
 
-      await apply({ manifest, materials: resolved });
+      if (applyIntentEnabled) {
+        const pendingApply = {
+          schemaVersion: "agent-apply-intent/v1",
+          claimIdempotencyKey,
+          writerEpoch: claimEpoch,
+          nodeRef,
+          generation: manifest.generation,
+          desiredStateRef: manifest.desiredStateRef,
+          desiredStateDigest: manifest.desiredStateDigest,
+        };
+        try {
+          await stateStore.save({ ...state, pendingApply });
+        } catch {
+          return { status: "retry_later", stage: "state", code: "apply_intent_save_failed" };
+        }
+        try {
+          if (claimEpoch !== coordinatorWriterEpoch()) {
+            return { status: "rejected", stage: "apply_recovery", code: "apply_reconciliation_required" };
+          }
+        } catch {
+          return { status: "rejected", stage: "apply_recovery", code: "apply_reconciliation_required" };
+        }
+        try {
+          await apply({ manifest, materials: resolved });
+        } catch {
+          // Effects may be partial. Preserve the intent, never invent receipts.
+          return { status: "rejected", stage: "apply_recovery", code: "apply_reconciliation_required" };
+        }
+      } else {
+        await apply({ manifest, materials: resolved });
+      }
 
       const appliedState = {
         generation: manifest.generation,
         desiredStateDigest: manifest.desiredStateDigest,
         desiredStateRef: manifest.desiredStateRef,
+        // S8: keep the claim that produced this generation as
+        // lastClaim so the next poll replays it (unchanged) instead
+        // of leasing a duplicate claim. Dropped only on
+        // claim_expired.
         pendingClaim: null,
+        lastClaim: settledClaim,
         // The epoch belongs to the durable queue entry, not the wire receipt.
         // Every receipt for a claim keeps the epoch used to obtain that claim.
         pendingReceipts: writerEpochForwarding
