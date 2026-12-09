@@ -51,12 +51,13 @@ export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
 });
 
 const REFERRAL_TOUCH_PATH = /^\/api\/write\/v1\/referral\/touch\/[A-Za-z0-9_-]{32}$/;
+const PUBLIC_REFERRAL_PATH = /^\/r\/[A-Za-z0-9_-]{32}$/;
 
 function resolveRoute(pathname) {
   if (Object.hasOwn(PORTAL_WRITE_PROXY_ROUTES, pathname)) {
     return PORTAL_WRITE_PROXY_ROUTES[pathname];
   }
-  if (REFERRAL_TOUCH_PATH.test(pathname)) {
+  if (REFERRAL_TOUCH_PATH.test(pathname) || PUBLIC_REFERRAL_PATH.test(pathname)) {
     return { kind: "referral_touch", method: "GET" };
   }
   return null;
@@ -196,9 +197,12 @@ export function createPortalWriteProxyHandler({
       }
       upstreamHeaders["content-type"] = "application/json";
     }
+    const upstreamPath = PUBLIC_REFERRAL_PATH.test(url.pathname)
+      ? `/api/write/v1/referral/touch/${url.pathname.slice(3)}`
+      : url.pathname;
     let upstream;
     try {
-      upstream = await fetchImpl(`${relayOrigin}${url.pathname}`, {
+      upstream = await fetchImpl(`${relayOrigin}${upstreamPath}`, {
         method: route.method,
         headers: upstreamHeaders,
         ...(route.method === "GET" ? {} : { body: JSON.stringify(upstreamBody) }),
