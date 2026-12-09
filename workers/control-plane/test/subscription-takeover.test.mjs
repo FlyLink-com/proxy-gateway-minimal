@@ -110,6 +110,54 @@ test("artifact rendering: active yaml, expired notice, revoked 410, unknown 404"
   assert.equal(unknown.status, 404);
 });
 
+test("subscription-userinfo carries cycle usage and quota via safe tenant ref", async (t) => {
+  const { db, env } = await setup(t);
+  const now = new Date().toISOString();
+  const past = new Date(Date.now() - 10 * 86_400_000).toISOString();
+  const future = new Date(Date.now() + 355 * 86_400_000).toISOString();
+  const safeRef = "tenantref_" + sha256("tenant1").slice(0, 16);
+  await db.batch([
+    db.prepare(`CREATE TABLE platform_entitlements (
+      id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT NOT NULL,
+      status TEXT NOT NULL, valid_from TEXT NOT NULL, valid_until TEXT NOT NULL,
+      traffic_limit_bytes INTEGER NOT NULL DEFAULT 0)`),
+    db.prepare(`CREATE TABLE platform_portal_access_requests (
+      id TEXT PRIMARY KEY, status TEXT, tenant_id TEXT,
+      edge_credential_ref TEXT)`),
+  ]);
+  await db.batch([
+    db.prepare(`INSERT INTO platform_entitlements VALUES
+      ('ent-ui','acct','offerv_plan_365d_200gb_monthly_v1','active',?,?,?)`)
+      .bind(past, future, 200 * 1024 ** 3),
+    db.prepare(`INSERT INTO platform_issuance_requests
+      (id,account_id,entitlement_id,approval_ref,status,quantity,node_id,purpose,requested_by_ref,created_at,updated_at)
+      VALUES ('req-ui','acct','ent-ui','appr','issued',1,'node-a','subscription','fixture',?,?)`)
+      .bind(now, now),
+    // Production links carry the safe alias form, never the raw tenant id.
+    db.prepare(`INSERT INTO platform_issued_subscription_links
+      (id,request_id,tenant_ref,artifact_ref,status,created_at,updated_at)
+      VALUES ('link-ui','req-ui',?,'art1','active',?,?)`).bind(safeRef, now, now),
+    db.prepare(`INSERT INTO platform_portal_access_requests VALUES
+      ('req-ui','delivered','tenant1','cred-ui')`),
+    db.prepare(`INSERT INTO platform_usage_samples
+      (id,source_ref,channel_ref,edge_credential_ref,account_id,entitlement_id,
+       request_id,observed_at,interval_started_at,interval_ended_at,
+       upload_bytes,download_bytes,total_bytes,sample_digest,created_at)
+      VALUES ('s-ui','src','chan','cred-ui','acct','ent-ui','req-ui',?,?,?,111,222,333,'digest-ui',?)`)
+      .bind(now, now, now, now),
+    db.prepare(`INSERT INTO platform_usage_rollups
+      (edge_credential_ref,account_id,entitlement_id,request_id,channel_ref,
+       upload_bytes,download_bytes,total_bytes,last_observed_at,updated_at)
+      VALUES ('cred-ui','acct','ent-ui','req-ui','chan',1000,2000,3000,?,?)`)
+      .bind(now, now),
+  ]);
+  const ok = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env, "synthetic-artifact-secret", "full");
+  assert.equal(ok.status, 200, await ok.clone().text());
+  assert.match(ok.headers.get("subscription-userinfo") || "",
+    new RegExp(`^upload=1000; download=2000; total=${200 * 1024 ** 3}; expire=\\d+$`));
+});
+
 test("token rendering and status; closed switch and missing config fail closed", async (t) => {
   const { env } = await setup(t);
   const ok = await handleSubscriptionToken(
