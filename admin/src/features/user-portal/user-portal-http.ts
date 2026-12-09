@@ -198,9 +198,9 @@ function mapPortalAdsConsent(raw: unknown): PortalAdsConsentState {
 // Cognito session never depends on a BWH cookie/session (no dual
 // recognition) and no business write is opened by the identity switch.
 function mapCognitoReadPath(path: string, params: URLSearchParams): string | null {
-  // Worker list routes accept only `limit` (wallet ledger also accepts
-  // its cursor pair); anything else fails closed instead of silently
-  // repeating page one.
+  // Worker list routes accept only `limit` (wallet ledger and commerce
+  // orders also accept their cursor pair); anything else fails closed
+  // instead of silently repeating page one.
   const keys = [...params.keys()];
   const limit = params.get("limit");
   const limitOk = limit !== null && /^[1-9]\d{0,2}$/.test(limit) && Number(limit) <= 100;
@@ -220,13 +220,27 @@ function mapCognitoReadPath(path: string, params: URLSearchParams): string | nul
     }
     return null;
   }
+  if (path === "/api/portal/commerce/orders") {
+    if (keys.length === 1 && keys[0] === "limit" && limitOk) {
+      return `/api/read/v1/me/commerce/orders${suffix}`;
+    }
+    const afterCreatedAt = params.get("afterCreatedAt");
+    const afterOrderRef = params.get("afterOrderRef");
+    if (keys.length === 3 && limitOk && afterCreatedAt && afterOrderRef
+        && !Number.isNaN(Date.parse(afterCreatedAt))
+        && new Date(afterCreatedAt).toISOString() === afterCreatedAt
+        && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(afterOrderRef)) {
+      const query = new URLSearchParams({ limit: limit!, afterCreatedAt, afterOrderRef });
+      return `/api/read/v1/me/commerce/orders?${query.toString()}`;
+    }
+    return null;
+  }
   if (keys.some((key) => key !== "limit")) return null;
   switch (path) {
     case "/api/portal/coins/wallet": return "/api/read/v1/me/wallet";
     case "/api/portal/coins/recharge/offers": return "/api/read/v1/recharge/offers";
     case "/api/portal/catalog/offers":
     case "/api/portal/commerce/deferred/offers": return "/api/read/v1/catalog/offers";
-    case "/api/portal/commerce/orders": return `/api/read/v1/me/commerce/orders${suffix}`;
     case "/api/portal/commerce/deferred/transitions": return `/api/read/v1/me/deferred/transitions${suffix}`;
     case "/api/portal/coins/recharge/orders": return `/api/read/v1/me/recharge/orders${suffix}`;
     case "/api/portal/referral/profile": return "/api/read/v1/me/referral/profile";

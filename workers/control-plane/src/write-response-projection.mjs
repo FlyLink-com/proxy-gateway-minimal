@@ -33,7 +33,7 @@ export function projectOfferRow(row) {
         monthlyTrafficGb: row.monthly_traffic_gb === null ? null : Number(row.monthly_traffic_gb),
         trafficGb: row.traffic_gb === null ? null : Number(row.traffic_gb),
         neverExpires: row.never_expires === 1,
-        discountBasisPoints: Number(row.discount_basis_points),
+        discountBasisPoints: row.discount_basis_points === null ? null : Number(row.discount_basis_points),
       },
     };
   } catch {
