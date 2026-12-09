@@ -216,6 +216,12 @@ async function obtainEntryAndMarkReady({
   const attemptRef = "attempt_create:" + sha256(JSON.stringify(paymentOrderRef)).slice(0, 48);
   const providerRequestRef = "provider_create:" + sha256(JSON.stringify(paymentOrderRef)).slice(0, 48);
   const acceptedAt = new Date().toISOString();
+  // next_action trio stays NULL: the entry URL is transient (never
+  // stored), and the receipts CHECK requires type/url/expires to be
+  // all-null or all-set. Writing type='redirect' with no URL made
+  // every production create batch abort on the CHECK, leaving the
+  // order 'created' even though XSD had created its order
+  // (2026-12-09 recharge outage, third layer).
   await f.batch([
     s(`INSERT INTO platform_payment_receipts(receipt_ref,payment_order_ref,
       attempt_ref,provider_request_ref,receipt_type,canonical_state,
@@ -225,12 +231,12 @@ async function obtainEntryAndMarkReady({
       verification_result,amount_minor,currency,currency_exponent,
       expected_paid_coin_units,accepted_at)
       SELECT ?,?,?,?,'create','entry_ready','possibly_charged',?,
-      NULL,NULL,NULL,NULL,NULL,'redirect',?,'not_applicable',?,?,2,?,?
+      NULL,NULL,NULL,NULL,NULL,NULL,NULL,'not_applicable',?,?,2,?,?
       WHERE ${markerGuard(gateMode)}
         AND EXISTS(SELECT 1 FROM platform_payment_orders
           WHERE payment_order_ref=? AND status='created')`,
       receiptRef, paymentOrderRef, attemptRef, providerRequestRef,
-      paymentOrderRef, row.expires_at, Number(row.amount_minor), row.currency,
+      paymentOrderRef, Number(row.amount_minor), row.currency,
       Number(row.expected_paid_coin_units), acceptedAt, paymentOrderRef),
     s(`UPDATE platform_payment_orders SET status='entry_ready',
       latest_receipt_ref=?,provider_order_ref=?,updated_at=?

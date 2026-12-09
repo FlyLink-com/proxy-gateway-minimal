@@ -89,7 +89,8 @@ async function setup(t) {
         ('unknown','possibly_charged','confirmed_no_charge','confirmed_charged')),
       provider_order_ref TEXT, provider_capture_ref TEXT, provider_event_ref TEXT,
       event_dedupe_key_digest TEXT UNIQUE, merchant_scope_digest TEXT,
-      payload_digest TEXT, next_action_type TEXT, next_action_expires_at TEXT,
+      payload_digest TEXT, next_action_type TEXT, next_action_url TEXT,
+      next_action_expires_at TEXT,
       verification_result TEXT NOT NULL CHECK (verification_result IN
         ('not_applicable','verified')),
       amount_minor INTEGER NOT NULL CHECK (amount_minor>0),
@@ -97,6 +98,10 @@ async function setup(t) {
       expected_paid_coin_units INTEGER NOT NULL CHECK (expected_paid_coin_units>0),
       accepted_at TEXT NOT NULL,
       UNIQUE(provider_request_ref, receipt_type),
+      CHECK ((next_action_type IS NULL AND next_action_url IS NULL
+          AND next_action_expires_at IS NULL)
+        OR (next_action_type IS NOT NULL AND next_action_url IS NOT NULL
+          AND next_action_expires_at IS NOT NULL)),
       CHECK ((verification_result='not_applicable'
           AND event_dedupe_key_digest IS NULL AND merchant_scope_digest IS NULL
           AND payload_digest IS NULL)
@@ -411,6 +416,9 @@ test("production recharge create: injected catalog + XSD entry, replay no re-cal
   let calls = 0; let seenBody = "";
   const fetchImpl = async (url, init) => {
     calls += 1; seenBody = init.body;
+    // Workers fetch throws on redirect:"error" without the
+    // fetch_redirect_error compat flag; must stay "manual".
+    assert.equal(init.redirect, "manual");
     assert.equal(url, "https://www.xsd8866.com/api/gaia/unifiedorder");
     return new Response(JSON.stringify({ code: "200", error: "ok",
       datas: { code_url: "https://www.xsd8866.com/pay/synthetic-1" } }),
@@ -432,7 +440,8 @@ test("production recharge create: injected catalog + XSD entry, replay no re-cal
     .bind(order.orderRef).first();
   assert.equal(receipt.receipt_type, "create");
   assert.equal(receipt.canonical_state, "entry_ready");
-  assert.equal(receipt.next_action_type, "redirect");
+  assert.equal(receipt.next_action_type, null);
+  assert.equal(receipt.next_action_url, null);
   const replay = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-prod-001"),
     prod, { ...options, fetchImpl });

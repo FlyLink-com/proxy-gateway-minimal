@@ -18,6 +18,7 @@
 import { verifyCognitoAccessToken } from "./cognito-verifier.mjs";
 import { AccountRepository } from "./repositories/account-repository.mjs";
 import { IdentityBindingRepository } from "./repositories/identity-binding-repository.mjs";
+import { projectOfferRow as projectCatalogOfferRow } from "./write-response-projection.mjs";
 
 function jsonResponse(status, body) {
   return new Response(JSON.stringify(body), {
@@ -278,28 +279,20 @@ export async function handleMyWalletLedger(request, env, options) {
   });
 }
 
-const OFFER_COLUMNS = `offer_ref, version, category, title_zh, title_en,
-  summary_zh, summary_en, base_coin_units, reference_currency,
-  reference_amount_minor, accepted_coin_types_json, delivery_kind,
-  duration_days, monthly_traffic_gb, traffic_gb, never_expires,
-  discount_basis_points, published_at`;
+// Catalog reads carry the full Portal offer contract (the strict client
+// parser shares the checkout quote/order offer projection); a flat
+// titleZh/deliveryKind shape fails closed in the client and the whole
+// marketplace (month/year plans included) disappears.
+const OFFER_COLUMNS = `offer_ref, offer_version_ref, version, category,
+  title_zh, title_en, summary_zh, summary_en,
+  important_notices_zh_json, important_notices_en_json, base_coin_units,
+  reference_currency, reference_amount_minor, accepted_coin_types_json,
+  delivery_kind, duration_days, monthly_traffic_gb, traffic_gb,
+  never_expires, discount_basis_points`;
 function projectOfferRow(r) {
-  let accepted = null;
-  try { accepted = JSON.parse(r.accepted_coin_types_json); } catch { accepted = null; }
-  return {
-    offerRef: r.offer_ref, version: num(r.version), category: r.category,
-    titleZh: r.title_zh, titleEn: r.title_en,
-    summaryZh: r.summary_zh, summaryEn: r.summary_en,
-    baseCoinUnits: num(r.base_coin_units),
-    referenceCurrency: r.reference_currency,
-    referenceAmountMinor: num(r.reference_amount_minor),
-    acceptedCoinTypes: Array.isArray(accepted) ? accepted : null,
-    deliveryKind: r.delivery_kind, durationDays: num(r.duration_days),
-    monthlyTrafficGb: num(r.monthly_traffic_gb), trafficGb: num(r.traffic_gb),
-    neverExpires: r.never_expires === null ? null : Boolean(r.never_expires),
-    discountBasisPoints: num(r.discount_basis_points),
-    publishedAt: r.published_at,
-  };
+  const offer = projectCatalogOfferRow(r);
+  if (!offer) throw new Error("offer projection unavailable");
+  return offer;
 }
 
 export async function handleCatalogOffers(request, env, options) {
@@ -335,26 +328,76 @@ export async function handleCatalogOffer(request, env, options, offerRef) {
   });
 }
 
-const ORDER_COLUMNS = `order_ref, offer_version_ref, amount_units,
-  payment_status, cancel_until, created_at, updated_at`;
+// Commerce order reads carry the full Portal order contract (nested
+// offer snapshot without the internal version field, allocation,
+// fulfillment from the command row, nextCursor page shape); the flat
+// orderRef/offerVersionRef shape fails closed in the strict client
+// parser, which also breaks the owned-data-packs list.
+const ORDER_COLUMNS = `o.order_ref, o.amount_units, o.offer_snapshot_json,
+  o.allocation_snapshot_json, o.payment_status, o.cancel_until,
+  o.created_at, o.updated_at,
+  c.status AS fulfillment_status, c.safe_failure_code AS fulfillment_safe_code`;
+const ORDER_FROM = `FROM platform_coin_commerce_orders o
+  LEFT JOIN platform_coin_commerce_fulfillment_commands c
+    ON c.order_ref = o.order_ref AND c.account_id = o.account_id`;
 function projectOrderRow(r) {
+  const snapshot = JSON.parse(r.offer_snapshot_json);
+  const allocation = JSON.parse(r.allocation_snapshot_json);
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)
+      || !Array.isArray(allocation)) {
+    throw new Error("order projection unavailable");
+  }
+  const { version: _version, ...offer } = snapshot;
   return {
-    orderRef: r.order_ref, offerVersionRef: r.offer_version_ref,
-    amountUnits: num(r.amount_units), paymentStatus: r.payment_status,
-    cancelUntil: r.cancel_until, createdAt: r.created_at, updatedAt: r.updated_at,
+    orderRef: r.order_ref, offer,
+    amountUnits: num(r.amount_units), allocation,
+    paymentStatus: r.payment_status, cancelUntil: r.cancel_until,
+    fulfillment: r.fulfillment_status
+      ? { status: r.fulfillment_status, safeCode: r.fulfillment_safe_code ?? null }
+      : { status: "not_requested", safeCode: null },
+    createdAt: r.created_at, updatedAt: r.updated_at,
   };
 }
 
 export async function handleMyCommerceOrders(request, env, options) {
   return readRoute(request, env, options, async (auth) => {
-    const limit = parseListQuery(request);
-    if (limit === null) return jsonError(400, "invalid_query", "query is invalid");
+    const url = new URL(request.url);
+    const keys = [...url.searchParams.keys()];
+    if (keys.some((k) => !["limit", "afterCreatedAt", "afterOrderRef"].includes(k))) {
+      return jsonError(400, "invalid_query", "query is invalid");
+    }
+    const rawLimit = url.searchParams.get("limit");
+    const limit = rawLimit === null ? 50
+      : /^[1-9]\d{0,2}$/.test(rawLimit) && Number(rawLimit) <= 100
+        ? Number(rawLimit) : null;
+    const afterCreatedAt = url.searchParams.get("afterCreatedAt");
+    const afterOrderRef = url.searchParams.get("afterOrderRef");
+    if (limit === null || (afterCreatedAt === null) !== (afterOrderRef === null)
+        || (afterCreatedAt !== null
+          && (Number.isNaN(Date.parse(afterCreatedAt))
+            || new Date(afterCreatedAt).toISOString() !== afterCreatedAt
+            || !REF_RE.test(afterOrderRef)))) {
+      return jsonError(400, "invalid_query", "query is invalid");
+    }
+    const cursorClause = afterCreatedAt === null ? ""
+      : `AND (o.created_at < ? OR (o.created_at = ? AND o.order_ref < ?))`;
+    const binds = afterCreatedAt === null
+      ? [auth.account.id, limit + 1]
+      : [auth.account.id, afterCreatedAt, afterCreatedAt, afterOrderRef, limit + 1];
     const { results } = await env.CONTROL_DB
       .prepare(
-        `SELECT ${ORDER_COLUMNS} FROM platform_coin_commerce_orders
-          WHERE account_id = ? ORDER BY created_at DESC, order_ref DESC LIMIT ?`,
-      ).bind(auth.account.id, limit).all();
-    return jsonResponse(200, { orders: results.map(projectOrderRow) });
+        `SELECT ${ORDER_COLUMNS} ${ORDER_FROM}
+          WHERE o.account_id = ? ${cursorClause}
+          ORDER BY o.created_at DESC, o.order_ref DESC LIMIT ?`,
+      ).bind(...binds).all();
+    const page = results.slice(0, limit);
+    const last = page[page.length - 1];
+    return jsonResponse(200, {
+      orders: page.map(projectOrderRow),
+      nextCursor: results.length > limit && last
+        ? { afterCreatedAt: last.created_at, afterOrderRef: last.order_ref }
+        : null,
+    });
   });
 }
 
@@ -366,8 +409,8 @@ export async function handleMyCommerceOrder(request, env, options, orderRef) {
     // Account-scoped: another account's order is indistinguishable from absent.
     const row = await env.CONTROL_DB
       .prepare(
-        `SELECT ${ORDER_COLUMNS} FROM platform_coin_commerce_orders
-          WHERE account_id = ? AND order_ref = ?`,
+        `SELECT ${ORDER_COLUMNS} ${ORDER_FROM}
+          WHERE o.account_id = ? AND o.order_ref = ?`,
       ).bind(auth.account.id, orderRef).first();
     if (!row) return jsonError(404, "order_not_found", "order not found");
     return jsonResponse(200, { order: projectOrderRow(row) });

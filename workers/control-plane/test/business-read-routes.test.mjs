@@ -245,17 +245,36 @@ const syncRows = {
     occurred_at: "2026-01-03T00:00:00.000Z",
   }],
   platform_coin_commerce_offer_versions: [{
-    offer_ref: "offer-1", version: 2, category: "data", title_zh: "t",
-    title_en: "t", summary_zh: "s", summary_en: "s", base_coin_units: 100,
-    reference_currency: "CNY", reference_amount_minor: 1000,
-    accepted_coin_types_json: '["paid_coins"]', delivery_kind: "data_pack",
+    offer_ref: "offer-1", offer_version_ref: "ov-1", version: 2,
+    category: "plan", title_zh: "t", title_en: "t",
+    summary_zh: "s", summary_en: "s",
+    important_notices_zh_json: '["n"]', important_notices_en_json: '["n"]',
+    base_coin_units: 100, reference_currency: "CNY",
+    reference_amount_minor: 1000,
+    accepted_coin_types_json: '["paid_coins"]',
+    delivery_kind: "subscription_plan",
     duration_days: 30, monthly_traffic_gb: 50, traffic_gb: null,
     never_expires: 0, discount_basis_points: 0,
     published_at: "2026-01-01T00:00:00.000Z",
   }],
   platform_coin_commerce_orders: [{
-    order_ref: "ord-1", offer_version_ref: "ov-1", amount_units: 100,
+    order_ref: "ord-1", amount_units: 100,
+    offer_snapshot_json: JSON.stringify({
+      offerRef: "offer-1", offerVersionRef: "ov-1", version: 2,
+      category: "plan", title: { zh: "t", en: "t" },
+      summary: { zh: "s", en: "s" },
+      importantNotices: { zh: ["n"], en: ["n"] }, baseCoinUnits: 100,
+      referencePrice: { currency: "CNY", amountMinor: 1000 },
+      acceptedCoinTypes: ["paid_coins"],
+      delivery: { kind: "subscription_plan", durationDays: 30,
+        monthlyTrafficGb: 50, trafficGb: null, neverExpires: false,
+        discountBasisPoints: 0 },
+    }),
+    allocation_snapshot_json: JSON.stringify([
+      { coinType: "paid_coins", units: 100 },
+    ]),
     payment_status: "captured", cancel_until: null,
+    fulfillment_status: "delivered", fulfillment_safe_code: null,
     created_at: "2026-01-02T00:00:00.000Z", updated_at: "2026-01-02T00:00:00.000Z",
   }],
   platform_payment_orders: [{
@@ -430,4 +449,24 @@ test("index mounts identity-sync reads GET-only behind auth", async () => {
   const unknown = await worker.fetch(
     new Request("https://worker.test/v1/me/resources/current"), env);
   assert.equal(unknown.status, 404);
+});
+
+test("catalog and commerce orders carry the full Portal contract", async () => {
+  resetCognitoJwksCacheForTests();
+  const env = envWith(syncDb(syncRows));
+  const catalog = await (await handleCatalogOffers(request(jwt()), env, options)).json();
+  assert.deepEqual(Object.keys(catalog.offers[0]).sort(), [
+    "acceptedCoinTypes", "baseCoinUnits", "category", "delivery",
+    "importantNotices", "offerRef", "offerVersionRef", "referencePrice",
+    "summary", "title",
+  ]);
+  assert.equal(catalog.offers[0].delivery.kind, "subscription_plan");
+  const orders = await (await handleMyCommerceOrders(request(jwt()), env, options)).json();
+  assert.equal(orders.nextCursor, null);
+  assert.deepEqual(Object.keys(orders.orders[0]).sort(), [
+    "allocation", "amountUnits", "cancelUntil", "createdAt", "fulfillment",
+    "offer", "orderRef", "paymentStatus", "updatedAt",
+  ]);
+  assert.ok(!("version" in orders.orders[0].offer));
+  assert.deepEqual(orders.orders[0].fulfillment, { status: "delivered", safeCode: null });
 });
