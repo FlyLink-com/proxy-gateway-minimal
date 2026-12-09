@@ -9,10 +9,8 @@ import { verifyAdminBuildDirectory } from "../../scripts/verify-admin-build.mjs"
 const ADMIN_RUNTIME_MARKERS = [
   "GCC WebOS",
   "Admin Console",
-  "/api/admin-auth/session",
-  "/api/admin-auth/login",
-  "/api/admin-auth/totp/verify",
-  "/api/admin-auth/logout",
+  "ap-northeast-1_GwSkQ8ZQV",
+  "4lrp82n6hl4i9145tut175fpv4",
   "/api/admin/platform/user-monitor",
   "/api/admin/platform/accounts",
   "/api/admin/platform/entitlements",
