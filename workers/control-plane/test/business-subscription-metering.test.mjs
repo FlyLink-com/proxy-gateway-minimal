@@ -272,3 +272,77 @@ test("usage samples prune at 90 days by default; rollup/cursor survive", async (
   assert.equal(pruned30.deleted, 1);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 1);
 });
+
+test("production metering gate: flag default closed, rollup-derived scope, quota enforcement, prune", async (t) => {
+  const { db, env } = await setup(t);
+  const now = new Date().toISOString();
+  // Migrated production state: rollup + cursor equal, samples not
+  // migrated, no issuance/material rows, no synthetic marker.
+  await db.batch([
+    db.prepare(`INSERT INTO platform_usage_rollups VALUES
+      ('cred1','acct','ent1','req1','chan1',400,500,900,?,?)`).bind(now, now),
+    db.prepare(`INSERT INTO platform_usage_counter_cursors VALUES
+      ('source1','chan1','cred1',400,500,?,0,?)`)
+      .bind("2026-12-08T00:00:00.000Z", now),
+    db.prepare("DELETE FROM checkout_candidate_marker"),
+  ]);
+  const prodEnv = {
+    ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true",
+    MONEY_PAYMENT_PROVIDER: "xsd",
+  };
+  const body = {
+    sourceRef: "source1", channelRef: "chan1", edgeCredentialRef: "cred1",
+    accountId: "acct", entitlementId: "ent1", requestId: "req1",
+    observedAt: "2026-12-08T00:01:00.000Z",
+    cumulativeUploadBytes: 450, cumulativeDownloadBytes: 560,
+  };
+  // Domain switch default closed even with money gate open.
+  const closed = await handleMeteringCumulative(
+    req("/v1/internal/metering/cumulative", body, "metering-prod-0001"), prodEnv);
+  assert.equal(closed.status, 503);
+  assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 0);
+
+  const openEnv = { ...prodEnv, METERING_WRITE_PRODUCTION_ENABLED: "true" };
+  const res = await handleMeteringCumulative(
+    req("/v1/internal/metering/cumulative", body, "metering-prod-0002"), openEnv);
+  assert.equal(res.status, 200, await res.clone().text());
+  const metering = (await res.json()).metering;
+  assert.equal(metering.status, "calculated");
+  assert.equal(metering.usedBytes, 1010);
+  assert.equal(metering.exhausted, true);
+  assert.equal(metering.quotaEnforcement, "suspend_required");
+  assert.equal(metering.lifecycleAction, "traffic_supply_suspend_required");
+  assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 1);
+
+  // Caller ids not matching the rollup scope fail closed.
+  const denied = await handleMeteringCumulative(
+    req("/v1/internal/metering/cumulative",
+      { ...body, accountId: "other", observedAt: "2026-12-08T00:02:00.000Z",
+        cumulativeUploadBytes: 460, cumulativeDownloadBytes: 570 },
+      "metering-prod-0003"), openEnv);
+  assert.equal(denied.status, 403);
+  assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 1);
+
+  // Distribution stays synthetic-only in production mode.
+  const dist = await handleSubscriptionDistribute(
+    req("/v1/internal/subscription/distribute", distributeBody, "distribute-prod-01"),
+    openEnv);
+  assert.equal(dist.status, 503);
+
+  // Production prune removes aged samples only.
+  const old = new Date(Date.now() - 100 * 86_400_000).toISOString();
+  await db.prepare(
+    `INSERT INTO platform_usage_samples(id,source_ref,channel_ref,
+      edge_credential_ref,account_id,entitlement_id,request_id,observed_at,
+      interval_started_at,interval_ended_at,upload_bytes,download_bytes,
+      total_bytes,sample_digest,created_at)
+     VALUES('usage_prod_old','source1','chan1','cred1','acct','ent1','req1',?,?,?,1,2,3,'digest-prod-old',?)`,
+  ).bind(old, old, old, old).run();
+  const pruned = await pruneUsageSamplesIsolated(
+    { db, epoch: 3, gateMode: "production" });
+  assert.equal(pruned.deleted, 1);
+  assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_rollups"), 1);
+  assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_counter_cursors"), 1);
+});

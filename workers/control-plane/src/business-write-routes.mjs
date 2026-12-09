@@ -32,9 +32,10 @@
 // accept the production gate (explicit production switch + XSD
 // provider pin + D1 authority/epoch verification, no synthetic
 // marker). Mis-opened/half-open/authority-mismatch fails closed
-// 503 with zero writes. Subscription distribution/metering accept
-// the production gate behind SUBSCRIPTION_WRITE_PRODUCTION_ENABLED
-// (subscription takeover batch); refund stays synthetic-only.
+// 503 with zero writes. Subscription distribution accepts the
+// production gate behind SUBSCRIPTION_WRITE_PRODUCTION_ENABLED and
+// cumulative metering behind METERING_WRITE_PRODUCTION_ENABLED
+// (both default closed); refund stays synthetic-only.
 // Referral steps
 // and Admin money writes (admin-money-routes.mjs) additionally
 // require REFERRAL_WRITE_PRODUCTION_ENABLED="true" in production
@@ -552,16 +553,15 @@ export async function handleReferralStep(request, env, step) {
 // Internal subscription/metering surface: write token + isolation
 // gate + server-injected epoch. Distribution is a system command (the
 // entitlement already exists); metering is a collector observation.
-// Production mode additionally requires the subscription domain
-// switch SUBSCRIPTION_WRITE_PRODUCTION_ENABLED="true" (default
-// closed; subscription takeover batch). Agent production start is
-// separate and not implied.
-async function internalJson(request, env) {
+// Production mode additionally requires the caller's domain switch
+// (subscription by default; metering route passes its own), default
+// closed. Agent production start is separate and not implied.
+async function internalJson(request, env,
+  productionFlag = "SUBSCRIPTION_WRITE_PRODUCTION_ENABLED") {
   if (request.method !== "POST") {
     return { response: jsonError(405, "method_not_allowed", "method not allowed") };
   }
-  const gated = await gateOrResponse(
-    env, true, "SUBSCRIPTION_WRITE_PRODUCTION_ENABLED");
+  const gated = await gateOrResponse(env, true, productionFlag);
   if (gated.response) return { response: gated.response };
   if (!(await isWriteAuthorized(request, env))) {
     return { response: jsonError(401, "unauthorized", "a valid write token is required") };
@@ -655,7 +655,8 @@ export async function handleSubscriptionReceipt(request, env) {
 }
 
 export async function handleMeteringCumulative(request, env) {
-  const gate = await internalJson(request, env);
+  const gate = await internalJson(
+    request, env, "METERING_WRITE_PRODUCTION_ENABLED");
   if (gate.response) return gate.response;
   try {
     const { recordCumulativeUsageIsolated } = await import(

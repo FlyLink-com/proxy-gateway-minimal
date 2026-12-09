@@ -447,6 +447,28 @@ export default {
   // with no desired-state notifier composed, fulfillment commands
   // stay pending. Not a production scheduler takeover.
   async scheduled(event, env, ctx) {
+    // Metering prune tick: production mode + metering domain switch
+    // open -> prune usage samples past retention (90d default).
+    // Independent of the referral tick; gate fails closed.
+    // Cron fires every minute; prune at most hourly (minute 0).
+    if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
+        && env.METERING_WRITE_PRODUCTION_ENABLED === "true"
+        && env.CONTROL_DB
+        && new Date(event?.scheduledTime ?? Date.now()).getUTCMinutes() === 0) {
+      try {
+        const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
+        const gate = await resolveMoneyWriteGate(env, {
+          allowProduction: true,
+          productionFlag: "METERING_WRITE_PRODUCTION_ENABLED",
+        });
+        const { pruneUsageSamplesIsolated } = await import(
+          "./commerce/subscription-metering-isolated.mjs");
+        ctx.waitUntil(pruneUsageSamplesIsolated({
+          db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
+          retentionDays: env.USAGE_SAMPLE_RETENTION_DAYS,
+        }));
+      } catch { /* fail closed: no prune on gate mismatch */ }
+    }
     // Referral batch tick: production mode + referral domain switch
     // open -> accrue missed first recharges and settle due rewards.
     // Gate resolution fails closed; no cron trigger is configured
