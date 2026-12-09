@@ -45,6 +45,14 @@ export function xsdCreateEntryFromEnv(env, fetchImpl = fetch) {
   const paymentMethod = env?.XSD_PAYMENT_METHOD;
   const notifyUrl = httpsUrl(env?.XSD_NOTIFY_URL);
   const returnUrl = httpsUrl(env?.XSD_RETURN_URL);
+  // Optional egress bridge: direct Worker fetch to XSD throws
+  // (stage=fetch, request never reaches the provider), so when a
+  // bridge URL + ingress key are configured the signed form is
+  // POSTed to the bridge instead, which forwards it verbatim.
+  const bridgeUrl = httpsUrl(env?.XSD_CREATE_BRIDGE_URL);
+  const bridgeKey = env?.XSD_CREATE_BRIDGE_KEY;
+  const useBridge = Boolean(bridgeUrl)
+    && typeof bridgeKey === "string" && bridgeKey.length >= 32;
   if (!SAFE_REF_RE.test(merchantId ?? "")
       || typeof merchantSecret !== "string" || merchantSecret.length < 16
       || !Object.hasOwn(CHANNELS, paymentMethod ?? "")
@@ -69,13 +77,20 @@ export function xsdCreateEntryFromEnv(env, fetchImpl = fetch) {
     fields.sign = xsdFormSignature(fields, merchantSecret);
     let response;
     try {
-      response = await fetchImpl(`${XSD_ACTION_ORIGIN}/api/gaia/unifiedorder`, {
+      response = await fetchImpl(
+        useBridge ? bridgeUrl : `${XSD_ACTION_ORIGIN}/api/gaia/unifiedorder`, {
         method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded; charset=utf-8" },
+        headers: {
+          "content-type": "application/x-www-form-urlencoded; charset=utf-8",
+          ...(useBridge ? { "x-flylink-ingress-key": bridgeKey } : {}),
+        },
         body: new URLSearchParams(fields).toString(),
         redirect: "error",
       });
-    } catch { logEntryFailure("fetch", null); reject("recharge_order_not_created"); }
+    } catch (error) {
+      logEntryFailure("fetch", { code: error?.name, error: error?.message });
+      reject("recharge_order_not_created");
+    }
     if (!response || response.status < 200 || response.status > 299) {
       logEntryFailure(`http_${response?.status ?? "none"}`, null);
       reject("recharge_order_not_created");
