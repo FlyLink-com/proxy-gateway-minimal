@@ -136,3 +136,91 @@ export function portalAssetPath(
   const normalizedAssetPath = String(assetPath || "").replace(/^\/+/, "");
   return `${isPortalWebPath(location?.pathname) ? "/web" : ""}/${normalizedAssetPath}`;
 }
+
+/**
+ * The mobile layout is driven by max-width media queries. Phones in
+ * desktop-website mode report a wide layout viewport (~980px), so those
+ * queries never match and the root entry renders the desktop layout even
+ * though routing correctly kept the phone on the mobile entry. Force the
+ * mobile layout for mobile devices on the mobile entry (an explicit
+ * display=desktop choice still wins).
+ */
+export function shouldForceMobileLayout(
+  userAgent: string | undefined,
+  location: PortalEntryLocation | null = currentLocation(),
+  signals: PortalDeviceSignals = {},
+): boolean {
+  const params = new URLSearchParams(location?.search || "");
+  if (params.get("display") === "desktop") return false;
+  if (params.get("display") === "mobile") return true;
+  return isMobileDevice(userAgent, signals);
+}
+
+function prefixMobileSelector(selector: string): string {
+  const trimmed = selector.trim();
+  if (!trimmed) return trimmed;
+  if (/^(:root|html|body)\b/u.test(trimmed)) {
+    return trimmed.replace(/^(:root|html|body)\b/u, "html.portal-force-mobile");
+  }
+  return `html.portal-force-mobile ${trimmed}`;
+}
+
+function splitSelectorList(selectorText: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let current = "";
+  for (const char of selectorText) {
+    if (char === "(" || char === "[") depth += 1;
+    if (char === ")" || char === "]") depth -= 1;
+    if (char === "," && depth === 0) {
+      parts.push(current);
+      current = "";
+    } else {
+      current += char;
+    }
+  }
+  if (current.trim()) parts.push(current);
+  return parts;
+}
+
+function collectMobileRules(rules: CSSRuleList, out: string[], insideMobileMedia = false) {
+  for (const rule of Array.from(rules)) {
+    if (rule instanceof CSSMediaRule) {
+      const condition = rule.conditionText || rule.media.mediaText;
+      const maxWidth = /(?:max-width:\s*|width\s*<=\s*)(\d+)px/u.exec(condition);
+      if (maxWidth && Number(maxWidth[1]) <= 860 && !/min-width|width\s*>=/u.test(condition)) {
+        collectMobileRules(rule.cssRules, out, true);
+      }
+    } else if (insideMobileMedia && rule instanceof CSSStyleRule) {
+      const selectors = splitSelectorList(rule.selectorText)
+        .map(prefixMobileSelector)
+        .join(", ");
+      out.push(`${selectors} { ${rule.style.cssText} }`);
+    }
+  }
+}
+
+/**
+ * Clones every max-width media-query rule with a higher-specificity
+ * `html.portal-force-mobile` prefix so the mobile layout applies at any
+ * layout viewport width. Same-origin stylesheets only; cross-origin
+ * sheets are skipped.
+ */
+export function applyForceMobileLayout(doc: Document = document): boolean {
+  if (doc.getElementById("portal-force-mobile-style")) return true;
+  const collected: string[] = [];
+  for (const sheet of Array.from(doc.styleSheets)) {
+    try {
+      collectMobileRules(sheet.cssRules, collected);
+    } catch {
+      // Cross-origin stylesheet: not readable, skip.
+    }
+  }
+  if (collected.length === 0) return false;
+  doc.documentElement.classList.add("portal-force-mobile");
+  const style = doc.createElement("style");
+  style.id = "portal-force-mobile-style";
+  style.textContent = collected.join("\n");
+  doc.head.appendChild(style);
+  return true;
+}
