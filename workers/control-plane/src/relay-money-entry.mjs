@@ -35,6 +35,9 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
   "/api/write/v1/me/recharge/orders": Object.freeze({
     workerPath: "/v1/me/recharge/orders", kind: "user_write", method: "POST",
   }),
+  "/api/write/v1/me/checkout/refund": Object.freeze({
+    workerPath: "/v1/me/checkout/refund", kind: "user_write", method: "POST",
+  }),
   "/api/write/v1/me/referral/link": Object.freeze({
     workerPath: "/v1/me/referral/link", kind: "user_write", method: "POST",
   }),
@@ -48,6 +51,10 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
   }),
   "/api/write/v1/internal/metering/cumulative": Object.freeze({
     workerPath: "/v1/internal/metering/cumulative",
+    kind: "metering_write", method: "POST",
+  }),
+  "/api/write/v1/internal/metering/delta": Object.freeze({
+    workerPath: "/v1/internal/metering/delta",
     kind: "metering_write", method: "POST",
   }),
   "/api/callback/v1/recharge/xsd": Object.freeze({

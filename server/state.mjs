@@ -1018,7 +1018,7 @@ function createHysteria2TrafficStatsReader({
     }
     let response;
     try {
-      response = await fetchFn(url, { headers });
+      response = await fetchFn(url, { headers, signal: AbortSignal.timeout(10_000) });
     } catch {
       throw runtimeUsageError("runtime_fetch_failed", "Hysteria2 traffic stats API request failed");
     }
@@ -2657,6 +2657,16 @@ export function createRuntimeState(options = {}) {
       })
       : null
   );
+  // Periodic usage collection (metering): only when collectors are
+  // configured (EDGE_USAGE_COLLECTOR_ENABLED) and not opted out.
+  if (edgeUsageAccounting && typeof edgeUsageAccounting.start === "function"
+      && !envFlag(env.EDGE_USAGE_COLLECT_SCHEDULE_DISABLED)) {
+    const intervalMs = Number(env.EDGE_USAGE_COLLECT_INTERVAL_MS);
+    edgeUsageAccounting.start({
+      intervalMs: Number.isSafeInteger(intervalMs) && intervalMs >= 5_000
+        ? intervalMs : 60_000
+    });
+  }
   const trafficCollectorStatusStore = options.trafficCollectorStatusStore || (
     trafficCollectorStatusPath
       ? createFileTrafficCollectorStatusStore({
@@ -3370,6 +3380,7 @@ export function createRuntimeState(options = {}) {
       closed = true;
       let firstError;
       try { adminUsageLedger.close(); } catch (error) { firstError ||= error; }
+      try { edgeUsageAccounting?.stop?.(); } catch (error) { firstError ||= error; }
       try { portalReferrals?.close(); } catch (error) { firstError ||= error; }
       if (ownsPaymentStore && paymentStore) {
         try { paymentStore.close(); } catch (error) { firstError ||= error; }

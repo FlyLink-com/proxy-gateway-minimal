@@ -63,7 +63,7 @@ import {
 import { handleRechargeOffers } from "./recharge-offer-projection.mjs";
 import { handleAdminRewardClawback, handleAdminSettlementRate } from "./admin-money-routes.mjs";
 import { handleCreateReferralLink, handleReferralTouch } from "./referral-entry-routes.mjs";
-import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
+import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleMeteringDelta, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 import { handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptionToken } from "./subscription-runtime-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
@@ -380,6 +380,7 @@ export default {
       if (pathname === "/v1/internal/subscription/lease") return await handleSubscriptionLease(request, env);
       if (pathname === "/v1/internal/subscription/receipt") return await handleSubscriptionReceipt(request, env);
       if (pathname === "/v1/internal/metering/cumulative") return await handleMeteringCumulative(request, env);
+      if (pathname === "/v1/internal/metering/delta") return await handleMeteringDelta(request, env);
       // Subscription runtime rendering (takeover batch): hash-auth
       // artifact/token routes mirroring BWH /sub/*; domain switch +
       // proxy-config secret gate inside the handler, fail closed.

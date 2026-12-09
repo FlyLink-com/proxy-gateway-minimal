@@ -8,7 +8,7 @@ import {
   NonceReplayError,
 } from "./repositories/agent-repository.mjs";
 import { createEpochFencedD1 } from "./epoch-fenced-d1.mjs";
-import { WriterAuthorityRepository, WriterAuthorityError, parseWriterEpoch, WRITER_EPOCH_HEADER } from "./writer-authority.mjs";
+import { WriterAuthorityRepository, WriterAuthorityError, parseWriterEpoch, resolveServerEpoch, WRITER_EPOCH_HEADER } from "./writer-authority.mjs";
 
 const REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const GENERATION_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -149,6 +149,14 @@ async function authenticateAgent(request, env, {
   if (!env || !env.CONTROL_DB) {
     return { response: jsonError(503, "source_unavailable", "control database binding is not configured") };
   }
+  // Production gate (same pattern as the money domains): in a
+  // production-mode deployment the Agent write surface stays closed
+  // unless AGENT_WRITE_PRODUCTION_ENABLED is exactly "true".
+  // Isolated/synthetic deployments (mode unset) are unaffected.
+  if (env.BUSINESS_WRITE_ISOLATION_MODE === "production"
+      && env.AGENT_WRITE_PRODUCTION_ENABLED !== "true") {
+    return { response: jsonError(503, "agent_write_not_enabled", "Agent production write surface is not enabled") };
+  }
   const authorization = request.headers.get("authorization") ?? "";
   const bearer = /^Bearer ([^\s]+)$/.exec(authorization);
   const keyId = request.headers.get("x-agent-key-id") ?? "";
@@ -246,7 +254,19 @@ async function authenticateAgent(request, env, {
   const nowIso = now.toISOString();
   let fencedDb;
   try {
-    const epoch = parseWriterEpoch(request.headers.get(WRITER_EPOCH_HEADER));
+    // Epoch wiring: a caller-supplied x-writer-epoch is still
+    // validated exactly as before (stale is rejected). When the
+    // header is absent the epoch is injected server-side from the
+    // live D1 authority row (resolveServerEpoch) — never hardcoded
+    // on the node — and the epoch-fenced batch gate still re-checks
+    // authority atomically at write time.
+    const presentedEpoch = request.headers.get(WRITER_EPOCH_HEADER);
+    // Injection is production-only: isolated/staged deployments keep
+    // the exact legacy contract (missing header -> 400).
+    const epoch = presentedEpoch === null
+        && env.BUSINESS_WRITE_ISOLATION_MODE === "production"
+      ? await resolveServerEpoch(env.CONTROL_DB)
+      : parseWriterEpoch(presentedEpoch);
     await new WriterAuthorityRepository(env.CONTROL_DB).assertWritable(epoch);
     fencedDb = createEpochFencedD1(env.CONTROL_DB, epoch);
     if (overlapExpired) {

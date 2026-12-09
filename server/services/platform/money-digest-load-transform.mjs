@@ -33,6 +33,9 @@ export const MONEY_DIGEST_LOAD_MAPPINGS = Object.freeze({
   platform_portal_registration_welcome_coin_grants: Object.freeze({
     idempotency_key: "idempotency_key_digest",
   }),
+  platform_coin_commerce_refunds: Object.freeze({
+    idempotency_key: "idempotency_key_digest",
+  }),
 });
 
 function requireKey(key) {

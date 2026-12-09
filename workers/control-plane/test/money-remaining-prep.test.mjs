@@ -7,7 +7,7 @@ import { projectOfferRow, projectOrderRow, projectQuoteResponse } from "../src/w
 test("relay whitelist is exact and callback strips auth", () => {
   assert.equal(resolveRelayMoneyRoute("/api/write/v1/me/checkout/quote").workerPath, "/v1/me/checkout/quote");
   assert.equal(resolveRelayMoneyRoute("/api/callback/v1/recharge/xsd").kind, "provider_callback");
-  assert.equal(resolveRelayMoneyRoute("/api/write/v1/me/checkout/refund"), null);
+  assert.equal(resolveRelayMoneyRoute("/api/write/v1/me/checkout/refund").workerPath, "/v1/me/checkout/refund");
   assert.equal(resolveRelayMoneyRoute("/api/write/v1/me/checkout/quote", "?x=1"), null);
   assert.deepEqual(
     relayForwardHeaders("provider_callback", { authorization: "Bearer x", cookie: "a=b" }),

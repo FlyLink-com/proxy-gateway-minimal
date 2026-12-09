@@ -14,6 +14,8 @@
 //   GCCGW_G4_MANIFEST_KEYS_FILE JSON { keyId: Ed25519 public key PEM }
 //   GCCGW_G4_STATE_DIR          lock + applied-state directory
 //   GCCGW_G4_MATERIALS_DIR      protected local material store
+//   GCCGW_G4_ROUTE_PREFIX       default "/v1/agent" (relay: "/api")
+//   GCCGW_G4_INGRESS_KEY_FILE   optional relay ingress key file
 //   GCCGW_G4_DRY_RUN            default "true"
 //   GCCGW_G4_APPLY_ENABLED      default "false"
 //
