@@ -32,8 +32,10 @@
 // accept the production gate (explicit production switch + XSD
 // provider pin + D1 authority/epoch verification, no synthetic
 // marker). Mis-opened/half-open/authority-mismatch fails closed
-// 503 with zero writes. Subscription distribution/metering and
-// refund stay synthetic-only: capture leaves the entitlement
+// 503 with zero writes. Subscription distribution and refund stay
+// synthetic-only; cumulative metering additionally accepts the
+// production gate under METERING_WRITE_PRODUCTION_ENABLED
+// (default closed, metering takeover). Capture leaves the entitlement
 // command pending until the subscription batch. Referral steps
 // and Admin money writes (admin-money-routes.mjs) additionally
 // require REFERRAL_WRITE_PRODUCTION_ENABLED="true" in production
@@ -552,11 +554,11 @@ export async function handleReferralStep(request, env, step) {
 // isolation gate + server-injected epoch. Distribution is a system command (the
 // entitlement already exists); metering is a collector observation.
 // Neither accepts production traffic while the gate is synthetic.
-async function internalJson(request, env) {
+async function internalJson(request, env, { allowProduction = false, productionFlag = null } = {}) {
   if (request.method !== "POST") {
     return { response: jsonError(405, "method_not_allowed", "method not allowed") };
   }
-  const gated = await gateOrResponse(env, false);
+  const gated = await gateOrResponse(env, allowProduction, productionFlag);
   if (gated.response) return { response: gated.response };
   if (!(await isWriteAuthorized(request, env))) {
     return { response: jsonError(401, "unauthorized", "a valid write token is required") };
@@ -579,7 +581,7 @@ async function internalJson(request, env) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { response: jsonError(400, "invalid_body", "request body must be a JSON object") };
   }
-  return { epoch, idempotencyKey, parsed };
+  return { epoch, gateMode: gated.gate.mode, idempotencyKey, parsed };
 }
 
 export async function handleSubscriptionDistribute(request, env) {
@@ -650,13 +652,16 @@ export async function handleSubscriptionReceipt(request, env) {
 }
 
 export async function handleMeteringCumulative(request, env) {
-  const gate = await internalJson(request, env);
+  const gate = await internalJson(request, env, {
+    allowProduction: true,
+    productionFlag: "METERING_WRITE_PRODUCTION_ENABLED",
+  });
   if (gate.response) return gate.response;
   try {
     const { recordCumulativeUsageIsolated } = await import(
       "./commerce/subscription-metering-isolated.mjs");
     const result = await recordCumulativeUsageIsolated({
-      db: env.CONTROL_DB, epoch: gate.epoch,
+      db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.gateMode,
       sourceRef: gate.parsed.sourceRef, channelRef: gate.parsed.channelRef,
       edgeCredentialRef: gate.parsed.edgeCredentialRef,
       accountId: gate.parsed.accountId, entitlementId: gate.parsed.entitlementId,

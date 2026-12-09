@@ -1,0 +1,80 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createTrafficAccountingService } from "../services/platform/traffic-accounting.mjs";
+import {
+  createMeteringWorkerRecorder, meteringWorkerRecorderFromEnv,
+} from "../services/platform/metering-worker-client.mjs";
+
+// Metering takeover: cumulative observations record only on the
+// Worker/D1 when the remote recorder is configured; local sample
+// writes must not happen (no dual write), failures do not fall back.
+
+function store(localWrites) {
+  return {
+    findIssuedSubscriptionBindingByEdgeCredentialRef: () => ({
+      nodeId: "chan1", accountId: "acct", entitlementId: "ent1",
+      requestId: "req1", portalUserRef: "portal1", trafficLimitBytes: 1000,
+    }),
+    recordUsageSample: () => { localWrites.push("delta"); throw new Error("local write"); },
+    recordCumulativeUsageSample: () => { localWrites.push("cumulative"); throw new Error("local write"); },
+  };
+}
+const observation = {
+  accountingMode: "cumulative", sourceRef: "source1", channelRef: "chan1",
+  edgeCredentialRef: "cred1", observedAt: "2026-12-09T00:01:00.000Z",
+  intervalStartedAt: "2026-12-09T00:00:00.000Z",
+  intervalEndedAt: "2026-12-09T00:01:00.000Z",
+  uploadBytes: 450, downloadBytes: 560,
+};
+
+test("remote cumulative recorder: Worker-only write, quota decision from D1 rollup", async () => {
+  const localWrites = [];
+  const calls = [];
+  const recorder = createMeteringWorkerRecorder({
+    origin: "https://worker.example.test",
+    writeToken: "synthetic-write-token",
+    fetchFn: async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ metering: {
+        status: "calculated", inserted: true, sampleId: "usage_x",
+        quotaBytes: 1000, usedBytes: 1010, remainingBytes: 0,
+        exhausted: true, quotaEnforcement: "suspend_required",
+        rollup: { uploadBytes: 450, downloadBytes: 560, totalBytes: 1010,
+          lastObservedAt: observation.observedAt },
+      } }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  const accounting = createTrafficAccountingService({
+    controlStore: store(localWrites), remoteCumulativeRecorder: recorder,
+  });
+  const result = await accounting.recordUsageObservation(observation);
+  assert.equal(result.ok, true);
+  assert.equal(result.status, "over_quota_disable_required");
+  assert.equal(result.lifecycleAction, "traffic_supply_suspend_required");
+  assert.equal(result.sampleInserted, true);
+  assert.equal(result.quota.usedBytes, 1010);
+  assert.deepEqual(localWrites, []);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/v1\/internal\/metering\/cumulative$/);
+  const sent = JSON.parse(calls[0].init.body);
+  assert.equal(sent.cumulativeUploadBytes, 450);
+  assert.equal(sent.accountId, "acct");
+});
+
+test("remote failure throws with no local fallback; half-open env fails closed", async () => {
+  const localWrites = [];
+  const accounting = createTrafficAccountingService({
+    controlStore: store(localWrites),
+    remoteCumulativeRecorder: async () => {
+      throw Object.assign(new Error("down"), { code: "metering_worker_unavailable" });
+    },
+  });
+  await assert.rejects(
+    accounting.recordUsageObservation(observation),
+    (e) => e.code === "metering_worker_unavailable");
+  assert.deepEqual(localWrites, []);
+  assert.equal(meteringWorkerRecorderFromEnv({}), null);
+  assert.throws(
+    () => meteringWorkerRecorderFromEnv({ PLATFORM_METERING_WORKER_ORIGIN: "https://w.example.test" }),
+    (e) => e.code === "metering_worker_token_required");
+});
