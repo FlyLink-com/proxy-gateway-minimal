@@ -193,6 +193,31 @@ describe("Portal recharge client", () => {
     })).resolves.toEqual(alternativeOrder);
   });
 
+  test("accepts the compiled XSD action origin without build config", async () => {
+    const xsdOrder = {
+      ...rechargeOrder("entry_ready"),
+      currency: "CNY",
+      adapterKey: "xsd_v1",
+      paymentMethod: "alipay",
+      providerOrderRef: "xsd_order_default_origin_1",
+      nextAction: {
+        type: "redirect",
+        url: "https://www.xsd8866.com/pay/synthetic-1",
+        expiresAt: "2026-08-01T00:10:00.000Z",
+      },
+    };
+    const fetchFn = vi.fn(async () => new Response(
+      JSON.stringify({ recharge: { order: xsdOrder } }),
+      { status: 201, headers: { "Content-Type": "application/json" } },
+    ));
+    const client = createHttpUserPortalClient({ fetchFn });
+    await expect(client.recharge.createOrder({
+      sessionRef: "session_recharge_1",
+      offerRef: "coins_10",
+      idempotencyKey: "create_xsd_default_origin_1",
+    })).resolves.toEqual(xsdOrder);
+  });
+
   test("fails closed when the Portal build action-origin JSON is invalid", () => {
     expect(() => createHttpUserPortalClient({
       rechargeTrustedActionOriginsJson: "{invalid-json",

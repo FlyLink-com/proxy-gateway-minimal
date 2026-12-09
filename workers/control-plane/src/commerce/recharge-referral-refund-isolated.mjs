@@ -192,6 +192,59 @@ function orderProjection(row, nextAction = null) {
   };
 }
 
+// Obtain the provider entry for a 'created' production order and
+// transition it to entry_ready with its create receipt. Used by the
+// first create and by same-key recovery: if the first entry call
+// failed, the order sits in 'created' with no receipt and no payment
+// entry, so returning it as-is wedges the user on "confirm this
+// order" forever. Re-calling with the same paymentOrderRef is the
+// provider idempotency key (mch_order_no), so recovery cannot create
+// a second provider order.
+async function obtainEntryAndMarkReady({
+  db, epoch, gateMode, createEntry, row,
+}) {
+  const paymentOrderRef = row.payment_order_ref;
+  const entry = await createEntry({
+    paymentOrderRef, amountMinor: Number(row.amount_minor),
+  });
+  if (!entry || typeof entry.url !== "string" || !entry.url.startsWith("https://")) {
+    reject("recharge_order_not_created");
+  }
+  const f = createEpochFencedD1(db, epoch);
+  const s = (sql, ...args) => f.prepare(sql).bind(...args);
+  const receiptRef = ref("payreceipt");
+  const attemptRef = "attempt_create:" + sha256(JSON.stringify(paymentOrderRef)).slice(0, 48);
+  const providerRequestRef = "provider_create:" + sha256(JSON.stringify(paymentOrderRef)).slice(0, 48);
+  const acceptedAt = new Date().toISOString();
+  await f.batch([
+    s(`INSERT INTO platform_payment_receipts(receipt_ref,payment_order_ref,
+      attempt_ref,provider_request_ref,receipt_type,canonical_state,
+      charge_certainty,provider_order_ref,provider_capture_ref,
+      provider_event_ref,event_dedupe_key_digest,merchant_scope_digest,
+      payload_digest,next_action_type,next_action_expires_at,
+      verification_result,amount_minor,currency,currency_exponent,
+      expected_paid_coin_units,accepted_at)
+      SELECT ?,?,?,?,'create','entry_ready','possibly_charged',?,
+      NULL,NULL,NULL,NULL,NULL,'redirect',?,'not_applicable',?,?,2,?,?
+      WHERE ${markerGuard(gateMode)}
+        AND EXISTS(SELECT 1 FROM platform_payment_orders
+          WHERE payment_order_ref=? AND status='created')`,
+      receiptRef, paymentOrderRef, attemptRef, providerRequestRef,
+      paymentOrderRef, row.expires_at, Number(row.amount_minor), row.currency,
+      Number(row.expected_paid_coin_units), acceptedAt, paymentOrderRef),
+    s(`UPDATE platform_payment_orders SET status='entry_ready',
+      latest_receipt_ref=?,provider_order_ref=?,updated_at=?
+      WHERE payment_order_ref=? AND status='created'`,
+      receiptRef, paymentOrderRef, acceptedAt, paymentOrderRef),
+  ]);
+  const readyRow = await db.prepare(
+    "SELECT * FROM platform_payment_orders WHERE payment_order_ref=?")
+    .bind(paymentOrderRef).first();
+  if (readyRow?.status !== "entry_ready") reject("recharge_order_not_created");
+  return orderProjection(readyRow,
+    { type: "redirect", url: entry.url, expiresAt: row.expires_at });
+}
+
 // POST-equivalent: create a recharge payment order. Synthetic mode
 // reads the fixture catalog; production mode reads only the injected
 // catalog offer and immediately obtains the XSD payment entry
@@ -236,6 +289,18 @@ export async function createRechargeOrderIsolated({
     .bind(accountId, keys.readJson).first();
   if (existing) {
     if (existing.create_request_digest !== requestDigest) reject("idempotency_key_reused");
+    // Same-key recovery of an order whose first provider entry call
+    // failed: it is still 'created' and unexpired, so obtain the
+    // entry now instead of returning a dead "creating" order.
+    if (gateMode === "production" && existing.status === "created"
+        && Date.parse(existing.expires_at) > Date.now()
+        && typeof createEntry === "function") {
+      const order = await obtainEntryAndMarkReady({
+        db, epoch, gateMode, createEntry, row: existing,
+      });
+      return { paymentOrderRef: existing.payment_order_ref,
+        status: order.status, order, replayed: true };
+    }
     const order = orderProjection(existing);
     return { paymentOrderRef: existing.payment_order_ref, status: order.status,
       order, replayed: true };
@@ -291,46 +356,12 @@ export async function createRechargeOrderIsolated({
       order: orderProjection(createdRow), replayed: false };
   }
   // Production: obtain the XSD entry now (BWH create semantics).
-  // Failure leaves the order 'created' with no receipt; replay of
-  // the same key returns it without re-calling the provider
-  // (repeatCreateIdempotent=false on BWH).
-  const entry = await createEntry({ paymentOrderRef, amountMinor: offer.amount_minor });
-  if (!entry || typeof entry.url !== "string" || !entry.url.startsWith("https://")) {
-    reject("recharge_order_not_created");
-  }
-  const receiptRef = ref("payreceipt");
-  const attemptRef = "attempt_create:" + sha256(JSON.stringify(paymentOrderRef)).slice(0, 48);
-  const providerRequestRef = "provider_create:" + sha256(JSON.stringify(paymentOrderRef)).slice(0, 48);
-  const acceptedAt = new Date().toISOString();
-  await f.batch([
-    s(`INSERT INTO platform_payment_receipts(receipt_ref,payment_order_ref,
-      attempt_ref,provider_request_ref,receipt_type,canonical_state,
-      charge_certainty,provider_order_ref,provider_capture_ref,
-      provider_event_ref,event_dedupe_key_digest,merchant_scope_digest,
-      payload_digest,next_action_type,next_action_expires_at,
-      verification_result,amount_minor,currency,currency_exponent,
-      expected_paid_coin_units,accepted_at)
-      SELECT ?,?,?,?,'create','entry_ready','possibly_charged',?,
-      NULL,NULL,NULL,NULL,NULL,'redirect',?,'not_applicable',?,?,2,?,?
-      WHERE ${markerGuard(gateMode)}
-        AND EXISTS(SELECT 1 FROM platform_payment_orders
-          WHERE payment_order_ref=? AND status='created')`,
-      receiptRef, paymentOrderRef, attemptRef, providerRequestRef,
-      paymentOrderRef, expiresAt, offer.amount_minor, offer.currency,
-      offer.paid_coin_units, acceptedAt, paymentOrderRef),
-    s(`UPDATE platform_payment_orders SET status='entry_ready',
-      latest_receipt_ref=?,provider_order_ref=?,updated_at=?
-      WHERE payment_order_ref=? AND status='created'`,
-      receiptRef, paymentOrderRef, acceptedAt, paymentOrderRef),
-  ]);
-  const readyRow = await db.prepare(
-    "SELECT * FROM platform_payment_orders WHERE payment_order_ref=?")
-    .bind(paymentOrderRef).first();
-  if (readyRow?.status !== "entry_ready") reject("recharge_order_not_created");
-  return { paymentOrderRef, status: "entry_ready",
-    order: orderProjection(readyRow,
-      { type: "redirect", url: entry.url, expiresAt }),
-    replayed: false };
+  // Failure leaves the order 'created' with no receipt; a same-key
+  // replay recovers it via obtainEntryAndMarkReady above.
+  const order = await obtainEntryAndMarkReady({
+    db, epoch, gateMode, createEntry, row: createdRow,
+  });
+  return { paymentOrderRef, status: "entry_ready", order, replayed: false };
 }
 
 export function syntheticCallbackSignature(secret, fields) {

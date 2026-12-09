@@ -202,6 +202,11 @@ export type PortalRechargeTrustedActionOriginsByAdapter = Readonly<
 const DEFAULT_TRUSTED_ACTION_ORIGINS_BY_ADAPTER: PortalRechargeTrustedActionOriginsByAdapter =
   Object.freeze({
     paypal_v1: Object.freeze(["https://www.sandbox.paypal.com"]),
+    // Production XSD entry URLs are issued only from this origin
+    // (Worker xsd-create-client pins the same origin). Compiling it
+    // in means a build that omits the optional origins JSON cannot
+    // silently reject every real payment entry as untrusted.
+    xsd_v1: Object.freeze(["https://www.xsd8866.com"]),
   });
 
 function isUnsafeActionHost(hostname: string) {
@@ -216,16 +221,27 @@ function isUnsafeActionHost(hostname: string) {
 function trustedActionOrigins(
   configured: PortalRechargeTrustedActionOriginsByAdapter | undefined,
 ) {
-  if (
-    configured
-    && Object.keys(configured).some((adapterKey) => (
-      Object.hasOwn(DEFAULT_TRUSTED_ACTION_ORIGINS_BY_ADAPTER, adapterKey)
-    ))
-  ) return invalidProjection();
+  // The compiled PayPal trust root cannot be overridden by build
+  // config; other adapters (xsd_v1) may add reviewed origins on top
+  // of their compiled defaults.
+  if (configured && Object.hasOwn(configured, "paypal_v1")) {
+    return invalidProjection();
+  }
   const merged: Record<string, readonly string[]> = {
     ...DEFAULT_TRUSTED_ACTION_ORIGINS_BY_ADAPTER,
-    ...(configured ?? {}),
   };
+  for (const [adapterKey, values] of Object.entries(configured ?? {})) {
+    if (Array.isArray(values) && new Set(values).size !== values.length) {
+      return invalidProjection();
+    }
+    merged[adapterKey] = [...new Set([
+      ...(merged[adapterKey] ?? []),
+      ...(Array.isArray(values) ? values : []),
+    ])];
+    // A non-array configured value must still fail closed below;
+    // keep it visible to the validator instead of dropping it.
+    if (!Array.isArray(values)) merged[adapterKey] = values;
+  }
   const result = new Map<string, ReadonlySet<string>>();
   for (const [adapterKey, values] of Object.entries(merged)) {
     reference(adapterKey);
