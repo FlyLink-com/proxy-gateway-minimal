@@ -527,8 +527,8 @@ export async function acceptRechargeCallbackIsolated({
 // First-recharge referral accrual: pending reward lot to the
 // referrer, origin + accrual + event in the same batch. Replay
 // returns the existing accrual state.
-export async function accrueReferralIsolated({ db, epoch, accountId }) {
-  await assertIsolated(db, epoch);
+export async function accrueReferralIsolated({ db, epoch, accountId, gateMode = "synthetic" }) {
+  await assertIsolated(db, epoch, gateMode);
   const existing = await db.prepare(
     "SELECT * FROM platform_referral_accruals WHERE account_id=?")
     .bind(accountId).first();
@@ -555,7 +555,7 @@ export async function accrueReferralIsolated({ db, epoch, accountId }) {
     await f.batch([
       s(`INSERT INTO platform_referral_origins(account_id,lot_ref,payment_order_ref,
         referrer_id,paid_units,credited_at,policy_json,created_at)
-        SELECT ?,?,?,?,?,?,NULL,? WHERE ${markerGuard("synthetic")}
+        SELECT ?,?,?,?,?,?,NULL,? WHERE ${markerGuard(gateMode)}
         AND NOT EXISTS(SELECT 1 FROM platform_referral_accruals WHERE account_id=?)`,
         accountId, first.paid_lot_ref, first.payment_order_ref, binding.referrer_id,
         first.expected_paid_coin_units, first.updated_at, at, accountId),
@@ -586,7 +586,7 @@ export async function accrueReferralIsolated({ db, epoch, accountId }) {
       AND EXISTS(SELECT 1 FROM platform_referral_bindings
         WHERE account_id=? AND referrer_id=?)`,
     guardArgs: [accountId, accountId, binding.referrer_id],
-    at,
+    at, gateMode,
   });
   try {
     await f.batch([
@@ -616,8 +616,8 @@ export async function accrueReferralIsolated({ db, epoch, accountId }) {
 }
 
 // Release a due pending reward lot to available, exactly once.
-export async function settleReferralIsolated({ db, epoch, accountId }) {
-  await assertIsolated(db, epoch);
+export async function settleReferralIsolated({ db, epoch, accountId, gateMode = "synthetic" }) {
+  await assertIsolated(db, epoch, gateMode);
   const accrual = await db.prepare(
     "SELECT * FROM platform_referral_accruals WHERE account_id=?")
     .bind(accountId).first();
@@ -644,7 +644,7 @@ export async function settleReferralIsolated({ db, epoch, accountId }) {
     await f.batch([
       s(`INSERT INTO platform_coin_operation_receipts(operation_ref,wallet_ref,actor_scope,
         operation_type,idempotency_key_digest,request_digest,status,created_at)
-        SELECT ?,?,'portal_referral','confirm_coin_credit',?,CASE WHEN ${markerGuard("synthetic")}
+        SELECT ?,?,'portal_referral','confirm_coin_credit',?,CASE WHEN ${markerGuard(gateMode)}
         AND EXISTS(SELECT 1 FROM platform_referral_accruals
           WHERE account_id=? AND status='pending' AND confirmation_at<=?)
         AND EXISTS(SELECT 1 FROM platform_coin_wallets
@@ -694,8 +694,9 @@ export async function settleReferralIsolated({ db, epoch, accountId }) {
 // cumulative observation never un-reverses.
 export async function reverseReferralForRefundIsolated({
   db, epoch, accountId, cumulativeRefundedPaidUnits, observationRef,
+  gateMode = "synthetic",
 }) {
-  await assertIsolated(db, epoch);
+  await assertIsolated(db, epoch, gateMode);
   const accrual = await db.prepare(
     "SELECT * FROM platform_referral_accruals WHERE account_id=?")
     .bind(accountId).first();
@@ -739,7 +740,7 @@ export async function reverseReferralForRefundIsolated({
     await f.batch([
       s(`INSERT INTO platform_coin_operation_receipts(operation_ref,wallet_ref,actor_scope,
         operation_type,idempotency_key_digest,request_digest,status,created_at)
-        SELECT ?,?,'portal_referral','reverse_referral_reward',?,CASE WHEN ${markerGuard("synthetic")}
+        SELECT ?,?,'portal_referral','reverse_referral_reward',?,CASE WHEN ${markerGuard(gateMode)}
         AND EXISTS(SELECT 1 FROM platform_referral_accruals
           WHERE account_id=? AND reversed_units=?)
         AND EXISTS(SELECT 1 FROM platform_coin_wallets
@@ -779,6 +780,209 @@ export async function reverseReferralForRefundIsolated({
     reject("referral_reversal_failed");
   }
   return { status: newStatus, reversedUnits: newReversed, replayed: false };
+}
+
+// Admin money write: publish the next referral policy version with a
+// new settlement rate (BWH admin-user-commerce updateRate +
+// portal-referral publishPolicy semantics: same policyRef, version
+// max+1, effective day must not be retroactive, other policy fields
+// carried from the current policy). Epoch-fenced batch.
+export async function publishReferralPolicyIsolated({
+  db, epoch, rateBps, effectiveDay, gateMode = "synthetic",
+}) {
+  await assertIsolated(db, epoch, gateMode);
+  if (!Number.isSafeInteger(rateBps) || rateBps < 1 || rateBps > 10000
+      || typeof effectiveDay !== "string"
+      || !/^\d{4}-\d{2}-\d{2}$/.test(effectiveDay)) {
+    reject("referral_policy_invalid");
+  }
+  const at = new Date().toISOString();
+  const effectiveAt = `${effectiveDay}T00:00:00.000Z`;
+  if (Number.isNaN(Date.parse(effectiveAt)) || effectiveAt < at) {
+    reject("referral_policy_retroactive");
+  }
+  const current = await db.prepare(
+    `SELECT * FROM platform_referral_policies WHERE effective_at<=?
+     ORDER BY effective_at DESC LIMIT 1`).bind(at).first();
+  if (!current) reject("referral_policy_unavailable");
+  const maxRow = await db.prepare(
+    "SELECT max(version) AS version FROM platform_referral_policies WHERE policy_ref=?")
+    .bind(current.policy_ref).first();
+  if (!Number.isSafeInteger(maxRow?.version) || maxRow.version < 1) {
+    reject("referral_policy_unavailable");
+  }
+  const carried = JSON.parse(current.policy_json);
+  const next = {
+    ...carried,
+    policyRef: current.policy_ref,
+    version: maxRow.version + 1,
+    effectiveAt,
+    rateBps,
+  };
+  const json = JSON.stringify(next);
+  const f = createEpochFencedD1(db, epoch);
+  const s = (sql, ...args) => f.prepare(sql).bind(...args);
+  try {
+    await f.batch([
+      s(`INSERT INTO platform_referral_policies
+           (policy_ref,version,effective_at,policy_json,digest)
+         SELECT ?,?,?,?,? WHERE ${markerGuard(gateMode)}
+           AND NOT EXISTS(SELECT 1 FROM platform_referral_policies
+             WHERE policy_ref=? AND version=?)`,
+        next.policyRef, next.version, effectiveAt, json, sha256(json),
+        next.policyRef, next.version),
+    ]);
+  } catch (error) {
+    if (error instanceof WriterAuthorityError) throw error;
+    reject("referral_policy_conflict");
+  }
+  return { policyRef: next.policyRef, version: next.version, effectiveAt, rateBps };
+}
+
+// Admin money write: claw back available first-recharge reward coins
+// from the referrer wallet (BWH admin-user-commerce clawback
+// semantics: available reward lots only, oldest first, accrual
+// reversed_units booked per lot, idempotent by key via the
+// admin_reward_clawback event row). One epoch-fenced batch.
+export async function clawbackReferralRewardIsolated({
+  db, epoch, accountId, coins, reason, idempotencyKey,
+  gateMode = "synthetic",
+}) {
+  await assertIsolated(db, epoch, gateMode);
+  if (typeof accountId !== "string" || !accountId
+      || !Number.isSafeInteger(coins) || coins < 1
+      || typeof reason !== "string" || !reason
+      || typeof idempotencyKey !== "string" || !idempotencyKey) {
+    reject("referral_clawback_invalid");
+  }
+  const clawbackRef = `clawback_${digest("admin_clawback_key", idempotencyKey).slice(0, 48)}`;
+  const eventDigest = digest("admin_clawback_event",
+    JSON.stringify({ accountId, kind: "admin_reward_clawback", coins, reason, idempotencyKey }));
+  const existing = await db.prepare(
+    `SELECT digest FROM platform_referral_events
+      WHERE event_ref=? AND kind='admin_reward_clawback'`)
+    .bind(clawbackRef).first();
+  if (existing) {
+    if (existing.digest !== eventDigest) reject("referral_clawback_conflict");
+    return { clawbackRef, coins, replayed: true };
+  }
+  const account = await db.prepare(
+    "SELECT status FROM platform_accounts WHERE id=?").bind(accountId).first();
+  if (!account || account.status !== "active") reject("referral_clawback_conflict");
+  const lots = (await db.prepare(
+    `SELECT l.lot_ref, l.available_units, l.source_ref, a.account_id AS accrual_account
+       FROM platform_coin_lots l
+       JOIN platform_coin_wallets w ON w.wallet_ref = l.wallet_ref
+       JOIN platform_referral_accruals a ON a.reward_lot_ref = l.lot_ref
+      WHERE w.account_id=? AND w.status='active'
+        AND l.coin_type='reward_coins'
+        AND l.source_type='portal_first_recharge_reward'
+        AND l.pending_units=0 AND l.held_units=0 AND l.available_units>0
+      ORDER BY l.created_at, l.lot_ref`).bind(accountId).all()).results ?? [];
+  let remaining = coins;
+  const takes = [];
+  for (const lot of lots) {
+    if (!remaining) break;
+    const amount = Math.min(remaining, lot.available_units);
+    takes.push({ ...lot, amount });
+    remaining -= amount;
+  }
+  if (remaining !== 0) reject("referral_clawback_conflict");
+  const wallet = await walletOf(db, accountId);
+  const at = new Date().toISOString();
+  const operationRef = ref("walletop");
+  const f = createEpochFencedD1(db, epoch);
+  const s = (sql, ...args) => f.prepare(sql).bind(...args);
+  try {
+    await f.batch([
+      s(`INSERT INTO platform_coin_operation_receipts(operation_ref,wallet_ref,actor_scope,
+          operation_type,idempotency_key_digest,request_digest,status,created_at)
+        SELECT ?,?,'portal_referral','admin_reward_clawback',?,CASE WHEN ${markerGuard(gateMode)}
+          AND NOT EXISTS(SELECT 1 FROM platform_referral_events WHERE event_ref=?)
+          AND EXISTS(SELECT 1 FROM platform_coin_wallets
+            WHERE wallet_ref=? AND status='active' AND version=?)
+          THEN ? ELSE NULL END,'started',?`,
+        operationRef, wallet.wallet_ref,
+        digest("admin_clawback_receipt", clawbackRef), clawbackRef,
+        wallet.wallet_ref, wallet.version,
+        digest("admin_clawback_request", clawbackRef), at),
+      ...takes.flatMap((lot) => [
+        s(`UPDATE platform_coin_lots SET available_units=available_units-?,
+            reversed_units=reversed_units+?,updated_at=? WHERE lot_ref=?`,
+          lot.amount, lot.amount, at, lot.lot_ref),
+        s(`INSERT INTO platform_coin_ledger_entries(entry_ref,operation_ref,wallet_ref,lot_ref,
+            operation,amount_units,hold_ref,order_ref,source_type,source_ref,actor_type,actor_ref,
+            previous_wallet_version,resulting_wallet_version,resulting_wallet_status,occurred_at)
+          VALUES(?,?,?,?,'available_to_reversed',?,NULL,NULL,
+            'portal_referral_reversal',?,'admin','admin_reward_clawback',?,?,'active',?)`,
+          ref("ledger"), operationRef, wallet.wallet_ref, lot.lot_ref, lot.amount,
+          lot.source_ref, wallet.version, wallet.version + 1, at),
+        s(`UPDATE platform_referral_accruals
+            SET reversed_units=reversed_units+?,updated_at=?
+            WHERE reward_lot_ref=?`, lot.amount, at, lot.lot_ref),
+      ]),
+      s("UPDATE platform_coin_wallets SET version=?,updated_at=? WHERE wallet_ref=?",
+        wallet.version + 1, at, wallet.wallet_ref),
+      s(`UPDATE platform_coin_operation_receipts SET status='succeeded',
+          previous_wallet_version=?,resulting_wallet_version=?,
+          resulting_wallet_status='active',result_ref=?,safe_result_code='clawed_back',
+          completed_at=? WHERE operation_ref=?`,
+        wallet.version, wallet.version + 1, clawbackRef, at, operationRef),
+      s(`INSERT INTO platform_referral_events(event_ref,account_id,kind,digest,occurred_at)
+        VALUES(?,?,'admin_reward_clawback',?,?)`,
+        clawbackRef, accountId, eventDigest, at),
+    ]);
+  } catch (error) {
+    if (error instanceof WriterAuthorityError) throw error;
+    const replay = await db.prepare(
+      `SELECT digest FROM platform_referral_events
+        WHERE event_ref=? AND kind='admin_reward_clawback'`)
+      .bind(clawbackRef).first();
+    if (replay?.digest === eventDigest) return { clawbackRef, coins, replayed: true };
+    reject("referral_clawback_conflict");
+  }
+  return { clawbackRef, coins, replayed: false };
+}
+
+// Referral scheduler tick (BWH portal-referral 30s reconcile+settle
+// analogue): accrue credited first recharges that have a binding but
+// no accrual yet (callback wiring may have missed), then settle due
+// pending accruals. Each step is idempotent; one account failing
+// does not stop the tick, failures are counted for observability.
+export async function runReferralTickIsolated({
+  db, epoch, gateMode = "synthetic", limit = 50,
+}) {
+  await assertIsolated(db, epoch, gateMode);
+  const bounded = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 200) : 50;
+  const at = new Date().toISOString();
+  const accrueRows = (await db.prepare(
+    `SELECT DISTINCT o.account_id FROM platform_payment_orders o
+       JOIN platform_referral_bindings b
+         ON b.account_id=o.account_id AND b.referrer_id IS NOT NULL
+      WHERE o.status='credited'
+        AND NOT EXISTS(SELECT 1 FROM platform_referral_accruals a
+          WHERE a.account_id=o.account_id)
+      LIMIT ?`).bind(bounded).all()).results ?? [];
+  const settleRows = (await db.prepare(
+    `SELECT account_id FROM platform_referral_accruals
+      WHERE status='pending' AND confirmation_at<=? LIMIT ?`)
+    .bind(at, bounded).all()).results ?? [];
+  let accrued = 0, settled = 0, failed = 0;
+  for (const row of accrueRows) {
+    try {
+      const r = await accrueReferralIsolated(
+        { db, epoch, accountId: row.account_id, gateMode });
+      if (!r.replayed) accrued += 1;
+    } catch { failed += 1; }
+  }
+  for (const row of settleRows) {
+    try {
+      const r = await settleReferralIsolated(
+        { db, epoch, accountId: row.account_id, gateMode });
+      if (r.status === "available" && !r.replayed) settled += 1;
+    } catch { failed += 1; }
+  }
+  return { accrued, settled, failed };
 }
 
 // Capture-after refund (new isolated semantics, no BWH precedent):
