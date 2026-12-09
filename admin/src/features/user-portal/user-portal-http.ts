@@ -417,6 +417,13 @@ function mapCognitoMoneyWrite(
       body: { orderRef: cancel[1] },
     };
   }
+  if (path === "/api/portal/referral/link" && keys === "") {
+    return {
+      path: "/api/write/v1/me/referral/link",
+      idempotencyKey: `referral-${crypto.randomUUID()}`,
+      body: {},
+    };
+  }
   if (path === "/api/portal/coins/recharge/orders"
       && keys === "idempotencyKey,offerRef"
       && refOk(record.offerRef) && keyOk(record.idempotencyKey)) {

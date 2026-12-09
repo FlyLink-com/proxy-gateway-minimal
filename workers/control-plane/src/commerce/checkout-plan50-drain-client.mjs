@@ -15,7 +15,7 @@ export function createPlan50DrainClientIsolated({origin,keyHex,allowLocalTestHtt
     const body=JSON.stringify({epoch,handoffId,receiverId,challenge,until:Date.now()+5000});
     const key=await crypto.subtle.importKey("raw",keyData(keyHex),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
     const mac=stringify(await crypto.subtle.sign("HMAC",key,enc.encode(domain+"\0"+body)));
-    const response=await fetcher(target,{method:"POST",body,redirect:"error",signal:AbortSignal.timeout(5000),
+    const response=await fetcher(target,{method:"POST",body,redirect:"manual",signal:AbortSignal.timeout(5000),
       headers:{"content-type":"application/json","x-plan50-signature":mac}});
     if(response.status!==200||response.headers.get("content-type")!=="application/json"){
       await response.body?.cancel();throw new Error("drain_http_rejected_"+response.status);
