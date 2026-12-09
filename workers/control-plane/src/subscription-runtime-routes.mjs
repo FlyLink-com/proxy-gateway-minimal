@@ -236,7 +236,9 @@ async function applyThirdPartyServers(env, tenant, status, scoped) {
       .bind(planId).first();
   } catch { route = null; }
   if (route?.mode === "owned") return scoped;
-  const nodes = await thirdPartyServersForPlan(env, planId);
+  let nodes;
+  try { nodes = await thirdPartyServersForPlan(env, planId); }
+  catch { return scoped; }
   if (nodes === null) return null;
   if (!nodes.length) return scoped;
   if (route?.mode === "third-party") {
