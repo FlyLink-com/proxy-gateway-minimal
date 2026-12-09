@@ -68,6 +68,11 @@ portalRoot.dataset.portalRechargeConfigSha256 = rechargeConfigSha256;
 const deviceRedirect = portalDeviceRedirectTarget(
   window.navigator.userAgent,
   window.location,
+  {
+    maxTouchPoints: window.navigator.maxTouchPoints,
+    coarsePointer: window.matchMedia("(pointer: coarse)").matches,
+    viewportWidth: window.innerWidth,
+  },
 );
 if (deviceRedirect) {
   window.location.replace(deviceRedirect);

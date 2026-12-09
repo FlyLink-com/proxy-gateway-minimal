@@ -82,6 +82,36 @@ describe("portal entry boundaries", () => {
     expect(portalDeviceRedirectTarget(phone, { pathname: "/web/assets/index.js", search: "", hash: "" })).toBeNull();
   });
 
+  test("routes iOS desktop-website mode (Macintosh UA + touch) to mobile", () => {
+    const iosDesktopMode = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+    const phoneSignals = { maxTouchPoints: 5, coarsePointer: true, viewportWidth: 390 };
+    // Desktop-website mode on the desktop entry goes back to mobile.
+    expect(portalDeviceRedirectTarget(iosDesktopMode, { pathname: "/web/", search: "", hash: "" }, phoneSignals))
+      .toBe("/?display=mobile");
+    // Desktop-website mode on the mobile entry stays.
+    expect(portalDeviceRedirectTarget(iosDesktopMode, { pathname: "/", search: "", hash: "" }, phoneSignals))
+      .toBeNull();
+    expect(portalDeviceRedirectTarget(iosDesktopMode, { pathname: "/m/", search: "", hash: "" }, phoneSignals))
+      .toBeNull();
+    // A real Mac (no touch) still goes to /web/.
+    expect(portalDeviceRedirectTarget(iosDesktopMode, { pathname: "/", search: "", hash: "" },
+      { maxTouchPoints: 0, coarsePointer: false, viewportWidth: 1440 }))
+      .toBe("/web/");
+    // Touchscreen Windows laptop (fine pointer, wide viewport) stays desktop.
+    const windows = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36";
+    expect(portalDeviceRedirectTarget(windows, { pathname: "/", search: "", hash: "" },
+      { maxTouchPoints: 10, coarsePointer: false, viewportWidth: 1440 }))
+      .toBe("/web/");
+    // Coarse pointer + touch with a desktop UA counts as a phone/tablet.
+    expect(portalDeviceRedirectTarget(windows, { pathname: "/web/", search: "", hash: "" },
+      { maxTouchPoints: 5, coarsePointer: true, viewportWidth: 800 }))
+      .toBe("/?display=mobile");
+    // Desktop on the legacy /m/ entry goes to /web/.
+    expect(portalDeviceRedirectTarget(windows, { pathname: "/m/", search: "", hash: "" },
+      { maxTouchPoints: 0, coarsePointer: false, viewportWidth: 1440 }))
+      .toBe("/web/");
+  });
+
   test("prefixes public assets only for the desktop artifact", () => {
     expect(portalAssetPath("payment-alipay-icon.png", { pathname: "/web/" })).toBe(
       "/web/payment-alipay-icon.png"
