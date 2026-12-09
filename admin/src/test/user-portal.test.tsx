@@ -979,7 +979,8 @@ describe("user portal route", () => {
     expect(screen.queryByRole("heading", { name: "客户 Portal" })).toBeNull();
     expect(screen.queryByLabelText("用户中心导航")).toBeNull();
 
-    expect(fetchMock).toHaveBeenCalled();
+    // Cognito Admin login fetches no same-origin session probe.
+    expect(fetchMock).not.toHaveBeenCalled();
     for (const call of fetchMock.mock.calls) {
       const input = call[0];
       const init = call[1] as RequestInit | undefined;

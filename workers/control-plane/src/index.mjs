@@ -51,7 +51,7 @@ import { handleAuth0IdentityProof } from "./oidc-gateway.mjs";
 import { createPortalSession, logoutPortalSession } from "./portal-auth.mjs";
 import { AdminAuthState } from "./admin-auth-state.mjs";
 import { PortalAuthState } from "./portal-auth-state.mjs";
-import { startAdminLogin, completeAdminLogin, getAdminSession, logoutAdminSession } from "./admin-auth.mjs";
+import { getAdminSession, logoutAdminSession } from "./admin-auth.mjs";
 import {
   handleMe, handleMyWallet, handleMyEntitlements, handleMyWalletLedger,
   handleCatalogOffers, handleCatalogOffer, handleMyCommerceOrders,
@@ -319,9 +319,10 @@ export default {
       }
       if (pathname === "/v1/auth/portal/session") return await createPortalSession(request, env);
       if (pathname === "/v1/auth/portal/logout") return await logoutPortalSession(request, env);
-      if (pathname === "/v1/auth/admin/login") return await startAdminLogin(request, env);
-      if (pathname === "/v1/auth/admin/callback") return await completeAdminLogin(request, env);
+      // Admin login is AWS Cognito SRP + forced TOTP in the browser;
+      // the Worker only verifies the presented Admin access token.
       if (pathname === "/v1/auth/admin/identity") return await getAdminSession(request, env);
+      if (pathname === "/v1/auth/admin/session") return await getAdminSession(request, env);
       if (pathname === "/v1/auth/admin/logout") return await logoutAdminSession(request, env);
       // Worker business takeover (read skeleton): Cognito serves the
       // Worker directly; no BWH identity route. Read-only projections

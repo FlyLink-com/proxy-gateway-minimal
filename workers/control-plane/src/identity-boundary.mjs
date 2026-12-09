@@ -169,7 +169,11 @@ export function planD1IdentityBinding({ existingBindings, incomingRecord } = {})
       ? Object.freeze({ outcome: "already_bound", accountRef: incoming.accountRef })
       : Object.freeze({ outcome: "subject_bound_to_other_account" });
   }
-  const sameAccount = existing.filter((record) => record.accountRef === incoming.accountRef);
+  // One active binding per account per surface: the same person may
+  // hold a cognito-portal and a cognito-admin binding, but never two
+  // active bindings on the same surface.
+  const sameAccount = existing.filter((record) => record.accountRef === incoming.accountRef
+    && record.issuerRef === incoming.issuerRef);
   if (sameAccount.length > 0) return Object.freeze({ outcome: "account_already_bound" });
   return Object.freeze({ outcome: "create", record: incoming });
 }
