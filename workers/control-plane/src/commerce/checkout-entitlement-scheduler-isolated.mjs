@@ -70,7 +70,7 @@ export async function recoverExpiredHoldsIsolated({ db, epoch, limit = 8, gateMo
     JOIN platform_coin_wallets w ON w.wallet_ref=h.wallet_ref AND w.account_id=o.account_id
       AND w.status='active'
     JOIN platform_accounts a ON a.id=o.account_id AND a.status='active'
-    WHERE json_extract(o.offer_snapshot_json,'$.category')='data_pack'
+    WHERE json_extract(o.offer_snapshot_json,'$.category') IN (${gateMode === "production" ? "'data_pack','plan'" : "'data_pack'"})
       AND o.payment_status IN ('held','capture_pending')
       AND h.status='active' AND h.expires_at<=${clock}
       AND NOT EXISTS(SELECT 1 FROM platform_coin_commerce_fulfillment_commands c
@@ -468,7 +468,7 @@ export async function runSchedulerTickIsolated({
   const { results: stranded } = await db.prepare(`SELECT o.order_ref
     FROM platform_coin_commerce_orders o
     JOIN platform_coin_holds h ON h.hold_ref=o.hold_ref AND h.status='active'
-    WHERE json_extract(o.offer_snapshot_json,'$.category')='data_pack'
+    WHERE json_extract(o.offer_snapshot_json,'$.category') IN (${gateMode === "production" ? "'data_pack','plan'" : "'data_pack'"})
       AND o.payment_status='capture_pending' AND o.cancel_until<=${clock}
       AND h.expires_at>${clock}
     ORDER BY o.cancel_until,o.order_ref LIMIT ?`).bind(limit).all();

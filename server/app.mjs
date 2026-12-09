@@ -411,8 +411,11 @@ export function createApp(state, options = {}) {
   }
   app.use((req, res, next) => {
     const path = req.path.toLowerCase();
+    const writeProxyEnv = options.portalWriteProxyEnv ?? process.env;
+    const publicTouchProxied = writeProxyEnv.PORTAL_MONEY_WRITE_ENABLED === "true"
+      && Boolean(writeProxyEnv.PORTAL_WRITE_RELAY_INGRESS_KEY);
     if (state.platform?.portalReferralsEnabled !== true
-      && (path.startsWith('/r/') || path === '/api/portal/referral' || path.startsWith('/api/portal/referral/'))) {
+      && ((path.startsWith('/r/') && !publicTouchProxied) || path === '/api/portal/referral' || path.startsWith('/api/portal/referral/'))) {
       res.status(404).end(); return;
     }
     next();

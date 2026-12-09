@@ -5,8 +5,9 @@ import {
   DEFAULT_COIN_COMMERCE_HOLD_RECOVERY_GRACE_MS,
 } from "../../../../server/services/platform/coin-commerce-domain.mjs";
 
-export function projectDataPackQuote({ quote, row, at, pinnedPlan=null }) {
-  if (row.category !== (pinnedPlan ? "plan" : "data_pack") || row.delivery_kind !== (pinnedPlan ? "subscription_plan" : "data_pack") ||
+export function projectDataPackQuote({ quote, row, at, pinnedPlan=null, allowPlan=false }) {
+  const planOk = pinnedPlan || allowPlan;
+  if (row.category !== (planOk ? row.category : "data_pack") || !["data_pack","subscription_plan"].includes(row.delivery_kind) || (row.category==="plan") !== (row.delivery_kind==="subscription_plan") || (pinnedPlan && row.category!=="plan") ||
     row.offer_version_ref !== quote.offer_version_ref) {
     throw new Error("checkout_candidate_scope");
   }

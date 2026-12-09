@@ -223,7 +223,7 @@ export function createUserCommerceClient(options: { fetcher?: FetchLike } = {}):
       if (!DAY.test(input.effectiveAt) || typeof input.ratePercent !== "number" || input.ratePercent < 0 || input.ratePercent > 100 || Math.round(input.ratePercent * 10) !== input.ratePercent * 10) {
         return Promise.reject(new UserCommerceError("invalid"));
       }
-      return request(fetcher, `${ROOT}/settlement-rate`, {
+      return request(fetcher, "/api/write/v1/admin/user-commerce/settlement-rate", {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ ratePercent: input.ratePercent, effectiveAt: input.effectiveAt })
@@ -237,7 +237,7 @@ export function createUserCommerceClient(options: { fetcher?: FetchLike } = {}):
       if (!IDEMPOTENCY_KEY.test(idempotencyKey)) {
         return Promise.reject(new UserCommerceError("invalid"));
       }
-      return request(fetcher, `${ROOT}/reward-clawbacks`, {
+      return request(fetcher, "/api/write/v1/admin/user-commerce/reward-clawbacks", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: input.accountId, coins: input.coins, reason: input.reason, idempotencyKey })
