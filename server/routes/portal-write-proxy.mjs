@@ -44,6 +44,15 @@ export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
   "/api/write/v1/me/referral/link": Object.freeze({
     kind: "user_write", method: "POST", field: null,
   }),
+  "/api/write/v1/me/subscription/generate": Object.freeze({
+    kind: "user_write", method: "POST", fields: ["planId", "clientTarget"],
+  }),
+  "/api/write/v1/me/subscription/reveal": Object.freeze({
+    kind: "user_write", method: "POST", field: "requestRef",
+  }),
+  "/api/write/v1/me/subscription/reset": Object.freeze({
+    kind: "user_write", method: "POST", field: "requestRef",
+  }),
   "/api/write/v1/admin/user-commerce/settlement-rate": Object.freeze({
     kind: "admin_write", method: "PUT", fields: ["ratePercent", "effectiveAt"],
   }),
@@ -183,6 +192,16 @@ export function createPortalWriteProxyHandler({
         for (const key of [...route.fields, ...(route.optionalFields ?? [])]) {
           if (parsed[key] !== undefined) upstreamBody[key] = parsed[key];
         }
+      } else if (Array.isArray(route.fields)) {
+        const keys = Object.keys(parsed).sort();
+        if (keys.join(",") !== [...route.fields].sort().join(",")
+            || route.fields.some((field) => typeof parsed[field] !== "string"
+              || parsed[field].length < 1 || parsed[field].length > 128)) {
+          sendJson(res, 400, { error: "invalid_body" });
+          return;
+        }
+        upstreamBody = Object.fromEntries(
+          route.fields.map((field) => [field, parsed[field]]));
       } else if (route.field === null) {
         if (Object.keys(parsed).length !== 0) {
           sendJson(res, 400, { error: "invalid_body" });

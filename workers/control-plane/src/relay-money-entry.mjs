@@ -48,6 +48,15 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
   "/api/write/v1/me/referral/link": Object.freeze({
     workerPath: "/v1/me/referral/link", kind: "user_write", method: "POST",
   }),
+  "/api/write/v1/me/subscription/generate": Object.freeze({
+    workerPath: "/v1/me/subscription/generate", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/subscription/reveal": Object.freeze({
+    workerPath: "/v1/me/subscription/reveal", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/subscription/reset": Object.freeze({
+    workerPath: "/v1/me/subscription/reset", kind: "user_write", method: "POST",
+  }),
   "/api/write/v1/admin/user-commerce/settlement-rate": Object.freeze({
     workerPath: "/v1/admin/user-commerce/settlement-rate",
     kind: "admin_write", method: "PUT",
