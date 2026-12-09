@@ -265,8 +265,12 @@ export function usePortalRecharge({
     return result;
   }, [client, sessionRef, sessionGeneration]);
 
+  // Alipay stays in the dialog: it renders the payment QR code
+  // from the entry URL, and leaving for the provider page is only
+  // the explicit button action. Other methods keep auto-handoff.
   const redirectOrderToPayment = useCallback((order: PortalRechargeOrder) => {
-    if (redirectedOrderRefsRef.current.has(order.orderRef)) return "not_applicable";
+    if (order.paymentMethod === "alipay") return "not_applicable" as const;
+    if (redirectedOrderRefsRef.current.has(order.orderRef)) return "not_applicable" as const;
     return handoffOrder(order);
   }, [handoffOrder]);
 
@@ -621,7 +625,7 @@ export function usePortalRecharge({
       createIntentRef.current = null;
       setUnresolvedCreateOfferRef(null);
       setActiveOrder(order);
-      if (order.status === "created" && order.nextAction === null) {
+      if (nonTerminal(order)) {
         trackedSettlementOrderRefsRef.current.add(order.orderRef);
       }
       redirectOrderToPayment(order);
