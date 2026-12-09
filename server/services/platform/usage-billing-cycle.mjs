@@ -185,3 +185,69 @@ function latestIso(left, right) {
   if (!left) return right;
   return right > left ? right : left;
 }
+
+// Rollup rows are cumulative for the credential lifetime; the monthly
+// quota view subtracts the baseline snapshot taken when the current
+// usage cycle began. Legacy rows (cycle_started_at null, migrated
+// before baselines existed) keep the cumulative view for the cycle in
+// progress at migration time; the metering write path initializes the
+// baseline then, and rolls it at the next cycle boundary, so quota
+// refreshes monthly from then on without deleting history. A stored
+// cycle older than the current one means no sample has been recorded
+// since the boundary (the write path rolls the baseline on the first
+// sample of a new cycle), so current-cycle usage is zero.
+export function cycleUsageFromRollup(row, binding, at) {
+  const upload = nonNegativeNumber(row?.upload_bytes ?? row?.uploadBytes);
+  const download = nonNegativeNumber(row?.download_bytes ?? row?.downloadBytes);
+  const total = nonNegativeNumber(row?.total_bytes ?? row?.totalBytes ?? upload + download);
+  const cycle = usageCycleForBinding(binding, at);
+  const storedStart = row?.cycle_started_at ?? row?.cycleStartedAt ?? null;
+  if (!cycle || !storedStart) {
+    return { uploadBytes: upload, downloadBytes: download, totalBytes: total };
+  }
+  if (storedStart < cycle.startedAt) {
+    return { uploadBytes: 0, downloadBytes: 0, totalBytes: 0 };
+  }
+  if (storedStart > cycle.startedAt) {
+    return { uploadBytes: upload, downloadBytes: download, totalBytes: total };
+  }
+  return {
+    uploadBytes: Math.max(0, upload - nonNegativeNumber(row?.cycle_baseline_upload_bytes)),
+    downloadBytes: Math.max(0, download - nonNegativeNumber(row?.cycle_baseline_download_bytes)),
+    totalBytes: Math.max(0, total - nonNegativeNumber(row?.cycle_baseline_total_bytes)),
+  };
+}
+
+// Baseline to store on the next metering write for this rollup row.
+// Crossing a cycle boundary snapshots the pre-delta cumulative totals
+// as the new baseline (the straddling collector interval, at most one
+// collect period, counts into the new cycle). Legacy rows initialize
+// with a zero baseline so the in-progress cycle keeps its cumulative
+// view. Returns null when no cycle can be derived.
+export function rollupCycleBaselineForWrite(row, binding, at) {
+  const cycle = usageCycleForBinding(binding, at);
+  if (!cycle) return null;
+  const storedStart = row?.cycle_started_at ?? null;
+  if (row && storedStart === cycle.startedAt) {
+    return {
+      cycleStartedAt: storedStart,
+      baselineUploadBytes: nonNegativeNumber(row.cycle_baseline_upload_bytes),
+      baselineDownloadBytes: nonNegativeNumber(row.cycle_baseline_download_bytes),
+      baselineTotalBytes: nonNegativeNumber(row.cycle_baseline_total_bytes),
+    };
+  }
+  if (row && storedStart && storedStart < cycle.startedAt) {
+    return {
+      cycleStartedAt: cycle.startedAt,
+      baselineUploadBytes: nonNegativeNumber(row.upload_bytes),
+      baselineDownloadBytes: nonNegativeNumber(row.download_bytes),
+      baselineTotalBytes: nonNegativeNumber(row.total_bytes),
+    };
+  }
+  return {
+    cycleStartedAt: cycle.startedAt,
+    baselineUploadBytes: 0,
+    baselineDownloadBytes: 0,
+    baselineTotalBytes: 0,
+  };
+}

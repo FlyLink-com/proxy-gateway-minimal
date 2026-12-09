@@ -33,6 +33,7 @@ const migrationPaths = [
   fileURLToPath(new URL("../migrations/0008_cognito_identity_bindings_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0009_subscription_metering_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0011_admin_cognito_binding_per_surface.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0013_usage_rollup_cycle_baseline.sql", import.meta.url)),
 ];
 
 // Split a migration file into statements the same way applyMigration does.

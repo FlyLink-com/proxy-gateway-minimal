@@ -29,7 +29,8 @@ const PROXY_CONFIG = JSON.stringify({
 async function setup(t) {
   const f = await fixture(t);
   for (const name of ["0009_subscription_metering_slice.sql",
-    "0010_subscription_runtime_distribution.sql"]) {
+    "0010_subscription_runtime_distribution.sql",
+    "0013_usage_rollup_cycle_baseline.sql"]) {
     const sql = await readFile(new URL("../migrations/" + name, import.meta.url), "utf8");
     await f.db.batch(splitMigrationStatements(sql).map((s) => f.db.prepare(s)));
   }
