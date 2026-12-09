@@ -19,8 +19,10 @@ function reject(code) { throw Object.assign(new Error(code), { code }); }
 // this every provider rejection collapses into one generic code
 // and the failure layer cannot be identified from logs.
 function logEntryFailure(stage, body) {
+  // Keep Unicode: XSD error text is Chinese (e.g. 金额错误), and
+  // stripping non-ASCII left only punctuation in the log.
   const clean = (value) => typeof value === "string"
-    ? value.replace(/[^\x20-\x7e]/gu, "").slice(0, 120) : null;
+    ? value.replace(/[\u0000-\u001f\u007f]/gu, "").slice(0, 120) : null;
   console.error(JSON.stringify({
     event: "xsd_create_entry_failed", stage,
     providerCode: clean(body?.code), providerError: clean(body?.error),
