@@ -148,10 +148,11 @@ export function createTrafficAccountingService({
   // so the freeze-time drain tracker can observe work in flight. When
   // absent, behaviour is exactly as before: no tracking, no overhead.
   drainTracker = null,
-  // Metering takeover: when set, cumulative observations are
-  // recorded ONLY on the Worker/D1 (async); no local sample write
-  // and no fallback on failure. Delta observations stay local.
-  remoteCumulativeRecorder = null
+  // Metering takeover: when set, cumulative AND delta observations
+  // are recorded ONLY on the Worker/D1 (async); no local sample
+  // write and no fallback on failure.
+  remoteCumulativeRecorder = null,
+  remoteDeltaRecorder = null
 } = {}) {
   if (
     !controlStore
@@ -163,6 +164,12 @@ export function createTrafficAccountingService({
   if (remoteCumulativeRecorder !== null
       && typeof remoteCumulativeRecorder !== "function") {
     throw trafficError("validation_error", "remoteCumulativeRecorder must be a function");
+  }
+  const deltaRecorder = remoteDeltaRecorder
+    ?? (typeof remoteCumulativeRecorder?.recordDelta === "function"
+      ? remoteCumulativeRecorder.recordDelta : null);
+  if (deltaRecorder !== null && typeof deltaRecorder !== "function") {
+    throw trafficError("validation_error", "remoteDeltaRecorder must be a function");
   }
   if (
     drainTracker !== null
@@ -312,10 +319,16 @@ export function createTrafficAccountingService({
       requestId: binding.requestId,
       createdAt: isoNow(nowFn)
     };
-    if (normalized.accountingMode === "cumulative" && remoteCumulativeRecorder) {
-      inFlightCumulativeSampleWrites += 1;
+    const remoteRecorder = normalized.accountingMode === "cumulative"
+      ? remoteCumulativeRecorder : deltaRecorder;
+    if (remoteRecorder) {
+      if (normalized.accountingMode === "cumulative") {
+        inFlightCumulativeSampleWrites += 1;
+      } else {
+        inFlightDeltaSampleWrites += 1;
+      }
       return Promise.resolve()
-        .then(() => remoteCumulativeRecorder(record))
+        .then(() => remoteRecorder(record))
         .then((usage) => finishObservation({
           normalized, binding, usage,
           currentCycleUsage: {
@@ -324,7 +337,13 @@ export function createTrafficAccountingService({
             totalBytes: Number(usage.quota?.usedBytes ?? usage.rollup?.totalBytes ?? 0)
           }
         }))
-        .finally(() => { inFlightCumulativeSampleWrites -= 1; });
+        .finally(() => {
+          if (normalized.accountingMode === "cumulative") {
+            inFlightCumulativeSampleWrites -= 1;
+          } else {
+            inFlightDeltaSampleWrites -= 1;
+          }
+        });
     }
     const recordSample = () => {
       if (normalized.accountingMode === "cumulative") {

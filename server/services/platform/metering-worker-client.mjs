@@ -1,6 +1,6 @@
 // Metering takeover collector redirect (2026-12-09): BWH edge
 // collectors keep observing cumulative counters locally, but the
-// cumulative observation is recorded ONLY by the Worker against D1
+// cumulative and delta observations are recorded ONLY by the Worker against D1
 // (POST /v1/internal/metering/cumulative). There is no local sample
 // write and no fallback: a failed Worker call throws, the caller
 // reports the observation unrecorded, and the next collection
@@ -48,12 +48,13 @@ export function createMeteringWorkerRecorder({
   }
   const prefix = base.pathname.replace(/\/+$/, "");
   const endpoint = new URL(`${prefix}/v1/internal/metering/cumulative`, base).toString();
+  const deltaEndpoint = new URL(`${prefix}/v1/internal/metering/delta`, base).toString();
 
   // record: { sourceRef, channelRef, edgeCredentialRef, accountId,
   // entitlementId, requestId, observedAt, uploadBytes (cumulative),
   // downloadBytes (cumulative) } -> Worker metering result mapped to
   // the local usage shape { status, inserted, sample, rollup, quota }.
-  return async function recordCumulativeOnWorker(record) {
+  async function recordCumulativeOnWorker(record) {
     const idempotencyKey = [
       "metering", record.sourceRef, record.channelRef,
       record.edgeCredentialRef, record.observedAt,
@@ -111,6 +112,71 @@ export function createMeteringWorkerRecorder({
       },
     };
   };
+  // Delta (read-and-clear, e.g. hysteria2): same Worker/D1-only
+  // recording, idempotent by sample digest on the Worker. A failed
+  // call throws and nothing is written locally.
+  recordCumulativeOnWorker.recordDelta = async function recordDeltaOnWorker(record) {
+    const idempotencyKey = [
+      "metering-delta", record.sourceRef, record.channelRef,
+      record.edgeCredentialRef, record.observedAt,
+      record.intervalStartedAt, record.intervalEndedAt,
+      record.uploadBytes, record.downloadBytes,
+    ].join(":").slice(0, 128);
+    let response;
+    try {
+      response = await fetchFn(deltaEndpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${writeToken}`,
+          "idempotency-key": idempotencyKey,
+          ...(ingressKey ? { "x-flylink-ingress-key": ingressKey } : {}),
+        },
+        body: JSON.stringify({
+          sourceRef: record.sourceRef,
+          channelRef: record.channelRef,
+          edgeCredentialRef: record.edgeCredentialRef,
+          accountId: record.accountId,
+          entitlementId: record.entitlementId,
+          requestId: record.requestId,
+          observedAt: record.observedAt,
+          intervalStartedAt: record.intervalStartedAt,
+          intervalEndedAt: record.intervalEndedAt,
+          uploadBytes: record.uploadBytes,
+          downloadBytes: record.downloadBytes,
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch {
+      throw clientError("metering_worker_unavailable", "metering worker is unavailable");
+    }
+    const payload = await response.json().catch(() => null);
+    const metering = payload?.metering;
+    if (!response.ok || !metering || typeof metering.status !== "string") {
+      const code = typeof payload?.error?.code === "string"
+        ? payload.error.code : "metering_worker_rejected";
+      throw clientError(code, "metering worker rejected the observation");
+    }
+    return {
+      status: metering.status,
+      inserted: metering.inserted === true,
+      sample: metering.sampleId ? { id: metering.sampleId } : null,
+      rollup: metering.rollup ? {
+        uploadBytes: metering.rollup.uploadBytes,
+        downloadBytes: metering.rollup.downloadBytes,
+        totalBytes: metering.rollup.totalBytes,
+        lastObservedAt: metering.rollup.lastObservedAt,
+      } : null,
+      quota: {
+        trafficLimitBytes: metering.quotaBytes,
+        usedBytes: metering.usedBytes,
+        remainingBytes: metering.remainingBytes,
+        exhausted: metering.exhausted,
+        quotaEnforcement: metering.quotaEnforcement,
+      },
+    };
+  };
+  return recordCumulativeOnWorker;
 }
 
 export function meteringWorkerRecorderFromEnv(env, fetchFn) {
