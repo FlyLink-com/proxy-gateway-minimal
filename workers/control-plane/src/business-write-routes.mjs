@@ -27,11 +27,15 @@
 // Worker and business writes have NOT taken over: production
 // writes remain on BWH until their own batch switches.
 //
-// Isolation gate: the route only runs when the deployment explicitly
-// sets BUSINESS_WRITE_ISOLATION_MODE=synthetic_only AND the bound D1
-// carries the checkout_candidate_marker synthetic_only row (enforced
-// inside confirmCheckoutIsolated). Without both, it fails closed 503,
-// so mounting the route cannot accept production traffic by accident.
+// Gate (business-write-gate.mjs): synthetic_only requires the D1
+// checkout_candidate_marker synthetic_only row; money routes also
+// accept the production gate (explicit production switch + XSD
+// provider pin + D1 authority/epoch verification, no synthetic
+// marker). Mis-opened/half-open/authority-mismatch fails closed
+// 503 with zero writes. Subscription distribution/metering,
+// refund and referral steps stay synthetic-only: capture leaves
+// the entitlement command pending until the subscription batch,
+// and Admin money writes are outside this batch.
 //
 // Epoch: resolved server-side from the D1 writer authority row on
 // every request (Yi 2026-12-08 recommended path). Callers do not
@@ -43,7 +47,10 @@
 
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { isWriteAuthorized } from "./auth.mjs";
-import { resolveServerEpoch, WriterAuthorityError } from "./writer-authority.mjs";
+import { WriterAuthorityError } from "./writer-authority.mjs";
+import { BusinessWriteGateError, resolveMoneyWriteGate } from "./business-write-gate.mjs";
+import { projectOfferRow, projectOrderRow, projectQuoteResponse } from "./write-response-projection.mjs";
+import { moneyReceiptCodecFromEnv } from "./money-digest-construction.mjs";
 
 // The commerce confirm module (and the shared server domain modules it
 // imports) uses node:crypto, which the Worker runtime cannot evaluate
@@ -86,7 +93,14 @@ const DOMAIN_STATUS = new Map([
   ["checkout_not_confirmed", 409],
   ["checkout_reconciliation_required", 409],
   ["checkout_isolation_required", 503],
+  ["business_write_not_enabled", 503],
+  ["business_write_gate_mismatch", 503],
+  ["callback_body_invalid", 400],
+  ["callback_amount_invalid", 400],
+  ["payment_not_succeeded", 409],
+  ["payment_reconciliation_required", 409],
   ["receipt_codec_invalid", 503],
+  ["payment_config_invalid", 503],
   ["invalid_quote_request", 400],
   ["order_not_found", 404],
   ["order_scope_denied", 403],
@@ -133,6 +147,9 @@ const DOMAIN_STATUS = new Map([
 ]);
 
 function domainError(error) {
+  if (error instanceof BusinessWriteGateError) {
+    return jsonError(503, error.code, "business write gate does not permit this request");
+  }
   if (error instanceof WriterAuthorityError) {
     const status = error.code === "writer_epoch_required" ? 400
       : error.code === "writer_epoch_stale" ? 409 : 503;
@@ -145,6 +162,31 @@ function domainError(error) {
   return jsonError(503, "business_write_unavailable", "business write source is unavailable");
 }
 
+// Resolve the money write gate or a fail-closed response. The XSD
+// recharge callback and recharge order creation allow the
+// production gate (injected catalog + XSD entry client, prep10);
+// checkout quote/confirm/cancel and scheduler capture still read
+// synthetic fixture access/catalog/grant tables, so they stay
+// synthetic-only rather than reading a second data truth in
+// production. Subscription/refund/referral likewise.
+async function gateOrResponse(env, allowProduction) {
+  try {
+    return { gate: await resolveMoneyWriteGate(env, { allowProduction }) };
+  } catch (error) {
+    return { response: domainError(error) };
+  }
+}
+
+async function readOrderProjection(env, orderRef) {
+  const row = await env.CONTROL_DB.prepare(
+    `SELECT order_ref, amount_units, offer_snapshot_json,
+            allocation_snapshot_json, payment_status, cancel_until,
+            created_at, updated_at
+       FROM platform_coin_commerce_orders WHERE order_ref = ?`,
+  ).bind(orderRef).first();
+  return projectOrderRow(row);
+}
+
 // POST /v1/me/checkout/confirm { quoteRef }
 // Headers: Authorization: Bearer <Cognito access token>,
 // Idempotency-Key. Epoch is server-injected. The account always comes from the
@@ -153,18 +195,12 @@ export async function handleConfirmCheckout(request, env, options) {
   if (request.method !== "POST") {
     return jsonError(405, "method_not_allowed", "method not allowed");
   }
-  if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only") {
-    return jsonError(503, "business_write_not_enabled", "business write path is not enabled");
-  }
+  const gated = await gateOrResponse(env, false);
+  if (gated.response) return gated.response;
+  const epoch = gated.gate.epoch;
   const idempotencyKey = request.headers.get("idempotency-key");
   if (typeof idempotencyKey !== "string" || !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
     return jsonError(400, "invalid_idempotency_key", "Idempotency-Key header is required (16-128 characters)");
-  }
-  let epoch;
-  try {
-    epoch = await resolveServerEpoch(env?.CONTROL_DB);
-  } catch (error) {
-    return domainError(error);
   }
   const rawBody = await request.text();
   if (rawBody.length > MAX_BODY_BYTES) {
@@ -189,10 +225,11 @@ export async function handleConfirmCheckout(request, env, options) {
     const { confirmCheckoutIsolated } = await import("./commerce/checkout-confirm-isolated.mjs");
     const result = await confirmCheckoutIsolated({
       db: env.CONTROL_DB,
-      epoch,
+      epoch, gateMode: gated.gate.mode,
       accountId: auth.account.id,
       quoteRef: parsed.quoteRef,
       idempotencyKey,
+      receiptCodec: moneyReceiptCodecFromEnv(env),
       actor: { type: "portal_user", accountId: auth.account.id },
       identity: {
         bindingId: auth.bindingId,
@@ -201,9 +238,10 @@ export async function handleConfirmCheckout(request, env, options) {
         expiresAtMs: auth.actor.expiresAt * 1000,
       },
     });
+    const projected = await readOrderProjection(env, result.orderRef);
+    if (!projected) return jsonError(503, "business_write_unavailable", "order projection is unavailable");
     return jsonResponse(
-      result.replayed ? 200 : 201,
-      { order: { ref: result.orderRef, paymentStatus: "held" } },
+      result.replayed ? 200 : 201, projected,
       result.replayed ? { "idempotency-replayed": "true" } : {},
     );
   } catch (error) {
@@ -214,22 +252,16 @@ export async function handleConfirmCheckout(request, env, options) {
 // Shared gate for the generic segments: same isolation mode,
 // idempotency-key and epoch requirements as confirm, single-field
 // JSON body, account only from the verified token binding.
-async function gatedWrite(request, env, options, field) {
+async function gatedWrite(request, env, options, field, allowProduction = false) {
   if (request.method !== "POST") {
     return { response: jsonError(405, "method_not_allowed", "method not allowed") };
   }
-  if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only") {
-    return { response: jsonError(503, "business_write_not_enabled", "business write path is not enabled") };
-  }
+  const gated = await gateOrResponse(env, allowProduction);
+  if (gated.response) return { response: gated.response };
+  const epoch = gated.gate.epoch;
   const idempotencyKey = request.headers.get("idempotency-key");
   if (typeof idempotencyKey !== "string" || !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
     return { response: jsonError(400, "invalid_idempotency_key", "Idempotency-Key header is required (16-128 characters)") };
-  }
-  let epoch;
-  try {
-    epoch = await resolveServerEpoch(env?.CONTROL_DB);
-  } catch (error) {
-    return { response: domainError(error) };
   }
   const rawBody = await request.text();
   if (rawBody.length > MAX_BODY_BYTES) {
@@ -249,7 +281,7 @@ async function gatedWrite(request, env, options, field) {
   const auth = await authenticatePortalAccount(request, env, options);
   if (auth.response) return { response: auth.response };
   return {
-    epoch, idempotencyKey, value: parsed[field],
+    epoch, gateMode: gated.gate.mode, idempotencyKey, value: parsed[field],
     accountId: auth.account.id,
     actor: { type: "portal_user", accountId: auth.account.id },
     identity: {
@@ -270,20 +302,18 @@ export async function handleIssueQuote(request, env, options) {
   try {
     const { issueQuoteIsolated } = await import("./commerce/checkout-generic-isolated.mjs");
     const result = await issueQuoteIsolated({
-      db: env.CONTROL_DB, epoch: gate.epoch, accountId: gate.accountId,
+      db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.gateMode, accountId: gate.accountId,
       offerRef: gate.value, idempotencyKey: gate.idempotencyKey,
       actor: gate.actor, identity: gate.identity,
+      receiptCodec: moneyReceiptCodecFromEnv(env),
     });
-    return jsonResponse(result.replayed ? 200 : 201, {
-      quote: {
-        ref: result.quoteRef, offerVersionRef: result.offerVersionRef,
-        amountUnits: result.amountUnits,
-        appliedDiscountBasisPoints: result.appliedDiscountBasisPoints,
-        purchaseAvailability: result.purchaseAvailability,
-        shortfallUnits: result.shortfallUnits, allocation: result.allocation,
-        balances: result.balances, expiresAt: result.expiresAt,
-      },
-    }, result.replayed ? { "idempotency-replayed": "true" } : {});
+    const offerRow = await env.CONTROL_DB.prepare(
+      `SELECT * FROM platform_coin_commerce_offer_versions WHERE offer_version_ref = ?`,
+    ).bind(result.offerVersionRef).first();
+    const projected = projectQuoteResponse(result, projectOfferRow(offerRow));
+    if (!projected) return jsonError(503, "business_write_unavailable", "quote projection is unavailable");
+    return jsonResponse(result.replayed ? 200 : 201, projected,
+      result.replayed ? { "idempotency-replayed": "true" } : {});
   } catch (error) {
     return domainError(error);
   }
@@ -297,11 +327,14 @@ export async function handleCancelCheckout(request, env, options) {
   try {
     const { cancelOrderIsolated } = await import("./commerce/checkout-generic-isolated.mjs");
     const result = await cancelOrderIsolated({
-      db: env.CONTROL_DB, epoch: gate.epoch, accountId: gate.accountId,
+      db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.gateMode, accountId: gate.accountId,
       orderRef: gate.value, idempotencyKey: gate.idempotencyKey,
       actor: gate.actor, identity: gate.identity,
+      receiptCodec: moneyReceiptCodecFromEnv(env),
     });
-    return jsonResponse(200, { order: { ref: result.orderRef, paymentStatus: result.status } },
+    const projected = await readOrderProjection(env, result.orderRef);
+    if (!projected) return jsonError(503, "business_write_unavailable", "order projection is unavailable");
+    return jsonResponse(200, projected,
       result.replayed ? { "idempotency-replayed": "true" } : {});
   } catch (error) {
     return domainError(error);
@@ -319,23 +352,19 @@ export async function handleSchedulerTick(request, env, options) {
   if (request.method !== "POST") {
     return jsonError(405, "method_not_allowed", "method not allowed");
   }
-  if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only") {
-    return jsonError(503, "business_write_not_enabled", "business write path is not enabled");
-  }
+  const gated = await gateOrResponse(env, false);
+  if (gated.response) return gated.response;
   if (!(await isWriteAuthorized(request, env))) {
     return jsonError(401, "unauthorized", "a valid write token is required");
-  }
-  let epoch;
-  try {
-    epoch = await resolveServerEpoch(env?.CONTROL_DB);
-  } catch (error) {
-    return domainError(error);
   }
   try {
     const { runSchedulerTickIsolated } = await import(
       "./commerce/checkout-entitlement-scheduler-isolated.mjs");
     const summary = await runSchedulerTickIsolated({
-      db: env.CONTROL_DB, epoch, notifier: options?.notifier ?? null,
+      db: env.CONTROL_DB, epoch: gated.gate.epoch, gateMode: gated.gate.mode,
+      // Production money batch: entitlement commands stay pending.
+      notifier: gated.gate.mode === "production" ? null : (options?.notifier ?? null),
+      receiptCodec: moneyReceiptCodecFromEnv(env),
     });
     return jsonResponse(200, { scheduler: summary });
   } catch (error) {
@@ -343,20 +372,53 @@ export async function handleSchedulerTick(request, env, options) {
   }
 }
 
-// POST /v1/me/recharge/orders { offerRef } — synthetic catalog only.
+
+// XSD payment config from env (names only; values are non-secret
+// config mirroring BWH state.mjs assembly). Payment method must
+// match BWH PLATFORM_XSD_PAYMENT_METHOD; never guessed. Absent
+// method leaves synthetic rehearsal labelled synthetic_fixture.
+function xsdPaymentConfig(env) {
+  const method = env?.XSD_PAYMENT_METHOD;
+  if (method === undefined || method === null || method === "") return null;
+  return { adapterKey: "xsd_v1", paymentMethod: method,
+    merchantBindingRef: "xsd_production_primary" };
+}
+
+// POST /v1/me/recharge/orders { offerRef } — synthetic fixture
+// catalog, or production injected catalog + XSD entry client.
+// Response is the Portal recharge order projection (17 fields).
 export async function handleCreateRechargeOrder(request, env, options) {
-  const gate = await gatedWrite(request, env, options, "offerRef");
+  const gate = await gatedWrite(request, env, options, "offerRef", true);
   if (gate.response) return gate.response;
   try {
+    let catalogOffer = null;
+    let createEntry = null;
+    if (gate.gateMode === "production") {
+      const { projectRechargeOffers } = await import("./recharge-offer-projection.mjs");
+      const { xsdCreateEntryFromEnv } = await import("./xsd-create-client.mjs");
+      catalogOffer = projectRechargeOffers(env.RECHARGE_OFFER_CATALOG_JSON)
+        ?.find((offer) => offer.offerRef === gate.value) ?? null;
+      createEntry = xsdCreateEntryFromEnv(env, options?.fetchImpl ?? fetch);
+      if (!catalogOffer || !createEntry || !xsdPaymentConfig(env)) {
+        return jsonError(503, "payment_config_invalid",
+          "production recharge is not configured");
+      }
+    }
     const { createRechargeOrderIsolated } = await import(
       "./commerce/recharge-referral-refund-isolated.mjs");
     const result = await createRechargeOrderIsolated({
-      db: env.CONTROL_DB, epoch: gate.epoch, accountId: gate.accountId,
+      db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.gateMode, accountId: gate.accountId,
       offerRef: gate.value, idempotencyKey: gate.idempotencyKey,
       identity: gate.identity,
+      receiptCodec: moneyReceiptCodecFromEnv(env),
+      paymentConfig: xsdPaymentConfig(env),
+      catalogOffer, createEntry,
     });
-    return jsonResponse(result.replayed ? 200 : 201,
-      { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
+    // BWH portal route answers 201 for create and idempotent replay
+    // alike; the Portal client only accepts 201, so a 200 replay
+    // would fail recovery and wedge the unresolved-create UI.
+    return jsonResponse(201,
+      { recharge: { order: result.order } },
       result.replayed ? { "idempotency-replayed": "true" } : {});
   } catch (error) {
     return domainError(error);
@@ -366,7 +428,7 @@ export async function handleCreateRechargeOrder(request, env, options) {
 // POST /v1/me/checkout/refund { orderRef } — capture-after refund
 // (isolated semantics; entitlement revoked in the same batch).
 export async function handleRefundCheckout(request, env, options) {
-  const gate = await gatedWrite(request, env, options, "orderRef");
+  const gate = await gatedWrite(request, env, options, "orderRef", false);
   if (gate.response) return gate.response;
   try {
     const { refundCapturedOrderIsolated } = await import(
@@ -393,15 +455,9 @@ export async function handleRechargeCallback(request, env) {
   if (request.method !== "POST") {
     return jsonError(405, "method_not_allowed", "method not allowed");
   }
-  if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only") {
-    return jsonError(503, "business_write_not_enabled", "business write path is not enabled");
-  }
-  let epoch;
-  try {
-    epoch = await resolveServerEpoch(env?.CONTROL_DB);
-  } catch (error) {
-    return domainError(error);
-  }
+  const gated = await gateOrResponse(env, false);
+  if (gated.response) return gated.response;
+  const epoch = gated.gate.epoch;
   const rawBody = await request.text();
   if (rawBody.length > MAX_BODY_BYTES) {
     return jsonError(400, "invalid_body", "request body is too large");
@@ -431,6 +487,7 @@ export async function handleRechargeCallback(request, env) {
       amountMinor: parsed.amountMinor, currency: parsed.currency,
       signature: request.headers.get("x-synthetic-signature"),
       secret: env.SYNTHETIC_CALLBACK_SECRET,
+      receiptCodec: moneyReceiptCodecFromEnv(env),
     });
     return jsonResponse(200,
       { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
@@ -446,18 +503,12 @@ export async function handleReferralStep(request, env, step) {
   if (request.method !== "POST") {
     return jsonError(405, "method_not_allowed", "method not allowed");
   }
-  if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only") {
-    return jsonError(503, "business_write_not_enabled", "business write path is not enabled");
-  }
+  const gated = await gateOrResponse(env, false);
+  if (gated.response) return gated.response;
   if (!(await isWriteAuthorized(request, env))) {
     return jsonError(401, "unauthorized", "a valid write token is required");
   }
-  let epoch;
-  try {
-    epoch = await resolveServerEpoch(env?.CONTROL_DB);
-  } catch (error) {
-    return domainError(error);
-  }
+  const epoch = gated.gate.epoch;
   const rawBody = await request.text();
   if (rawBody.length > MAX_BODY_BYTES) {
     return jsonError(400, "invalid_body", "request body is too large");
@@ -496,18 +547,12 @@ async function internalJson(request, env) {
   if (request.method !== "POST") {
     return { response: jsonError(405, "method_not_allowed", "method not allowed") };
   }
-  if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only") {
-    return { response: jsonError(503, "business_write_not_enabled", "business write path is not enabled") };
-  }
+  const gated = await gateOrResponse(env, false);
+  if (gated.response) return { response: gated.response };
   if (!(await isWriteAuthorized(request, env))) {
     return { response: jsonError(401, "unauthorized", "a valid write token is required") };
   }
-  let epoch;
-  try {
-    epoch = await resolveServerEpoch(env?.CONTROL_DB);
-  } catch (error) {
-    return { response: domainError(error) };
-  }
+  const epoch = gated.gate.epoch;
   const idempotencyKey = request.headers.get("idempotency-key");
   if (typeof idempotencyKey !== "string" || !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
     return { response: jsonError(400, "invalid_idempotency_key", "Idempotency-Key header is required (16-128 characters)") };
@@ -611,6 +656,53 @@ export async function handleMeteringCumulative(request, env) {
       cumulativeDownloadBytes: gate.parsed.cumulativeDownloadBytes,
     });
     return jsonResponse(200, { metering: result });
+  } catch (error) {
+    return domainError(error);
+  }
+}
+
+// POST /v1/internal/recharge/callback/xsd — XSD provider callback
+// entering the Worker through the controlled relay entry (money
+// batch). Production gate (or synthetic for rehearsal), XSD MD5
+// form signature verified with the injected merchant secret
+// (env XSD_MERCHANT_ID / XSD_CALLBACK_SECRET; never a production
+// credential read by code). Bad signature, wrong merchant,
+// non-succeeded status, amount mismatch and replay conflict all
+// credit zero; replaying the same provider event returns the
+// credited result without double-crediting.
+export async function handleXsdRechargeCallback(request, env) {
+  if (request.method !== "POST") {
+    return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  const gated = await gateOrResponse(env, true);
+  if (gated.response) return gated.response;
+  const rawBody = await request.text();
+  if (rawBody.length > MAX_BODY_BYTES) {
+    return jsonError(400, "invalid_body", "request body is too large");
+  }
+  try {
+    const { verifyXsdCallback } = await import("./xsd-callback.mjs");
+    const fact = verifyXsdCallback({
+      rawBody,
+      merchantId: env.XSD_MERCHANT_ID,
+      merchantSecret: env.XSD_CALLBACK_SECRET,
+      merchantScopeDigest: env.XSD_MERCHANT_SCOPE_DIGEST,
+    });
+    const { acceptRechargeCallbackIsolated } = await import(
+      "./commerce/recharge-referral-refund-isolated.mjs");
+    const result = await acceptRechargeCallbackIsolated({
+      db: env.CONTROL_DB, epoch: gated.gate.epoch, gateMode: gated.gate.mode,
+      paymentOrderRef: fact.paymentOrderRef,
+      providerEventRef: fact.providerEventRef,
+      amountMinor: fact.amountMinor, currency: fact.currency,
+      verifiedBy: "xsd",
+      receiptCodec: moneyReceiptCodecFromEnv(env),
+      verifiedFact: fact,
+      paymentConfig: xsdPaymentConfig(env),
+    });
+    return jsonResponse(200,
+      { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
+      result.replayed ? { "idempotency-replayed": "true" } : {});
   } catch (error) {
     return domainError(error);
   }

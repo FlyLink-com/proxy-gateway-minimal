@@ -241,7 +241,7 @@ const syncRows = {
   platform_coin_ledger_entries: [{
     entry_ref: "led-1", operation: "credit", amount_units: 50,
     order_ref: "ord-1", source_type: "recharge",
-    resulting_wallet_version: 4, resulting_wallet_status: "active",
+    resulting_wallet_version: 4, resulting_wallet_status: "active", coin_type: "paid_coins",
     occurred_at: "2026-01-03T00:00:00.000Z",
   }],
   platform_coin_commerce_offer_versions: [{
@@ -259,10 +259,13 @@ const syncRows = {
     created_at: "2026-01-02T00:00:00.000Z", updated_at: "2026-01-02T00:00:00.000Z",
   }],
   platform_payment_orders: [{
-    payment_order_ref: "pay-1", offer_ref: "recharge-1",
+    payment_order_ref: "pay-1", offer_ref: "recharge-1", quote_version: 1,
     expected_paid_coin_units: 100, amount_minor: 1000, currency: "CNY",
-    currency_exponent: 2, payment_method: "card", status: "credited",
-    expires_at: null, created_at: "2026-01-02T00:00:00.000Z",
+    currency_exponent: 2, adapter_key: "xsd_v1", payment_method: "alipay",
+    status: "credited", provider_order_ref: "prov-1",
+    wallet_operation_ref: "wop-1", wallet_lot_ref: "lot-1",
+    expires_at: "2026-01-02T00:15:00.000Z",
+    created_at: "2026-01-02T00:00:00.000Z",
     updated_at: "2026-01-02T00:00:00.000Z",
   }],
   platform_referral_profiles: [{ code: "synthcode", status: "active" }],
@@ -331,6 +334,34 @@ test("identity-sync reads return bound-account projections, no subject leak", as
   assert.equal(perf.performance.conversionRate, 0.25);
   const profile = await (await handleMyReferralProfile(request(jwt()), env, options)).json();
   assert.equal(profile.profile.linkPath, "/r/synthcode");
+  // Recharge reads carry the full Portal order contract (strict client
+  // parser shares the create/capture projection); detail nests order.
+  const expectedOrder = {
+    orderRef: "pay-1", offerRef: "recharge-1", quoteVersion: 1,
+    expectedPaidCoinUnits: 100, amountMinor: 1000, currency: "CNY",
+    currencyExponent: 2, adapterKey: "xsd_v1", paymentMethod: "alipay",
+    status: "credited", providerOrderRef: "prov-1", nextAction: null,
+    walletOperationRef: "wop-1", walletLotRef: "lot-1",
+    expiresAt: "2026-01-02T00:15:00.000Z",
+    createdAt: "2026-01-02T00:00:00.000Z",
+    updatedAt: "2026-01-02T00:00:00.000Z",
+  };
+  const recharges = await (await handleMyRechargeOrders(request(jwt()), env, options)).json();
+  assert.deepEqual(recharges, { recharges: [expectedOrder] });
+  const detail = await (await handleMyRechargeOrder(request(jwt()), env, options, "pay-1")).json();
+  assert.deepEqual(detail, { recharge: { order: expectedOrder } });
+  // Historical unpaid order past expires_at reads as expired, not
+  // entry_ready forever (which wedged the Portal recharge dialog).
+  const staleEnv = envWith(syncDb({
+    ...syncRows,
+    platform_payment_orders: [{
+      ...syncRows.platform_payment_orders[0], status: "entry_ready",
+      wallet_operation_ref: null, wallet_lot_ref: null,
+    }],
+  }));
+  const stale = await (await handleMyRechargeOrders(request(jwt()), staleEnv, options)).json();
+  assert.equal(stale.recharges[0].status, "expired");
+  assert.equal(stale.recharges[0].nextAction, null);
 });
 
 test("identity-sync reads fail closed: unbound/revoked/disabled/anon/write-method", async () => {

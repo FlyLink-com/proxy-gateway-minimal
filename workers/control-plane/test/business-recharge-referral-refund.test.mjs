@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createSign, generateKeyPairSync, webcrypto } from "node:crypto";
+import { createHmac, createSign, generateKeyPairSync, webcrypto } from "node:crypto";
 import { fixture } from "./fixtures/checkout-fixture.mjs";
 import { resetCognitoJwksCacheForTests } from "../src/cognito-verifier.mjs";
 import {
@@ -8,6 +8,7 @@ import {
   handleRefundCheckout,
 } from "../src/business-write-routes.mjs";
 import { syntheticCallbackSignature } from "../src/commerce/recharge-referral-refund-isolated.mjs";
+import { legacyLoadDigest } from "../src/money-digest-construction.mjs";
 
 globalThis.crypto ??= webcrypto;
 
@@ -56,17 +57,54 @@ async function setup(t) {
       amount_minor INTEGER NOT NULL, currency TEXT NOT NULL, status TEXT NOT NULL)`,
     `CREATE TABLE platform_payment_orders (
       payment_order_ref TEXT PRIMARY KEY, account_id TEXT NOT NULL, offer_ref TEXT NOT NULL,
-      create_idempotency_key TEXT NOT NULL, create_request_digest TEXT NOT NULL,
-      expected_paid_coin_units INTEGER NOT NULL, amount_minor INTEGER NOT NULL,
-      currency TEXT NOT NULL, status TEXT NOT NULL, latest_receipt_ref TEXT,
-      wallet_operation_ref TEXT, wallet_lot_ref TEXT,
+      create_idempotency_key_digest TEXT NOT NULL, create_request_digest TEXT NOT NULL
+        CHECK (length(create_request_digest)=64),
+      quote_version INTEGER NOT NULL CHECK (quote_version>0),
+      expected_paid_coin_units INTEGER NOT NULL CHECK (expected_paid_coin_units>0),
+      amount_minor INTEGER NOT NULL CHECK (amount_minor>0),
+      currency TEXT NOT NULL CHECK (length(currency)=3 AND currency=upper(currency)),
+      currency_exponent INTEGER NOT NULL CHECK (currency_exponent BETWEEN 0 AND 9),
+      quote_digest TEXT NOT NULL CHECK (length(quote_digest)=64),
+      adapter_key TEXT NOT NULL, payment_method TEXT NOT NULL,
+      merchant_binding_ref TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('created','entry_ready','pending',
+        'payment_verified','credited','failed_no_charge',
+        'reconciliation_required','expired')),
+      latest_receipt_ref TEXT, wallet_operation_ref TEXT, wallet_lot_ref TEXT,
+      provider_order_ref TEXT,
       expires_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-      UNIQUE(account_id, create_idempotency_key))`,
+      UNIQUE(account_id, create_idempotency_key_digest),
+      CHECK (status<>'credited' OR (latest_receipt_ref IS NOT NULL
+        AND wallet_operation_ref IS NOT NULL AND wallet_lot_ref IS NOT NULL
+        AND provider_order_ref IS NOT NULL)))`,
     `CREATE TABLE platform_payment_receipts (
       receipt_ref TEXT PRIMARY KEY, payment_order_ref TEXT NOT NULL,
-      receipt_type TEXT NOT NULL, canonical_state TEXT NOT NULL,
-      provider_event_ref TEXT, event_dedupe_key TEXT UNIQUE,
-      amount_minor INTEGER NOT NULL, currency TEXT NOT NULL, accepted_at TEXT NOT NULL)`,
+      attempt_ref TEXT NOT NULL, provider_request_ref TEXT NOT NULL,
+      receipt_type TEXT NOT NULL CHECK (receipt_type IN
+        ('create','query','capture','callback')),
+      canonical_state TEXT NOT NULL CHECK (canonical_state IN
+        ('entry_ready','pending','payment_succeeded','failed_no_charge',
+         'reconciliation_required')),
+      charge_certainty TEXT NOT NULL CHECK (charge_certainty IN
+        ('unknown','possibly_charged','confirmed_no_charge','confirmed_charged')),
+      provider_order_ref TEXT, provider_capture_ref TEXT, provider_event_ref TEXT,
+      event_dedupe_key_digest TEXT UNIQUE, merchant_scope_digest TEXT,
+      payload_digest TEXT, next_action_type TEXT, next_action_expires_at TEXT,
+      verification_result TEXT NOT NULL CHECK (verification_result IN
+        ('not_applicable','verified')),
+      amount_minor INTEGER NOT NULL CHECK (amount_minor>0),
+      currency TEXT NOT NULL, currency_exponent INTEGER NOT NULL,
+      expected_paid_coin_units INTEGER NOT NULL CHECK (expected_paid_coin_units>0),
+      accepted_at TEXT NOT NULL,
+      UNIQUE(provider_request_ref, receipt_type),
+      CHECK ((verification_result='not_applicable'
+          AND event_dedupe_key_digest IS NULL AND merchant_scope_digest IS NULL
+          AND payload_digest IS NULL)
+        OR (verification_result='verified'
+          AND canonical_state='payment_succeeded'
+          AND provider_order_ref IS NOT NULL AND provider_capture_ref IS NOT NULL
+          AND event_dedupe_key_digest IS NOT NULL
+          AND length(merchant_scope_digest)=64 AND length(payload_digest)=64)))`,
     `CREATE TABLE platform_referral_policies (
       policy_ref TEXT NOT NULL, version INTEGER NOT NULL, effective_at TEXT NOT NULL UNIQUE,
       policy_json TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(policy_ref, version))`,
@@ -167,13 +205,13 @@ test("recharge order + synthetic callback credits once; replay and bad signature
   const created = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, "recharge-key-001"), env, options);
   assert.equal(created.status, 201);
-  const { paymentOrder } = await created.json();
+  const paymentOrder = (await created.json()).recharge.order;
   const replay = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, "recharge-key-001"), env, options);
-  assert.equal(replay.status, 200);
+  assert.equal(replay.status, 201);
 
   const fields = {
-    paymentOrderRef: paymentOrder.ref, providerEventRef: "evt-0001",
+    paymentOrderRef: paymentOrder.orderRef, providerEventRef: "evt-0001",
     amountMinor: 1000, currency: "CNY",
   };
   const bad = await handleRechargeCallback(callbackRequest(fields, "0".repeat(64)), env);
@@ -190,15 +228,37 @@ test("recharge order + synthetic callback credits once; replay and bad signature
     `SELECT sum(available_units) AS units FROM platform_coin_lots
      WHERE wallet_ref='wallet' AND coin_type='paid_coins'`).first();
   assert.equal(paid.units, 130); // 30 fixture + 100 credited, once
+  // Real D1 column set is filled (runbook blocker 6): synthetic
+  // rehearsal is labelled synthetic_fixture, never production.
+  const orderRow = await db.prepare(
+    "SELECT * FROM platform_payment_orders WHERE payment_order_ref=?")
+    .bind(paymentOrder.orderRef).first();
+  assert.equal(orderRow.quote_version, 1);
+  assert.equal(orderRow.currency_exponent, 2);
+  assert.match(orderRow.quote_digest, /^[a-f0-9]{64}$/);
+  assert.equal(orderRow.adapter_key, "synthetic_fixture");
+  assert.equal(orderRow.merchant_binding_ref, "synthetic_fixture");
+  assert.equal(orderRow.provider_order_ref, paymentOrder.orderRef);
+  const receiptRow = await db.prepare(
+    "SELECT * FROM platform_payment_receipts WHERE payment_order_ref=?")
+    .bind(paymentOrder.orderRef).first();
+  assert.match(receiptRow.attempt_ref, /^attempt_callback:/);
+  assert.match(receiptRow.provider_request_ref, /^synthetic_callback_[a-f0-9]{64}$/);
+  assert.equal(receiptRow.charge_certainty, "confirmed_charged");
+  assert.equal(receiptRow.verification_result, "verified");
+  assert.equal(receiptRow.currency_exponent, 2);
+  assert.equal(receiptRow.expected_paid_coin_units, 100);
+  assert.match(receiptRow.merchant_scope_digest, /^[a-f0-9]{64}$/);
+  assert.match(receiptRow.payload_digest, /^[a-f0-9]{64}$/);
 });
 
 test("first-recharge referral accrues pending, settles available, refund reverses", async (t) => {
   const { env, db } = await setup(t);
   const created = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, "recharge-key-002"), env, options);
-  const { paymentOrder } = await created.json();
+  const paymentOrder = (await created.json()).recharge.order;
   const fields = {
-    paymentOrderRef: paymentOrder.ref, providerEventRef: "evt-0002",
+    paymentOrderRef: paymentOrder.orderRef, providerEventRef: "evt-0002",
     amountMinor: 1000, currency: "CNY",
   };
   await handleRechargeCallback(
@@ -272,4 +332,162 @@ test("capture-after refund returns consumed units, revokes entitlement, replays 
     userRequest("/v1/me/checkout/refund", { orderRef: "order_r" }, "refund-key-00002"), env, options);
   assert.equal(second.status, 409);
   assert.equal((await second.json()).error.code, "order_already_refunded");
+});
+
+test("legacy loaded order and receipt digests replay-hit under production codec", async (t) => {
+  const { env, db } = await setup(t);
+  const key = "synthetic-money-digest-key-00000001";
+  env.MONEY_DIGEST_HMAC_KEY = key;
+  const now = new Date().toISOString();
+  const requestDigest = createHmac("sha256", "isolated fixtures only: not a migration key")
+    .update("create_recharge_order\0acct\0recharge100").digest("hex");
+  const orderDigest = await legacyLoadDigest({
+    key, table: "platform_payment_orders",
+    column: "create_idempotency_key", raw: "recharge-key-legacy",
+  });
+  await db.prepare(`INSERT INTO platform_payment_orders(payment_order_ref,
+      account_id,offer_ref,create_idempotency_key_digest,create_request_digest,
+      quote_version,expected_paid_coin_units,amount_minor,currency,
+      currency_exponent,quote_digest,adapter_key,payment_method,
+      merchant_binding_ref,status,expires_at,created_at,updated_at)
+    VALUES('payorder_legacy','acct','recharge100',?,?,1,100,1000,'CNY',2,?,
+      'xsd_v1','alipay','xsd_production_primary','created',?,?,?)`)
+    .bind(orderDigest, requestDigest, "a".repeat(64), now, now, now).run();
+  const replay = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, "recharge-key-legacy"),
+    env, options);
+  assert.equal(replay.status, 201);
+  const legacyOrder = (await replay.json()).recharge.order;
+  assert.equal(legacyOrder.orderRef, "payorder_legacy");
+  assert.equal(legacyOrder.status, "expired");
+  assert.equal(replay.headers.get("idempotency-replayed"), "true");
+
+  const receiptDigest = await legacyLoadDigest({
+    key, table: "platform_payment_receipts",
+    column: "event_dedupe_key", raw: "evt-legacy",
+  });
+  await db.prepare(`INSERT INTO platform_payment_receipts(receipt_ref,
+      payment_order_ref,attempt_ref,provider_request_ref,receipt_type,
+      canonical_state,charge_certainty,provider_order_ref,provider_capture_ref,
+      provider_event_ref,event_dedupe_key_digest,merchant_scope_digest,
+      payload_digest,verification_result,amount_minor,currency,
+      currency_exponent,expected_paid_coin_units,accepted_at)
+    VALUES('payreceipt_legacy','payorder_legacy','attempt_callback:legacy',
+      'xsd_callback_legacy','callback','payment_succeeded','confirmed_charged',
+      'payorder_legacy','evt-legacy','evt-legacy',?,?,?,'verified',
+      1000,'CNY',2,100,?)`)
+    .bind(receiptDigest, "b".repeat(64), "c".repeat(64), now).run();
+  const fields = {
+    paymentOrderRef: "payorder_legacy", providerEventRef: "evt-legacy",
+    amountMinor: 1000, currency: "CNY",
+  };
+  const before = await db.prepare(
+    `SELECT coalesce(sum(available_units),0) AS units FROM platform_coin_lots
+     WHERE wallet_ref='wallet' AND coin_type='paid_coins'`).first();
+  const callbackReplay = await handleRechargeCallback(
+    callbackRequest(fields, syntheticCallbackSignature(SECRET, fields)), env);
+  assert.equal(callbackReplay.status, 200);
+  assert.equal(callbackReplay.headers.get("idempotency-replayed"), "true");
+  const after = await db.prepare(
+    `SELECT coalesce(sum(available_units),0) AS units FROM platform_coin_lots
+     WHERE wallet_ref='wallet' AND coin_type='paid_coins'`).first();
+  assert.equal(after.units, before.units);
+});
+
+test("production recharge create: injected catalog + XSD entry, replay no re-call, missing config zero writes", async (t) => {
+  const { env, db } = await setup(t);
+  await db.prepare("DELETE FROM checkout_candidate_marker").run();
+  const prod = { ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
+    RECHARGE_OFFER_CATALOG_JSON: JSON.stringify([
+      { offerRef: "coins_10", coinUnits: 100, currency: "CNY", amountMinor: 1000, provider: "xsd" }]),
+    XSD_MERCHANT_ID: "synthetic-merchant-1",
+    XSD_CALLBACK_SECRET: "synthetic-xsd-secret-0001",
+    XSD_PAYMENT_METHOD: "alipay",
+    XSD_NOTIFY_URL: "https://agent-control.example.test/api/callback/v1/recharge/xsd",
+    XSD_RETURN_URL: "https://portal.example.test/wallet",
+  };
+  let calls = 0; let seenBody = "";
+  const fetchImpl = async (url, init) => {
+    calls += 1; seenBody = init.body;
+    assert.equal(url, "https://www.xsd8866.com/api/gaia/unifiedorder");
+    return new Response(JSON.stringify({ code: "200", error: "ok",
+      datas: { code_url: "https://www.xsd8866.com/pay/synthetic-1" } }),
+      { headers: { "content-type": "application/json" } });
+  };
+  const created = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-prod-001"),
+    prod, { ...options, fetchImpl });
+  assert.equal(created.status, 201);
+  const order = (await created.json()).recharge.order;
+  assert.equal(order.status, "entry_ready");
+  assert.equal(order.adapterKey, "xsd_v1");
+  assert.equal(order.nextAction.url, "https://www.xsd8866.com/pay/synthetic-1");
+  assert.equal(Object.keys(order).length, 17);
+  assert.match(seenBody, /channel=1917/);
+  assert.match(seenBody, /amount=10\.00/);
+  const receipt = await db.prepare(
+    "SELECT * FROM platform_payment_receipts WHERE payment_order_ref=?")
+    .bind(order.orderRef).first();
+  assert.equal(receipt.receipt_type, "create");
+  assert.equal(receipt.canonical_state, "entry_ready");
+  assert.equal(receipt.next_action_type, "redirect");
+  const replay = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-prod-001"),
+    prod, { ...options, fetchImpl });
+  assert.equal(replay.status, 201);
+  assert.equal(calls, 1);
+  const before = (await db.prepare(
+    "SELECT count(*) AS n FROM platform_payment_orders").first()).n;
+  const unconfigured = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-prod-002"),
+    { ...prod, RECHARGE_OFFER_CATALOG_JSON: undefined }, { ...options, fetchImpl });
+  assert.equal(unconfigured.status, 503);
+  assert.equal((await db.prepare(
+    "SELECT count(*) AS n FROM platform_payment_orders").first()).n, before);
+});
+
+test("production recharge recovery: failed XSD entry leaves created, same-key replay obtains entry", async (t) => {
+  const { env, db } = await setup(t);
+  await db.prepare("DELETE FROM checkout_candidate_marker").run();
+  const prod = { ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
+    RECHARGE_OFFER_CATALOG_JSON: JSON.stringify([
+      { offerRef: "coins_10", coinUnits: 10, currency: "CNY", amountMinor: 1000, provider: "xsd" }]),
+    XSD_MERCHANT_ID: "synthetic-merchant-1",
+    XSD_CALLBACK_SECRET: "synthetic-xsd-secret-0001",
+    XSD_PAYMENT_METHOD: "alipay",
+    XSD_NOTIFY_URL: "https://agent-control.example.test/api/callback/v1/recharge/xsd",
+    XSD_RETURN_URL: "https://portal.example.test/wallet",
+  };
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response(JSON.stringify({ code: "500", error: "synthetic provider failure", datas: {} }),
+        { headers: { "content-type": "application/json" } });
+    }
+    return new Response(JSON.stringify({ code: "200", error: "ok",
+      datas: { code_url: "https://www.xsd8866.com/pay/synthetic-recovery" } }),
+      { headers: { "content-type": "application/json" } });
+  };
+  const first = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-prod-recovery"),
+    prod, { ...options, fetchImpl });
+  assert.notEqual(first.status, 201);
+  const stuck = await db.prepare(
+    "SELECT status FROM platform_payment_orders").first();
+  assert.equal(stuck.status, "created");
+  const replay = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-prod-recovery"),
+    prod, { ...options, fetchImpl });
+  assert.equal(replay.status, 201);
+  assert.equal(calls, 2);
+  const order = (await replay.json()).recharge.order;
+  assert.equal(order.status, "entry_ready");
+  assert.equal(order.nextAction.url, "https://www.xsd8866.com/pay/synthetic-recovery");
+  assert.equal((await db.prepare(
+    "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 1);
 });

@@ -60,7 +60,8 @@ import {
   handleMyPlanSwitches, handleMyDeferredTransitions,
   handleMyDeferredTransition, handleMyUsage,
 } from "./business-read-routes.mjs";
-import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleRefundCheckout, handleSchedulerTick, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
+import { handleRechargeOffers } from "./recharge-offer-projection.mjs";
+import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -330,7 +331,14 @@ export default {
       if (pathname === "/v1/me/wallet/ledger") return await handleMyWalletLedger(request, env);
       if (pathname === "/v1/catalog/offers") return await handleCatalogOffers(request, env);
       if (pathname === "/v1/me/commerce/orders") return await handleMyCommerceOrders(request, env);
-      if (pathname === "/v1/me/recharge/orders") return await handleMyRechargeOrders(request, env);
+      if (pathname === "/v1/me/recharge/orders") {
+        // Same path serves the read list (GET) and order creation
+        // (POST); dispatch by method so the read route never
+        // shadows creation with a 405.
+        return request.method === "POST"
+          ? await handleCreateRechargeOrder(request, env)
+          : await handleMyRechargeOrders(request, env);
+      }
       if (pathname === "/v1/me/referral/profile") return await handleMyReferralProfile(request, env);
       if (pathname === "/v1/me/referral/performance") return await handleMyReferralPerformance(request, env);
       if (pathname === "/v1/me/ads-consent") return await handleMyAdsConsent(request, env);
@@ -352,9 +360,10 @@ export default {
       if (pathname === "/v1/me/checkout/confirm") return await handleConfirmCheckout(request, env);
       if (pathname === "/v1/me/checkout/cancel") return await handleCancelCheckout(request, env);
       if (pathname === "/v1/internal/checkout/scheduler/tick") return await handleSchedulerTick(request, env);
-      if (pathname === "/v1/me/recharge/orders") return await handleCreateRechargeOrder(request, env);
+      if (pathname === "/v1/recharge/offers") return handleRechargeOffers(request, env);
       if (pathname === "/v1/me/checkout/refund") return await handleRefundCheckout(request, env);
       if (pathname === "/v1/internal/recharge/callback") return await handleRechargeCallback(request, env);
+      if (pathname === "/v1/internal/recharge/callback/xsd") return await handleXsdRechargeCallback(request, env);
       if (pathname === "/v1/internal/referral/accrue") return await handleReferralStep(request, env, "accrue");
       if (pathname === "/v1/internal/referral/settle") return await handleReferralStep(request, env, "settle");
       if (pathname === "/v1/internal/referral/reverse") return await handleReferralStep(request, env, "reverse");

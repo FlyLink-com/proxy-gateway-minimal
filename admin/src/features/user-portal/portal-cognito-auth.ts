@@ -10,8 +10,11 @@
 //      (/api/read/v1/*) with the access token as Bearer; the browser
 //      never holds the relay ingress key or Access credentials.
 //
-// This module is NOT wired into the login page yet. Wiring happens at
-// the identity switch, together with registration closure (option A).
+// Wiring (identity sync-cut): the login page reaches this module only
+// when VITE_PORTAL_COGNITO_LOGIN_ENABLED=true at build time. Default
+// off keeps BWH password-session login exactly as before; flipping the
+// flag is part of the identity switch, together with registration
+// closure (option A) and the BFF ingress key on the server.
 import {
   AuthenticationDetails,
   CognitoRefreshToken,
@@ -26,7 +29,23 @@ export const PORTAL_COGNITO_CONFIG = Object.freeze({
   bootstrapClientId: "2tpmd7u9phuh5bgddibtumeaps",
 });
 
+export function isPortalCognitoLoginEnabled(
+  env: { VITE_PORTAL_COGNITO_LOGIN_ENABLED?: unknown } = import.meta.env as { VITE_PORTAL_COGNITO_LOGIN_ENABLED?: unknown },
+): boolean {
+  return env.VITE_PORTAL_COGNITO_LOGIN_ENABLED === "true"
+    || env.VITE_PORTAL_COGNITO_LOGIN_ENABLED === true;
+}
+
 const REFRESH_STORAGE_KEY = "portal-cognito-refresh-v1";
+const EMAIL_STORAGE_KEY = "portal-cognito-email-v1";
+
+export function readStoredPortalCognitoEmail(): string | null {
+  try {
+    return sessionStorage.getItem(EMAIL_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
 
 export class PortalCognitoChallengeError extends Error {
   readonly challengeName: string;
@@ -104,6 +123,7 @@ export function srpLogin(
         const refresh = session.getRefreshToken().getToken();
         try {
           sessionStorage.setItem(REFRESH_STORAGE_KEY, refresh);
+          sessionStorage.setItem(EMAIL_STORAGE_KEY, email);
         } catch {
           // Storage unavailable: session lives in memory only.
         }
@@ -175,23 +195,65 @@ export function refreshPortalSession(
 export function clearPortalCognitoSession(): void {
   try {
     sessionStorage.removeItem(REFRESH_STORAGE_KEY);
+    sessionStorage.removeItem(EMAIL_STORAGE_KEY);
   } catch {
     // ignore
   }
 }
 
-/** Same-origin BFF read proxy call; Bearer only, no ingress key. */
+/** Same-origin BFF read proxy call; Bearer token only, no ingress key.
+ *  Credentials are omitted on purpose: flag-on reads must not depend on
+ *  (or be recognized by) any BWH cookie session -- no dual recognition. */
 export async function portalReadFetch(
   path: string,
   accessToken: string,
   fetchImpl: FetchLike = fetch,
 ): Promise<Response> {
-  if (!/^\/api\/read\/v1\/[a-z0-9/_-]+$/i.test(path)) {
+  if (!/^\/api\/read\/v1\/[a-z0-9/_\-.:]+(\?limit=[1-9]\d{0,2})?$/i.test(path)) {
     throw new Error("read_path_not_allowed");
   }
   return fetchImpl(path, {
     method: "GET",
-    credentials: "same-origin",
+    credentials: "omit",
+    cache: "no-store",
     headers: { authorization: `Bearer ${accessToken}` },
+  });
+}
+
+/** Same-origin BFF money-write proxy call (money batch). Bearer
+ *  Cognito token + Idempotency-Key only, no ingress key, credentials
+ *  omitted: flag-on writes go to the Worker via BFF/relay and never
+ *  fall back to a BWH session (no dual write). Only the four user
+ *  money writes are allowed; anything else throws before network. */
+export const PORTAL_WRITE_PATHS = [
+  "/api/write/v1/me/checkout/quote",
+  "/api/write/v1/me/checkout/confirm",
+  "/api/write/v1/me/checkout/cancel",
+  "/api/write/v1/me/recharge/orders",
+] as const;
+
+export async function portalWriteFetch(
+  path: string,
+  accessToken: string,
+  idempotencyKey: string,
+  body: Record<string, string>,
+  fetchImpl: FetchLike = fetch,
+): Promise<Response> {
+  if (!(PORTAL_WRITE_PATHS as readonly string[]).includes(path)) {
+    throw new Error("write_path_not_allowed");
+  }
+  if (!/^[A-Za-z0-9._:-]{16,128}$/.test(idempotencyKey)) {
+    throw new Error("write_idempotency_key_invalid");
+  }
+  return fetchImpl(path, {
+    method: "POST",
+    credentials: "omit",
+    cache: "no-store",
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      "content-type": "application/json",
+      "idempotency-key": idempotencyKey,
+    },
+    body: JSON.stringify(body),
   });
 }

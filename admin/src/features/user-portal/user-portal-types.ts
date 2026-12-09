@@ -604,4 +604,14 @@ export type HttpUserPortalClientOptions = {
   now?: () => Date;
   rechargeTrustedActionOriginsJson?: string;
   rechargeTrustedActionOriginsByAdapter?: PortalRechargeTrustedActionOriginsByAdapter;
+  // Identity sync-cut wiring. Undefined = build-time flag
+  // VITE_PORTAL_COGNITO_LOGIN_ENABLED (default off = BWH login).
+  // Injectable seams exist for synthetic tests only.
+  cognitoLoginEnabled?: boolean;
+  cognitoLogin?: (email: string, password: string) => Promise<{ accessToken: string; expiresAtMs: number }>;
+  cognitoRefresh?: (email: string) => Promise<{ accessToken: string; expiresAtMs: number }>;
+  cognitoReadFetch?: (path: string, accessToken: string) => Promise<Response>;
+  cognitoWriteFetch?: (path: string, accessToken: string, idempotencyKey: string, body: Record<string, string>) => Promise<Response>;
+  cognitoStoredEmail?: () => string | null;
+  cognitoClearSession?: () => void;
 };

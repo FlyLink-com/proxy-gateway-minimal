@@ -1,6 +1,7 @@
-// Same-origin BFF read proxy (identity sync-cut, Draft, not wired).
+// Same-origin BFF read proxy (identity sync-cut). Mounted by app.mjs
+// only when PORTAL_READ_RELAY_INGRESS_KEY is configured.
 //
-// Browser -> /api/read/v1/* (Bearer access token only)
+// Browser -> /api/read/v1/* (Bearer Cognito access token only)
 // Server  -> relay /api/read/v1/* (+ x-flylink-ingress-key from env)
 // Relay injects Cloudflare Access credentials and forwards to Worker,
 // which verifies the Cognito token and resolves the binding.
@@ -8,12 +9,65 @@
 // The ingress key never reaches the browser. Fail-closed: without
 // PORTAL_READ_RELAY_INGRESS_KEY configured, every request is 503.
 // Only whitelisted GET read routes are proxied; no writes, ever.
+//
+// The whitelist mirrors the Worker read surface exactly
+// (workers/control-plane/src/business-read-routes.mjs, #1003 + #1007):
+// 14 fixed paths + 4 single-ref parameterized paths. List routes accept
+// only the Worker's own `limit` query (1-100); any other query key is
+// rejected here instead of being forwarded.
 
 export const PORTAL_READ_PROXY_PATHS = Object.freeze([
   "/api/read/v1/me",
   "/api/read/v1/me/wallet",
   "/api/read/v1/me/entitlements",
+  "/api/read/v1/me/wallet/ledger",
+  "/api/read/v1/catalog/offers",
+  "/api/read/v1/me/commerce/orders",
+  "/api/read/v1/me/recharge/orders",
+  "/api/read/v1/me/referral/profile",
+  "/api/read/v1/me/referral/performance",
+  "/api/read/v1/me/ads-consent",
+  "/api/read/v1/me/plan-switches",
+  "/api/read/v1/me/deferred/transitions",
+  "/api/read/v1/me/usage",
+  "/api/read/v1/recharge/offers",
 ]);
+
+// Same ref charset the Worker handlers validate (REF_RE there).
+const REF_PATTERN = "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}";
+export const PORTAL_READ_PROXY_PATTERNS = Object.freeze([
+  new RegExp(`^/api/read/v1/catalog/offers/${REF_PATTERN}$`),
+  new RegExp(`^/api/read/v1/me/commerce/orders/${REF_PATTERN}$`),
+  new RegExp(`^/api/read/v1/me/recharge/orders/${REF_PATTERN}$`),
+  new RegExp(`^/api/read/v1/me/deferred/transitions/${REF_PATTERN}$`),
+]);
+
+export function isPortalReadProxyPath(pathname) {
+  return PORTAL_READ_PROXY_PATHS.includes(pathname)
+    || PORTAL_READ_PROXY_PATTERNS.some((pattern) => pattern.test(pathname));
+}
+
+// Returns the query string to forward ("" or "?limit=N"), or null when
+// the query carries anything the Worker read surface does not accept.
+function forwardableQuery(url) {
+  const keys = [...url.searchParams.keys()];
+  if (keys.length === 0) return "";
+  const raw = url.searchParams.get("limit");
+  if (raw === null || !/^[1-9]\d{0,2}$/.test(raw) || Number(raw) > 100) return null;
+  if (keys.length === 1 && keys[0] === "limit") return `?limit=${raw}`;
+  // Wallet ledger cursor pages: limit + afterOccurredAt + afterEntryRef.
+  if (url.pathname === "/api/read/v1/me/wallet/ledger" && keys.length === 3
+      && keys.includes("afterOccurredAt") && keys.includes("afterEntryRef")) {
+    const afterOccurredAt = url.searchParams.get("afterOccurredAt");
+    const afterEntryRef = url.searchParams.get("afterEntryRef");
+    if (Number.isNaN(Date.parse(afterOccurredAt))
+        || new Date(afterOccurredAt).toISOString() !== afterOccurredAt
+        || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(afterEntryRef)) return null;
+    const query = new URLSearchParams({ limit: raw, afterOccurredAt, afterEntryRef });
+    return `?${query.toString()}`;
+  }
+  return null;
+}
 
 const DEFAULT_RELAY_ORIGIN = "https://agent-control.flinkvpn.com";
 
@@ -23,7 +77,8 @@ export function createPortalReadProxyHandler({
 } = {}) {
   return async function portalReadProxyHandler(req, res) {
     const url = new URL(req.url || "/", "http://127.0.0.1");
-    if (!PORTAL_READ_PROXY_PATHS.includes(url.pathname)) {
+    const query = forwardableQuery(url);
+    if (!isPortalReadProxyPath(url.pathname) || query === null) {
       res.writeHead(404, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "not_found" }));
       return;
@@ -48,7 +103,7 @@ export function createPortalReadProxyHandler({
     const relayOrigin = env.PORTAL_READ_RELAY_ORIGIN || DEFAULT_RELAY_ORIGIN;
     let upstream;
     try {
-      upstream = await fetchImpl(`${relayOrigin}${url.pathname}`, {
+      upstream = await fetchImpl(`${relayOrigin}${url.pathname}${query}`, {
         method: "GET",
         headers: {
           authorization,

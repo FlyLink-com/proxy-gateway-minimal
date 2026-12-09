@@ -102,7 +102,7 @@ async function quoteConfirmAndWait(env) {
   assert.equal(q.status, 201);
   const { quote } = await q.json();
   const c = await handleConfirmCheckout(
-    request("/v1/me/checkout/confirm", { quoteRef: quote.ref }, "confirm-key-0001"), env, options);
+    request("/v1/me/checkout/confirm", { quoteRef: quote.quoteRef }, "confirm-key-0001"), env, options);
   assert.equal(c.status, 201);
   const { order } = await c.json();
   await new Promise((resolve) => setTimeout(resolve, 3200)); // cancel window 3s
@@ -123,7 +123,7 @@ test("tick: capture -> entitlement -> desired-state applied -> delivered receipt
     fulfillmentSkippedNoNotifier: false,
   });
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].orderRef, order.ref);
+  assert.equal(calls[0].orderRef, order.orderRef);
   const entitlement = await db.prepare("SELECT * FROM platform_entitlements").first();
   assert.equal(entitlement.account_id, "acct");
   assert.equal(entitlement.plan, "offerv2");
