@@ -830,21 +830,42 @@ export function createHttpUserPortalClient(
       if (cognitoEnabled) {
         // Access-requests (credential delivery) and security state are
         // deliberately not on the Worker read surface; entitlements are.
-        const body = await cognitoReadJson("/api/read/v1/me/entitlements");
-        const requestsBody = await cognitoReadJson("/api/read/v1/me/subscription/requests");
+        // Usage rides the rollup aggregate endpoint: without it the
+        // subscription page has no usage source in flag-on mode, so the
+        // meter would sit at zero forever.
+        const [body, requestsBody, usageBody] = await Promise.all([
+          cognitoReadJson("/api/read/v1/me/entitlements"),
+          cognitoReadJson("/api/read/v1/me/subscription/requests"),
+          cognitoReadJson("/api/read/v1/me/usage"),
+        ]);
         const subscriptionRequests = (Array.isArray(requestsBody.items)
           ? requestsBody.items as Record<string, unknown>[] : [])
           .map((item) => mapAccessRequest(item as never));
+        const usageByEntitlement = new Map<string, Record<string, unknown>>();
+        for (const row of Array.isArray(usageBody.usage)
+          ? usageBody.usage as Record<string, unknown>[] : []) {
+          if (typeof row.entitlementId === "string") {
+            usageByEntitlement.set(row.entitlementId, row);
+          }
+        }
         const rows = Array.isArray(body.entitlements)
           ? body.entitlements as Record<string, unknown>[] : [];
         const accountEntitlements = rows.map((record) => {
           const trafficLimitBytes = Number(record.trafficLimitBytes ?? 0);
           const validUntil = typeof record.validUntil === "string" ? record.validUntil : undefined;
+          const usageRow = typeof record.id === "string"
+            ? usageByEntitlement.get(record.id) : undefined;
           return mapAccountEntitlement({
             ...record,
             usable: record.status === "active" && !!validUntil
               && Date.parse(validUntil) > now().getTime() && trafficLimitBytes > 0,
             quota: { trafficGb: trafficLimitBytes / (1024 ** 3) },
+            ...(usageRow ? { usage: {
+              uploadBytes: usageRow.uploadBytes,
+              downloadBytes: usageRow.downloadBytes,
+              usedBytes: usageRow.totalBytes,
+              updatedAt: usageRow.lastObservedAt,
+            } } : {}),
           });
         });
         return {
