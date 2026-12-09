@@ -504,13 +504,15 @@ export default {
             allowProduction: true,
             productionFlag: "CHECKOUT_WRITE_PRODUCTION_ENABLED",
           });
-          const { runSchedulerTickIsolated } = await import(
+          const { runSchedulerTickIsolated, entitlementEffectNotifier } = await import(
             "./commerce/checkout-entitlement-scheduler-isolated.mjs");
-          // No notifier in production: capture creates the pending
-          // fulfillment command only; subscription delivery is a
-          // separate batch and is never faked as delivered.
+          // Fulfillment delivery: the scheduler claims captured
+          // plan/data-pack commands, generates the entitlement row
+          // (the effect subscription rendering reads) and records
+          // the delivered receipt.
           ctx.waitUntil(runSchedulerTickIsolated({
-            db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode, notifier: null,
+            db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
+            notifier: entitlementEffectNotifier,
           }));
         } catch { /* fail closed: no tick on gate mismatch */ }
       }

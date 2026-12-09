@@ -7,8 +7,8 @@ import {
   handleConfirmCheckout, handleIssueQuote, handleSchedulerTick,
 } from "../src/business-write-routes.mjs";
 import {
-  claimNextFulfillmentCommandIsolated, processFulfillmentCommandIsolated,
-  runSchedulerTickIsolated,
+  claimNextFulfillmentCommandIsolated, entitlementEffectNotifier,
+  processFulfillmentCommandIsolated, runSchedulerTickIsolated,
 } from "../src/commerce/checkout-entitlement-scheduler-isolated.mjs";
 
 globalThis.crypto ??= webcrypto;
@@ -323,4 +323,30 @@ test("isolation marker off: tick fails closed with zero writes", async (t) => {
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_entitlements"), 0);
   const order = await db.prepare("SELECT payment_status FROM platform_coin_commerce_orders").first();
   assert.equal(order.payment_status, "held");
+});
+
+test("subscription_plan command delivers monthly entitlement via effect notifier", async (t) => {
+  const { env, db } = await setup(t);
+  await quoteConfirmAndWait(env);
+  const captureOnly = await runSchedulerTickIsolated({ db, epoch: 3 });
+  assert.equal(captureOnly.capturesProcessed, 1);
+  // Re-shape the captured command into a captured monthly plan order
+  // (50 GB / 30 days), the production shape that stayed pending.
+  await db.prepare(`UPDATE platform_coin_commerce_fulfillment_commands
+    SET payload_json=?`).bind(JSON.stringify({
+      offerVersionRef: "offerv2",
+      delivery: { kind: "subscription_plan", durationDays: 30,
+        monthlyTrafficGb: 50, trafficGb: null, neverExpires: false },
+    })).run();
+  const summary = await runSchedulerTickIsolated(
+    { db, epoch: 3, notifier: entitlementEffectNotifier });
+  assert.equal(summary.commandsClaimed, 1);
+  assert.equal(summary.commandsDelivered, 1);
+  const entitlement = await db.prepare("SELECT * FROM platform_entitlements").first();
+  assert.equal(entitlement.plan, "offerv2");
+  assert.equal(entitlement.status, "active");
+  assert.equal(entitlement.traffic_limit_bytes, 50 * 1024 ** 3);
+  const command = await db.prepare(
+    "SELECT status FROM platform_coin_commerce_fulfillment_commands").first();
+  assert.equal(command.status, "delivered");
 });

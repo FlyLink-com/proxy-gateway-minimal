@@ -195,7 +195,7 @@ export async function claimNextFulfillmentCommandIsolated({
       AND o.account_id=c.account_id AND o.payment_status='captured'
     JOIN platform_accounts a ON a.id=c.account_id AND a.status='active'
     WHERE (c.status='pending' OR (c.status='processing' AND c.lease_until<=${clock}))
-      AND json_extract(c.payload_json,'$.delivery.kind')='data_pack'
+      AND json_extract(c.payload_json,'$.delivery.kind') IN ('data_pack','subscription_plan')
       AND c.command_ref NOT IN (SELECT value FROM json_each(?))
       AND NOT EXISTS(SELECT 1 FROM platform_coin_commerce_fulfillment_commands predecessor
         WHERE predecessor.account_id=c.account_id
@@ -243,17 +243,32 @@ export async function claimNextFulfillmentCommandIsolated({
 
 function validateDelivery(payload, orderOfferVersionRef) {
   const delivery = payload?.delivery;
+  const trafficGb = delivery?.kind === "subscription_plan"
+    ? delivery.monthlyTrafficGb : delivery?.trafficGb;
   if (!payload || payload.offerVersionRef !== orderOfferVersionRef
-      || delivery?.kind !== "data_pack"
-      || !Number.isSafeInteger(delivery.trafficGb)
-      || delivery.trafficGb < 1 || delivery.trafficGb > 100_000
+      || !["data_pack", "subscription_plan"].includes(delivery?.kind)
+      || !Number.isSafeInteger(trafficGb)
+      || trafficGb < 1 || trafficGb > 100_000
       || typeof delivery.neverExpires !== "boolean"
+      || (delivery.kind === "subscription_plan"
+        && (delivery.neverExpires !== false
+          || !Number.isSafeInteger(delivery.durationDays)
+          || delivery.durationDays < 1))
       || !(delivery.durationDays === null
         || (Number.isSafeInteger(delivery.durationDays) && delivery.durationDays >= 1))) {
     reject("fulfillment_payload_invalid");
   }
   return delivery;
 }
+
+// Production delivery effect: the entitlement row generated above is
+// what subscription rendering, usage/quota and metering read in the
+// Worker architecture; there is no separate desired-state push to
+// confirm. Reporting applied here therefore records delivery of the
+// entitlement itself, never a faked edge acknowledgement.
+export const entitlementEffectNotifier = Object.freeze({
+  notify: async () => ({ status: "applied" }),
+});
 
 // Generate (or replay) the entitlement for a claimed command, ask
 // the notifier to push+confirm desired state, then record the
@@ -274,7 +289,8 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
   const delivery = validateDelivery(command.payload, row.offer_version_ref);
   const entitlementRef = digestRef("ent", command.commandRef);
   const effectRef = digestRef("effect", command.commandRef + "\0" + entitlementRef);
-  const trafficLimitBytes = delivery.trafficGb * GIB;
+  const trafficLimitBytes = (delivery.kind === "subscription_plan"
+    ? delivery.monthlyTrafficGb : delivery.trafficGb) * GIB;
   if (!Number.isSafeInteger(trafficLimitBytes)) reject("fulfillment_payload_invalid");
 
   const leaseGuard = `EXISTS(SELECT 1 FROM platform_coin_commerce_fulfillment_commands
@@ -442,9 +458,6 @@ export async function runSchedulerTickIsolated({
   db, epoch, limit = 8, leaseMs = 30_000, notifier = null, receiptCodec = null, gateMode = "synthetic",
 }) {
   await assertIsolated(db, epoch, gateMode);
-  // Money batch: capture leaves the entitlement command pending;
-  // delivery/entitlement generation is the subscription batch.
-  if (gateMode === "production") notifier = null;
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) reject("scheduler_limit_invalid");
   const summary = {
     recoveredHolds: 0, capturesClaimed: 0, capturesProcessed: 0, capturesDeferred: 0,
@@ -486,12 +499,12 @@ export async function runSchedulerTickIsolated({
     const seen = [];
     while (summary.commandsClaimed < limit) {
       const command = await claimNextFulfillmentCommandIsolated({
-        db, epoch, leaseMs, excludeCommandRefs: seen,
+        db, epoch, leaseMs, excludeCommandRefs: seen, gateMode,
       });
       if (!command) break;
       seen.push(command.commandRef);
       summary.commandsClaimed += 1;
-      const result = await processFulfillmentCommandIsolated({ db, epoch, command, notifier });
+      const result = await processFulfillmentCommandIsolated({ db, epoch, command, notifier, gateMode });
       if (result.status === "delivered") summary.commandsDelivered += 1;
       else if (result.status === "failed") summary.commandsFailed += 1;
       else summary.commandsDeferred += 1;
