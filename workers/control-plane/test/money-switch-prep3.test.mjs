@@ -122,7 +122,7 @@ test("legacy load digest is deterministic, labelled and NULL-preserving", async 
     legacyLoadDigest({ ...args, table: "platform_unknown" }),
     /money_digest_mapping_unknown/,
   );
-  assert.equal(Object.keys(MONEY_DIGEST_MAPPINGS).length, 5);
+  assert.equal(Object.keys(MONEY_DIGEST_MAPPINGS).length, 6);
 });
 
 test("receipt read list writes runtime digest and reads legacy too", async () => {
