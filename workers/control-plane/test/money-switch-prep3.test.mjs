@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createRelayMoneyHandler } from "../src/relay-money-handler.mjs";
+import worker from "../src/index.mjs";
 import {
   MONEY_DIGEST_MAPPINGS,
   createMoneyReceiptCodec,
@@ -72,7 +73,7 @@ test("relay handler rejects non-whitelist, query, GET and bad ingress", async ()
   assert.equal(calls, 0);
 });
 
-test("relay callback forwards no authorization", async () => {
+test("relay callback forwards no authorization and needs no ingress key", async () => {
   const seen = [];
   const handler = createRelayMoneyHandler({
     env,
@@ -81,7 +82,6 @@ test("relay callback forwards no authorization", async () => {
   const res = await handler(new Request("https://relay.example.invalid/api/callback/v1/recharge/xsd", {
     method: "POST",
     headers: {
-      "x-flylink-ingress-key": env.AGENT_FRONT_SECRET,
       authorization: "Bearer must-not-forward",
     },
     body: "status=1",
@@ -90,6 +90,15 @@ test("relay callback forwards no authorization", async () => {
   assert.equal(seen[0].url, "https://worker.example.invalid/v1/internal/recharge/callback/xsd");
   assert.equal(seen[0].init.headers.authorization, undefined);
   assert.equal(seen[0].init.headers["content-type"], "application/x-www-form-urlencoded");
+});
+
+test("recharge orders path dispatches POST to creation, not the read 405", async () => {
+  const res = await worker.fetch(new Request(
+    "https://worker.example.invalid/v1/me/recharge/orders",
+    { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+  ), {});
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).error.code, "business_write_not_enabled");
 });
 
 const KEY = "synthetic-money-digest-key-00000001";
