@@ -319,10 +319,14 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
       return yamlResponse(generateClashProxyProvider(scoped, { lifecycle }), tenant, usage);
     }
     if (kind === "profile") {
-      const configured = typeof env.SUBSCRIPTION_PUBLIC_BASE_URL === "string"
-        ? env.SUBSCRIPTION_PUBLIC_BASE_URL.trim().replace(/\/+$/, "") : "";
-      const origin = /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(configured)
-        ? configured : new URL(request.url).origin;
+      let origin = new URL(request.url).origin;
+      try {
+        const configured = new URL(String(env.SUBSCRIPTION_PUBLIC_BASE_URL || "").trim());
+        if (configured.protocol === "https:" && !configured.username
+            && configured.pathname === "/" && !configured.search && !configured.hash) {
+          origin = configured.origin;
+        }
+      } catch { /* keep request origin */ }
       const providerUrl = `${origin}/sub/a/${encodeURIComponent(rawArtifact)}/provider.yaml`;
       return yamlResponse(
         generateClashProviderSubscription(scoped, { providerUrl, lifecycle }), tenant, usage);
