@@ -35,7 +35,8 @@
 // 503 with zero writes. Subscription distribution accepts the
 // production gate behind SUBSCRIPTION_WRITE_PRODUCTION_ENABLED and
 // cumulative metering behind METERING_WRITE_PRODUCTION_ENABLED
-// (both default closed); refund stays synthetic-only.
+// (both default closed); capture-after refund behind
+// REFUND_WRITE_PRODUCTION_ENABLED (default closed).
 // Referral steps
 // and Admin money writes (admin-money-routes.mjs) additionally
 // require REFERRAL_WRITE_PRODUCTION_ENABLED="true" in production
@@ -172,7 +173,7 @@ function domainError(error) {
 // checkout quote/confirm/cancel and scheduler capture still read
 // synthetic fixture access/catalog/grant tables, so they stay
 // synthetic-only rather than reading a second data truth in
-// production. Subscription/refund likewise; referral steps pass
+// production. Subscription likewise; referral steps and refund pass
 // their domain switch as productionFlag.
 async function gateOrResponse(env, allowProduction, productionFlag = null) {
   try {
@@ -431,17 +432,23 @@ export async function handleCreateRechargeOrder(request, env, options) {
 }
 
 // POST /v1/me/checkout/refund { orderRef } — capture-after refund
-// (isolated semantics; entitlement revoked in the same batch).
+// (entitlement revoked in the same batch). Production mode
+// additionally requires REFUND_WRITE_PRODUCTION_ENABLED="true"
+// (default closed) on top of the money gate's production mode +
+// authority/epoch verification.
 export async function handleRefundCheckout(request, env, options) {
-  const gate = await gatedWrite(request, env, options, "orderRef", false);
+  const gate = await gatedWrite(request, env, options, "orderRef", true,
+    "REFUND_WRITE_PRODUCTION_ENABLED");
   if (gate.response) return gate.response;
   try {
     const { refundCapturedOrderIsolated } = await import(
       "./commerce/recharge-referral-refund-isolated.mjs");
     const result = await refundCapturedOrderIsolated({
-      db: env.CONTROL_DB, epoch: gate.epoch, accountId: gate.accountId,
+      db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.gateMode,
+      accountId: gate.accountId,
       orderRef: gate.value, idempotencyKey: gate.idempotencyKey,
       identity: gate.identity,
+      receiptCodec: moneyReceiptCodecFromEnv(env),
     });
     return jsonResponse(200,
       { refund: { ref: result.refundRef, status: result.status } },

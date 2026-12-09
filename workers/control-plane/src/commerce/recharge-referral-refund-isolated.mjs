@@ -1,4 +1,4 @@
-// Recharge / referral / refund isolated slice (synthetic only).
+// Recharge / referral / refund isolated slice.
 //
 // Mirrors BWH semantics where they exist: payment order created ->
 // verified callback -> paid_coins lot credited -> order credited;
@@ -13,7 +13,9 @@
 // the commerce order status untouched, is idempotent by key, and
 // a second refund of the same order under a new key is rejected.
 // Referral reversal is monotonic in cumulative refunded paid
-// units. Nothing here accepts real payment traffic.
+// units. Production entry is per-domain gated in
+// business-write-routes.mjs (refund: REFUND_WRITE_PRODUCTION_ENABLED,
+// default closed); synthetic rehearsal stays marker-bound.
 //
 // Isolation: every entry point requires the D1
 // checkout_candidate_marker synthetic_only row and an epoch-fenced
@@ -998,16 +1000,25 @@ export async function runReferralTickIsolated({
 // conflicts.
 export async function refundCapturedOrderIsolated({
   db, epoch, accountId, orderRef, idempotencyKey, identity = null,
+  gateMode = "synthetic", receiptCodec = null,
 }) {
-  await assertIsolated(db, epoch);
+  await assertIsolated(db, epoch, gateMode);
+  // Production never writes the fixture digest: without the money
+  // receipt codec the refund fails closed before any write.
+  if (gateMode === "production" && !receiptCodec) {
+    reject("receipt_codec_invalid");
+  }
   if (typeof idempotencyKey !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey)) {
     reject("invalid_idempotency_key");
   }
   const requestDigest = digest("refund_order", accountId + "\0" + orderRef);
-  const keyDigestValue = digest("refund_key", idempotencyKey);
+  const keys = await digestKeys(receiptCodec, "refund",
+    "portal:" + accountId, idempotencyKey, "refund_key");
+  const keyDigestValue = keys.write;
   const prior = await db.prepare(
-    "SELECT * FROM platform_coin_commerce_refunds WHERE idempotency_key_digest=?")
-    .bind(keyDigestValue).first().catch(() => null);
+    `SELECT * FROM platform_coin_commerce_refunds
+      WHERE idempotency_key_digest IN (SELECT value FROM json_each(?))`)
+    .bind(keys.readJson).first().catch(() => null);
   if (prior) {
     if (prior.request_digest !== requestDigest) reject("idempotency_key_reused");
     return { refundRef: prior.refund_ref, status: prior.status, replayed: true };
@@ -1046,7 +1057,7 @@ export async function refundCapturedOrderIsolated({
     await f.batch([
       s(`INSERT INTO platform_coin_operation_receipts(operation_ref,wallet_ref,actor_scope,
         operation_type,idempotency_key_digest,request_digest,status,created_at)
-        SELECT ?,?,?,'refund_captured_order',?,CASE WHEN ${markerGuard("synthetic")}
+        SELECT ?,?,?,'refund_captured_order',?,CASE WHEN ${markerGuard(gateMode)}
         AND (${ident.sql})
         AND EXISTS(SELECT 1 FROM platform_coin_commerce_orders
           WHERE order_ref=? AND account_id=? AND payment_status='captured')
@@ -1089,8 +1100,9 @@ export async function refundCapturedOrderIsolated({
   } catch (error) {
     if (error instanceof WriterAuthorityError) throw error;
     const replay = await db.prepare(
-      "SELECT * FROM platform_coin_commerce_refunds WHERE idempotency_key_digest=?")
-      .bind(keyDigestValue).first().catch(() => null);
+      `SELECT * FROM platform_coin_commerce_refunds
+        WHERE idempotency_key_digest IN (SELECT value FROM json_each(?))`)
+      .bind(keys.readJson).first().catch(() => null);
     if (replay && replay.request_digest === requestDigest) {
       return { refundRef: replay.refund_ref, status: replay.status, replayed: true };
     }

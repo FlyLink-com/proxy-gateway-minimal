@@ -35,6 +35,9 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
   "/api/write/v1/me/recharge/orders": Object.freeze({
     workerPath: "/v1/me/recharge/orders", kind: "user_write", method: "POST",
   }),
+  "/api/write/v1/me/checkout/refund": Object.freeze({
+    workerPath: "/v1/me/checkout/refund", kind: "user_write", method: "POST",
+  }),
   "/api/write/v1/me/referral/link": Object.freeze({
     workerPath: "/v1/me/referral/link", kind: "user_write", method: "POST",
   }),
