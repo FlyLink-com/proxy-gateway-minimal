@@ -683,6 +683,30 @@ export async function handleMeteringCumulative(request, env) {
   }
 }
 
+export async function handleMeteringDelta(request, env) {
+  const gate = await internalJson(
+    request, env, "METERING_WRITE_PRODUCTION_ENABLED");
+  if (gate.response) return gate.response;
+  try {
+    const { recordDeltaUsageIsolated } = await import(
+      "./commerce/subscription-metering-isolated.mjs");
+    const result = await recordDeltaUsageIsolated({
+      db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.gateMode,
+      sourceRef: gate.parsed.sourceRef, channelRef: gate.parsed.channelRef,
+      edgeCredentialRef: gate.parsed.edgeCredentialRef,
+      accountId: gate.parsed.accountId, entitlementId: gate.parsed.entitlementId,
+      requestId: gate.parsed.requestId, observedAt: gate.parsed.observedAt,
+      intervalStartedAt: gate.parsed.intervalStartedAt,
+      intervalEndedAt: gate.parsed.intervalEndedAt,
+      uploadBytes: gate.parsed.uploadBytes,
+      downloadBytes: gate.parsed.downloadBytes,
+    });
+    return jsonResponse(200, { metering: result });
+  } catch (error) {
+    return domainError(error);
+  }
+}
+
 // POST /v1/internal/recharge/callback/xsd — XSD provider callback
 // entering the Worker through the controlled relay entry (money
 // batch). Production gate (or synthetic for rehearsal), XSD MD5

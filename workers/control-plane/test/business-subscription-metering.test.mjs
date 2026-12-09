@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import { fixture } from "./fixtures/checkout-fixture.mjs";
 import { splitMigrationStatements } from "./helpers.mjs";
 import {
-  handleMeteringCumulative, handleSubscriptionDistribute,
+  handleMeteringCumulative, handleMeteringDelta, handleSubscriptionDistribute,
   handleSubscriptionLease, handleSubscriptionReceipt,
 } from "../src/business-write-routes.mjs";
 import {
@@ -345,4 +345,47 @@ test("production metering gate: flag default closed, rollup-derived scope, quota
   assert.equal(pruned.deleted, 1);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_rollups"), 1);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_counter_cursors"), 1);
+});
+
+test("production delta metering: sample+rollup once, replay idempotent, scope denied", async (t) => {
+  const { db, env } = await setup(t);
+  const now = new Date().toISOString();
+  await db.batch([
+    db.prepare(`INSERT INTO platform_usage_rollups VALUES
+      ('cred1','acct','ent1','req1','chan1',400,500,900,?,?)`).bind(now, now),
+    db.prepare("DELETE FROM checkout_candidate_marker"),
+  ]);
+  const openEnv = {
+    ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true",
+    MONEY_PAYMENT_PROVIDER: "xsd",
+    METERING_WRITE_PRODUCTION_ENABLED: "true",
+  };
+  const body = {
+    sourceRef: "hysteria2_traffic_stats", channelRef: "chan1",
+    edgeCredentialRef: "cred1", accountId: "acct", entitlementId: "ent1",
+    requestId: "req1", observedAt: "2026-12-09T00:01:00.000Z",
+    intervalStartedAt: "2026-12-09T00:00:00.000Z",
+    intervalEndedAt: "2026-12-09T00:01:00.000Z",
+    uploadBytes: 100, downloadBytes: 200,
+  };
+  const res = await handleMeteringDelta(
+    req("/v1/internal/metering/delta", body, "metering-delta-0001"), openEnv);
+  assert.equal(res.status, 200, await res.clone().text());
+  const metering = (await res.json()).metering;
+  assert.equal(metering.status, "calculated");
+  assert.equal(metering.inserted, true);
+  assert.equal(metering.usedBytes, 1200);
+  assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 1);
+  const replay = await handleMeteringDelta(
+    req("/v1/internal/metering/delta", body, "metering-delta-0002"), openEnv);
+  assert.equal((await replay.json()).metering.status, "already_recorded");
+  assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 1);
+  const denied = await handleMeteringDelta(
+    req("/v1/internal/metering/delta",
+      { ...body, accountId: "other", observedAt: "2026-12-09T00:02:00.000Z" },
+      "metering-delta-0003"), openEnv);
+  assert.equal(denied.status, 403);
+  assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 1);
 });
