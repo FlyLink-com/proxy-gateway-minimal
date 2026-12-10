@@ -503,74 +503,103 @@ export function createAgentClient({
       // server-side claim instead of leasing a duplicate. lastClaim
       // is deliberately separate from pendingClaim: a completed claim
       // is not pending work for epoch reconciliation.
-      const reusableClaim = state.pendingClaim ?? state.lastClaim;
+      let reusableClaim = state.pendingClaim ?? state.lastClaim;
       let claimIdempotencyKey = reusableClaim?.idempotencyKey;
       let claimEpoch = reusableClaim?.writerEpoch;
       let desired;
-      try {
-        if (
-          typeof claimIdempotencyKey !== "string"
-          || !claimKeyPattern.test(claimIdempotencyKey)
-          || reusableClaim?.scopeFingerprint !== claimScopeFingerprint
-        ) {
-          claimEpoch = writerEpochForwarding ? coordinatorWriterEpoch() : undefined;
-          claimIdempotencyKey = "claim:" + nodeRef + ":" + randomUUID();
-          state = {
-            ...state,
-            lastClaim: null,
-            pendingClaim: {
-              idempotencyKey: claimIdempotencyKey,
-              scopeFingerprint: claimScopeFingerprint,
-              ...(writerEpochForwarding ? { writerEpoch: claimEpoch } : {}),
-            },
-          };
-          try {
-            await stateStore.save(state);
-          } catch (error) {
+      // The server claim lease is bounded (120s) while the poll timer
+      // runs every 60s, so a reused lastClaim is guaranteed to expire
+      // on roughly every third cycle. claim_expired is the server
+      // explicitly asking for a new claim key, so mint one and retry
+      // the fetch once in the same cycle instead of failing the cycle
+      // (exit 3) and waiting for the next timer tick. A second
+      // claim_expired in the same cycle still returns retry_later:
+      // exactly one in-cycle retry, never a loop.
+      for (let claimAttempt = 0; ; claimAttempt += 1) {
+        try {
+          if (
+            typeof claimIdempotencyKey !== "string"
+            || !claimKeyPattern.test(claimIdempotencyKey)
+            || reusableClaim?.scopeFingerprint !== claimScopeFingerprint
+          ) {
+            claimEpoch = writerEpochForwarding ? coordinatorWriterEpoch() : undefined;
+            claimIdempotencyKey = "claim:" + nodeRef + ":" + randomUUID();
+            state = {
+              ...state,
+              lastClaim: null,
+              pendingClaim: {
+                idempotencyKey: claimIdempotencyKey,
+                scopeFingerprint: claimScopeFingerprint,
+                ...(writerEpochForwarding ? { writerEpoch: claimEpoch } : {}),
+              },
+            };
+            try {
+              await stateStore.save(state);
+            } catch (error) {
+              return {
+                status: "retry_later",
+                stage: "state",
+                error: String(error?.message ?? error),
+              };
+            }
+          }
+          desired = await transport.fetchDesiredState({
+            nodeRef,
+            channelRefs,
+            headers: buildHeaders(claimEpoch),
+            idempotencyKey: claimIdempotencyKey,
+          });
+          break;
+        } catch (error) {
+          // Keep the persisted claim key and epoch after authority errors.
+          // A later cycle may replay them only if the coordinator agrees.
+          const writerCode = writerErrorCode(error);
+          if (writerCode) {
             return {
               status: "retry_later",
-              stage: "state",
+              stage: "fetch",
+              code: writerCode,
               error: String(error?.message ?? error),
             };
           }
-        }
-        desired = await transport.fetchDesiredState({
-          nodeRef,
-          channelRefs,
-          headers: buildHeaders(claimEpoch),
-          idempotencyKey: claimIdempotencyKey,
-        });
-      } catch (error) {
-        // Keep the persisted claim key and epoch after authority errors.
-        // A later cycle may replay them only if the coordinator agrees.
-        const writerCode = writerErrorCode(error);
-        if (writerCode) {
-          return {
-            status: "retry_later",
-            stage: "fetch",
-            code: writerCode,
-            error: String(error?.message ?? error),
-          };
-        }
-        if (error?.code === "claim_expired" || error?.statusCode === 410) {
-          state = { ...state, pendingClaim: null, lastClaim: null };
-          try {
-            await stateStore.save(state);
-          } catch (saveError) {
+          // Only claim_expired (or a legacy bare 410 with no code at
+          // all) means the claim lease is gone. A coded non-claim 410
+          // such as desired_state_expired must not clear the claim,
+          // retry with a fresh key, or be masked as claim_expired.
+          if (
+            error?.code === "claim_expired"
+            || (error?.statusCode === 410 && !error?.code)
+          ) {
+            state = { ...state, pendingClaim: null, lastClaim: null };
+            try {
+              await stateStore.save(state);
+            } catch (saveError) {
+              return {
+                status: "retry_later",
+                stage: "state",
+                error: String(saveError?.message ?? saveError),
+              };
+            }
+            if (claimAttempt === 0) {
+              reusableClaim = null;
+              claimIdempotencyKey = undefined;
+              claimEpoch = undefined;
+              continue;
+            }
             return {
               status: "retry_later",
-              stage: "state",
-              error: String(saveError?.message ?? saveError),
+              stage: "claim",
+              code: "claim_expired",
+              error: String(error?.message ?? error),
             };
           }
           return {
             status: "retry_later",
-            stage: "claim",
-            code: "claim_expired",
+            stage: "fetch",
+            ...(typeof error?.code === "string" && error.code ? { code: error.code } : {}),
             error: String(error?.message ?? error),
           };
         }
-        return { status: "retry_later", stage: "fetch", error: String(error?.message ?? error) };
       }
 
       try {

@@ -254,7 +254,11 @@ test("S8: applied then unchanged reuses one claim; no duplicate leased claim", a
   assert.equal(calls.apply, 1);
 });
 
-test("S8: after claim_expired the next cycle leases a fresh claim and applies the new generation", async () => {
+test("S8: claim_expired leases a fresh claim in the same cycle and applies the new generation", async () => {
+  // The server claim lease (120s) is shorter than two poll intervals
+  // (60s timer), so a reused lastClaim expires on roughly every third
+  // cycle. That must not fail the cycle: the server's 410 asks for a
+  // new claim key, so the client mints one and retries immediately.
   const claims = new Map();
   let generation = "gen-1";
   let expireNextReplay = false;
@@ -275,12 +279,197 @@ test("S8: after claim_expired the next cycle leases a fresh claim and applies th
   assert.equal((await client.runOnce()).status, "applied");
   generation = "gen-2";
   expireNextReplay = true;
-  const expired = await client.runOnce();
-  assert.equal(expired.status, "retry_later");
-  assert.equal(expired.code, "claim_expired");
-  assert.equal((await client.runOnce()).status, "applied");
+  const recovered = await client.runOnce();
+  assert.equal(recovered.status, "applied", "claim_expired must recover in-cycle, not retry_later");
   assert.equal(claims.size, 2);
   assert.equal(calls.apply, 2);
+});
+
+test("S8: a second claim_expired in one cycle still returns retry_later (one retry only)", async () => {
+  let fetches = 0;
+  const transport = {
+    async fetchDesiredState() {
+      fetches += 1;
+      throw Object.assign(new Error("claim lease expired"), { code: "claim_expired", statusCode: 410 });
+    },
+    async submitReceipt() {},
+  };
+  const { client, calls } = makeClient({ transport });
+  const result = await client.runOnce();
+  assert.equal(result.status, "retry_later");
+  assert.equal(result.stage, "claim");
+  assert.equal(result.code, "claim_expired");
+  assert.equal(fetches, 2, "exactly one in-cycle fresh-claim retry, never a loop");
+  assert.equal(calls.apply, 0);
+});
+
+test("S8: real-clock lease expiry drives 410 then same-cycle recovery (scaled lease, real waiting)", async () => {
+  // No fake clock and no boolean expiry switch: the stub server leases
+  // against the real wall clock (lease_until <= now, mirroring
+  // workers/control-plane/src/agent-protocol.mjs) and the test really
+  // sleeps between polls. The lease/poll ratio is scaled down from
+  // production (120s lease / 60s timer) to 750ms / 400ms so the whole
+  // path runs in under a second: poll 1 mints, poll 2 reuses inside
+  // the lease, poll 3 replays after real expiry, gets the 410, and
+  // must recover with a fresh claim in that same cycle.
+  const leaseMs = 750;
+  const pollMs = 400;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const claims = new Map(); // idempotencyKey -> { envelope, leaseUntil }
+  const fetches = []; // { key, at, outcome }
+  let generation = "gen-1";
+  const transport = {
+    async fetchDesiredState({ idempotencyKey }) {
+      const at = Date.now();
+      const existing = claims.get(idempotencyKey);
+      if (existing && existing.leaseUntil <= at) {
+        fetches.push({ key: idempotencyKey, at, outcome: "claim_expired" });
+        throw Object.assign(new Error("claim lease expired"), { code: "claim_expired", statusCode: 410 });
+      }
+      if (!existing) {
+        claims.set(idempotencyKey, {
+          envelope: makeDesired({ generation }),
+          leaseUntil: at + leaseMs,
+        });
+      }
+      fetches.push({ key: idempotencyKey, at, outcome: existing ? "replay" : "leased" });
+      return claims.get(idempotencyKey).envelope;
+    },
+    async submitReceipt() {},
+  };
+  const { client, calls } = makeClient({ transport });
+  const startedAt = Date.now();
+  assert.equal((await client.runOnce()).status, "applied");
+  await sleep(pollMs);
+  assert.equal((await client.runOnce()).status, "unchanged", "reuse inside the real lease must replay");
+  generation = "gen-2";
+  await sleep(pollMs);
+  const recovered = await client.runOnce();
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(recovered.status, "applied", "real expiry must recover in-cycle, not retry_later");
+  assert.ok(elapsedMs >= 2 * pollMs, `test must really wait (elapsed ${elapsedMs}ms)`);
+  assert.deepEqual(
+    fetches.map((f) => f.outcome),
+    ["leased", "replay", "claim_expired", "leased"],
+  );
+  assert.equal(fetches[2].key, fetches[0].key, "the doomed fetch replays the original claim key");
+  assert.ok(
+    fetches[2].at - fetches[0].at >= leaseMs,
+    `410 must follow real lease expiry (age ${fetches[2].at - fetches[0].at}ms >= ${leaseMs}ms)`,
+  );
+  assert.ok(fetches[1].at - fetches[0].at < leaseMs, "the unchanged poll must land inside the lease");
+  assert.notEqual(fetches[3].key, fetches[0].key, "recovery must mint a fresh claim key");
+  assert.equal(claims.size, 2);
+  assert.equal(calls.apply, 2);
+});
+
+test("S8: a coded non-claim 410 (desired_state_expired) must not trigger a fresh-claim retry", async () => {
+  // The desired-state endpoint's other 410 (desired_state_expired,
+  // agent-protocol.mjs) is not claim expiry: the client must not
+  // clear the claim, retry with a fresh key, or mask the real code
+  // as "claim_expired". Only claim_expired (or a legacy bare 410
+  // with no code, covered below) triggers the in-cycle recovery.
+  let fetches = 0;
+  const transport = {
+    async fetchDesiredState() {
+      fetches += 1;
+      throw Object.assign(new Error("active desired state has expired"), {
+        code: "desired_state_expired",
+        statusCode: 410,
+      });
+    },
+    async submitReceipt() {},
+  };
+  const { client, calls } = makeClient({ transport });
+  const result = await client.runOnce();
+  assert.equal(fetches, 1, "a non-claim 410 must not be retried with a fresh claim");
+  assert.equal(result.status, "retry_later");
+  assert.equal(result.code, "desired_state_expired", "the real 410 code must not be masked as claim_expired");
+  assert.equal(calls.apply, 0);
+});
+
+test("S8: a bare 410 without an error code still recovers in-cycle (legacy fallback)", async () => {
+  // Characterization of the current fallback: a 410 carrying no code
+  // at all is treated as claim expiry. If the coded-410 fix above
+  // decides to require the code unconditionally, this test is the
+  // explicit decision point to update.
+  let fetches = 0;
+  const transport = {
+    async fetchDesiredState() {
+      fetches += 1;
+      if (fetches === 1) {
+        throw Object.assign(new Error("gone"), { statusCode: 410 });
+      }
+      return makeDesired({ generation: "gen-1" });
+    },
+    async submitReceipt() {},
+  };
+  const { client } = makeClient({ transport });
+  assert.equal((await client.runOnce()).status, "applied");
+  assert.equal(fetches, 2);
+});
+
+test("S8: steady-state 410 frequency at 120s lease / 60s poll (counting model)", async () => {
+  // Counting model only — the real-clock path is proven above. Here
+  // the stub server clock advances exactly one 60s poll interval per
+  // cycle against the production 120s lease (lease_until <= now) to
+  // quantify how often the doomed fetch happens in steady state:
+  // mint at t=0, replay at t=60, expired at t=120 (fresh mint in the
+  // same cycle), replay at t=180, expired at t=240, ... So after the
+  // first cycle a 410 lands in every second cycle, not every third:
+  // 31 cycles => 15 doomed fetches, 46 fetches total, 16 leased
+  // claims, and no failed cycle.
+  const leaseMs = 120_000;
+  const pollMs = 60_000;
+  const cycles = 31;
+  let serverNow = 0;
+  let expiredCount = 0;
+  let fetchCount = 0;
+  const claims = new Map();
+  const transport = {
+    async fetchDesiredState({ idempotencyKey }) {
+      fetchCount += 1;
+      const existing = claims.get(idempotencyKey);
+      if (existing && existing.leaseUntil <= serverNow) {
+        expiredCount += 1;
+        throw Object.assign(new Error("claim lease expired"), { code: "claim_expired", statusCode: 410 });
+      }
+      if (!existing) {
+        claims.set(idempotencyKey, {
+          envelope: makeDesired({ generation: "gen-1" }),
+          leaseUntil: serverNow + leaseMs,
+        });
+      }
+      return claims.get(idempotencyKey).envelope;
+    },
+    async submitReceipt() {},
+  };
+  const innerStore = createMemoryStateStore();
+  let stateSaves = 0;
+  const stateStore = {
+    load: () => innerStore.load(),
+    async save(state) {
+      stateSaves += 1;
+      await innerStore.save(state);
+    },
+  };
+  const { client, calls } = makeClient({ transport, stateStore });
+  const statuses = [];
+  for (let cycle = 0; cycle < cycles; cycle += 1) {
+    statuses.push((await client.runOnce()).status);
+    serverNow += pollMs;
+  }
+  assert.equal(statuses[0], "applied");
+  assert.ok(statuses.slice(1).every((s) => s === "unchanged"), "no cycle may fail on the doomed 410");
+  assert.equal(expiredCount, 15, "one doomed 410 in every second cycle after the first");
+  assert.equal(fetchCount, cycles + expiredCount, "each 410 costs exactly one extra fetch");
+  assert.equal(claims.size, 16, "one leased claim per two cycles");
+  assert.equal(calls.apply, 1);
+  // State writes: applied mint cycle = pending save + applied-state
+  // save + receipt-clear save (3), replay cycle = settle save (1),
+  // expiry cycle = clear save + pending save + settle save (3).
+  // 31 cycles = 1 applied + 15 replay + 15 expiry.
+  assert.equal(stateSaves, 3 + 15 * 1 + 15 * 3);
 });
 
 // --- AGT-POLL-5: idempotent receipts ---
