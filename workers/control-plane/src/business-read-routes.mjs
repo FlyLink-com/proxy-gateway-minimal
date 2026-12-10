@@ -20,6 +20,7 @@ import { AccountRepository } from "./repositories/account-repository.mjs";
 import { IdentityBindingRepository } from "./repositories/identity-binding-repository.mjs";
 import { projectOfferRow as projectCatalogOfferRow } from "./write-response-projection.mjs";
 import { cycleUsageFromRollup } from "../../../server/services/platform/usage-billing-cycle.mjs";
+import { currentReferralPolicy } from "./referral-policy.mjs";
 
 function jsonResponse(status, body) {
   return new Response(JSON.stringify(body), {
@@ -491,11 +492,17 @@ export async function handleMyReferralProfile(request, env, options) {
       .bind(auth.account.id).first();
     // Mirrors BWH profile(): no profile yet is eligible with no link;
     // creating the link stays a business write and is not mounted here.
-    // Policy/attribution config is not D1-projected in this batch.
+    // The strict client contract requires policy/attributionDays on
+    // every profile read (same current-policy truth as POST link);
+    // no current policy projects as null/null, never omitted fields.
+    const policy = await currentReferralPolicy(
+      env.CONTROL_DB, new Date().toISOString());
     return jsonResponse(200, {
       profile: {
         eligible: row?.status !== "disabled",
         linkPath: row?.status === "active" ? `/r/${row.code}` : null,
+        policy,
+        attributionDays: policy?.attributionDays ?? null,
       },
     });
   });
