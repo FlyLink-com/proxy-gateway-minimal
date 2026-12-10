@@ -67,6 +67,7 @@ import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder,
 import { handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptionToken } from "./subscription-runtime-routes.mjs";
 import { handleGenerateSubscriptionLink, handleMySubscriptionRequests, handleResetSubscriptionLink, handleRevealSubscriptionLink, handleCredentialMaterialSync } from "./portal-subscription-routes.mjs";
 import { handleRegistrationProvision } from "./registration-routes.mjs";
+import { handleAdminBackend } from "./admin-backend-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -326,6 +327,15 @@ export default {
       if (pathname === "/v1/auth/admin/identity") return await getAdminSession(request, env);
       if (pathname === "/v1/auth/admin/session") return await getAdminSession(request, env);
       if (pathname === "/v1/auth/admin/logout") return await logoutAdminSession(request, env);
+      // Admin backend surface the Admin frontend calls (/api/admin/*,
+      // /api/admin-auth/*), served from D1 behind authenticateAdmin.
+      // Writes stay behind the business write gate + per-domain switch
+      // (default closed); mounting the routes deploys nothing by itself.
+      if (pathname === "/api/admin" || pathname.startsWith("/api/admin/")
+          || pathname === "/api/admin-auth/session"
+          || pathname === "/api/admin-auth/logout") {
+        return await handleAdminBackend(request, env, undefined);
+      }
       // Worker business takeover (read skeleton): Cognito serves the
       // Worker directly; no BWH identity route. Read-only projections
       // for the bound account; no business write path is mounted here.

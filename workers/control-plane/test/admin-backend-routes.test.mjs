@@ -1,0 +1,426 @@
+// Admin backend Worker routes (/api/admin/*, /api/admin-auth/*) against
+// a real Miniflare D1 with the real migrations applied. Session is
+// injected (sessionValidator); writes run in synthetic_only gate mode
+// through the epoch-fenced batch. No deployment, no remote resources.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { Miniflare } from "miniflare";
+import { splitMigrationStatements } from "./helpers.mjs";
+import { handleAdminBackend } from "../src/admin-backend-routes.mjs";
+
+const NOW = Date.parse("2026-12-10T12:00:00.000Z");
+const MIGRATIONS = [
+  "0001_accounts_slice.sql", "0002_write_idempotency.sql",
+  "0003_agent_protocol_slice.sql", "0004_identity_bindings_slice.sql",
+  "0005_writer_authority_guard_slice.sql",
+  "0006_writer_authority_insert_guard_slice.sql",
+  "0007_c1_delta_progress_guard_slice.sql",
+  "0008_cognito_identity_bindings_slice.sql",
+  "0009_subscription_metering_slice.sql",
+  "0010_subscription_runtime_distribution.sql",
+  "0011_admin_cognito_binding_per_surface.sql",
+  "0013_usage_rollup_cycle_baseline.sql",
+  "0014_admin_supply_desired.sql",
+];
+
+// Tables the production D1 carries from the data load but that have no
+// Worker migration; minimal columns the admin routes actually read.
+const FIXTURE_DDL = [
+  `CREATE TABLE checkout_candidate_marker (
+     singleton INTEGER PRIMARY KEY, mode TEXT NOT NULL)`,
+  `INSERT INTO checkout_candidate_marker VALUES (1, 'synthetic_only')`,
+  `CREATE TABLE platform_entitlements (
+     id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT, status TEXT,
+     valid_from TEXT, valid_until TEXT, max_devices INTEGER,
+     traffic_limit_bytes INTEGER, created_at TEXT, updated_at TEXT)`,
+  `CREATE TABLE platform_coin_wallets (
+     wallet_ref TEXT PRIMARY KEY, account_id TEXT NOT NULL,
+     status TEXT NOT NULL, version INTEGER NOT NULL)`,
+  `CREATE TABLE platform_coin_lots (
+     lot_ref TEXT PRIMARY KEY, wallet_ref TEXT NOT NULL, coin_type TEXT,
+     available_units INTEGER NOT NULL DEFAULT 0,
+     pending_units INTEGER NOT NULL DEFAULT 0,
+     held_units INTEGER NOT NULL DEFAULT 0,
+     expires_at TEXT, source_type TEXT)`,
+  `CREATE TABLE platform_coin_ledger_entries (
+     entry_ref TEXT PRIMARY KEY, wallet_ref TEXT NOT NULL, lot_ref TEXT,
+     operation TEXT, amount_units INTEGER, occurred_at TEXT, source_type TEXT)`,
+  `CREATE TABLE platform_payment_orders (
+     payment_order_ref TEXT PRIMARY KEY, account_id TEXT, status TEXT,
+     amount_minor INTEGER, currency TEXT, currency_exponent INTEGER,
+     created_at TEXT)`,
+  `CREATE TABLE platform_coin_commerce_offer_versions (
+     offer_version_ref TEXT PRIMARY KEY, delivery_kind TEXT)`,
+  `CREATE TABLE platform_coin_commerce_orders (
+     order_ref TEXT PRIMARY KEY, account_id TEXT, payment_status TEXT,
+     amount_units INTEGER, offer_version_ref TEXT, created_at TEXT)`,
+  `CREATE TABLE platform_referral_bindings (
+     account_id TEXT PRIMARY KEY, referrer_id TEXT, registered_at TEXT)`,
+  `CREATE TABLE platform_referral_origins (account_id TEXT PRIMARY KEY)`,
+  `CREATE TABLE platform_referral_policies (
+     effective_at TEXT, policy_json TEXT)`,
+];
+
+const SEED = [
+  `INSERT INTO platform_accounts VALUES
+     ('acct-1','owner-1','active','2026-12-09T08:00:00.000Z','2026-12-09T08:00:00.000Z',
+      '{"registrationSource":"self_service_portal","loginRef":"user@example.com"}'),
+     ('acct-2','owner-2','suspended','2026-12-08T08:00:00.000Z','2026-12-08T08:00:00.000Z','{}')`,
+  `INSERT INTO subscription_tenants
+     (id,display_name,status,expires_at,node_id,credential_mode,token_hash,token_prefix,created_at,updated_at)
+   VALUES
+     ('t1','T1','active','2027-01-01T00:00:00.000Z','n1','shared-node','h1','p1','2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z'),
+     ('t2','T2','active','2026-12-15T00:00:00.000Z','n1','shared-node','h2','p2','2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z'),
+     ('t3','T3','disabled','2027-01-01T00:00:00.000Z','n1','shared-node','h3','p3','2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z'),
+     ('t4','T4','active','2026-12-01T00:00:00.000Z','n1','shared-node','h4','p4','2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z')`,
+  `INSERT INTO platform_entitlements VALUES
+     ('ent-1','acct-1','monthly_basic','active','2026-12-01T00:00:00.000Z','2027-01-01T00:00:00.000Z',3,1073741824,'2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z'),
+     ('ent-2','acct-2','yearly','suspended','2026-12-01T00:00:00.000Z','2027-12-01T00:00:00.000Z',5,0,'2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z')`,
+  `INSERT INTO platform_usage_rollups
+     (edge_credential_ref,account_id,entitlement_id,request_id,channel_ref,upload_bytes,download_bytes,total_bytes,last_observed_at,updated_at)
+   VALUES ('cred-1','acct-1','ent-1','req-1','channel-vultr-a-vless-reality-tcp',100,200,300,'2026-12-10T10:30:00.000Z','2026-12-10T10:30:00.000Z')`,
+  `INSERT INTO platform_usage_samples
+     (id,source_ref,channel_ref,edge_credential_ref,account_id,entitlement_id,request_id,observed_at,interval_started_at,interval_ended_at,upload_bytes,download_bytes,total_bytes,sample_digest,created_at)
+   VALUES ('s1','full_metering_xray_cumulative_v1','channel-vultr-a-vless-reality-tcp','cred-1','acct-1','ent-1','req-1','2026-12-10T10:30:00.000Z','2026-12-10T10:00:00.000Z','2026-12-10T10:30:00.000Z',100,200,300,'digest-1','2026-12-10T10:30:00.000Z')`,
+  `INSERT INTO platform_coin_wallets VALUES ('wallet-1','acct-1','active',3)`,
+  `INSERT INTO platform_coin_lots VALUES
+     ('lot-paid','wallet-1','paid_coins',500,0,0,NULL,'verified_payment_capture'),
+     ('lot-bonus','wallet-1','bonus_coins',100,0,0,'2027-06-01T00:00:00.000Z','portal_registration_welcome_bonus'),
+     ('lot-reward','wallet-1','reward_coins',50,0,0,NULL,'portal_first_recharge_reward')`,
+  `INSERT INTO platform_coin_ledger_entries VALUES
+     ('entry-1','wallet-1','lot-paid','credit',500,'2026-12-09T10:00:00.000Z','verified_payment_capture'),
+     ('entry-2','wallet-1','lot-paid','held_to_consumed',20,'2026-12-10T09:00:00.000Z','spend')`,
+  `INSERT INTO platform_payment_orders VALUES
+     ('pay-1','acct-1','paid',1999,'USD',2,'2026-12-09T10:00:00.000Z')`,
+  `INSERT INTO platform_coin_commerce_offer_versions VALUES ('ver-1','subscription_plan')`,
+  `INSERT INTO platform_coin_commerce_orders VALUES
+     ('ord-1','acct-1','paid',300,'ver-1','2026-12-09T11:00:00.000Z')`,
+  `INSERT INTO platform_referral_bindings VALUES ('acct-2','acct-1','2026-12-08T10:00:00.000Z')`,
+  `INSERT INTO platform_referral_origins VALUES ('acct-2')`,
+  `INSERT INTO platform_referral_policies VALUES
+     ('2026-12-01T00:00:00.000Z','{"rateBps":1000,"effectiveAt":"2026-12-01T00:00:00.000Z"}')`,
+  // Writer authority: BWH_ACTIVE epoch1 -> FROZEN epoch2 -> D1_ACTIVE epoch3.
+  `UPDATE platform_writer_authority SET phase='FROZEN', epoch=2, changed_at='2026-12-10T00:00:00.000Z' WHERE singleton=1`,
+  `UPDATE platform_writer_authority SET authority='D1', phase='D1_ACTIVE', epoch=3, changed_at='2026-12-10T00:00:00.000Z' WHERE singleton=1`,
+];
+
+async function setup() {
+  const mf = new Miniflare({
+    modules: true,
+    script: "export default { fetch() { return new Response('ok'); } };",
+    d1Databases: ["CONTROL_DB"],
+  });
+  const db = await mf.getD1Database("CONTROL_DB");
+  try {
+  for (const name of MIGRATIONS) {
+    const sql = await readFile(new URL(`../migrations/${name}`, import.meta.url), "utf8");
+    const statements = splitMigrationStatements(sql);
+    await db.batch(statements.map((s) => db.prepare(s)));
+  }
+  await db.batch([...FIXTURE_DDL, ...SEED].map((s) => db.prepare(s)));
+  } catch (error) {
+    await mf.dispose();
+    throw error;
+  }
+  const env = {
+    CONTROL_DB: db,
+    BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+    THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: "ab".repeat(32),
+    SUBSCRIPTION_PROXY_CONFIG_JSON: JSON.stringify({
+      servers: [
+        { name: "Tokyo Node 1", protocol: "vless", countryCode: "JP", host: "jp.example.com", port: 443 },
+        { name: "SG Node 1", protocol: "hysteria2", countryCode: "SG", host: "sg.example.com", port: 443 },
+      ],
+    }),
+  };
+  const actor = {
+    subject: "admin-subject-1", accountRef: "cognito-admin:admin-subject-1",
+    scopes: ["admin"], authTime: Math.floor(NOW / 1000) - 60,
+    expiresAt: Math.floor(NOW / 1000) + 3600,
+  };
+  const options = { now: NOW, sessionValidator: async () => ({ actor }) };
+  const call = async (path, init = {}, envOverride, optionsOverride) => {
+    const response = await handleAdminBackend(
+      new Request(`https://admin.test${path}`, init),
+      envOverride ?? env,
+      optionsOverride ?? options,
+    );
+    return { status: response.status, body: await response.json() };
+  };
+  return { mf, db, env, options, call };
+}
+
+test("unauthenticated is 401, session shape, logout", async (t) => {
+  const { mf, call } = await setup();
+  t.after(() => mf.dispose());
+  const denied = await call("/api/admin/overview", {}, undefined, {
+    now: NOW,
+    sessionValidator: async () => ({
+      response: new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }),
+    }),
+  });
+  assert.equal(denied.status, 401);
+  const session = await call("/api/admin-auth/session");
+  assert.equal(session.status, 200);
+  assert.equal(session.body.authenticated, true);
+  assert.equal(session.body.session.authMethod, "totp");
+  assert.equal(session.body.session.status, "active");
+  assert.equal(session.body.mfaFresh, true);
+  const logout = await call("/api/admin-auth/logout", { method: "POST" });
+  assert.deepEqual(logout.body, { loggedOut: true, ok: true });
+  const unknown = await call("/api/admin/nope");
+  assert.equal(unknown.status, 404);
+});
+
+test("overview and dashboard summary are honest about missing sources", async (t) => {
+  const { mf, call } = await setup();
+  t.after(() => mf.dispose());
+  const overview = await call("/api/admin/overview");
+  assert.equal(overview.status, 200);
+  assert.deepEqual(overview.body.counts, {
+    total: 4, active: 1, expiring: 1, disabledOrExpired: 2,
+  });
+  assert.deepEqual(overview.body.nodes, []);
+  assert.equal(overview.body.distribution.ready, false);
+  const dash = await call("/api/admin/operations/dashboard-summary");
+  assert.equal(dash.status, 200);
+  assert.equal(dash.body.schemaVersion, "operations-dashboard-summary/v1");
+  assert.equal(dash.body.freshness, "partial");
+  assert.equal(dash.body.data.subscriptions.total, 4);
+  assert.equal(dash.body.data.registrationGrowth.availability, "ready");
+  assert.equal(dash.body.data.registrationGrowth.registeredCount, 1);
+  assert.equal(dash.body.data.registrationGrowth.otherCreatedCount, 1);
+  assert.equal(dash.body.data.trafficCollector.availability, "not_connected");
+  assert.equal(dash.body.data.platformHealth.availability, "not_connected");
+  assert.ok(dash.body.warnings.some((w) => w.code === "source_partial"));
+});
+
+test("platform accounts, entitlements, usage monitor, collector", async (t) => {
+  const { mf, call } = await setup();
+  t.after(() => mf.dispose());
+  const accounts = await call("/api/admin/platform/accounts");
+  assert.equal(accounts.status, 200);
+  assert.equal(accounts.body.items.length, 2);
+  const first = accounts.body.items.find((i) => i.id === "acct-1");
+  assert.equal(first.entitlementCount, 1);
+  assert.equal(first.usableEntitlementCount, 1);
+  assert.equal(first.email, "u***@example.com");
+  const ents = await call("/api/admin/platform/entitlements?accountId=acct-1");
+  assert.equal(ents.body.items.length, 1);
+  assert.equal(ents.body.items[0].usable, true);
+  assert.equal(ents.body.items[0].plan, "monthly_basic");
+  const monitor = await call("/api/admin/platform/subscription-usage-monitor");
+  assert.equal(monitor.status, 200);
+  const item = monitor.body.monitor.items.find((i) => i.entitlementId === "ent-1");
+  assert.equal(item.usedBytes, 300);
+  assert.equal(item.usageStatus, "measured");
+  const idle = monitor.body.monitor.items.find((i) => i.entitlementId === "ent-2");
+  assert.equal(idle.usageStatus, "not_collected");
+  assert.equal(monitor.body.monitor.series.points.length, 1);
+  const collector = await call("/api/admin/platform/traffic-collector-status");
+  assert.equal(collector.body.collectorStatus.availability, "not_configured");
+  assert.deepEqual(collector.body.collectorStatus.collectors, []);
+});
+
+test("user monitor growth, accounts, coins, traffic, ledger summary", async (t) => {
+  const { mf, call } = await setup();
+  t.after(() => mf.dispose());
+  const range = "from=2026-12-08T00:00:00.000Z&to=2026-12-10T00:00:00.000Z";
+  const growth = await call(`/api/admin/platform/user-monitor/growth?${range}`);
+  assert.equal(growth.status, 200);
+  assert.equal(growth.body.registeredCount, 1);
+  assert.equal(growth.body.otherCreatedCount, 1);
+  assert.equal(growth.body.points.length, 2);
+  const accounts = await call("/api/admin/platform/user-monitor/accounts?limit=1");
+  assert.equal(accounts.body.items.length, 1);
+  assert.equal(accounts.body.items[0].id, "acct-1");
+  assert.ok(accounts.body.nextCursor);
+  const page2 = await call(
+    `/api/admin/platform/user-monitor/accounts?limit=1&cursor=${encodeURIComponent(accounts.body.nextCursor)}`,
+  );
+  assert.equal(page2.body.items[0].id, "acct-2");
+  const coins = await call("/api/admin/platform/user-monitor/accounts/acct-1/coins");
+  assert.equal(coins.status, 200);
+  assert.deepEqual(coins.body.wallet.balances, {
+    paidCoins: 500, bonusCoins: 100, rewardCoins: 50,
+  });
+  assert.equal(coins.body.wallet.spendableUnits, 650);
+  assert.equal(coins.body.entries.length, 2);
+  assert.equal(coins.body.entries[0].category, "held_to_consumed");
+  const noWallet = await call("/api/admin/platform/user-monitor/accounts/acct-2/coins");
+  assert.equal(noWallet.body.wallet.status, "not_created");
+  const missing = await call("/api/admin/platform/user-monitor/accounts/acct-9/coins");
+  assert.equal(missing.status, 404);
+  const traffic = await call(
+    "/api/admin/platform/user-monitor/accounts/acct-1/traffic?from=2026-12-10T00:00:00.000Z&to=2026-12-11T00:00:00.000Z",
+  );
+  assert.equal(traffic.body.state, "measured");
+  assert.equal(traffic.body.totalBytes, 300);
+  const emptyTraffic = await call(
+    "/api/admin/platform/user-monitor/accounts/acct-2/traffic?from=2026-12-10T00:00:00.000Z&to=2026-12-11T00:00:00.000Z",
+  );
+  assert.equal(emptyTraffic.body.state, "not_collected");
+  assert.equal(emptyTraffic.body.totalBytes, null);
+  const summary = await call("/api/admin/platform/user-monitor/usage-ledger-summary");
+  assert.equal(summary.status, 200);
+  assert.equal(summary.body.schemaVersion, "admin-usage-ledger/v1");
+  assert.deepEqual(summary.body.windows.map((w) => w.id),
+    ["all_time", "last_24h", "last_7d", "month_to_date"]);
+  assert.equal(summary.body.windows[0].totalBytes, "300");
+  assert.equal(
+    summary.body.windows[0].sources.find((s) => s.category === "local_vless").totalBytes,
+    "300",
+  );
+  assert.equal(summary.body.reconciliation.state, "totals_match");
+});
+
+test("user commerce orders, ledger, share users, settlement", async (t) => {
+  const { mf, call } = await setup();
+  t.after(() => mf.dispose());
+  const q = "accountId=acct-1&from=2026-12-01&to=2026-12-10";
+  const orders = await call(`/api/admin/user-commerce/orders?${q}`);
+  assert.equal(orders.status, 200);
+  assert.equal(orders.body.orders.length, 2);
+  const recharge = orders.body.orders.find((o) => o.kind === "recharge");
+  assert.equal(recharge.amountLabel, "USD 19.99");
+  assert.equal(recharge.createdAt, "2026-12-09T10:00:00Z");
+  const subscription = orders.body.orders.find((o) => o.kind === "subscription");
+  assert.equal(subscription.amountLabel, "300 Coins");
+  const ledger = await call(`/api/admin/user-commerce/ledger?${q}`);
+  assert.equal(ledger.body.entries.length, 2);
+  assert.equal(ledger.body.entries.find((e) => e.direction === "credit").coins, "500");
+  const share = await call(`/api/admin/user-commerce/share-users?${q}`);
+  assert.equal(share.body.users.length, 1);
+  assert.equal(share.body.users[0].firstRecharge, true);
+  const settlement = await call("/api/admin/user-commerce/settlement");
+  assert.deepEqual(settlement.body, {
+    ratePercent: 10, effectiveAt: "2026-12-01", availableRewardCoins: "50",
+  });
+});
+
+const YAML = [
+  "proxies:",
+  "  - name: HK ss",
+  "    type: ss",
+  "    server: 203.0.113.10",
+  "    port: 8388",
+  "    cipher: aes-256-gcm",
+  "    password: synthetic-password",
+  "  - name: JP vless",
+  "    type: vless",
+  "    server: 203.0.113.11",
+  "    port: 443",
+  "    uuid: 11111111-1111-4111-8111-111111111111",
+  "    udp: true",
+].join("\n");
+
+test("third-party source lifecycle and distribution writes", async (t) => {
+  const { mf, call, env } = await setup();
+  t.after(() => mf.dispose());
+  const json = (method, body) => ({
+    method, headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  // Gate closed: zero writes, 503.
+  const closed = await call("/api/admin/third-party-subscriptions/sources",
+    json("POST", { name: "x", yamlContent: YAML, tiers: ["monthly_basic"], enabled: false }),
+    { ...env, BUSINESS_WRITE_ISOLATION_MODE: undefined });
+  assert.equal(closed.status, 503);
+  const created = await call("/api/admin/third-party-subscriptions/sources",
+    json("POST", { name: "测试来源", yamlContent: YAML, tiers: ["monthly_basic"], enabled: false }));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.match(created.body.id, /^tpsrc_[0-9a-f]{32}$/);
+  assert.equal(created.body.sourceKind, "inline-yaml");
+  assert.equal(created.body.enabled, false);
+  assert.equal(created.body.nodes.active, 2);
+  const sourceId = created.body.id;
+  const list = await call("/api/admin/third-party-subscriptions/sources");
+  assert.equal(list.body.items.length, 1);
+  const nodes = await call(`/api/admin/third-party-subscriptions/sources/${sourceId}/nodes`);
+  assert.equal(nodes.status, 200);
+  assert.equal(nodes.body.items.length, 2);
+  assert.match(nodes.body.revision, /^[a-f0-9]{64}$/);
+  // Rename one node via save (source still disabled).
+  const renamed = nodes.body.items.map((item, index) => ({
+    id: item.id, customName: index === 0 ? "香港节点" : null,
+  }));
+  const saved = await call(`/api/admin/third-party-subscriptions/sources/${sourceId}/nodes`,
+    json("PUT", { revision: nodes.body.revision, nodes: renamed }));
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.ok(saved.body.items.some((i) => i.displayName.includes("香港节点")));
+  // Stale revision conflicts.
+  const stale = await call(`/api/admin/third-party-subscriptions/sources/${sourceId}/nodes`,
+    json("PUT", { revision: nodes.body.revision, nodes: renamed }));
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.error, "revision_conflict");
+  // Enable, then save is blocked while enabled.
+  const enabled = await call(`/api/admin/third-party-subscriptions/sources/${sourceId}/enable`,
+    json("POST", { revision: saved.body.revision }));
+  assert.equal(enabled.status, 200);
+  assert.equal(enabled.body.enabled, true);
+  const blocked = await call(`/api/admin/third-party-subscriptions/sources/${sourceId}/nodes`,
+    json("PUT", { revision: enabled.body.revision, nodes: renamed }));
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.body.error, "source_enabled");
+  // Distribution snapshot sees candidates and owned inventory.
+  const dist = await call("/api/admin/third-party-subscriptions/distribution");
+  assert.equal(dist.status, 200, JSON.stringify(dist.body));
+  assert.equal(dist.body.candidates.length, 2);
+  assert.equal(dist.body.owned.items.length, 2);
+  assert.match(dist.body.owned.items[0].id, /^ownnode_[a-f0-9]{32}$/);
+  assert.equal(dist.body.bwhSupply.state, "unavailable");
+  const candidate = dist.body.candidates[0];
+  const routes = dist.body.routes.map((route) => route.planId === "monthly_basic"
+    ? { planId: route.planId, mode: "third-party", nodeIds: [candidate.id] }
+    : { planId: route.planId, mode: "owned", nodeIds: [] });
+  const routed = await call("/api/admin/third-party-subscriptions/distribution",
+    json("PUT", { revision: dist.body.revision, routes }));
+  assert.equal(routed.status, 200, JSON.stringify(routed.body));
+  assert.equal(routed.body.routes.find((r) => r.planId === "monthly_basic").mode, "third-party");
+  // Owned overrides.
+  const ownedBody = {
+    revision: routed.body.revision,
+    enabled: true,
+    nodes: routed.body.owned.items.map((item, index) => ({
+      id: item.id, enabled: index === 0,
+      customName: index === 0 ? "东京自有" : null, customCountryCode: null,
+    })),
+  };
+  const ownedSaved = await call("/api/admin/third-party-subscriptions/distribution/owned",
+    json("PUT", ownedBody));
+  assert.equal(ownedSaved.status, 200, JSON.stringify(ownedSaved.body));
+  assert.ok(ownedSaved.body.owned.items.some((i) => i.displayName.includes("东京自有")));
+  // Supply: records desired state only, honestly transitioning.
+  const supply = await call("/api/admin/third-party-subscriptions/distribution/supply",
+    json("PUT", {
+      revision: ownedSaved.body.revision,
+      supplyRevision: ownedSaved.body.bwhSupply.revision,
+      enabled: false,
+    }));
+  assert.equal(supply.status, 200, JSON.stringify(supply.body));
+  assert.equal(supply.body.bwhSupply.state, "transitioning");
+  assert.equal(supply.body.bwhSupply.observedAt, null);
+  // Node disable + delete, source disable via PATCH.
+  const current = await call(`/api/admin/third-party-subscriptions/sources/${sourceId}/nodes`);
+  const target = current.body.items[0];
+  const deleteEnabled = await call(
+    `/api/admin/third-party-subscriptions/sources/${sourceId}/nodes/${target.id}`,
+    json("DELETE", { revision: current.body.revision }));
+  assert.equal(deleteEnabled.status, 409);
+  assert.equal(deleteEnabled.body.error, "node_enabled");
+  const disabledNode = await call(
+    `/api/admin/third-party-subscriptions/sources/${sourceId}/nodes/${target.id}`,
+    json("PATCH", { revision: current.body.revision, enabled: false }));
+  assert.equal(disabledNode.status, 200, JSON.stringify(disabledNode.body));
+  assert.equal(disabledNode.body.items.find((i) => i.id === target.id).enabled, false);
+  const deleted = await call(
+    `/api/admin/third-party-subscriptions/sources/${sourceId}/nodes/${target.id}`,
+    json("DELETE", { revision: disabledNode.body.revision }));
+  assert.equal(deleted.status, 200);
+  assert.equal(deleted.body.items.length, 1);
+  const patched = await call(`/api/admin/third-party-subscriptions/sources/${sourceId}`,
+    json("PATCH", { enabled: false }));
+  assert.equal(patched.status, 200);
+  assert.equal(patched.body.enabled, false);
+});
