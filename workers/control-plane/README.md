@@ -1,18 +1,21 @@
-# FlyLink Control-Plane Worker — G3 Local Vertical Slice
+# FlyLink Control-Plane Worker
 
-The runnable G3/G4 control-plane source slices for the approved Workers + D1 target architecture (`docs/CLOUDFLARE_D1_DATABASE_EVALUATION.md`). G3 proves a protected account API and one bounded idempotent write. G4 adds the BWH Agent's outbound HTTPS control channel: signed desired-state manifests, scoped request authentication, replay protection and redacted idempotent receipts. All Worker/D1 execution remains local Miniflare with synthetic data only.
+Production control-plane Worker (Cloudflare Workers + D1) for accounts, subscriptions, orders, Admin, and metering, evolved from the G3/G4 source slices for the approved Workers + D1 target architecture (`docs/CLOUDFLARE_D1_DATABASE_EVALUATION.md`). G3 proved a protected account API and one bounded idempotent write. G4 added the Agent's outbound HTTPS control channel: signed desired-state manifests, scoped request authentication, replay protection and redacted idempotent receipts. Local tests still run under Miniflare with synthetic data only; production deployment follows separate gates and Deploy Notes.
+
+> Current production state (2026-12-10): this Worker + D1 is the production control plane, including the Admin backend; frontends are hosted on Vercel; BWH remains only as a child node plus a few legacy endpoints; metering is reported by the Agent every 60 seconds. The slice-era status bullets below are retained as historical design boundaries for local development, not as a current deployment claim.
 
 ## Status and non-goals
 
-- **Local only.** Nothing here is deployed. The Wrangler configuration
+- **Local development only.** Ordinary local work deploys nothing. The Wrangler configuration
   (`wrangler.control-plane.jsonc`) deliberately carries no `account_id`
   and no remote `database_id`; only `--local` workflows are supported.
-- **BWH remains the authority.** The existing Node/Express + SQLite
-  control plane is unchanged and remains the single writer. This slice
-  does not dual-write, sync, or read any production data.
-- **No remote Cloudflare resources.** Creating a remote D1 database,
-  deploying this Worker, or adding routes/secrets requires the
-  separate G5+ gates in the architecture decision.
+- **Production authority is Worker/D1.** The legacy Node/Express + SQLite
+  control plane on BWH is no longer the writer for migrated domains;
+  BWH remains a child node plus a few legacy endpoints. Local slices
+  must not dual-write, sync, or read any production data.
+- **No remote Cloudflare resources from local work.** Creating a remote
+  D1 database, deploying this Worker, or adding routes/secrets requires
+  the separate production gates and a Deploy Note.
 - **No production schema migration.** `0001` is the two-table G3 source slice, `0002` is its slice-local idempotency store, and `0003` adds only local G4 Agent protocol fixtures/ledgers. None is a migration of the 70-table control schema or an approved production DDL change.
 
 ## Layout
@@ -207,7 +210,7 @@ never deploys.
   keyset-pagination verification, Issue #830 item 3).
 - Transaction/binding model: D1 prepared statements and `batch()`
   semantics as validated in the G2 local compatibility spike.
-- G1-30: the formally approved Agent HTTPS, scoped authentication, signed-manifest, local material-resolution and redacted receipt contract. The Worker implementation is still a local synthetic slice; it is not connected to BWH and is not deployed.
+- G1-30: the formally approved Agent HTTPS, scoped authentication, signed-manifest, local material-resolution and redacted receipt contract. The Worker implementation has since been deployed to production (see the current-state note at the top); local tests remain synthetic.
 
 
 ### Admin Auth0 BFF — source-only implementation
