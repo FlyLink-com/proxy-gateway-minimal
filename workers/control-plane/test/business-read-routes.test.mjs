@@ -289,6 +289,13 @@ const syncRows = {
     updated_at: "2026-01-02T00:00:00.000Z",
   }],
   platform_referral_profiles: [{ code: "synthcode", status: "active" }],
+  platform_referral_policies: [{
+    policy_json: JSON.stringify({
+      policyRef: "policy1", version: 1,
+      effectiveAt: "2026-01-01T00:00:00.000Z", rateBps: 2000,
+      rounding: "floor", attributionDays: 60, confirmationDays: 7,
+    }),
+  }],
   platform_referral_bindings: [{ n: 4 }],
   platform_referral_origins: [{
     conversions: 1, credited: 100, pending: 0, available: 10,
@@ -353,7 +360,20 @@ test("identity-sync reads return bound-account projections, no subject leak", as
   assert.equal(perf.performance.registrations, 4);
   assert.equal(perf.performance.conversionRate, 0.25);
   const profile = await (await handleMyReferralProfile(request(jwt()), env, options)).json();
-  assert.equal(profile.profile.linkPath, "/r/synthcode");
+  // Strict client contract: policy/attributionDays always present,
+  // identical to the POST /v1/me/referral/link projection.
+  assert.deepEqual(profile, {
+    profile: {
+      eligible: true,
+      linkPath: "/r/synthcode",
+      policy: {
+        policyRef: "policy1", version: 1,
+        effectiveAt: "2026-01-01T00:00:00.000Z", rateBps: 2000,
+        rounding: "floor", attributionDays: 60, confirmationDays: 7,
+      },
+      attributionDays: 60,
+    },
+  });
   // Recharge reads carry the full Portal order contract (strict client
   // parser shares the create/capture projection); detail nests order.
   const expectedOrder = {
@@ -533,4 +553,31 @@ test("plan-switch state: current renew at catalog price, others ordinary", async
   assert.equal(body2.pendingSwitch, null);
   assert.ok(body2.offers.every((o) => o.action === "unavailable" && o.reasonCode === null));
   assert.equal((await handleMyPlanSwitchState(request(null), env, options)).status, 401);
+});
+
+test("referral profile: no/invalid current policy projects null/null, fields never omitted", async () => {
+  resetCognitoJwksCacheForTests();
+  for (const policies of [
+    [],
+    [{ policy_json: "not-json" }],
+    [{ policy_json: JSON.stringify({ policyRef: "policy1", attributionDays: 9999 }) }],
+  ]) {
+    const env = envWith(syncDb({ ...syncRows, platform_referral_policies: policies }));
+    const res = await handleMyReferralProfile(request(jwt()), env, options);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      profile: {
+        eligible: true, linkPath: "/r/synthcode",
+        policy: null, attributionDays: null,
+      },
+    });
+  }
+  // No profile yet: eligible, no link, policy still projected.
+  const fresh = envWith(syncDb({ ...syncRows, platform_referral_profiles: [] }));
+  const freshBody = await (await handleMyReferralProfile(
+    request(jwt()), fresh, options)).json();
+  assert.equal(freshBody.profile.eligible, true);
+  assert.equal(freshBody.profile.linkPath, null);
+  assert.equal(freshBody.profile.attributionDays, 60);
+  assert.equal(freshBody.profile.policy.policyRef, "policy1");
 });
