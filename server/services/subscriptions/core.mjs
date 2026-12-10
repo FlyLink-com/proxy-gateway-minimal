@@ -29,7 +29,7 @@ import {
   notFoundError,
   serviceError,
   validationError
-} from "./validation.mjs";
+} from "../../../shared/domain/subscription/validation.mjs";
 
 export function createSubscriptionCore({
   store,
