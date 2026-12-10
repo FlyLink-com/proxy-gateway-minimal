@@ -6940,6 +6940,7 @@ test("createRuntimeState wires Mihomo TUIC connections usage through a credentia
   const credentialMapPath = join(dir, "protected", "tuic-usage-map.json");
   const runtimeUser = "11111111-1111-4111-8111-111111111111";
   const edgeCredentialRef = "edgecred_pareq_env_tuic_connections_001_channel-vultr-a-tuic";
+  let usageReadCount = 0;
   let state;
 
   try {
@@ -6979,58 +6980,196 @@ test("createRuntimeState wires Mihomo TUIC connections usage through a credentia
       },
       subscriptionDbPath: join(dir, "subscriptions.sqlite"),
       controlDbPath: join(dir, "control.sqlite"),
-      edgeUsageFetch: async () => ({
-        ok: true,
-        async json() {
-          return {
-            observedAt: "2026-06-08T00:05:00.000Z",
-            uploadTotal: 3000,
-            downloadTotal: 5000,
-            connections: [
-              {
-                upload: 120,
-                download: 340,
-                metadata: {
-                  inboundUser: runtimeUser,
-                  sourceIP: "198.51.100.20",
-                  host: "private.example.invalid"
+      edgeUsageFetch: async () => {
+        usageReadCount += 1;
+        const second = usageReadCount > 1;
+        return {
+          ok: true,
+          async json() {
+            return {
+              observedAt: second ? "2026-06-08T00:06:00.000Z" : "2026-06-08T00:05:00.000Z",
+              uploadTotal: 3000,
+              downloadTotal: 5000,
+              connections: [
+                {
+                  id: "conn-1",
+                  upload: second ? 150 : 120,
+                  download: second ? 400 : 340,
+                  metadata: {
+                    inboundUser: runtimeUser,
+                    sourceIP: "198.51.100.20",
+                    host: "private.example.invalid"
+                  },
+                  password: "must-not-return"
                 },
-                password: "must-not-return"
-              },
-              {
-                upload: 80,
-                download: 160,
-                metadata: {
-                  inboundUser: runtimeUser
+                {
+                  id: "conn-2",
+                  upload: second ? 100 : 80,
+                  download: second ? 200 : 160,
+                  metadata: {
+                    inboundUser: runtimeUser
+                  }
                 }
-              }
-            ]
-          };
-        }
-      }),
+              ]
+            };
+          }
+        };
+      },
       autoStartHttpProxy: false
     });
 
     assert.equal(state.platform.edgeUsageCollectors.length, 1);
-    const collected = await state.platform.edgeUsageCollectors[0].collect({
+    // First poll only establishes per-connection baselines (warmup);
+    // live-connection totals must not be recorded as cumulative usage.
+    const warmup = await state.platform.edgeUsageCollectors[0].collect({
       since: "2026-06-08T00:00:00.000Z"
+    });
+    assert.equal(warmup.ok, true);
+    assert.deepEqual(warmup.observations, []);
+    const collected = await state.platform.edgeUsageCollectors[0].collect({
+      since: "2026-06-08T00:05:00.000Z"
     });
 
     assert.equal(collected.ok, true);
     assert.deepEqual(collected.observations, [
       {
-        accountingMode: "cumulative",
-        sourceRef: "mihomo_external_controller_connections",
+        accountingMode: "delta",
+        sourceRef: "mihomo_connection_delta",
         channelRef: "channel-vultr-a-tuic",
         edgeCredentialRef,
-        observedAt: "2026-06-08T00:05:00.000Z",
-        intervalStartedAt: "2026-06-08T00:00:00.000Z",
-        intervalEndedAt: "2026-06-08T00:05:00.000Z",
-        uploadBytes: 200,
-        downloadBytes: 500
+        observedAt: "2026-06-08T00:06:00.000Z",
+        intervalStartedAt: "2026-06-08T00:05:00.000Z",
+        intervalEndedAt: "2026-06-08T00:06:00.000Z",
+        uploadBytes: 50,
+        downloadBytes: 100
       }
     ]);
     assert.doesNotMatch(JSON.stringify(collected), /11111111-1111-4111-8111-111111111111|must-not-return|198\.51\.100\.20|private\.example\.invalid/);
+  } finally {
+    state?.subscriptions?.repository?.close?.();
+    state?.platform?.controlStore?.close?.();
+    state?.subscriptions?.close?.();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("createRuntimeState derives Mihomo TUIC credential map from material store by default", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proxy-gateway-env-tuic-material-map-"));
+  const proxyConfigPath = join(dir, "proxy-servers.json");
+  const materialPath = join(dir, "protected", "materials.json");
+  const runtimeUser = "33333333-3333-4333-8333-333333333333";
+  const edgeCredentialRef = "edgecred_pareq_env_tuic_material_001_channel-vultr-a-tuic";
+  const requests = [];
+  let usageReadCount = 0;
+  let state;
+
+  try {
+    mkdirSync(join(dir, "protected"), { recursive: true });
+    writeFileSync(proxyConfigPath, JSON.stringify({
+      servers: [
+        {
+          id: "channel_vultr_tuic",
+          name: "channel-vultr-a-tuic",
+          protocol: "tuic",
+          type: "tuic",
+          host: "edge.example.test",
+          port: 443,
+          uuid: runtimeUser,
+          password: "synthetic",
+          runtimeAdapter: "mihomo-tuic-explicit-restart",
+          credentialMode: "per-order",
+          status: "online"
+        },
+        {
+          id: "channel_sgp_tuic",
+          name: "channel-sgp-a-tuic",
+          protocol: "tuic",
+          type: "tuic",
+          host: "edge-sgp.example.test",
+          port: 443,
+          uuid: "44444444-4444-4444-8444-444444444444",
+          password: "synthetic",
+          runtimeAdapter: "remote-data-plane-handoff",
+          credentialMode: "per-order",
+          status: "online"
+        }
+      ]
+    }), { mode: 0o600 });
+    writeFileSync(materialPath, JSON.stringify({
+      records: [
+        {
+          credentialRef: edgeCredentialRef,
+          materialDigest: "sha256:synthetic",
+          material: { uuid: runtimeUser, password: "must-not-return" }
+        },
+        {
+          credentialRef: "edgecred_pareq_env_tuic_material_001_channel-sgp-a-tuic",
+          materialDigest: "sha256:synthetic",
+          material: { uuid: "55555555-5555-4555-8555-555555555555", password: "must-not-return" }
+        }
+      ],
+      pending: []
+    }), { mode: 0o600 });
+
+    state = createRuntimeState({
+      rootDir: new URL("../../", import.meta.url),
+      env: {
+        CONSOLE_TOKEN: "secret",
+        SS_PASSWORD: "pw",
+        SUBSCRIPTION_PROXY_CONFIG_PATH: proxyConfigPath,
+        EDGE_CREDENTIAL_CHANNEL_REFS: "channel-vultr-a-tuic,channel-sgp-a-tuic",
+        EDGE_CREDENTIAL_MATERIAL_PATH: materialPath,
+        EDGE_USAGE_COLLECTOR_ENABLED: "true",
+        // No metrics path and no credential map env: production shape.
+        EDGE_MIHOMO_USAGE_CONTROLLER_URL: "http://127.0.0.1:19090"
+      },
+      subscriptionDbPath: join(dir, "subscriptions.sqlite"),
+      controlDbPath: join(dir, "control.sqlite"),
+      edgeUsageFetch: async (url) => {
+        requests.push(String(url));
+        usageReadCount += 1;
+        const second = usageReadCount > 2;
+        return {
+          ok: true,
+          async json() {
+            return {
+              observedAt: second ? "2026-06-08T00:06:00.000Z" : "2026-06-08T00:05:00.000Z",
+              connections: [
+                {
+                  id: "conn-1",
+                  upload: second ? 700 : 100,
+                  download: second ? 900 : 200,
+                  metadata: { inboundUser: runtimeUser }
+                }
+              ]
+            };
+          }
+        };
+      },
+      autoStartHttpProxy: false
+    });
+
+    assert.deepEqual(
+      state.platform.edgeUsageCollectors.map((collector) => collector.channelRef),
+      ["channel-vultr-a-tuic", "channel-sgp-a-tuic"]
+    );
+    for (const collector of state.platform.edgeUsageCollectors) {
+      assert.deepEqual((await collector.collect({})).observations, []);
+    }
+    const reports = [];
+    for (const collector of state.platform.edgeUsageCollectors) {
+      reports.push(await collector.collect({}));
+    }
+    // Default path is /connections, never the streaming /traffic feed.
+    assert.equal(requests.every((url) => url === "http://127.0.0.1:19090/connections"), true);
+    assert.equal(reports[0].ok, true);
+    assert.deepEqual(reports[0].observations.map((observation) => [
+      observation.edgeCredentialRef, observation.uploadBytes, observation.downloadBytes
+    ]), [[edgeCredentialRef, 600, 700]]);
+    // The SGP collector sharing this controller must not claim the
+    // Vultr credential's delta.
+    assert.deepEqual(reports[1].observations, []);
+    assert.doesNotMatch(JSON.stringify(reports), /33333333|must-not-return/);
   } finally {
     state?.subscriptions?.repository?.close?.();
     state?.platform?.controlStore?.close?.();
@@ -7561,16 +7700,18 @@ test("createRuntimeState wires separate Mihomo TUIC usage sources per channel re
       edgeUsageFetch: async (url, { headers } = {}) => {
         requests.push({ url: String(url), headers });
         const isSgp = String(url).includes("19091");
+        const second = requests.filter((request) => request.url === String(url)).length > 1;
         return {
           ok: true,
           async json() {
             return {
-              observedAt: "2026-07-07T00:05:00.000Z",
+              observedAt: second ? "2026-07-07T00:06:00.000Z" : "2026-07-07T00:05:00.000Z",
               connections: [
                 {
+                  id: isSgp ? "conn-sgp" : "conn-vultr",
                   inboundUser: isSgp ? "sgp-runtime-user" : "vultr-runtime-user",
-                  uploadBytes: isSgp ? 300 : 100,
-                  downloadBytes: isSgp ? 400 : 200,
+                  uploadBytes: (isSgp ? 300 : 100) + (second ? 10 : 0),
+                  downloadBytes: (isSgp ? 400 : 200) + (second ? 20 : 0),
                   privateKey: "must-not-return"
                 }
               ]
@@ -7586,14 +7727,26 @@ test("createRuntimeState wires separate Mihomo TUIC usage sources per channel re
       ["channel-vultr-a-tuic", "channel-sgp-a-tuic"]
     );
 
+    // Warmup poll establishes baselines; the second poll yields deltas.
+    for (const collector of state.platform.edgeUsageCollectors) {
+      const warmup = await collector.collect({ since: "2026-07-07T00:00:00.000Z" });
+      assert.deepEqual(warmup.observations, []);
+    }
     const reports = [];
     for (const collector of state.platform.edgeUsageCollectors) {
-      reports.push(await collector.collect({ since: "2026-07-07T00:00:00.000Z" }));
+      reports.push(await collector.collect({ since: "2026-07-07T00:05:00.000Z" }));
     }
 
     assert.deepEqual(
       requests.map((request) => request.url),
-      ["http://127.0.0.1:19090/connections", "http://127.0.0.1:19091/connections"]
+      [
+        "http://127.0.0.1:19090/connections", "http://127.0.0.1:19091/connections",
+        "http://127.0.0.1:19090/connections", "http://127.0.0.1:19091/connections"
+      ]
+    );
+    assert.deepEqual(
+      reports.map((report) => [report.observations[0].uploadBytes, report.observations[0].downloadBytes]),
+      [[10, 20], [10, 20]]
     );
     assert.deepEqual(
       reports.map((report) => report.observations[0].edgeCredentialRef),
