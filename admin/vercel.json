@@ -25,7 +25,7 @@
     "outputDirectory": "dist",
     "rewrites": [
         {
-            "destination": "https://admin-api.gccwebos.com/api/:path*",
+            "destination": "https://agent-control.flinkvpn.com/api/:path*",
             "source": "/api/:path*"
         },
         {

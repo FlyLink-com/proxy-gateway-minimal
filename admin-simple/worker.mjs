@@ -4,7 +4,7 @@
 // Admin API origin until those interfaces move to the Worker.
 import indexHtml from "./index.html";
 import appJs from "./app.js";
-const API_ORIGIN = "https://admin-api.gccwebos.com";
+const API_ORIGIN = "https://agent-control.flinkvpn.com";
 export default {
   async fetch(request) {
     const url = new URL(request.url);
