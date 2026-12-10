@@ -421,6 +421,9 @@ const ROLLUP_UPSERT = `INSERT INTO platform_usage_rollups(edge_credential_ref,ac
         cycle_baseline_upload_bytes,cycle_baseline_download_bytes,
         cycle_baseline_total_bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(edge_credential_ref) DO UPDATE SET
+          account_id=excluded.account_id,
+          entitlement_id=excluded.entitlement_id,
+          request_id=excluded.request_id,
           upload_bytes=platform_usage_rollups.upload_bytes+excluded.upload_bytes,
           download_bytes=platform_usage_rollups.download_bytes+excluded.download_bytes,
           total_bytes=platform_usage_rollups.total_bytes+excluded.total_bytes,

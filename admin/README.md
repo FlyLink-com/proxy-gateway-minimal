@@ -3,6 +3,10 @@
 This file is a responsibility and navigation entrypoint. It does not establish
 global, release, deployment, runtime, or production authority.
 
+> Current production state (2026-12-10): the Admin, Portal, company-site,
+> mobile, web, and sub frontends are hosted on Vercel and do not pass
+> through BWH; the Admin backend is served by the Cloudflare Worker.
+
 ## Responsibility
 
 `admin/` owns the React and Vite source workspace used to build the protected

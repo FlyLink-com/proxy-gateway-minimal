@@ -97,15 +97,15 @@ The authoritative command selection and stop conditions live in [Validation Base
 ## Where to find contracts
 
 - [API Compatibility](API_COMPATIBILITY.md) — documented HTTP compatibility surface.
-- [Project Context](PROJECT_CONTEXT.md) — current source model, domain boundaries, and future target separation.
+- [Project Context](PROJECT_CONTEXT.md) — current source model and domain boundaries.
 - [Validation Baseline](VALIDATION_BASELINE.md) — validation ownership and risk-tier commands.
 - [Security Policy](../SECURITY.md) — private vulnerability reporting.
 - [Contributing](../CONTRIBUTING.md) — pull-request expectations and safe development rules.
 
 ## Important project boundaries
 
-- The current source control plane is Node.js / Express with SQLite.
-- Cloudflare Workers + D1 is a future migration direction. The checked-in Worker slice runs locally with synthetic data and is not deployed or authoritative.
+- The production control plane is Cloudflare Worker + D1 (since the 2026-12 cutover); all frontends are hosted on Vercel and BWH remains only as a child node plus a few legacy endpoints.
+- Node.js / Express with SQLite is the legacy control plane and local development environment. Worker local tests run under Miniflare with synthetic data; do not add remote Cloudflare resources or deployments as part of ordinary local development.
 - A source module or passing test does not establish production deployment or runtime health.
 - Admin is a protected surface; do not expose it publicly.
 - Production data, credentials, subscription material, provider settings, and node operations are outside ordinary community development.

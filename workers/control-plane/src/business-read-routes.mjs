@@ -601,9 +601,10 @@ export async function handleMyPlanSwitchState(request, env, options) {
     const entitlement = await env.CONTROL_DB
       .prepare(
         `SELECT plan, valid_until FROM platform_entitlements
-          WHERE account_id = ? AND valid_until > ?
+          WHERE account_id = ? AND status = 'active'
+            AND valid_from <= ? AND valid_until > ?
           ORDER BY valid_until DESC, id DESC LIMIT 1`,
-      ).bind(auth.account.id, nowIso).first();
+      ).bind(auth.account.id, nowIso, nowIso).first();
     const currentTier = entitlement
       ? PLAN_SWITCH_TIERS.find((t) => t.offerVersionRef === entitlement.plan) ?? null
       : null;
