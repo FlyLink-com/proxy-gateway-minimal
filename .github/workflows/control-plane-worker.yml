@@ -37,6 +37,17 @@ on:
       # offline rehearsal module is imported by three Worker tests).
       - "server/services/platform/d1-stage2-source-export.mjs"
       - "tools/d1-stage2/offline-rehearsal.mjs"
+      # Admin backend Worker routes import these server modules
+      # directly (protector, third-party render/country, owned-node
+      # registry); a server-only change to any must trigger this
+      # workflow.
+      - "server/services/platform/portal-totp-verifier.mjs"
+      - "server/services/platform/third-party-subscription-render.mjs"
+      - "server/services/platform/third-party-subscription-tier.mjs"
+      - "server/services/platform/third-party-node-country.mjs"
+      - "server/services/proxy-display-name.mjs"
+      - "server/services/subscriptions/node-registry.mjs"
+      - "server/services/subscriptions/validation.mjs"
   workflow_dispatch:
 
 permissions:
