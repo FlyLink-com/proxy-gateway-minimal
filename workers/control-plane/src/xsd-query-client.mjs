@@ -51,6 +51,7 @@ export function xsdQueryOrderFromEnv(env, fetchImpl = fetch) {
         // See xsd-create-client: redirect:"error" never leaves the
         // Worker without the compat flag; "manual" + non-2xx check.
         redirect: "manual",
+        signal: AbortSignal.timeout(10000),
       });
     } catch {
       reject("recharge_query_failed");

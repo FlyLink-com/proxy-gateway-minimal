@@ -529,8 +529,8 @@ export default {
       }
       // Recharge reconcile tick: query-verify recent entry_ready
       // orders whose XSD callback never arrived; crediting reuses
-      // the callback dedupe key (idempotent). Every 5 minutes.
-      if (new Date(event?.scheduledTime ?? Date.now()).getUTCMinutes() % 5 === 0) {
+      // the callback dedupe key (idempotent). Every minute, bounded.
+      {
         try {
           const gate = await resolveMoneyWriteGate(env, { allowProduction: true });
           const { xsdQueryOrderFromEnv } = await import("./xsd-query-client.mjs");
