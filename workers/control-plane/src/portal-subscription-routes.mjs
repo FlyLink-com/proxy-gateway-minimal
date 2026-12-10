@@ -288,19 +288,64 @@ function materialDigest(material) {
     .update("\0").update(material.password).digest("hex")}`;
 }
 
+const safeTenantRef = (tenantId) =>
+  `tenantref_${sha256Hex(String(tenantId)).slice(0, 16)}`;
+
 async function credentialRotationStatements(env, fenced, row, secret, atIso) {
   let credentials;
-  try {
-    const { results } = await env.CONTROL_DB.prepare(
-      `SELECT edge_channel_ref, edge_credential_ref
-         FROM platform_portal_edge_credentials WHERE request_id = ?`)
-      .bind(row.id).all();
-    credentials = results || [];
-  } catch (error) {
-    // No edge-credential table means no per-order material to rotate
-    // (legacy/synthetic tenants); any other failure fails closed.
-    return /no such table/i.test(String(error?.message || error)) ? [] : null;
+  // Rotate every credential the subscription renderer can pick for
+  // this tenant (tenantMaterials unions all portal requests for the
+  // tenant plus the issued-link request), not only the eligible
+  // request's rows: rotating one request while another request's
+  // material stays live would leave the old config authenticating.
+  const scopes = [
+    { sql: `SELECT DISTINCT c.edge_channel_ref, c.edge_credential_ref
+              FROM platform_portal_edge_credentials c
+             WHERE c.request_id = ?
+                OR c.request_id IN (SELECT id
+                      FROM platform_portal_access_requests
+                     WHERE tenant_id = ?)
+                OR c.request_id IN (SELECT request_id
+                      FROM platform_issued_subscription_links
+                     WHERE tenant_ref IN (?, ?))`,
+      binds: [row.id, row.tenant_id, row.tenant_id,
+        safeTenantRef(row.tenant_id)] },
+    { sql: `SELECT DISTINCT c.edge_channel_ref, c.edge_credential_ref
+              FROM platform_portal_edge_credentials c
+             WHERE c.request_id = ?
+                OR c.request_id IN (SELECT id
+                      FROM platform_portal_access_requests
+                     WHERE tenant_id = ?)`,
+      binds: [row.id, row.tenant_id] },
+    { sql: `SELECT edge_channel_ref, edge_credential_ref
+              FROM platform_portal_edge_credentials WHERE request_id = ?`,
+      binds: [row.id] },
+  ];
+  for (const scope of scopes) {
+    try {
+      const { results } = await env.CONTROL_DB.prepare(scope.sql)
+        .bind(...scope.binds).all();
+      credentials = results || [];
+      break;
+    } catch (error) {
+      // Missing optional tables fall through to the narrower scope;
+      // no edge-credential table at all means no per-order material
+      // to rotate (legacy/synthetic tenants). Anything else fails
+      // closed.
+      if (!/no such table/i.test(String(error?.message || error))) return null;
+      credentials = null;
+    }
   }
+  if (credentials === null) return [];
+  // One rotation per credential ref even if several requests or
+  // channels reference it.
+  const byRef = new Map();
+  for (const credential of credentials) {
+    if (!byRef.has(credential.edge_credential_ref)) {
+      byRef.set(credential.edge_credential_ref, credential);
+    }
+  }
+  credentials = [...byRef.values()];
   if (!credentials.length) return [];
   let protector;
   try {
@@ -334,10 +379,85 @@ async function credentialRotationStatements(env, fenced, row, secret, atIso) {
     statements.push(fenced.prepare(
       `UPDATE platform_portal_edge_credentials
           SET edge_material_digest = ?
-        WHERE request_id = ? AND edge_credential_ref = ?`)
-      .bind(digest, row.id, credential.edge_credential_ref));
+        WHERE edge_credential_ref = ?`)
+      .bind(digest, credential.edge_credential_ref));
   }
   return statements;
+}
+
+// Retro-rotation for resets that happened before reset-time material
+// rotation shipped: those tenants' old downloaded configs still carry
+// the current material, so the runtime sync faithfully keeps the old
+// credentials valid. When the sync caller passes retroRotateCutoffIso
+// (the rotation ship time), rotate material for every tenant with a
+// revoked/rotated artifact whose material has not been updated since
+// the cutoff, on the caller's channels only. Idempotent: rotated rows
+// get a fresh updated_at and drop out of the candidate set. Counts
+// only in the response; no refs or material values leave the Worker
+// beyond the already-protected sync payload.
+async function retroRotateMaterials(env, channels, cutoffIso, atIso) {
+  const gate = await gateOrNull(env);
+  if (!gate) return null;
+  let protector;
+  try {
+    protector = createPortalTotpSecretProtector({
+      key: env.THIRD_PARTY_SUBSCRIPTION_SECRET_KEY });
+  } catch { return null; }
+  const placeholders = channels.map(() => "?").join(", ");
+  const { results } = await env.CONTROL_DB.prepare(
+    `SELECT DISTINCT c.edge_channel_ref AS channel,
+            c.edge_credential_ref AS ref, p.tenant_id AS tenant,
+            m.protected_material AS protected,
+            m.material_digest AS digest
+       FROM subscription_artifacts a
+       JOIN platform_portal_access_requests p ON p.tenant_id = a.tenant_id
+       JOIN platform_portal_edge_credentials c ON c.request_id = p.id
+       JOIN subscription_credential_materials m
+         ON m.credential_ref = c.edge_credential_ref
+      WHERE a.status IN ('revoked', 'rotated')
+        AND m.updated_at < ?
+        AND c.edge_channel_ref IN (${placeholders})`)
+    .bind(cutoffIso, ...channels).all();
+  const byRef = new Map();
+  for (const row of results || []) {
+    if (!byRef.has(row.ref)) byRef.set(row.ref, row);
+  }
+  const candidates = [...byRef.values()];
+  if (candidates.length > 1000) return null;
+  const fenced = createEpochFencedD1(env.CONTROL_DB, gate.epoch);
+  const statements = [];
+  const byChannel = {};
+  const tenants = new Set();
+  for (const candidate of candidates) {
+    let current = null;
+    try {
+      current = JSON.parse(protector.unprotect(candidate.protected));
+    } catch { return null; }
+    const secret = sha256Hex(
+      `portal-subscription-retro-rotate:${candidate.ref}:${candidate.digest}`);
+    const material = rotatedMaterial(secret, candidate.channel, current);
+    const digest = materialDigest(material);
+    statements.push(fenced.prepare(
+      `UPDATE subscription_credential_materials
+          SET material_digest = ?, protected_material = ?, updated_at = ?
+        WHERE credential_ref = ? AND updated_at < ?`)
+      .bind(digest, protector.protect(JSON.stringify(material)),
+        atIso, candidate.ref, cutoffIso));
+    statements.push(fenced.prepare(
+      `UPDATE platform_portal_edge_credentials
+          SET edge_material_digest = ?
+        WHERE edge_credential_ref = ?`)
+      .bind(digest, candidate.ref));
+    byChannel[candidate.channel] = (byChannel[candidate.channel] || 0) + 1;
+    tenants.add(candidate.tenant);
+  }
+  if (statements.length) await fenced.batch(statements);
+  return {
+    candidates: candidates.length,
+    rotated: candidates.length,
+    tenants: tenants.size,
+    byChannel,
+  };
 }
 
 // Owned-node runtime sync (BWH): the node host pulls the current
@@ -350,11 +470,34 @@ export async function handleCredentialMaterialSync(request, env) {
   if (!(await isWriteAuthorized(request, env))) {
     return jsonError(401, "unauthorized");
   }
-  const body = await readBody(request, ["channels"]);
-  if (!body || !Array.isArray(body.channels) || body.channels.length === 0
+  const raw = await request.text();
+  let body = null;
+  if (raw.length <= MAX_BODY_BYTES
+      && [...new URL(request.url).searchParams.keys()].length === 0) {
+    try { body = JSON.parse(raw); } catch { body = null; }
+  }
+  const keys = body && typeof body === "object" && !Array.isArray(body)
+    ? Object.keys(body).sort() : [];
+  const keysOk = keys.join(",") === "channels"
+    || keys.join(",") === "channels,retroRotateCutoffIso";
+  if (!keysOk || !Array.isArray(body.channels) || body.channels.length === 0
       || body.channels.length > 16
       || body.channels.some((c) => typeof c !== "string" || !REF_RE.test(c))) {
     return jsonError(400, "subscription_request_invalid");
+  }
+  let retro = null;
+  if (body.retroRotateCutoffIso !== undefined) {
+    const cutoff = body.retroRotateCutoffIso;
+    if (typeof cutoff !== "string"
+        || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(cutoff)
+        || Number.isNaN(Date.parse(cutoff))) {
+      return jsonError(400, "subscription_request_invalid");
+    }
+    try {
+      retro = await retroRotateMaterials(
+        env, body.channels, cutoff, new Date().toISOString());
+    } catch { retro = null; }
+    if (!retro) return jsonError(503, "subscription_unavailable");
   }
   try {
     const placeholders = body.channels.map(() => "?").join(", ");
@@ -366,7 +509,8 @@ export async function handleCredentialMaterialSync(request, env) {
            ON m.credential_ref = c.edge_credential_ref
         WHERE c.edge_channel_ref IN (${placeholders})`)
       .bind(...body.channels).all();
-    return jsonResponse(200, { items: results || [] });
+    return jsonResponse(200, {
+      items: results || [], ...(retro ? { retro } : {}) });
   } catch {
     return jsonError(503, "subscription_unavailable");
   }

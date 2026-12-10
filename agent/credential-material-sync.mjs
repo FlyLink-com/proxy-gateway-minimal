@@ -3,12 +3,18 @@
 // the relay (metering write token + ingress key), decrypts locally,
 // and rewrites the hysteria2/tuic/xray user configs so credentials
 // rotated by a subscription reset stop authenticating with the old
-// uuid/password. Only entries already present in a runtime config
-// are updated; nothing is added or resurrected. No material values
-// are logged.
+// uuid/password. Entries already present are updated to the current
+// material; runtime entries with no current material (stale/orphan
+// credentials) are removed so they stop authenticating. Nothing is
+// added or resurrected. Orphan removal is skipped when a channel
+// returns no material at all, and refused when orphans would be the
+// majority of a config (partial-data guard). No material values are
+// logged. One-time retro-rotation of pre-rotation resets is requested
+// by setting CREDENTIAL_SYNC_RETRO_CUTOFF to the rotation ship time.
 import { createDecipheriv } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { chownSync, copyFileSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 
 const CHANNELS = [
   "channel-vultr-a-hy2",
@@ -49,6 +55,7 @@ function unprotect(value, key) {
 async function fetchMaterials() {
   const origin = required("PLATFORM_METERING_WORKER_ORIGIN")
     .replace(/\/$/, "").replace(/\/api\/write$/, "");
+  const retroCutoff = String(process.env.CREDENTIAL_SYNC_RETRO_CUTOFF || "").trim();
   const response = await fetch(
     `${origin}/api/write/v1/internal/subscription/credential-materials`, {
       method: "POST",
@@ -58,11 +65,17 @@ async function fetchMaterials() {
         "content-type": "application/json",
         "idempotency-key": `credential-sync-${Date.now()}`,
       },
-      body: JSON.stringify({ channels: CHANNELS }),
+      body: JSON.stringify({
+        channels: CHANNELS,
+        ...(retroCutoff ? { retroRotateCutoffIso: retroCutoff } : {}),
+      }),
     });
   if (!response.ok) throw new Error(`material sync fetch failed: HTTP ${response.status}`);
   const body = await response.json();
-  return Array.isArray(body.items) ? body.items : [];
+  return {
+    items: Array.isArray(body.items) ? body.items : [],
+    retro: body.retro || null,
+  };
 }
 
 function yamlScalar(value) {
@@ -76,49 +89,105 @@ function yamlUnscalar(value) {
   return value;
 }
 
-// hysteria2: auth.userpass maps credentialRef -> password.
-function syncHysteria(text, byRef) {
+// Orphan removal guard: never delete when the channel returned no
+// material (fetch/partial-data failure must not wipe a node), and
+// refuse when orphans are the majority of entries (the material set
+// is probably not the node's truth). Returns removals to apply.
+function orphanRemovals(entries, orphans, materialCount) {
+  if (!materialCount || !orphans) return 0;
+  if (entries >= 10 && orphans * 2 > entries) return 0;
+  return orphans;
+}
+
+// hysteria2: auth.userpass maps credentialRef -> password. Only the
+// userpass section is touched; other config keys are never entries.
+export function syncHysteria(text, byRef) {
   let changed = 0;
-  const out = text.split("\n").map((line) => {
+  let entries = 0;
+  let orphans = 0;
+  let inUserpass = false;
+  const lines = text.split("\n").map((line) => {
+    const section = /^(\s*)([A-Za-z0-9._:-]+):\s*$/.exec(line);
+    if (section && section[1].length <= 2) {
+      inUserpass = section[2] === "userpass";
+      return line;
+    }
+    if (!inUserpass) return line;
     const match = /^(\s+)([A-Za-z0-9._:-]+):\s*(\S+)\s*$/.exec(line);
     if (!match) return line;
+    entries += 1;
     const material = byRef.get(match[2]);
-    if (!material || yamlUnscalar(match[3]) === material.password) return line;
+    if (!material) { orphans += 1; return null; }
+    if (yamlUnscalar(match[3]) === material.password) return line;
     changed += 1;
     return `${match[1]}${match[2]}: ${yamlScalar(material.password)}`;
-  }).join("\n");
-  return { text: out, changed };
+  });
+  const removed = orphanRemovals(entries, orphans, byRef.size);
+  const out = (removed ? lines.filter((l) => l !== null)
+    : lines.map((l, i) => (l === null ? text.split("\n")[i] : l))).join("\n");
+  return { text: out, changed, removed, orphans };
 }
 
 // mihomo tuic: listeners[].users maps uuid -> password. Reset keeps
 // the tuic uuid and rotates the password, so uuid is the join key.
-function syncTuic(text, byUuid) {
+export function syncTuic(text, byUuid) {
   let changed = 0;
-  const out = text.split("\n").map((line) => {
+  let entries = 0;
+  let orphans = 0;
+  let inUsers = false;
+  const original = text.split("\n");
+  const lines = original.map((line) => {
+    const section = /^(\s*)([A-Za-z0-9._:-]+):\s*$/.exec(line);
+    if (section && section[1].length <= 4) {
+      inUsers = section[2] === "users";
+      return line;
+    }
+    if (!inUsers) return line;
     const match = /^(\s+)("?)([0-9a-fA-F-]{36})\2:\s*(\S+)\s*$/.exec(line);
     if (!match) return line;
+    entries += 1;
     const material = byUuid.get(match[3].toLowerCase());
-    if (!material || yamlUnscalar(match[4]) === material.password) return line;
+    if (!material) { orphans += 1; return null; }
+    if (yamlUnscalar(match[4]) === material.password) return line;
     changed += 1;
     return `${match[1]}${match[2]}${match[3]}${match[2]}: ${yamlScalar(material.password)}`;
-  }).join("\n");
-  return { text: out, changed };
+  });
+  const removed = orphanRemovals(entries, orphans, byUuid.size);
+  const out = (removed ? lines.filter((l) => l !== null)
+    : lines.map((l, i) => (l === null ? original[i] : l))).join("\n");
+  return { text: out, changed, removed, orphans };
 }
 
 // xray: inbounds[].settings.clients[] {id: uuid, email: credentialRef}.
-function syncXray(text, byRef) {
+export function syncXray(text, byRef) {
   const config = JSON.parse(text);
   let changed = 0;
+  let entries = 0;
+  let orphans = 0;
   for (const inbound of config.inbounds || []) {
     for (const client of inbound?.settings?.clients || []) {
+      entries += 1;
       const material = byRef.get(client.email);
-      if (material && client.id !== material.uuid) {
+      if (!material) { orphans += 1; continue; }
+      if (client.id !== material.uuid) {
         client.id = material.uuid;
         changed += 1;
       }
     }
   }
-  return { text: changed ? `${JSON.stringify(config, null, 2)}\n` : text, changed };
+  const removed = orphanRemovals(entries, orphans, byRef.size);
+  if (removed) {
+    for (const inbound of config.inbounds || []) {
+      if (inbound?.settings?.clients) {
+        inbound.settings.clients = inbound.settings.clients
+          .filter((client) => byRef.has(client.email));
+      }
+    }
+  }
+  return {
+    text: changed || removed ? `${JSON.stringify(config, null, 2)}\n` : text,
+    changed, removed, orphans,
+  };
 }
 
 function applyConfig(path, nextText, validate) {
@@ -133,7 +202,7 @@ function applyConfig(path, nextText, validate) {
 
 async function main() {
   const key = protectorKey(required("THIRD_PARTY_SUBSCRIPTION_SECRET_KEY"));
-  const items = await fetchMaterials();
+  const { items, retro } = await fetchMaterials();
   const byChannel = new Map(CHANNELS.map((c) => [c, []]));
   for (const item of items) {
     try {
@@ -160,21 +229,30 @@ async function main() {
         ["run", "-test", "-config", candidate], { stdio: "pipe" }) },
   ];
   const summary = {};
+  const removedSummary = {};
   for (const job of jobs) {
     const current = readFileSync(job.path, "utf8");
-    const { text, changed } = job.sync(current);
+    const { text, changed, removed } = job.sync(current);
     summary[job.name] = changed;
-    if (!changed || dryRun) continue;
+    removedSummary[job.name] = removed;
+    if ((!changed && !removed) || dryRun) continue;
     applyConfig(job.path, text, job.validate);
     execFileSync("systemctl", ["restart", job.service], { stdio: "pipe" });
     const active = execFileSync("systemctl", ["is-active", job.service],
       { encoding: "utf8" }).trim();
     if (active !== "active") throw new Error(`${job.service} not active after restart`);
   }
-  console.log(JSON.stringify({ ok: true, dryRun, materials: items.length, changed: summary }));
+  console.log(JSON.stringify({
+    ok: true, dryRun, materials: items.length,
+    changed: summary, removed: removedSummary,
+    ...(retro ? { retro } : {}),
+  }));
 }
 
-main().catch((error) => {
-  console.error(JSON.stringify({ ok: false, error: String(error?.message || error).slice(0, 200) }));
-  process.exitCode = 1;
-});
+if (process.argv[1]
+    && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(JSON.stringify({ ok: false, error: String(error?.message || error).slice(0, 200) }));
+    process.exitCode = 1;
+  });
+}
