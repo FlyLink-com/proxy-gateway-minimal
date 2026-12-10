@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { inspectThirdPartySubscriptionSchema } from "./third-party-subscription-migrations.mjs";
 import { decorateThirdPartyServers, safeThirdPartyDisplayLabel } from "./third-party-subscription-render.mjs";
-import { applyThirdPartyCountryFlag, isThirdPartyCountryCode } from "./third-party-node-country.mjs";
+import { applyThirdPartyCountryFlag, isThirdPartyCountryCode } from "../../../shared/domain/subscription/third-party-node-country.mjs";
 
 const PROTECTED_PREFIX = "v2:aes-256-gcm:";
 const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f]/u;

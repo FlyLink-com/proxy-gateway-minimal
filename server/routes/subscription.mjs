@@ -18,7 +18,7 @@ import {
 import {
   generateSubscriptionExpiryNotice,
   SUBSCRIPTION_RENEWAL_URL
-} from "../services/subscription-expiry-notice.mjs";
+} from "../../shared/domain/subscription/subscription-expiry-notice.mjs";
 import { applyThirdPartyProxyConfig } from "../services/platform/third-party-subscription-render.mjs";
 
 function safeRef(prefix, value) {

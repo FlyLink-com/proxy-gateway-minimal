@@ -10,7 +10,7 @@ import {
 } from "../services/platform/third-party-subscription-migrations.mjs";
 import { createSqliteThirdPartySubscriptionStore } from "../services/platform/third-party-subscription-store.mjs";
 import { decorateThirdPartyServers, THIRD_PARTY_NAME_INDEX } from "../services/platform/third-party-subscription-render.mjs";
-import { validateProxyDisplayNames } from "../services/proxy-display-name.mjs";
+import { validateProxyDisplayNames } from "../../shared/domain/subscription/proxy-display-name.mjs";
 import { generateClashSubscription } from "../services/clash-subscription.mjs";
 
 const node = (alias) => ({

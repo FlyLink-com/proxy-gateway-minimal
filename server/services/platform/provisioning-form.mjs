@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { normalizeNote } from "../subscriptions/validation.mjs";
+import { normalizeNote } from "../../../shared/domain/subscription/validation.mjs";
 
 function text(value) {
   return String(value ?? "").trim();
