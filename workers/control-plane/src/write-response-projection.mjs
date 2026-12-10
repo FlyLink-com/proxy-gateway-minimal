@@ -61,8 +61,26 @@ export function projectQuoteResponse(result, offer) {
 export function projectOrderRow(row) {
   if (!row) return null;
   try {
-    const offer = JSON.parse(row.offer_snapshot_json);
+    const snapshot = JSON.parse(row.offer_snapshot_json);
     const allocation = JSON.parse(row.allocation_snapshot_json);
+    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)
+        || !Array.isArray(allocation)) {
+      return null;
+    }
+    // The stored snapshot carries an internal `version` field; the strict
+    // client offer projection rejects unknown fields, so strip it exactly
+    // like the read projection does. Without this every confirm response
+    // failed client parsing and the purchase showed "result uncertain"
+    // even though the order was created and delivered.
+    const { version: _version, ...offer } = snapshot;
+    // Fulfillment comes from the command row when joined. A captured
+    // order without a command row yet is pending delivery, never
+    // not_requested (the client rejects captured + not_requested).
+    const fulfillment = row.fulfillment_status
+      ? { status: row.fulfillment_status, safeCode: row.fulfillment_safe_code ?? null }
+      : row.payment_status === "captured"
+        ? { status: "pending", safeCode: null }
+        : { status: "not_requested", safeCode: null };
     return {
       order: {
         orderRef: row.order_ref,
@@ -71,7 +89,7 @@ export function projectOrderRow(row) {
         allocation,
         paymentStatus: row.payment_status,
         cancelUntil: row.cancel_until,
-        fulfillment: { status: "not_requested", safeCode: null },
+        fulfillment,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       },
