@@ -5,7 +5,7 @@ import { fixture } from "./fixtures/checkout-fixture.mjs";
 import { resolveMoneyWriteGate } from "../src/business-write-gate.mjs";
 import { verifyXsdCallback, xsdFormSignature } from "../src/xsd-callback.mjs";
 import {
-  handleIssueQuote, handleSchedulerTick, handleSubscriptionDistribute, handleXsdRechargeCallback,
+  handleIssueQuote, handleSchedulerTick, handleSubscriptionDistribute, handleXsdRechargeCallback, handleRechargeReconcile,
 } from "../src/business-write-routes.mjs";
 
 globalThis.crypto ??= webcrypto;
@@ -346,4 +346,53 @@ test("checkout and scheduler stay synthetic-only in production; subscription sta
         "idempotency-key": "distribute-key-0000001" },
       body: JSON.stringify({ accountId: "acct" }) }), env);
   assert.equal(distribute.status, 503);
+});
+
+test("xsd query reconcile credits once; repeat tick and late callback replay", async (t) => {
+  const f = await paymentFixture(t);
+  await f.db.prepare(
+    "UPDATE platform_payment_orders SET status='entry_ready' WHERE payment_order_ref='payorder_test1'").run();
+  const before = await paidUnits(f.db);
+  const queryFetch = (status, signOver = {}) => async (url, init) => {
+    assert.equal(url, "https://www.xsd8866.com/api/gaia/query");
+    const sent = Object.fromEntries(new URLSearchParams(init.body));
+    assert.equal(sent.mch_order_no, "payorder_test1");
+    assert.equal(sent.sign, xsdFormSignature(
+      { mch_order_no: sent.mch_order_no, mchId: sent.mchId }, SECRET));
+    const datas = {
+      mch_order_no: "payorder_test1", partnerorderid: "xsd-event-1",
+      amount: "10.00", status, ...signOver,
+    };
+    datas.sign = xsdFormSignature(datas, SECRET);
+    return new Response(JSON.stringify({ code: "200", error: "ok", datas }),
+      { headers: { "content-type": "application/json" } });
+  };
+  const env = xsdEnv(f.db, { CONTROL_PLANE_WRITE_TOKEN: "synthetic-write-token-0001" });
+  const reconcile = (fetchImpl) => handleRechargeReconcile(new Request(
+    "https://worker.invalid/v1/internal/recharge/reconcile",
+    { method: "POST", headers: { authorization: "Bearer synthetic-write-token-0001" },
+      body: JSON.stringify({ paymentOrderRef: "payorder_test1" }) }),
+    env, { fetchImpl });
+  // Pending query state credits zero.
+  const pending = await reconcile(queryFetch("00"));
+  assert.equal(pending.status, 200);
+  assert.deepEqual((await pending.json()).reconcile,
+    { checked: 1, credited: 0, replayed: 0, pending: 1, failed: 0 });
+  assert.equal(await paidUnits(f.db), before);
+  // Succeeded query state credits exactly once.
+  const ok = await reconcile(queryFetch("3"));
+  assert.equal(ok.status, 200);
+  assert.deepEqual((await ok.json()).reconcile,
+    { checked: 1, credited: 1, replayed: 0, pending: 0, failed: 0 });
+  assert.equal(await paidUnits(f.db), before + 100);
+  // Repeat tick: order already credited, not selected, zero extra.
+  const again = await reconcile(queryFetch("3"));
+  assert.deepEqual((await again.json()).reconcile,
+    { checked: 0, credited: 0, replayed: 0, pending: 0, failed: 0 });
+  assert.equal(await paidUnits(f.db), before + 100);
+  // Late provider callback for the same capture replay-hits.
+  const late = await handleXsdRechargeCallback(xsdRequest(xsdBody()), xsdEnv(f.db));
+  assert.equal(late.status, 200);
+  assert.equal(late.headers.get("idempotency-replayed"), "true");
+  assert.equal(await paidUnits(f.db), before + 100);
 });

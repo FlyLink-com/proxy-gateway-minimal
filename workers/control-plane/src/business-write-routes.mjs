@@ -124,6 +124,7 @@ const DOMAIN_STATUS = new Map([
   ["callback_signature_invalid", 401],
   ["callback_secret_required", 503],
   ["recharge_order_not_created", 503],
+  ["recharge_query_failed", 503],
   ["recharge_callback_not_accepted", 503],
   ["referral_accrual_not_found", 404],
   ["referral_accrual_failed", 503],
@@ -515,6 +516,70 @@ export async function handleRechargeCallback(request, env) {
       { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
       result.replayed ? { "idempotency-replayed": "true" } : {});
   } catch (error) {
+    // Desensitized diagnostics: error code, form field names and
+    // provider status only (never values/signatures), so a failed
+    // provider resend can be diagnosed from Worker logs.
+    let keys = [];
+    let providerStatus = null;
+    try {
+      const entries = [...new URLSearchParams(rawBody).entries()];
+      keys = entries.map(([key]) => key).sort();
+      providerStatus = entries.find(([key]) => key === "status")?.[1] ?? null;
+    } catch { /* keep empty */ }
+    console.error("xsd_callback_rejected",
+      typeof error?.code === "string" ? error.code : "unknown",
+      JSON.stringify(keys), providerStatus);
+    return domainError(error);
+  }
+}
+
+// POST /v1/internal/recharge/reconcile — query-verified补账 tick
+// (internal write token). Optional { paymentOrderRef } reconciles
+// one order; empty body reconciles recent entry_ready orders.
+// Crediting reuses the callback verified-fact path and dedupe key.
+export async function handleRechargeReconcile(request, env, options) {
+  if (request.method !== "POST") {
+    return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  const gated = await gateOrResponse(env, true);
+  if (gated.response) return gated.response;
+  if (!(await isWriteAuthorized(request, env))) {
+    return jsonError(401, "unauthorized", "a valid write token is required");
+  }
+  const rawBody = await request.text();
+  if (rawBody.length > MAX_BODY_BYTES) {
+    return jsonError(400, "invalid_body", "request body is too large");
+  }
+  let paymentOrderRef = null;
+  if (rawBody.trim()) {
+    let parsed;
+    try { parsed = JSON.parse(rawBody); } catch {
+      return jsonError(400, "invalid_body", "request body must be a JSON object");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+        || Object.keys(parsed).some((key) => key !== "paymentOrderRef")
+        || (parsed.paymentOrderRef !== undefined
+          && (typeof parsed.paymentOrderRef !== "string"
+            || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(parsed.paymentOrderRef)))) {
+      return jsonError(400, "invalid_body", "request body fields are invalid");
+    }
+    paymentOrderRef = parsed.paymentOrderRef ?? null;
+  }
+  try {
+    const { xsdQueryOrderFromEnv } = await import("./xsd-query-client.mjs");
+    const queryOrder = xsdQueryOrderFromEnv(env, options?.fetchImpl ?? fetch);
+    if (!queryOrder) {
+      return jsonError(503, "payment_config_invalid",
+        "production recharge query is not configured");
+    }
+    const { runRechargeReconcileTick } = await import("./recharge-reconcile.mjs");
+    const summary = await runRechargeReconcileTick({
+      db: env.CONTROL_DB, epoch: gated.gate.epoch, gateMode: gated.gate.mode,
+      queryOrder, receiptCodec: moneyReceiptCodecFromEnv(env),
+      paymentConfig: xsdPaymentConfig(env), paymentOrderRef,
+    });
+    return jsonResponse(200, { reconcile: summary });
+  } catch (error) {
     return domainError(error);
   }
 }
@@ -783,6 +848,8 @@ export async function handleXsdRechargeCallback(request, env) {
     // webhookSuccessAck): 200 text/plain "SUCCESS" for both the
     // first credit and an idempotent replay, so XSD stops
     // retrying. A JSON body is not the provider's ack shape.
+    console.log("xsd_callback_accepted", result.status,
+      result.replayed ? "replayed" : "credited");
     return new Response("SUCCESS", {
       status: 200,
       headers: {
