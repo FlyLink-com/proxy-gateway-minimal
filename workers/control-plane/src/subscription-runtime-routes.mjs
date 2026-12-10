@@ -443,6 +443,9 @@ function yamlResponse(yaml, tenant, usage) {
     "cache-control": "no-cache, no-store, must-revalidate",
     pragma: "no-cache",
     "profile-web-page-url": "https://www.gccwebos.com/",
+    "profile-title": "FLINK VPN",
+    "content-disposition":
+      "attachment; filename=\"FLINK VPN.yaml\"; filename*=UTF-8''FLINK%20VPN.yaml",
   };
   const expiry = Date.parse(tenant.expires_at);
   if (Number.isFinite(expiry)) {
@@ -463,6 +466,9 @@ function expiredResponse(providerOnly) {
       "cache-control": "no-cache, no-store, must-revalidate",
       pragma: "no-cache",
       "profile-web-page-url": SUBSCRIPTION_RENEWAL_URL,
+      "profile-title": "FLINK VPN",
+      "content-disposition":
+        "attachment; filename=\"FLINK VPN.yaml\"; filename*=UTF-8''FLINK%20VPN.yaml",
       "x-subscription-status": "expired",
     },
   });
