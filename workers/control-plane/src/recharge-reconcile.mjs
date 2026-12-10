@@ -63,5 +63,6 @@ export async function runRechargeReconcileTick({
         typeof error?.code === "string" ? error.code : "unknown");
     }
   }
+  console.log("recharge_reconcile_tick", JSON.stringify(summary));
   return summary;
 }

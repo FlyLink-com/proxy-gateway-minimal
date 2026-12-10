@@ -546,7 +546,10 @@ export default {
                     merchantBindingRef: "xsd_production_primary" } : null,
             }));
           }
-        } catch { /* fail closed: no reconcile on gate/config mismatch */ }
+        } catch (error) {
+          console.error("recharge_reconcile_gate_failed",
+            typeof error?.code === "string" ? error.code : "unknown");
+        }
       }
       return;
     }
