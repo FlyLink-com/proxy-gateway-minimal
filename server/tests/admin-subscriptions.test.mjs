@@ -14,7 +14,7 @@ import { createTrafficAccountingService } from "../services/platform/traffic-acc
 import { listen } from "./helpers/listen.mjs";
 
 const RAW_TOKEN = "pgsub_route_visible_token";
-const SUBSCRIPTION_WEBSITE = "https://www.gccwebos.com/";
+const SUBSCRIPTION_WEBSITE = "https://flinkvpn.com/";
 
 function sampleProxyConfig() {
   return {
@@ -689,7 +689,7 @@ test("unauthorized subscriptions are rejected and authenticated expiry returns o
     ]) {
       const expired = await fetch(`${baseUrl}${path}`);
       assert.equal(expired.status, 200, path);
-      assert.equal(expired.headers.get("profile-web-page-url"), "https://portal.gccwebos.com", path);
+      assert.equal(expired.headers.get("profile-web-page-url"), "https://flinkvpn.com", path);
       assert.equal(expired.headers.get("x-subscription-status"), "expired", path);
       const notice = await expired.text();
       assert.match(notice, /当前订阅已过期/);

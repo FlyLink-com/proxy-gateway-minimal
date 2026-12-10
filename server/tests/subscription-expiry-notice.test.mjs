@@ -12,7 +12,7 @@ const START = "2026-10-09T00:00:00.000Z";
 const EXPIRY = "2026-10-09T00:01:00.000Z";
 const TOKEN = "pgsub_expiry_synthetic_only";
 const ARTIFACT = "expiry_artifact_synthetic_only";
-const PORTAL = "https://portal.gccwebos.com";
+const PORTAL = "https://flinkvpn.com";
 
 async function fixture(t) {
   const database = new Database(":memory:");
@@ -94,7 +94,7 @@ test("expiry boundary returns fixed credential-free notice on all YAML routes an
     const response = await fetch(f.baseUrl + path);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("x-subscription-status"), null);
-    assert.equal(response.headers.get("profile-web-page-url"), "https://www.gccwebos.com/");
+    assert.equal(response.headers.get("profile-web-page-url"), "https://flinkvpn.com/");
     assert.doesNotMatch(await response.text(), /当前订阅已过期|type: reject/);
   }
 });

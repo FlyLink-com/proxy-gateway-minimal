@@ -147,7 +147,7 @@ export function subscriptionRoutes(state, options = {}) {
   function sendSubscriptionYaml(res, lifecycle, yaml) {
     applySubscriptionLifecycleHeaders(res, lifecycle);
     res
-      .set("Profile-Web-Page-Url", "https://www.gccwebos.com/")
+      .set("Profile-Web-Page-Url", "https://flinkvpn.com/")
       .type("application/x-yaml; charset=utf-8")
       .send(yaml);
   }

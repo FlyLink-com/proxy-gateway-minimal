@@ -124,9 +124,11 @@ export function setAdsUserDataConsent(next: Exclude<AdsUserDataConsent, "unknown
   if (typeof document === "undefined" || typeof window === "undefined") return false;
 
   const host = window.location.hostname.toLowerCase();
-  const domain = host === "gccwebos.com" || host.endsWith(".gccwebos.com")
-    ? "; Domain=.gccwebos.com"
-    : "";
+  const domain = host === "flinkvpn.com" || host.endsWith(".flinkvpn.com")
+    ? "; Domain=.flinkvpn.com"
+    : host === "gccwebos.com" || host.endsWith(".gccwebos.com")
+      ? "; Domain=.gccwebos.com"
+      : "";
   const secure = window.location.protocol === "https:" ? "; Secure" : "";
   const value = next === "granted" ? "v1.granted" : "v1.denied";
   if (next === "denied") clearAdsClickData();
@@ -206,6 +208,10 @@ function encodeHandoff(click: StoredAdsClick): string | null {
 }
 
 const TRUSTED_PORTAL_ORIGINS = new Set([
+  "https://flinkvpn.com",
+  "https://portal.flinkvpn.com",
+  "https://mobile.flinkvpn.com",
+  "https://web.flinkvpn.com",
   "https://portal.gccwebos.com",
   "https://mobile.gccwebos.com",
   "https://web.gccwebos.com"
