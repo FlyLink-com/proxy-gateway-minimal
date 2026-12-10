@@ -63,7 +63,7 @@ import {
 import { handleRechargeOffers } from "./recharge-offer-projection.mjs";
 import { handleAdminRewardClawback, handleAdminSettlementRate } from "./admin-money-routes.mjs";
 import { handleCreateReferralLink, handleReferralTouch } from "./referral-entry-routes.mjs";
-import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleMeteringDelta, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
+import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleMeteringDelta, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleRechargeReconcile, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 import { handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptionToken } from "./subscription-runtime-routes.mjs";
 import { handleGenerateSubscriptionLink, handleMySubscriptionRequests, handleResetSubscriptionLink, handleRevealSubscriptionLink, handleCredentialMaterialSync } from "./portal-subscription-routes.mjs";
 import { handleRegistrationProvision } from "./registration-routes.mjs";
@@ -381,6 +381,7 @@ export default {
       if (pathname === "/v1/me/checkout/refund") return await handleRefundCheckout(request, env);
       if (pathname === "/v1/internal/recharge/callback") return await handleRechargeCallback(request, env);
       if (pathname === "/v1/internal/recharge/callback/xsd") return await handleXsdRechargeCallback(request, env);
+      if (pathname === "/v1/internal/recharge/reconcile") return await handleRechargeReconcile(request, env);
       if (pathname === "/v1/internal/referral/accrue") return await handleReferralStep(request, env, "accrue");
       if (pathname === "/v1/internal/referral/settle") return await handleReferralStep(request, env, "settle");
       if (pathname === "/v1/internal/referral/reverse") return await handleReferralStep(request, env, "reverse");
@@ -525,6 +526,27 @@ export default {
             notifier: entitlementEffectNotifier,
           }));
         } catch { /* fail closed: no tick on gate mismatch */ }
+      }
+      // Recharge reconcile tick: query-verify recent entry_ready
+      // orders whose XSD callback never arrived; crediting reuses
+      // the callback dedupe key (idempotent). Every 5 minutes.
+      if (new Date(event?.scheduledTime ?? Date.now()).getUTCMinutes() % 5 === 0) {
+        try {
+          const gate = await resolveMoneyWriteGate(env, { allowProduction: true });
+          const { xsdQueryOrderFromEnv } = await import("./xsd-query-client.mjs");
+          const queryOrder = xsdQueryOrderFromEnv(env, fetch);
+          if (queryOrder) {
+            const { runRechargeReconcileTick } = await import("./recharge-reconcile.mjs");
+            const { moneyReceiptCodecFromEnv } = await import("./money-digest-construction.mjs");
+            ctx.waitUntil(runRechargeReconcileTick({
+              db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
+              queryOrder, receiptCodec: moneyReceiptCodecFromEnv(env),
+              paymentConfig: env.XSD_PAYMENT_METHOD
+                ? { adapterKey: "xsd_v1", paymentMethod: env.XSD_PAYMENT_METHOD,
+                    merchantBindingRef: "xsd_production_primary" } : null,
+            }));
+          }
+        } catch { /* fail closed: no reconcile on gate/config mismatch */ }
       }
       return;
     }
