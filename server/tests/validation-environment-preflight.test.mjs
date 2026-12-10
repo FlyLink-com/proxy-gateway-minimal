@@ -680,11 +680,7 @@ test("source test environment removes host injection and binds the tracked synth
     resolve("/reviewed/source", SOURCE_VALIDATION_EMPTY_ENV_RELATIVE_PATH)
   );
   assert.equal(environment.GIT_CONFIG_GLOBAL, environment.DOTENV_CONFIG_PATH);
-  assert.equal(environment.SGP_TUIC_HOST, "sgp.example.test");
-  assert.equal(environment.SGP_TUIC_SNI, "sgp.example.test");
-  assert.equal(environment.SGP_VLESS_REALITY_HOST, "sgp.example.test");
-  assert.equal(environment.SGP_HY2_HOST, "sgp.example.test");
-  assert.equal(environment.SGP_HY2_SNI, "sgp.example.test");
+  assert.equal(environment.SGP_TUIC_HOST, undefined); // SGP destroyed
 });
 
 test("source test runner uses a bounded relative inventory, isolated temp, and nonzero status passthrough", () => {
