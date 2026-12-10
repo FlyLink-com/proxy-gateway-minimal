@@ -29,7 +29,7 @@ import { currentReferralPolicy as currentPolicy } from "./referral-policy.mjs";
 
 const REFERRAL_CODE = /^[A-Za-z0-9_-]{32}$/;
 const REFERRAL_COOKIE = "__Host-PortalReferral";
-const REFERRAL_LANDING_URL = "https://gccwebos.com/#new-user";
+const REFERRAL_LANDING_URL = "https://flinkvpn.com/#new-user";
 const MAX_BODY_BYTES = 4096;
 
 function jsonResponse(status, body) {

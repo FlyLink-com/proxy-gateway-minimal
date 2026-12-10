@@ -860,7 +860,7 @@ test("company-site landing preserves the Portal cookie for later registration wi
         request.end();
       });
       assert.equal(landing.status,303);
-      assert.equal(landing.headers.location,"https://gccwebos.com/#new-user");
+      assert.equal(landing.headers.location,"https://flinkvpn.com/#new-user");
       const [cookie] = landing.headers["set-cookie"];
       assert.match(cookie, /^__Host-PortalReferral=[A-Za-z0-9_-]{32}; Path=\/; HttpOnly; Secure; SameSite=Lax; Max-Age=259200$/);
       const verification = await issueRegistrationEmailVerification(baseUrl,"distribution-user@example.test");

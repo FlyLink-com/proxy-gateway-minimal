@@ -89,7 +89,7 @@ test("referral touch captures digest, sets cookie, prefetch/invalid write nothin
   const res = await handleReferralTouch(
     new Request(`https://worker.test/r/${CODE}`), env, CODE);
   assert.equal(res.status, 303);
-  assert.equal(res.headers.get("location"), "https://gccwebos.com/#new-user");
+  assert.equal(res.headers.get("location"), "https://flinkvpn.com/#new-user");
   const cookie = res.headers.get("set-cookie");
   assert.match(cookie, /^__Host-PortalReferral=[A-Za-z0-9_-]{32}; Path=\/; HttpOnly; Secure; SameSite=Lax; Max-Age=5184000$/);
   const rows = await db.prepare(
@@ -150,7 +150,7 @@ test("relay whitelist covers admin money writes, referral link and touch", async
       return new Response(null, {
         status: 303,
         headers: {
-          location: "https://gccwebos.com/#new-user",
+          location: "https://flinkvpn.com/#new-user",
           "set-cookie": "__Host-PortalReferral=token; Path=/",
         },
       });
@@ -160,7 +160,7 @@ test("relay whitelist covers admin money writes, referral link and touch", async
     `https://relay.example.invalid/api/write/v1/referral/touch/${CODE}`,
     { headers: { "x-flylink-ingress-key": "synthetic-ingress-key" } }));
   assert.equal(touch.status, 303);
-  assert.equal(touch.headers.get("location"), "https://gccwebos.com/#new-user");
+  assert.equal(touch.headers.get("location"), "https://flinkvpn.com/#new-user");
   assert.match(touch.headers.get("set-cookie"), /^__Host-PortalReferral=/);
   assert.equal(seen[0].url, `https://worker.example.invalid/r/${CODE}`);
   assert.equal(seen[0].init.method, "GET");

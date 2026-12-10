@@ -442,7 +442,7 @@ function yamlResponse(yaml, tenant, usage) {
     "content-type": "application/x-yaml; charset=utf-8",
     "cache-control": "no-cache, no-store, must-revalidate",
     pragma: "no-cache",
-    "profile-web-page-url": "https://www.gccwebos.com/",
+    "profile-web-page-url": "https://flinkvpn.com/",
     "profile-title": "FLINK VPN",
     "content-disposition":
       "attachment; filename=\"FLINK VPN.yaml\"; filename*=UTF-8''FLINK%20VPN.yaml",

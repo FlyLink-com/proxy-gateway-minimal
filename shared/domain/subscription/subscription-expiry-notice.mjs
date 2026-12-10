@@ -1,5 +1,5 @@
 // Public, constant-only output. Never accepts a tenant, token, catalog or URL.
-export const SUBSCRIPTION_RENEWAL_URL = "https://portal.gccwebos.com";
+export const SUBSCRIPTION_RENEWAL_URL = "https://flinkvpn.com";
 export const SUBSCRIPTION_EXPIRY_MESSAGE = "当前订阅已过期，请访问用户面板进行充值";
 
 export function generateSubscriptionExpiryNotice({ providerOnly = false } = {}) {

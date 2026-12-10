@@ -6,7 +6,7 @@ import {
   referralError,
 } from "../services/platform/portal-referral-contract.mjs";
 
-const REFERRAL_LANDING_URL = "https://gccwebos.com/#new-user";
+const REFERRAL_LANDING_URL = "https://flinkvpn.com/#new-user";
 
 export function readReferralCookie(req) {
   const value = req.headers?.cookie;
