@@ -89,6 +89,9 @@ test("artifact rendering: active yaml, expired notice, revoked 410, unknown 404"
   const yaml = await ok.text();
   assert.match(yaml, /proxies:/);
   assert.match(ok.headers.get("subscription-userinfo") || "", /expire=\d+/);
+  assert.equal(ok.headers.get("profile-title"), "FLINK VPN");
+  assert.match(ok.headers.get("content-disposition") || "",
+    /attachment; filename="FLINK VPN\.yaml"/);
 
   const provider = await handleSubscriptionArtifact(
     get("/sub/a/synthetic-artifact-secret/provider.yaml"), env,
@@ -100,6 +103,9 @@ test("artifact rendering: active yaml, expired notice, revoked 410, unknown 404"
     get("/sub/a/expired-artifact-secret"), env, "expired-artifact-secret", "full");
   assert.equal(expired.status, 403);
   assert.equal(expired.headers.get("x-subscription-status"), "expired");
+  assert.equal(expired.headers.get("profile-title"), "FLINK VPN");
+  assert.match(expired.headers.get("content-disposition") || "",
+    /attachment; filename="FLINK VPN\.yaml"/);
   assert.doesNotMatch(await expired.text(), /node-a\.example\.com/);
 
   const revoked = await handleSubscriptionArtifact(

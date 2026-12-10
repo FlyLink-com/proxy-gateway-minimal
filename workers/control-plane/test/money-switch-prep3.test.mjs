@@ -237,6 +237,8 @@ test("relay public subscription forwards without ingress and passes lifecycle he
       return new Response("proxies: []\n", { status: 200, headers: {
         "content-type": "application/x-yaml; charset=utf-8",
         "subscription-userinfo": "upload=1; download=2; total=3; expire=4",
+        "profile-title": "FLINK VPN",
+        "content-disposition": 'attachment; filename="FLINK VPN.yaml"',
         "cache-control": "no-cache, no-store, must-revalidate",
       } });
     },
@@ -246,6 +248,9 @@ test("relay public subscription forwards without ingress and passes lifecycle he
     { headers: { "user-agent": "clash-test" } }));
   assert.equal(artifact.status, 200);
   assert.match(artifact.headers.get("subscription-userinfo") || "", /expire=4/);
+  assert.equal(artifact.headers.get("profile-title"), "FLINK VPN");
+  assert.equal(artifact.headers.get("content-disposition"),
+    'attachment; filename="FLINK VPN.yaml"');
   assert.equal(seen[0].url, "https://worker.example.com/sub/a/synthetic-artifact/provider.yaml");
   assert.equal(seen[0].headers["cf-access-client-id"], "id");
   assert.equal(seen[0].headers.authorization, undefined);

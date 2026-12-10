@@ -379,3 +379,73 @@ test("portal reset rotates material across all tenant requests", async (t) => {
     assert.notEqual(stored.material_digest, "sha256:old", ref);
   }
 });
+
+test("default domain is sub.flinkvpn.com; legacy stored URL projects onto it", async (t) => {
+  const { env, db } = await setup(t);
+  const { SUBSCRIPTION_PUBLIC_BASE_URL: _legacyEnv, ...noOverride } = env;
+  const generated = await handleGenerateSubscriptionLink(
+    post("/v1/me/subscription/generate",
+      { planId: "monthly", clientTarget: "clash" }),
+    noOverride, { authenticator });
+  assert.equal(generated.status, 200, await generated.clone().text());
+  const url = (await generated.json()).request.subscriptionUrl;
+  assert.match(url, /^https:\/\/sub\.flinkvpn\.com\/sub\/a\/[A-Za-z0-9_-]{43}$/);
+  const secret = url.split("/").at(-1);
+
+  // Simulate a pre-migration stored row: legacy origin, same secret.
+  const legacyUrl = `https://sub.gccwebos.com/sub/a/${secret}`;
+  await db.prepare(
+    "UPDATE platform_portal_access_requests SET subscription_url=? WHERE id='req1'")
+    .bind(legacyUrl).run();
+
+  const list = await handleMySubscriptionRequests(
+    new Request("https://worker.test/v1/me/subscription/requests"),
+    noOverride, { authenticator });
+  assert.equal((await list.json()).items[0].subscriptionUrl, url);
+
+  const revealed = await handleRevealSubscriptionLink(
+    post("/v1/me/subscription/reveal", { requestRef: "req1" }),
+    noOverride, { authenticator });
+  assert.equal((await revealed.json()).request.subscriptionUrl, url);
+
+  // Env override is still respected for the projected origin.
+  const overridden = await handleRevealSubscriptionLink(
+    post("/v1/me/subscription/reveal", { requestRef: "req1" }),
+    { ...noOverride, SUBSCRIPTION_PUBLIC_BASE_URL: "https://sub.example.com" },
+    { authenticator });
+  assert.equal((await overridden.json()).request.subscriptionUrl,
+    `https://sub.example.com/sub/a/${secret}`);
+
+  // Projection never rewrites the stored row or rotates the secret.
+  const stored = await db.prepare(
+    "SELECT subscription_url FROM platform_portal_access_requests WHERE id='req1'")
+    .first();
+  assert.equal(stored.subscription_url, legacyUrl);
+
+  // Reset mints on the new domain; an idempotent replay of a legacy-
+  // stored reset URL also projects onto the new domain.
+  const resetRequest = () => post("/v1/me/subscription/reset",
+    { requestRef: "req1" }, { "idempotency-key": "reset-flink-key-0123456789" });
+  const reset = await handleResetSubscriptionLink(
+    resetRequest(), noOverride, { authenticator });
+  assert.equal(reset.status, 200, await reset.clone().text());
+  const resetUrl = (await reset.json()).request.subscriptionUrl;
+  assert.match(resetUrl, /^https:\/\/sub\.flinkvpn\.com\/sub\/a\//);
+  await db.prepare(
+    "UPDATE platform_portal_access_requests SET subscription_url=? WHERE id='req1'")
+    .bind(resetUrl.replace("https://sub.flinkvpn.com", "https://sub.gccwebos.com"))
+    .run();
+  const replay = await handleResetSubscriptionLink(
+    resetRequest(), noOverride, { authenticator });
+  assert.equal((await replay.json()).request.subscriptionUrl, resetUrl);
+
+  // Rendered subscription carries the FLINK VPN name headers and
+  // keeps the usage header.
+  const rendered = await handleSubscriptionArtifact(
+    new Request(resetUrl), noOverride, resetUrl.split("/").at(-1), "full");
+  assert.equal(rendered.status, 200, await rendered.clone().text());
+  assert.equal(rendered.headers.get("profile-title"), "FLINK VPN");
+  assert.match(rendered.headers.get("content-disposition") || "",
+    /filename="FLINK VPN\.yaml"/);
+  assert.match(rendered.headers.get("subscription-userinfo") || "", /expire=\d+/);
+});
