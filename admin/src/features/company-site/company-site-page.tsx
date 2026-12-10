@@ -23,12 +23,12 @@ import { buildPortalAdsClickHandoffUrl } from "../ads-attribution";
 
 const siteEnv = (import.meta as { env?: Record<string, string | undefined> }).env ?? {};
 const leadEndpoint = (siteEnv.VITE_PUBLIC_LEAD_ENDPOINT ?? "").trim() || "/api/public/leads";
-const portalPanelUrl = "https://portal.gccwebos.com/";
-const portalRegisterUrl = "https://portal.gccwebos.com/portal/register/";
-const portalMobileUrl = "https://mobile.gccwebos.com/";
-const portalWebUrl = "https://web.gccwebos.com/";
-const portalMobileRegisterUrl = "https://mobile.gccwebos.com/portal/register/";
-const portalWebRegisterUrl = "https://web.gccwebos.com/web/register/";
+const portalPanelUrl = "https://portal.flinkvpn.com/";
+const portalRegisterUrl = "https://portal.flinkvpn.com/portal/register/";
+const portalMobileUrl = "https://mobile.flinkvpn.com/";
+const portalWebUrl = "https://web.flinkvpn.com/";
+const portalMobileRegisterUrl = "https://mobile.flinkvpn.com/portal/register/";
+const portalWebRegisterUrl = "https://web.flinkvpn.com/web/register/";
 
 // Official-site login routing starts here: phones go to the mobile host,
 // desktops to the web host (iOS desktop-website mode counts as phone).
