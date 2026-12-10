@@ -5,6 +5,10 @@ import { fixture } from "./fixtures/checkout-fixture.mjs";
 import { resetCognitoJwksCacheForTests } from "../src/cognito-verifier.mjs";
 import { handleCancelCheckout, handleConfirmCheckout, handleIssueQuote } from "../src/business-write-routes.mjs";
 import { captureClaimedIsolated, claimDueCapturesIsolated } from "../src/commerce/checkout-generic-isolated.mjs";
+import {
+  canonicalCommerceRequestDigest, normalizeCancelOrderRequest,
+  normalizeCheckoutQuoteRequest, normalizeConfirmOrderRequest,
+} from "../../../server/services/platform/coin-commerce-domain.mjs";
 
 globalThis.crypto ??= webcrypto;
 const ISSUER = "https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_PortalPool";
@@ -109,4 +113,18 @@ test("production plan checkout: quote/confirm/cancel/capture without fixture tab
   const held = await db.prepare("SELECT sum(held_units) AS h, sum(consumed_units) AS c FROM platform_coin_lots").first();
   assert.equal(held.h, 0);
   assert.equal(held.c, 30);
+});
+
+test("provisioned acct_<base64url> account id quotes/confirms/cancels", () => {
+  // Registration issued mixed-case base64url account ids; checkout
+  // reference validation rejected them (503 quote failure).
+  const accountId = "acct_AbC-123_xYz9QwErTyUiOpAsDfGh";
+  assert.equal(normalizeCheckoutQuoteRequest({ accountId, offerRef: "plan100" }).accountId, accountId);
+  assert.equal(normalizeConfirmOrderRequest({ accountId, quoteRef: "quote_abc123" }).accountId, accountId);
+  assert.equal(normalizeCancelOrderRequest({ accountId, orderRef: "order_abc123" }).accountId, accountId);
+  assert.match(canonicalCommerceRequestDigest("create_quote", { accountId, offerRef: "plan100" }), /^[a-f0-9]{64}$/);
+  // Non-account references stay strict.
+  assert.throws(
+    () => normalizeCheckoutQuoteRequest({ accountId, offerRef: "Plan-100" }),
+    (error) => error.code === "invalid_commerce_reference");
 });
