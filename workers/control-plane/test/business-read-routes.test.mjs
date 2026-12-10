@@ -153,8 +153,8 @@ test("wallet and entitlements return bound-account projections only", async () =
       created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-03T00:00:00.000Z",
     },
     lots: [
-      { coin_type: "paid_coins", available_units: 120, held_units: 5 },
-      { coin_type: "bonus_coins", available_units: 10, held_units: 0 },
+      { coin_type: "paid_coins", available_units: 120, held_units: 5, pending_units: 7 },
+      { coin_type: "bonus_coins", available_units: 10, held_units: 0, pending_units: 0 },
     ],
     entitlements: [{
       id: "ent-synth-1", plan: "monthly", status: "active",
@@ -168,8 +168,8 @@ test("wallet and entitlements return bound-account projections only", async () =
   const walletBody = await walletRes.json();
   assert.equal(walletBody.wallet.ref, "wallet-synth-1");
   assert.deepEqual(walletBody.balances, [
-    { coinType: "paid_coins", availableUnits: 120, heldUnits: 5 },
-    { coinType: "bonus_coins", availableUnits: 10, heldUnits: 0 },
+    { coinType: "paid_coins", availableUnits: 120, heldUnits: 5, pendingUnits: 7 },
+    { coinType: "bonus_coins", availableUnits: 10, heldUnits: 0, pendingUnits: 0 },
   ]);
 
   const entRes = await handleMyEntitlements(request(jwt()), env, options);
