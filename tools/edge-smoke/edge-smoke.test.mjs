@@ -62,4 +62,9 @@ test('default checks probe both subscription domains with invalid credentials', 
   assert.match(byName.get('sub-flink-invalid-token').url, /^https:\/\/sub\.flinkvpn\.com\//);
   assert.deepEqual(byName.get('sub-flink-invalid-artifact').expect, [404]);
   assert.match(byName.get('sub-flink-invalid-artifact').url, /^https:\/\/sub\.flinkvpn\.com\//);
+  // Probe tokens must satisfy the relay token charset, or the relay
+  // answers 404 before the Worker can answer 401.
+  for (const name of ['sub-invalid-token', 'sub-flink-invalid-token']) {
+    assert.match(byName.get(name).url, /[?&]token=[A-Za-z0-9_-]+$/);
+  }
 });

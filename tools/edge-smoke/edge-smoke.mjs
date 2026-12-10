@@ -59,7 +59,7 @@ export const DEFAULT_CHECKS = [
   })),
   { name: 'sub-invalid-token', url: 'https://sub.gccwebos.com/sub/clash.yaml?token=invalidprobe123', expect: [401] },
   { name: 'sub-invalid-artifact', url: 'https://sub.gccwebos.com/sub/a/invalidprobe123', expect: [404] },
-  { name: 'sub-flink-invalid-token', url: 'https://sub.flinkvpn.com/sub/clash.yaml?token=<redacted>', expect: [401] },
+  { name: 'sub-flink-invalid-token', url: 'https://sub.flinkvpn.com/sub/clash.yaml?token=invalidprobe123', expect: [401] },
   { name: 'sub-flink-invalid-artifact', url: 'https://sub.flinkvpn.com/sub/a/invalidprobe123', expect: [404] },
 ];
 
