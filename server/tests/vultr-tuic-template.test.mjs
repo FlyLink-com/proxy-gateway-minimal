@@ -63,18 +63,7 @@ test("Vultr multi-channel template follows VLESS Reality, Hy2, and TUIC channel 
       VULTR_VLESS_REALITY_SHORT_ID: "synthetic-short-id",
       VULTR_HY2_HOST: "edge.example.test",
       VULTR_HY2_PASSWORD: "synthetic-hy2-password",
-      VULTR_HY2_SNI: "edge.example.test",
-      SGP_TUIC_STATIC_UUID: "33333333-3333-4333-8333-333333333333",
-      SGP_TUIC_STATIC_PASSWORD: "synthetic-sgp-tuic-password",
-      SGP_TUIC_HOST: "sgp.example.test",
-      SGP_TUIC_SNI: "sgp.example.test",
-      SGP_VLESS_REALITY_HOST: "sgp.example.test",
-      SGP_VLESS_STATIC_UUID: "44444444-4444-4444-8444-444444444444",
-      SGP_XRAY_VLESS_REALITY_PUBLIC_KEY: "synthetic-sgp-public-key",
-      SGP_XRAY_VLESS_REALITY_SHORT_ID: "synthetic-sgp-short-id",
-      SGP_HY2_HOST: "sgp.example.test",
-      SGP_HY2_SNI: "sgp.example.test",
-      SGP_HY2_STATIC_PASSWORD: "synthetic-sgp-hy2-password"
+      VULTR_HY2_SNI: "edge.example.test"
     }
   });
 
@@ -82,9 +71,6 @@ test("Vultr multi-channel template follows VLESS Reality, Hy2, and TUIC channel 
     "channel-vultr-a-vless-reality-tcp",
     "channel-vultr-a-hy2",
     "channel-vultr-a-tuic",
-    "channel-sgp-a-vless-reality-tcp",
-    "channel-sgp-a-hy2",
-    "channel-sgp-a-tuic"
   ]);
   assert.equal(proxyConfig.servers.some((server) => server.protocol === "ss"), false);
 
@@ -138,47 +124,6 @@ test("Vultr multi-channel template follows VLESS Reality, Hy2, and TUIC channel 
   assert.equal(canary.channelRole, "canary");
   assert.equal(canary.stableProtocolApproved, false);
   assert.deepEqual(canary.alpn, ["h3"]);
-  assert.equal(proxyConfig.servers[3].name, "channel-sgp-a-vless-reality-tcp");
-  assert.equal(proxyConfig.servers[3].runtimeAdapter, "remote-data-plane-handoff");
-  assert.equal(proxyConfig.servers[3].requiresAppliedReceipt, true);
-  assert.equal(proxyConfig.servers[3].physicalNodeRef, "node-sgp-a");
-  assert.equal(proxyConfig.servers[3].nodeRef, "node-sgp-a");
-  assert.equal(proxyConfig.servers[3].subscriptionBundleRef, "vultr-production-a");
-  assert.equal(proxyConfig.servers[3].host, "sgp.example.test");
-  assert.equal(proxyConfig.servers[3].uuid, "44444444-4444-4444-8444-444444444444");
-  assert.equal(proxyConfig.servers[3].packetEncoding, "xudp");
-  assert.equal(proxyConfig.servers[3].serverName, "www.cloudflare.com");
-  assert.deepEqual(proxyConfig.servers[3].realityOpts, {
-    publicKey: "synthetic-sgp-public-key",
-    shortId: "synthetic-sgp-short-id"
-  });
-  assert.equal(proxyConfig.servers[4].name, "channel-sgp-a-hy2");
-  assert.equal(proxyConfig.servers[4].runtimeAdapter, "remote-data-plane-handoff");
-  assert.equal(proxyConfig.servers[4].requiresAppliedReceipt, true);
-  assert.equal(proxyConfig.servers[4].port, 10443);
-  assert.equal(proxyConfig.servers[4].physicalNodeRef, "node-sgp-a");
-  assert.equal(proxyConfig.servers[4].nodeRef, "node-sgp-a");
-  assert.equal(proxyConfig.servers[4].host, "sgp.example.test");
-  assert.equal(proxyConfig.servers[4].password, "synthetic-sgp-hy2-password");
-  assert.equal(proxyConfig.servers[4].sni, "sgp.example.test");
-  assert.equal(proxyConfig.servers[4].qualityClass, "high-loss");
-  assert.equal(proxyConfig.servers[4].bbrProfile, "standard");
-  assert.equal(proxyConfig.servers[4].autoEligible, false);
-  assert.equal(proxyConfig.servers[5].name, "channel-sgp-a-tuic");
-  assert.equal(proxyConfig.servers[5].runtimeAdapter, "remote-data-plane-handoff");
-  assert.equal(proxyConfig.servers[5].requiresAppliedReceipt, true);
-  assert.equal(proxyConfig.servers[5].port, 443);
-  assert.equal(proxyConfig.servers[5].physicalNodeRef, "node-sgp-a");
-  assert.equal(proxyConfig.servers[5].nodeRef, "node-sgp-a");
-  assert.equal(proxyConfig.servers[5].host, "sgp.example.test");
-  assert.equal(proxyConfig.servers[5].uuid, "33333333-3333-4333-8333-333333333333");
-  assert.equal(proxyConfig.servers[5].password, "synthetic-sgp-tuic-password");
-  assert.equal(proxyConfig.servers[5].sni, "sgp.example.test");
-  assert.equal(proxyConfig.servers[5].congestionController, "cubic");
-  assert.equal(proxyConfig.servers[5].requestTimeout, 8000);
-  assert.equal(proxyConfig.servers[5].heartbeatInterval, 10000);
-  assert.equal(proxyConfig.servers[5].maxUdpRelayPacketSize, 1252);
-  assert.equal(proxyConfig.servers[5].autoEligible, false);
 
   const yaml = generateClashSubscription(proxyConfig);
   assert.match(yaml, /name: "channel-vultr-a-vless-reality-tcp"/);
@@ -188,23 +133,9 @@ test("Vultr multi-channel template follows VLESS Reality, Hy2, and TUIC channel 
   assert.match(yaml, /type: hysteria2/);
   assert.match(yaml, /name: "channel-vultr-a-tuic"/);
   assert.match(yaml, /type: tuic/);
-  assert.match(yaml, /name: "channel-sgp-a-vless-reality-tcp"/);
-  assert.match(yaml, /server: "sgp\.example\.test"/);
-  assert.match(yaml, /packet-encoding: "xudp"/);
-  assert.match(yaml, /name: "channel-sgp-a-hy2"/);
-  assert.match(yaml, /bbr-profile: "standard"/);
-  assert.match(yaml, /name: "channel-sgp-a-tuic"/);
-  assert.match(yaml, /sni: "sgp\.example\.test"/);
-  assert.match(yaml, /congestion-controller: "cubic"/);
-  assert.match(yaml, /request-timeout: 8000/);
-  assert.match(yaml, /heartbeat-interval: 10000/);
-  assert.match(yaml, /max-udp-relay-packet-size: 1252/);
-  assert.match(
-    yaml,
-    /name: AUTO\n    type: url-test\n    url: "https:\/\/www\.gstatic\.com\/generate_204"\n    interval: 300\n    proxies:\n      - "channel-vultr-a-vless-reality-tcp"\n      - "channel-vultr-a-hy2"\n      - "channel-vultr-a-tuic"\n      - "channel-sgp-a-vless-reality-tcp"/
-  );
+  assert.match(yaml, /name: AUTO/);
   const autoGroup = yaml.slice(yaml.indexOf("  - name: AUTO\n"), yaml.indexOf("\n  - name: WEAK-NETWORK"));
-  assert.doesNotMatch(autoGroup, /channel-sgp-a-hy2|channel-sgp-a-tuic/);
+  assert.doesNotMatch(autoGroup, /channel-sgp/);
   assert.doesNotMatch(yaml, /Shadowsocks|channel-vultr-a-ss-tcp|type: ss/);
 });
 
@@ -223,18 +154,7 @@ test("Vultr multi-channel template separates runtime listen tuples from web and 
       VULTR_VLESS_REALITY_SHORT_ID: "synthetic-short-id",
       VULTR_HY2_HOST: "edge.example.test",
       VULTR_HY2_PASSWORD: "synthetic-hy2-password",
-      VULTR_HY2_SNI: "edge.example.test",
-      SGP_TUIC_STATIC_UUID: "33333333-3333-4333-8333-333333333333",
-      SGP_TUIC_STATIC_PASSWORD: "synthetic-sgp-tuic-password",
-      SGP_TUIC_HOST: "sgp.example.test",
-      SGP_TUIC_SNI: "sgp.example.test",
-      SGP_VLESS_REALITY_HOST: "sgp.example.test",
-      SGP_VLESS_STATIC_UUID: "44444444-4444-4444-8444-444444444444",
-      SGP_XRAY_VLESS_REALITY_PUBLIC_KEY: "synthetic-sgp-public-key",
-      SGP_XRAY_VLESS_REALITY_SHORT_ID: "synthetic-sgp-short-id",
-      SGP_HY2_HOST: "sgp.example.test",
-      SGP_HY2_SNI: "sgp.example.test",
-      SGP_HY2_STATIC_PASSWORD: "synthetic-sgp-hy2-password"
+      VULTR_HY2_SNI: "edge.example.test"
     }
   });
 
@@ -246,16 +166,13 @@ test("Vultr multi-channel template separates runtime listen tuples from web and 
   assert.deepEqual(runtimeTuples, [
     "vultr-nrt-a:tcp:8443",
     "vultr-nrt-a:udp:10443",
-    "vultr-nrt-a:udp:443",
-    "node-sgp-a:tcp:8443",
-    "node-sgp-a:udp:10443",
-    "node-sgp-a:udp:443"
+    "vultr-nrt-a:udp:443"
   ]);
   assert.equal(new Set(runtimeTuples).size, runtimeTuples.length);
   assert.equal(runtimeTuples.some((tuple) => tuple.endsWith(":tcp:443")), false);
 });
 
-test("production proxy config uses the SGP domain for SGP VLESS client server host", { skip: protectedProxyConfigSkip }, () => {
+test("production proxy config contains no destroyed SGP channels", { skip: protectedProxyConfigSkip }, () => {
   const proxyConfig = loadProxyConfig({
     configPath: protectedProxyConfigPath,
     env: {
@@ -270,24 +187,17 @@ test("production proxy config uses the SGP domain for SGP VLESS client server ho
       VULTR_VLESS_REALITY_SHORT_ID: "synthetic-short-id",
       VULTR_HY2_HOST: "jp.gccwebos.com",
       VULTR_HY2_PASSWORD: "synthetic-hy2-password",
-      VULTR_HY2_SNI: "jp.gccwebos.com",
-      SGP_TUIC_STATIC_UUID: "33333333-3333-4333-8333-333333333333",
-      SGP_TUIC_STATIC_PASSWORD: "synthetic-sgp-tuic-password",
-      SGP_VLESS_STATIC_UUID: "44444444-4444-4444-8444-444444444444",
-      SGP_XRAY_VLESS_REALITY_PUBLIC_KEY: "synthetic-sgp-public-key",
-      SGP_XRAY_VLESS_REALITY_SHORT_ID: "synthetic-sgp-short-id",
-      SGP_HY2_STATIC_PASSWORD: "synthetic-sgp-hy2-password"
+      VULTR_HY2_SNI: "jp.gccwebos.com"
     }
   });
 
   const jpHy2 = proxyConfig.servers.find((server) => server.name === "channel-vultr-a-hy2");
   const jpTuic = proxyConfig.servers.find((server) => server.name === "channel-vultr-a-tuic");
-  const sgpVless = proxyConfig.servers.find((server) => server.name === "channel-sgp-a-vless-reality-tcp");
   assert.equal(jpHy2?.host, "jp.gccwebos.com");
   assert.equal(jpHy2?.sni, "jp.gccwebos.com");
   assert.equal(jpTuic?.host, "jp.gccwebos.com");
   assert.equal(jpTuic?.sni, "jp.gccwebos.com");
-  assert.equal(sgpVless?.host, "sgp.gccwebos.com");
+  assert.equal(proxyConfig.servers.some((server) => server.name.includes("sgp")), false);
 });
 
 test("active proxy configs do not reference the retired SGP portal domain", () => {
