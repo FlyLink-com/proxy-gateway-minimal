@@ -520,6 +520,8 @@ export async function acceptRechargeCallbackIsolated({
       `SELECT * FROM platform_payment_receipts
          WHERE event_dedupe_key_digest IN (SELECT value FROM json_each(?))`)
       .bind(keys.readJson).first();
+    console.error("recharge_credit_batch_failed",
+      String(error?.message ?? "unknown").slice(0, 200));
     if (replay && replay.payment_order_ref === paymentOrderRef
         && replay.amount_minor === amountMinor && replay.currency === currency) {
       const current = await db.prepare(
