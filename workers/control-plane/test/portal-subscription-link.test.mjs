@@ -269,3 +269,113 @@ test("portal reset rotates node credential material and blocks old", async (t) =
   assert.equal(items[0].digest, stored.material_digest);
   assert.equal(items[0].protected, stored.protected_material);
 });
+
+test("retro-rotate covers pre-rotation resets once, owned channels only", async (t) => {
+  const { env, db } = await setup(t);
+  const sql = await readFile(new URL(
+    "../migrations/0012_subscription_credential_materials.sql", import.meta.url), "utf8");
+  await db.batch(splitMigrationStatements(sql).map((x) => db.prepare(x)));
+  const { createPortalTotpSecretProtector } = await import(
+    "../../../server/services/platform/portal-totp-verifier.mjs");
+  const key = "cd".repeat(32);
+  const protector = createPortalTotpSecretProtector({ key });
+  const old = "2026-12-09T15:00:00.000Z";
+  const oldMaterial = { uuid: "11111111-2222-4333-8444-555555555555",
+    password: "pre-rotation-pass" };
+  await db.batch([
+    db.prepare(`CREATE TABLE platform_portal_edge_credentials (
+      request_id TEXT, edge_channel_ref TEXT, edge_credential_ref TEXT,
+      edge_material_digest TEXT, ordinal INTEGER)`),
+    // Tenant reset before rotation shipped: artifact already revoked,
+    // material still the pre-reset value on owned + SGP channels.
+    db.prepare(`UPDATE subscription_artifacts SET status='revoked',
+      updated_at='2026-12-09T14:00:00.000Z' WHERE id='art-old'`),
+    db.prepare(`INSERT INTO platform_portal_edge_credentials
+      VALUES ('req1','channel-vultr-a-hy2','cred1','sha256:old',0)`),
+    db.prepare(`INSERT INTO platform_portal_edge_credentials
+      VALUES ('req1','channel-sgp-a-hy2','cred2','sha256:old2',1)`),
+    db.prepare(`INSERT INTO subscription_credential_materials VALUES (?,?,?,?,?)`)
+      .bind("cred1", "sha256:old",
+        protector.protect(JSON.stringify(oldMaterial)), old, old),
+    db.prepare(`INSERT INTO subscription_credential_materials VALUES (?,?,?,?,?)`)
+      .bind("cred2", "sha256:old2",
+        protector.protect(JSON.stringify(oldMaterial)), old, old),
+  ]);
+  const live = { ...env, THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: key,
+    CONTROL_PLANE_WRITE_TOKEN: "synthetic-write-token" };
+  const call = () => handleCredentialMaterialSync(
+    post("/v1/internal/subscription/credential-materials",
+      { channels: ["channel-vultr-a-hy2"],
+        retroRotateCutoffIso: "2026-12-09T17:50:00.000Z" },
+      { authorization: "Bearer synthetic-write-token" }), live);
+  const first = await call();
+  assert.equal(first.status, 200, await first.clone().text());
+  const firstBody = await first.json();
+  assert.deepEqual(firstBody.retro, {
+    candidates: 1, rotated: 1, tenants: 1,
+    byChannel: { "channel-vultr-a-hy2": 1 },
+  });
+  const stored = await db.prepare(
+    "SELECT material_digest, protected_material FROM subscription_credential_materials WHERE credential_ref='cred1'").first();
+  assert.notEqual(stored.material_digest, "sha256:old");
+  const rotated = JSON.parse(protector.unprotect(stored.protected_material));
+  assert.notEqual(rotated.password, oldMaterial.password);
+  assert.equal(firstBody.items.length, 1);
+  assert.equal(firstBody.items[0].protected, stored.protected_material);
+  // SGP material untouched: not an owned channel in this call.
+  const sgp = await db.prepare(
+    "SELECT material_digest FROM subscription_credential_materials WHERE credential_ref='cred2'").first();
+  assert.equal(sgp.material_digest, "sha256:old2");
+  // Replay is a no-op: updated_at moved past the cutoff.
+  const replay = await call();
+  assert.equal((await replay.json()).retro.rotated, 0);
+  const after = await db.prepare(
+    "SELECT material_digest FROM subscription_credential_materials WHERE credential_ref='cred1'").first();
+  assert.equal(after.material_digest, stored.material_digest);
+});
+
+test("portal reset rotates material across all tenant requests", async (t) => {
+  const { env, db } = await setup(t);
+  const sql = await readFile(new URL(
+    "../migrations/0012_subscription_credential_materials.sql", import.meta.url), "utf8");
+  await db.batch(splitMigrationStatements(sql).map((x) => db.prepare(x)));
+  const { createPortalTotpSecretProtector } = await import(
+    "../../../server/services/platform/portal-totp-verifier.mjs");
+  const key = "ef".repeat(32);
+  const protector = createPortalTotpSecretProtector({ key });
+  const now = new Date().toISOString();
+  const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
+  const material = { uuid: "11111111-2222-4333-8444-555555555555",
+    password: "old-pass" };
+  await db.batch([
+    db.prepare(`CREATE TABLE platform_portal_edge_credentials (
+      request_id TEXT, edge_channel_ref TEXT, edge_credential_ref TEXT,
+      edge_material_digest TEXT, ordinal INTEGER)`),
+    db.prepare(`INSERT INTO platform_portal_access_requests VALUES
+      ('req2','acct','monthly','clash',30,1,'delivered','user_can_use_access',
+       ?,?,?,?,'ent1','grant1','tenant1',NULL,NULL)`)
+      .bind(now, now, future, future),
+    db.prepare(`INSERT INTO platform_portal_edge_credentials
+      VALUES ('req1','node-a','cred1','sha256:old',0)`),
+    db.prepare(`INSERT INTO platform_portal_edge_credentials
+      VALUES ('req2','node-a','cred2','sha256:old',0)`),
+    db.prepare(`INSERT INTO subscription_credential_materials VALUES (?,?,?,?,?)`)
+      .bind("cred1", "sha256:old",
+        protector.protect(JSON.stringify(material)), now, now),
+    db.prepare(`INSERT INTO subscription_credential_materials VALUES (?,?,?,?,?)`)
+      .bind("cred2", "sha256:old",
+        protector.protect(JSON.stringify(material)), now, now),
+  ]);
+  const live = { ...env, THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: key };
+  const reset = await handleResetSubscriptionLink(
+    post("/v1/me/subscription/reset", { requestRef: "req1" },
+      { "idempotency-key": "reset-union-key-0123456789" }),
+    live, { authenticator });
+  assert.equal(reset.status, 200, await reset.clone().text());
+  for (const ref of ["cred1", "cred2"]) {
+    const stored = await db.prepare(
+      "SELECT material_digest FROM subscription_credential_materials WHERE credential_ref=?")
+      .bind(ref).first();
+    assert.notEqual(stored.material_digest, "sha256:old", ref);
+  }
+});
