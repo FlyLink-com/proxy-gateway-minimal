@@ -259,6 +259,55 @@ test("xsd callback credits once in production gate; replay and bad sign credit z
   assert.equal(await paidUnits(f.db), before + 100);
 });
 
+test("xsd callback idempotency matrix: mismatch, orphan, concurrent, 10x replay, out-of-order pending", async (t) => {
+  const f = await paymentFixture(t);
+  const before = await paidUnits(f.db);
+  // Signed but amount differs from the order snapshot: zero credit.
+  const mismatch = await handleXsdRechargeCallback(
+    xsdRequest(xsdBody({ partnerorderid: "xsd-event-mismatch", amount: "11.00" })),
+    xsdEnv(f.db));
+  assert.equal(mismatch.status, 409);
+  assert.equal(await paidUnits(f.db), before);
+  // Signed orphan (no such order): zero credit, no order created.
+  const orphan = await handleXsdRechargeCallback(
+    xsdRequest(xsdBody({ mch_order_no: "payorder_missing", partnerorderid: "xsd-event-orphan" })),
+    xsdEnv(f.db));
+  assert.equal(orphan.status, 404);
+  assert.equal(await paidUnits(f.db), before);
+  // Concurrent identical callbacks: exactly one credit, every
+  // response is the provider SUCCESS ack.
+  const concurrent = await Promise.all([0, 1, 2, 3].map(() =>
+    handleXsdRechargeCallback(xsdRequest(xsdBody()), xsdEnv(f.db))));
+  for (const res of concurrent) {
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type"), /text\/plain/);
+    assert.equal(await res.text(), "SUCCESS");
+  }
+  assert.equal(await paidUnits(f.db), before + 100);
+  // Ten further replays: still one credit, SUCCESS ack each time.
+  for (let i = 0; i < 10; i++) {
+    const replay = await handleXsdRechargeCallback(xsdRequest(xsdBody()), xsdEnv(f.db));
+    assert.equal(replay.status, 200);
+    assert.equal(await replay.text(), "SUCCESS");
+  }
+  assert.equal(await paidUnits(f.db), before + 100);
+  const receipts = await f.db.prepare(
+    `SELECT count(*) AS n FROM platform_payment_receipts
+     WHERE payment_order_ref='payorder_test1' AND receipt_type='callback'`).first();
+  assert.equal(receipts.n, 1);
+  // Out-of-order pending after success: terminal state never
+  // regresses and nothing credits twice.
+  const pending = await handleXsdRechargeCallback(
+    xsdRequest(xsdBody({ status: "-1", partnerorderid: "xsd-event-pending" })),
+    xsdEnv(f.db));
+  assert.equal(pending.status, 409);
+  assert.equal(await paidUnits(f.db), before + 100);
+  const order = await f.db.prepare(
+    "SELECT status FROM platform_payment_orders WHERE payment_order_ref='payorder_test1'")
+    .first();
+  assert.equal(order.status, "credited");
+});
+
 test("xsd callback half-open production gate credits zero", async (t) => {
   const f = await paymentFixture(t);
   const before = await paidUnits(f.db);

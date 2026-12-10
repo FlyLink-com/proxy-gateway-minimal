@@ -779,9 +779,18 @@ export async function handleXsdRechargeCallback(request, env) {
           typeof error?.code === "string" ? error.code : "unknown");
       }
     }
-    return jsonResponse(200,
-      { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
-      result.replayed ? { "idempotency-replayed": "true" } : {});
+    // Provider ack contract (mirrors the BWH XSD adapter
+    // webhookSuccessAck): 200 text/plain "SUCCESS" for both the
+    // first credit and an idempotent replay, so XSD stops
+    // retrying. A JSON body is not the provider's ack shape.
+    return new Response("SUCCESS", {
+      status: 200,
+      headers: {
+        "content-type": "text/plain",
+        "cache-control": "no-store",
+        ...(result.replayed ? { "idempotency-replayed": "true" } : {}),
+      },
+    });
   } catch (error) {
     return domainError(error);
   }
