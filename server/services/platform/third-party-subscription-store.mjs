@@ -7,6 +7,7 @@ import {
 } from "./third-party-subscription-migrations.mjs";
 import { parseThirdPartyYaml } from "./third-party-subscription-yaml.mjs";
 import { createThirdPartyNodeManagement } from "./third-party-subscription-node-management.mjs";
+import { assertWritable } from "./single-writer-authority.mjs";
 import {
   safeThirdPartyDisplayLabel,
   thirdPartyDisplayNameBase,
@@ -569,6 +570,7 @@ export function createSqliteThirdPartySubscriptionStore(options = {}) {
     const id = newId("tpsrc_");
     const at = nowIso(nowFn);
     const tx = database.transaction(() => {
+      assertWritable(database); // P0-2 phase fence, first statement in transaction.
       insertSource.run(
         id,
         normalizedName,
@@ -604,6 +606,7 @@ export function createSqliteThirdPartySubscriptionStore(options = {}) {
       : normalizeTiers(patch.tiers);
     const at = nowIso(nowFn);
     const tx = database.transaction(() => {
+      assertWritable(database); // P0-2 phase fence, first statement in transaction.
       updateSource.run(nextName, nextRegion ?? null, nextEnabled ? 1 : 0, at, id);
       if (patch.tiers !== undefined) {
         deleteTiers.run(id);
@@ -638,6 +641,7 @@ export function createSqliteThirdPartySubscriptionStore(options = {}) {
     const dedupKeys = nodes.map((node) => dedupKeyOf(node));
     const fingerprintJson = JSON.stringify(dedupKeys);
     const tx = database.transaction(() => {
+      assertWritable(database); // P0-2 phase fence, first statement in transaction.
       for (let index = 0; index < nodes.length; index += 1) {
         const node = nodes[index];
         const dedupKey = dedupKeys[index];

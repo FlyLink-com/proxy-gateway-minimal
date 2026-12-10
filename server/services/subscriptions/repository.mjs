@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { assertWritable } from "../platform/single-writer-authority.mjs";
 
 function ensureParentDirectory(dbPath) {
   if (dbPath && dbPath !== ":memory:") {
@@ -215,6 +216,7 @@ export function createSqliteSubscriptionStore({ dbPath, database } = {}) {
   }
 
   function createTenant(input) {
+    assertWritable(db); // P0-2 phase fence: BWH writes only while BWH_ACTIVE.
     db.prepare(`
       insert into subscription_tenants (
         id, display_name, status, expires_at, note, node_id, credential_mode,
@@ -228,6 +230,7 @@ export function createSqliteSubscriptionStore({ dbPath, database } = {}) {
   }
 
   function renewTenant(id, { expiresAt, now }) {
+    assertWritable(db); // P0-2 phase fence: BWH writes only while BWH_ACTIVE.
     const row = db.prepare(`
       update subscription_tenants
       set
@@ -240,6 +243,7 @@ export function createSqliteSubscriptionStore({ dbPath, database } = {}) {
   }
 
   function setTenantNode(id, { nodeId, now }) {
+    assertWritable(db); // P0-2 phase fence: BWH writes only while BWH_ACTIVE.
     const result = db.prepare(`
       update subscription_tenants
       set node_id = ?, updated_at = ?
@@ -249,6 +253,7 @@ export function createSqliteSubscriptionStore({ dbPath, database } = {}) {
   }
 
   function setTenantStatus(id, { status, now }) {
+    assertWritable(db); // P0-2 phase fence: BWH writes only while BWH_ACTIVE.
     const result = db.prepare(`
       update subscription_tenants
       set status = ?, updated_at = ?
@@ -258,6 +263,7 @@ export function createSqliteSubscriptionStore({ dbPath, database } = {}) {
   }
 
   function resetTenantToken(id, { tokenHash, tokenPrefix, now }) {
+    assertWritable(db); // P0-2 phase fence: BWH writes only while BWH_ACTIVE.
     const result = db.prepare(`
       update subscription_tenants
       set token_hash = ?, token_prefix = ?, updated_at = ?
@@ -267,6 +273,7 @@ export function createSqliteSubscriptionStore({ dbPath, database } = {}) {
   }
 
   function markLastUsed(id, { now }) {
+    assertWritable(db); // P0-2 phase fence: BWH writes only while BWH_ACTIVE.
     const result = db.prepare(`
       update subscription_tenants
       set last_used_at = ?, updated_at = ?
@@ -276,6 +283,7 @@ export function createSqliteSubscriptionStore({ dbPath, database } = {}) {
   }
 
   function createTempLink(input) {
+    assertWritable(db); // P0-2 phase fence: BWH writes only while BWH_ACTIVE.
     db.prepare(`
       insert into subscription_temp_links (
         id, tenant_id, token_hash, token_prefix, expires_at, used_at, created_at
@@ -315,6 +323,7 @@ export function createSqliteSubscriptionStore({ dbPath, database } = {}) {
   }
 
   function markTempLinkUsed(id, { now }) {
+    assertWritable(db); // P0-2 phase fence: BWH writes only while BWH_ACTIVE.
     const result = db.prepare(`
       update subscription_temp_links
       set used_at = ?
@@ -329,6 +338,7 @@ export function createSqliteSubscriptionStore({ dbPath, database } = {}) {
   }
 
   function createArtifact(input) {
+    assertWritable(db); // P0-2 phase fence: BWH writes only while BWH_ACTIVE.
     db.prepare(`
       insert into subscription_artifacts (
         id, tenant_id, artifact_hash, artifact_prefix, status,
@@ -390,6 +400,7 @@ export function createSqliteSubscriptionStore({ dbPath, database } = {}) {
   }
 
   function markArtifactRefreshed(id, { now, ipPrefixHash = null, userAgentHash = null }) {
+    assertWritable(db); // P0-2 phase fence: BWH writes only while BWH_ACTIVE.
     const result = db.prepare(`
       update subscription_artifacts
       set
@@ -410,6 +421,7 @@ export function createSqliteSubscriptionStore({ dbPath, database } = {}) {
   }
 
   function revokeArtifact(id, { now }) {
+    assertWritable(db); // P0-2 phase fence: BWH writes only while BWH_ACTIVE.
     const result = db.prepare(`
       update subscription_artifacts
       set status = 'revoked', revoked_at = ?, updated_at = ?
@@ -419,6 +431,7 @@ export function createSqliteSubscriptionStore({ dbPath, database } = {}) {
   }
 
   const rotateArtifactTransaction = db.transaction((id, input) => {
+    assertWritable(db); // P0-2 phase fence, first statement in transaction.
     const current = db.prepare("select * from subscription_artifacts where id = ?").get(id);
     if (!current) {
       return null;
@@ -469,6 +482,7 @@ export function createSqliteSubscriptionStore({ dbPath, database } = {}) {
       code: "subscription_link_reset_conflict"
     });
     return db.transaction(() => {
+      assertWritable(db); // P0-2 phase fence, first statement in transaction.
       const current = db.prepare("select * from subscription_artifacts where id = ?").get(input.previousArtifactId);
       const tenant = db.prepare("select * from subscription_tenants where id = ?").get(input.tenantId);
       if (!current || current.tenant_id !== input.tenantId || !tenant || tenant.status !== "active"

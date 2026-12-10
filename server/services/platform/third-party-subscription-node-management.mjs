@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { inspectThirdPartySubscriptionSchema } from "./third-party-subscription-migrations.mjs";
 import { decorateThirdPartyServers, safeThirdPartyDisplayLabel } from "./third-party-subscription-render.mjs";
 import { applyThirdPartyCountryFlag, isThirdPartyCountryCode } from "./third-party-node-country.mjs";
+import { assertWritable } from "./single-writer-authority.mjs";
 
 const PROTECTED_PREFIX = "v2:aes-256-gcm:";
 const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f]/u;
@@ -12,7 +13,8 @@ const RESERVED = new Set([
 const CODES = new Set([
   "not_found", "invalid_input", "invalid_node_name", "duplicate_node_name",
   "revision_conflict", "source_enabled", "node_enabled", "empty_source", "third_party_unavailable",
-  "protected_value_invalid", "unsupported_source_kind"
+  "protected_value_invalid", "unsupported_source_kind", "writer_authority_not_bwh",
+  "writer_authority_unavailable"
 ]);
 
 function failure(code) {
@@ -228,6 +230,7 @@ export function createThirdPartyNodeManagement({ database, secretProtector, nowF
       });
     }
     return database.transaction(() => {
+      assertWritable(database); // P0-2 phase fence, first statement in transaction.
       const snapshot = readSnapshot(sourceId);
       if (snapshot.source.enabled === 1) throw failure("source_enabled");
       if (revisionOf(snapshot) !== input.revision) throw failure("revision_conflict");
@@ -265,6 +268,7 @@ export function createThirdPartyNodeManagement({ database, secretProtector, nowF
     objectWithKeys(input, ["revision"]);
     validateRevision(input.revision);
     return database.transaction(() => {
+      assertWritable(database); // P0-2 phase fence, first statement in transaction.
       const snapshot = readSnapshot(sourceId);
       if (revisionOf(snapshot) !== input.revision) throw failure("revision_conflict");
       const view = projection(snapshot);
@@ -288,6 +292,7 @@ export function createThirdPartyNodeManagement({ database, secretProtector, nowF
     validateRevision(input.revision);
     if (typeof input.enabled !== "boolean") throw failure("invalid_input");
     return database.transaction(() => {
+      assertWritable(database); // P0-2 phase fence, first statement in transaction.
       const snapshot = readSnapshot(sourceId);
       const row = currentNode(snapshot, nodeId, input.revision);
       const view = projection(snapshot);
@@ -310,6 +315,7 @@ export function createThirdPartyNodeManagement({ database, secretProtector, nowF
     objectWithKeys(input, ["revision"]);
     validateRevision(input.revision);
     return database.transaction(() => {
+      assertWritable(database); // P0-2 phase fence, first statement in transaction.
       const snapshot = readSnapshot(sourceId);
       const row = currentNode(snapshot, nodeId, input.revision);
       projection(snapshot);

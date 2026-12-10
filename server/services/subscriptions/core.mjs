@@ -7,6 +7,7 @@ import {
   verifySubscriptionToken
 } from "./tokens.mjs";
 import { assertSubscriptionStore } from "./store-contract.mjs";
+import { isWriterAuthorityError } from "../platform/single-writer-authority.mjs";
 import {
   cloneProxyConfigForSubscriptionOutput,
   createSubscriptionSerializer,
@@ -55,6 +56,18 @@ export function createSubscriptionCore({
   assertSubscriptionStore(subscriptionStore);
   if (!proxyConfig) {
     throw new Error("proxyConfig is required");
+  }
+
+  // P0-2: pure rendering metadata (last-used / artifact refresh) is
+  // fenced in the repository; when BWH is no longer the writer the
+  // write is rejected and rendering continues read-only instead of
+  // failing the subscription fetch. Non-authority errors still throw,
+  // and temp-link used marking below stays fail-closed.
+  function markMetadata(fn) {
+    try { return fn(); } catch (error) {
+      if (isWriterAuthorityError(error)) return null;
+      throw error;
+    }
   }
 
   firstNamedServer(proxyConfig);
@@ -322,7 +335,8 @@ export function createSubscriptionCore({
     const nowMs = new Date(now).getTime();
     let tenant = tenantAuth;
     if (shouldWriteLastUsed(tenantAuth.id, nowMs)) {
-      const markedTenant = subscriptionStore.markLastUsed(tenantAuth.id, { now });
+      const markedTenant = markMetadata(
+        () => subscriptionStore.markLastUsed(tenantAuth.id, { now }));
       if (markedTenant) {
         tenant = markedTenant;
         lastUsedWriteCache.set(tenantAuth.id, nowMs);
@@ -679,11 +693,11 @@ export function createSubscriptionCore({
     }
 
     const binding = artifactBindingFromMetadata(metadata);
-    subscriptionStore.markArtifactRefreshed(artifact.id, {
+    markMetadata(() => subscriptionStore.markArtifactRefreshed(artifact.id, {
       now: isoNow(nowFn),
       ipPrefixHash: binding.ipPrefixHash,
       userAgentHash: binding.userAgentHash
-    });
+    }));
 
     return result;
   }
