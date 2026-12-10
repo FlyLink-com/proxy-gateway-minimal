@@ -315,7 +315,10 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
   if (delivery.kind === "subscription_plan") {
     const queued = await p(`SELECT MAX(valid_until) AS until
       FROM platform_entitlements
-      WHERE account_id=? AND status='active' AND id<>? AND valid_until>?`,
+      WHERE account_id=? AND status='active' AND id<>? AND valid_until>?
+        AND valid_until<'9000'
+        AND (plan LIKE 'offerv_plan_%'
+          OR plan IN ('trial','monthly','monthly_basic','monthly_plus','yearly'))`,
       command.accountId, entitlementRef, at).first().catch(() => null);
     if (queued?.until && queued.until > validFrom) validFrom = queued.until;
   }
@@ -503,12 +506,16 @@ export async function promoteQueuedEntitlementsIsolated({ db, epoch, limit = 8, 
   let rows;
   try {
     ({ results: rows } = await p(`SELECT p.id AS request_id,p.portal_user_ref AS account_id,
-        p.entitlement_ref AS old_ref,e.id AS new_ref,e.valid_until AS new_until
+        p.entitlement_ref AS old_ref,e.id AS new_ref,
+        e.valid_from AS new_from,e.valid_until AS new_until
       FROM platform_portal_access_requests p
       JOIN platform_entitlements old ON old.id=p.entitlement_ref
       JOIN platform_entitlements e ON e.account_id=p.portal_user_ref
         AND e.id<>p.entitlement_ref AND e.status='active'
         AND e.valid_from<=${clock} AND e.valid_until>${clock}
+        AND e.valid_until<'9000'
+        AND (e.plan LIKE 'offerv_plan_%'
+          OR e.plan IN ('trial','monthly','monthly_basic','monthly_plus','yearly'))
       WHERE p.status IN ('delivered','issued')
         AND (old.status<>'active' OR old.valid_until<=${clock})
       ORDER BY e.valid_until DESC,p.id LIMIT ?`, limit).all());
@@ -540,7 +547,23 @@ export async function promoteQueuedEntitlementsIsolated({ db, epoch, limit = 8, 
       if (/no such table/i.test(String(e?.message ?? e))) return null;
       throw e;
     });
-    if (results?.[0]?.meta?.changes === 1) promoted += 1;
+    if (results?.[0]?.meta?.changes === 1) {
+      promoted += 1;
+      // Metering follows the running plan: move rollup ownership and
+      // restart the quota cycle at the queued plan's start so the
+      // predecessor's usage does not count against its quota.
+      await f.batch([
+        s(`UPDATE platform_usage_rollups
+          SET entitlement_id=?,cycle_started_at=?,
+              cycle_baseline_upload_bytes=upload_bytes,
+              cycle_baseline_download_bytes=download_bytes,
+              cycle_baseline_total_bytes=total_bytes,updated_at=?
+          WHERE account_id=? AND entitlement_id=?`,
+          row.new_ref, row.new_from, at, row.account_id, row.old_ref),
+      ]).catch((e) => {
+        if (!/no such table/i.test(String(e?.message ?? e))) throw e;
+      });
+    }
   }
   return promoted;
 }

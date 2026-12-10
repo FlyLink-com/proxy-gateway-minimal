@@ -360,7 +360,7 @@ test("monthly bought on annual queues behind it; promotion rebinds after annual 
     db.prepare(`INSERT INTO platform_entitlements
       (id,account_id,plan,status,valid_from,valid_until,max_artifacts,max_devices,
        traffic_limit_bytes,created_at,updated_at)
-      VALUES('ent_annual','acct','offerv_annual','active',?,?,1,1,?, ?,?)`)
+      VALUES('ent_annual','acct','offerv_plan_365d_200gb_monthly_v1','active',?,?,1,1,?, ?,?)`)
       .bind(now.toISOString(), annualUntil, 200 * 1024 ** 3, now.toISOString(), now.toISOString()),
     db.prepare(`CREATE TABLE subscription_tenants (
       id TEXT PRIMARY KEY, status TEXT NOT NULL, expires_at TEXT NOT NULL,
@@ -379,6 +379,22 @@ test("monthly bought on annual queues behind it; promotion rebinds after annual 
       .bind(annualUntil, annualUntil, now.toISOString()),
     db.prepare("INSERT INTO platform_issuance_requests VALUES('iss1','acct','ent_annual','issued',?)")
       .bind(now.toISOString()),
+    // Permanent data pack must not block the queue (valid_until 9999).
+    db.prepare(`INSERT INTO platform_entitlements
+      (id,account_id,plan,status,valid_from,valid_until,max_artifacts,max_devices,
+       traffic_limit_bytes,created_at,updated_at)
+      VALUES('ent_pack','acct','offerv_pack_10gb_v1','active',?,
+       '9999-12-31T23:59:59.999Z',1,1,?, ?,?)`)
+      .bind(now.toISOString(), 10 * 1024 ** 3, now.toISOString(), now.toISOString()),
+    db.prepare(`CREATE TABLE platform_usage_rollups (
+      edge_credential_ref TEXT PRIMARY KEY, account_id TEXT, entitlement_id TEXT,
+      upload_bytes INTEGER, download_bytes INTEGER, total_bytes INTEGER,
+      cycle_started_at TEXT, cycle_baseline_upload_bytes INTEGER,
+      cycle_baseline_download_bytes INTEGER, cycle_baseline_total_bytes INTEGER,
+      updated_at TEXT)`),
+    db.prepare(`INSERT INTO platform_usage_rollups VALUES
+      ('cred1','acct','ent_annual',100,200,300,?,0,0,0,?)`)
+      .bind(now.toISOString(), now.toISOString()),
   ]);
   await quoteConfirmAndWait(env);
   await runSchedulerTickIsolated({ db, epoch: 3 });
@@ -393,7 +409,7 @@ test("monthly bought on annual queues behind it; promotion rebinds after annual 
   assert.equal(summary.commandsDelivered, 1);
   assert.equal(summary.entitlementsPromoted, 0);
   const monthly = await db.prepare(
-    "SELECT * FROM platform_entitlements WHERE id<>'ent_annual'").first();
+    "SELECT * FROM platform_entitlements WHERE plan='offerv2'").first();
   assert.equal(monthly.valid_from, annualUntil);
   assert.equal(Date.parse(monthly.valid_until) - Date.parse(annualUntil), 30 * 86_400_000);
   const tenant = await db.prepare("SELECT expires_at FROM subscription_tenants").first();
@@ -416,6 +432,9 @@ test("monthly bought on annual queues behind it; promotion rebinds after annual 
   const iss = await db.prepare(
     "SELECT entitlement_id FROM platform_issuance_requests").first();
   assert.equal(iss.entitlement_id, monthly.id);
+  const rollup = await db.prepare("SELECT * FROM platform_usage_rollups").first();
+  assert.equal(rollup.entitlement_id, monthly.id);
+  assert.equal(rollup.cycle_baseline_total_bytes, 300);
   const again = await runSchedulerTickIsolated(
     { db, epoch: 3, notifier: entitlementEffectNotifier });
   assert.equal(again.entitlementsPromoted, 0);
