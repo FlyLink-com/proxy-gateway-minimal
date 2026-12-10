@@ -6,8 +6,9 @@
 // in-window entitlement mints a fresh artifact for the order's
 // existing tenant, stores the resulting public URL on the portal
 // request row, and returns it. Later calls return the stored URL
-// unchanged (no silent rotation); reset explicitly rotates: mint a
-// new artifact, revoke the order's previous artifact, replace URL.
+// projected onto the current public origin (no silent rotation);
+// reset explicitly rotates: mint a new artifact, revoke the
+// order's previous artifact, replace URL.
 //
 // Routes (Cognito + D1 binding, same gate as /v1/me reads; writes
 // additionally require the subscription production gate):
@@ -45,6 +46,8 @@ function jsonError(status, code) {
   return jsonResponse(status, { error: code });
 }
 
+const LEGACY_PUBLIC_ORIGIN = "https://sub.gccwebos.com";
+
 function publicBaseUrl(env) {
   try {
     const configured = new URL(String(env?.SUBSCRIPTION_PUBLIC_BASE_URL || "").trim());
@@ -53,7 +56,24 @@ function publicBaseUrl(env) {
       return configured.origin;
     }
   } catch { /* fall through to the production public origin */ }
-  return "https://sub.gccwebos.com";
+  return "https://sub.flinkvpn.com";
+}
+
+// Stored URLs minted under the legacy origin are projected onto the
+// current public origin (env override respected) without touching
+// the stored row or the artifact secret: same /sub/ path and token,
+// so links already handed out on the legacy domain keep working
+// while every surface now displays the new domain.
+function projectStoredUrl(env, storedUrl) {
+  if (!storedUrl) return storedUrl || null;
+  try {
+    const parsed = new URL(storedUrl);
+    if (parsed.origin === LEGACY_PUBLIC_ORIGIN
+        && parsed.pathname.startsWith("/sub/")) {
+      return `${publicBaseUrl(env)}${parsed.pathname}${parsed.search}`;
+    }
+  } catch { /* unparsable stored value passes through unchanged */ }
+  return storedUrl;
 }
 
 function randomArtifactSecret() {
@@ -157,7 +177,7 @@ async function readBody(request, allowedKeys) {
 // stored URL still being empty, so concurrent first clicks converge
 // on exactly one artifact/URL.
 async function mintOrReveal(env, gate, row, atIso) {
-  if (row.subscription_url) return row.subscription_url;
+  if (row.subscription_url) return projectStoredUrl(env, row.subscription_url);
   const secret = randomArtifactSecret();
   const artifactId = `art_${sha256Hex(secret).slice(0, 32)}`;
   const url = `${publicBaseUrl(env)}/sub/a/${secret}`;
@@ -200,7 +220,7 @@ async function mintOrReveal(env, gate, row, atIso) {
   const stored = await env.CONTROL_DB.prepare(
     "SELECT subscription_url FROM platform_portal_access_requests WHERE id = ?")
     .bind(row.id).first();
-  return stored?.subscription_url || null;
+  return projectStoredUrl(env, stored?.subscription_url || null);
 }
 
 export async function handleMySubscriptionRequests(request, env, options) {
@@ -220,7 +240,8 @@ export async function handleMySubscriptionRequests(request, env, options) {
     return jsonResponse(200, {
       // Carry the currently stored URL so a page reload displays the
       // live (post-reset) link instead of a stale in-memory one.
-      items: results.map((row) => projectRequest(row, row.subscription_url || null)),
+      items: results.map((row) => projectRequest(
+        row, projectStoredUrl(env, row.subscription_url || null))),
     });
   } catch {
     return jsonError(503, "subscription_unavailable");
@@ -544,7 +565,7 @@ export async function handleResetSubscriptionLink(request, env, options) {
     if (row.artifact_id === artifactId && row.subscription_url) {
       return jsonResponse(200, {
         request: {
-          ...projectRequest(row, row.subscription_url),
+          ...projectRequest(row, projectStoredUrl(env, row.subscription_url)),
           event: { type: "subscription_link_reset", occurredAt: row.updated_at },
         },
       });
