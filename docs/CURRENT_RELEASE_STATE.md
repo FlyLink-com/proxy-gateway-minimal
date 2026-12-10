@@ -6,7 +6,7 @@ document_metadata:
   lifecycle: active
   authority_scope: current_release_state
   superseded_by: null
-  last_verified_at: 2026-10-23
+  last_verified_at: 2026-12-10
   production_authority: false
 ```
 
@@ -27,6 +27,30 @@ document_metadata:
 > - This reconciliation read GitHub records only. No provider, host, account,
 >   database or live runtime readback was performed
 > - Execution authority: None
+
+## Current Production State (2026-12-10)
+
+Risk C documentation update recording the production state reported and
+verified through 2026-12-10. This section supersedes the top-level status
+below; the dated snapshots that follow retain their original cutoffs and
+are not refreshed or promoted by it. Execution authority: none.
+
+- Source cutoff: `master@9e033a4a` (#1071, Admin frontend API origin at
+  Worker relay), observed 2026-12-10.
+- Frontends: company site, mobile, web, portal, sub, and Admin are all
+  hosted on Vercel and no longer pass through BWH.
+- Backend: Cloudflare Worker + D1 is the production control plane,
+  including the Admin backend (routes merged in #1069, deployed with
+  migration 0014 and the Admin write switch bound; Admin frontend
+  switched to the Worker relay in #1071).
+- BWH remains only as a child node plus a few legacy endpoints; it no
+  longer serves Admin API or formal frontend traffic.
+- Metering: the Agent reports metering to Worker/D1 every 60 seconds;
+  BWH local metering writes have stopped.
+- Checkout: purchase-status popup removed (mobile #42, main #1070);
+  new-account quoting fixed (#1066). Monthly-card-after-annual-card
+  queueing is in progress in a separate checkout, not yet merged or
+  deployed, and must not be described as live.
 
 ## Source Reconciliation (2026-10-23)
 

@@ -5,7 +5,13 @@ global, release, deployment, runtime, or production authority.
 
 ## Responsibility
 
-`server/` owns the Node.js control-plane application: HTTP middleware and
+> Current production state (2026-12-10): the production control plane is
+> the Cloudflare Worker + D1 (`workers/control-plane/`). This `server/`
+> tree is the legacy Node.js control plane, retained for local
+> development and a few legacy endpoints on BWH, which now serves only
+> as a child node plus those legacy endpoints.
+
+`server/` owns the legacy Node.js control-plane application: HTTP middleware and
 routes, domain services, persistence adapters, edge integration contracts, and
 the runtime composition used by the application process.
 
