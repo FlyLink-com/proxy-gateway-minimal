@@ -108,7 +108,8 @@ export async function handleMyWallet(request, env, options) {
       .prepare(
         `SELECT coin_type,
                 SUM(available_units) AS available_units,
-                SUM(held_units) AS held_units
+                SUM(held_units) AS held_units,
+                SUM(pending_units) AS pending_units
            FROM platform_coin_lots
           WHERE wallet_ref = ?
           GROUP BY coin_type
@@ -128,6 +129,8 @@ export async function handleMyWallet(request, env, options) {
         coinType: row.coin_type,
         availableUnits: Number(row.available_units ?? 0),
         heldUnits: Number(row.held_units ?? 0),
+        // Exposed as-is so clients never synthesize pending=0.
+        pendingUnits: Number(row.pending_units ?? 0),
       })),
     });
   } catch {
