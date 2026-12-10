@@ -254,7 +254,11 @@ test("S8: applied then unchanged reuses one claim; no duplicate leased claim", a
   assert.equal(calls.apply, 1);
 });
 
-test("S8: after claim_expired the next cycle leases a fresh claim and applies the new generation", async () => {
+test("S8: claim_expired leases a fresh claim in the same cycle and applies the new generation", async () => {
+  // The server claim lease (120s) is shorter than two poll intervals
+  // (60s timer), so a reused lastClaim expires on roughly every third
+  // cycle. That must not fail the cycle: the server's 410 asks for a
+  // new claim key, so the client mints one and retries immediately.
   const claims = new Map();
   let generation = "gen-1";
   let expireNextReplay = false;
@@ -275,12 +279,28 @@ test("S8: after claim_expired the next cycle leases a fresh claim and applies th
   assert.equal((await client.runOnce()).status, "applied");
   generation = "gen-2";
   expireNextReplay = true;
-  const expired = await client.runOnce();
-  assert.equal(expired.status, "retry_later");
-  assert.equal(expired.code, "claim_expired");
-  assert.equal((await client.runOnce()).status, "applied");
+  const recovered = await client.runOnce();
+  assert.equal(recovered.status, "applied", "claim_expired must recover in-cycle, not retry_later");
   assert.equal(claims.size, 2);
   assert.equal(calls.apply, 2);
+});
+
+test("S8: a second claim_expired in one cycle still returns retry_later (one retry only)", async () => {
+  let fetches = 0;
+  const transport = {
+    async fetchDesiredState() {
+      fetches += 1;
+      throw Object.assign(new Error("claim lease expired"), { code: "claim_expired", statusCode: 410 });
+    },
+    async submitReceipt() {},
+  };
+  const { client, calls } = makeClient({ transport });
+  const result = await client.runOnce();
+  assert.equal(result.status, "retry_later");
+  assert.equal(result.stage, "claim");
+  assert.equal(result.code, "claim_expired");
+  assert.equal(fetches, 2, "exactly one in-cycle fresh-claim retry, never a loop");
+  assert.equal(calls.apply, 0);
 });
 
 // --- AGT-POLL-5: idempotent receipts ---
