@@ -19,7 +19,7 @@ import { createSqliteThirdPartySubscriptionStore } from "../services/platform/th
 import { createSubscriptionCore } from "../services/subscriptions/core.mjs";
 import { createSubscriptionRepository } from "../services/subscriptions/repository.mjs";
 import { hashSubscriptionToken } from "../services/subscriptions/tokens.mjs";
-import { generateSubscriptionExpiryNotice } from "../services/subscription-expiry-notice.mjs";
+import { generateSubscriptionExpiryNotice } from "../../shared/domain/subscription/subscription-expiry-notice.mjs";
 import { listen } from "./helpers/listen.mjs";
 
 const BASIC = COIN_COMMERCE_PRODUCTION_OFFERS[0];

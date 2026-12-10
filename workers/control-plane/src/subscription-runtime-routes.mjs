@@ -36,7 +36,7 @@ import { createNodeRegistry } from "../../../server/services/subscriptions/node-
 import {
   generateSubscriptionExpiryNotice,
   SUBSCRIPTION_RENEWAL_URL,
-} from "../../../server/services/subscription-expiry-notice.mjs";
+} from "../../../shared/domain/subscription/subscription-expiry-notice.mjs";
 import { createPortalTotpSecretProtector } from "../../../server/services/platform/portal-totp-verifier.mjs";
 import {
   decorateThirdPartyServers,

@@ -20,7 +20,7 @@ import { subscriptionRoutes } from "../routes/subscription.mjs";
 import { createSubscriptionCore } from "../services/subscriptions/core.mjs";
 import { createSubscriptionRepository } from "../services/subscriptions/repository.mjs";
 import { hashSubscriptionToken } from "../services/subscriptions/tokens.mjs";
-import { generateSubscriptionExpiryNotice } from "../services/subscription-expiry-notice.mjs";
+import { generateSubscriptionExpiryNotice } from "../../shared/domain/subscription/subscription-expiry-notice.mjs";
 import { listen } from "./helpers/listen.mjs";
 
 const GIB = 1024 ** 3;

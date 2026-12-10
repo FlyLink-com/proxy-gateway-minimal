@@ -31,6 +31,7 @@
     "server/routes",
     "server/services",
     "shared/third-party-country-codes.json",
+    "shared/domain",
     "agent",
     "ops",
     "public",
