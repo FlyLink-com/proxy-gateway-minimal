@@ -363,18 +363,12 @@ test("S8: real-clock lease expiry drives 410 then same-cycle recovery (scaled le
   assert.equal(calls.apply, 2);
 });
 
-test("S8: a coded non-claim 410 (desired_state_expired) must not trigger a fresh-claim retry", {
-  // Known defect at 01250d4e: agent-client.mjs treats
-  // `code === "claim_expired" || statusCode === 410` as claim expiry,
-  // so the desired-state endpoint's other 410 (desired_state_expired,
-  // agent-protocol.mjs) also clears the claim, retries once with a
-  // fresh key, and is then reported as code "claim_expired" — masking
-  // the real cause. This test asserts the correct semantics and is
-  // marked todo until the client distinguishes the codes; remove the
-  // todo marker in the fix. It still runs, so the failure stays
-  // visible in test output instead of being silently skipped.
-  todo: "known defect: any 410 is treated as claim_expired (see PR #1075 review)",
-}, async () => {
+test("S8: a coded non-claim 410 (desired_state_expired) must not trigger a fresh-claim retry", async () => {
+  // The desired-state endpoint's other 410 (desired_state_expired,
+  // agent-protocol.mjs) is not claim expiry: the client must not
+  // clear the claim, retry with a fresh key, or mask the real code
+  // as "claim_expired". Only claim_expired (or a legacy bare 410
+  // with no code, covered below) triggers the in-cycle recovery.
   let fetches = 0;
   const transport = {
     async fetchDesiredState() {
@@ -390,7 +384,7 @@ test("S8: a coded non-claim 410 (desired_state_expired) must not trigger a fresh
   const result = await client.runOnce();
   assert.equal(fetches, 1, "a non-claim 410 must not be retried with a fresh claim");
   assert.equal(result.status, "retry_later");
-  assert.notEqual(result.code, "claim_expired", "the real 410 code must not be masked as claim_expired");
+  assert.equal(result.code, "desired_state_expired", "the real 410 code must not be masked as claim_expired");
   assert.equal(calls.apply, 0);
 });
 

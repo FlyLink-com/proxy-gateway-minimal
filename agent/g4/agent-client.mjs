@@ -562,7 +562,14 @@ export function createAgentClient({
               error: String(error?.message ?? error),
             };
           }
-          if (error?.code === "claim_expired" || error?.statusCode === 410) {
+          // Only claim_expired (or a legacy bare 410 with no code at
+          // all) means the claim lease is gone. A coded non-claim 410
+          // such as desired_state_expired must not clear the claim,
+          // retry with a fresh key, or be masked as claim_expired.
+          if (
+            error?.code === "claim_expired"
+            || (error?.statusCode === 410 && !error?.code)
+          ) {
             state = { ...state, pendingClaim: null, lastClaim: null };
             try {
               await stateStore.save(state);
@@ -586,7 +593,12 @@ export function createAgentClient({
               error: String(error?.message ?? error),
             };
           }
-          return { status: "retry_later", stage: "fetch", error: String(error?.message ?? error) };
+          return {
+            status: "retry_later",
+            stage: "fetch",
+            ...(typeof error?.code === "string" && error.code ? { code: error.code } : {}),
+            error: String(error?.message ?? error),
+          };
         }
       }
 
