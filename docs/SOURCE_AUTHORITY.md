@@ -1,5 +1,15 @@
 # Source authority registration (W-001, scheme A, 2026-12-10)
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: source_authority_registration
+  superseded_by: null
+  last_verified_at: 2026-12-10
+  production_authority: false
+```
+
 One brand, one account set, one subscription-entitlement set, one
 order/wallet ledger. `flinkvpn.com` acquires; Portal transacts.
 
