@@ -10,8 +10,8 @@ import {
   setAdsUserDataConsent
 } from "../features/ads-attribution";
 
-const portalLoginUrl = "https://portal.gccwebos.com/";
-const portalRegisterUrl = "https://portal.gccwebos.com/portal/register/";
+const portalLoginUrl = "https://portal.flinkvpn.com/";
+const portalRegisterUrl = "https://portal.flinkvpn.com/portal/register/";
 const publicSiteStyles = readFileSync(resolve("src/styles/public-site.css"), "utf8").replace(/\r\n?/g, "\n");
 
 function publicSiteStyleBlocks(selector: string) {
