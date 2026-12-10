@@ -188,10 +188,15 @@ async function gateOrResponse(env, allowProduction, productionFlag = null) {
 
 async function readOrderProjection(env, orderRef) {
   const row = await env.CONTROL_DB.prepare(
-    `SELECT order_ref, amount_units, offer_snapshot_json,
-            allocation_snapshot_json, payment_status, cancel_until,
-            created_at, updated_at
-       FROM platform_coin_commerce_orders WHERE order_ref = ?`,
+    `SELECT o.order_ref, o.amount_units, o.offer_snapshot_json,
+            o.allocation_snapshot_json, o.payment_status, o.cancel_until,
+            o.created_at, o.updated_at,
+            c.status AS fulfillment_status,
+            c.safe_failure_code AS fulfillment_safe_code
+       FROM platform_coin_commerce_orders o
+       LEFT JOIN platform_coin_commerce_fulfillment_commands c
+         ON c.order_ref = o.order_ref AND c.account_id = o.account_id
+      WHERE o.order_ref = ?`,
   ).bind(orderRef).first();
   return projectOrderRow(row);
 }

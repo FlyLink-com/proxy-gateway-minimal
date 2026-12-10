@@ -68,3 +68,41 @@ test("quote/order projections match frontend exact fields, discount base-price",
   assert.deepEqual(order.order.fulfillment, { status: "not_requested", safeCode: null });
   assert.equal(projectOrderRow(null), null);
 });
+
+test("confirm order projection strips snapshot version and carries fulfillment", () => {
+  // Production offer snapshots carry an internal `version` field; the
+  // strict client offer projection rejects unknown fields, so a confirm
+  // response keeping it showed "result uncertain" for a delivered order.
+  const snapshot = {
+    version: 3, offerRef: "o1", offerVersionRef: "ov1", category: "plan",
+    title: { zh: "月卡", en: "Monthly" }, summary: { zh: "s", en: "s" },
+    importantNotices: { zh: [], en: [] }, baseCoinUnits: 20,
+    referencePrice: { currency: "CNY", amountMinor: 2000 },
+    acceptedCoinTypes: ["paid_coins"],
+    delivery: { kind: "subscription_plan", durationDays: 30, monthlyTrafficGb: 50, trafficGb: null, neverExpires: false, discountBasisPoints: null },
+  };
+  const base = {
+    order_ref: "ord2", amount_units: 20,
+    offer_snapshot_json: JSON.stringify(snapshot),
+    allocation_snapshot_json: JSON.stringify([{ coinType: "paid_coins", amountUnits: 20 }]),
+    cancel_until: "2026-12-10T02:09:00.000Z",
+    created_at: "2026-12-10T01:59:00.000Z", updated_at: "2026-12-10T01:59:53.000Z",
+  };
+  const delivered = projectOrderRow({
+    ...base, payment_status: "captured",
+    fulfillment_status: "delivered", fulfillment_safe_code: null,
+  });
+  assert.equal("version" in delivered.order.offer, false);
+  assert.deepEqual(Object.keys(delivered.order.offer), [
+    "offerRef", "offerVersionRef", "category", "title", "summary",
+    "importantNotices", "baseCoinUnits", "referencePrice",
+    "acceptedCoinTypes", "delivery",
+  ]);
+  assert.deepEqual(delivered.order.fulfillment, { status: "delivered", safeCode: null });
+  // Captured without a command row yet: pending, never not_requested
+  // (the client rejects captured + not_requested).
+  const captured = projectOrderRow({ ...base, payment_status: "captured" });
+  assert.deepEqual(captured.order.fulfillment, { status: "pending", safeCode: null });
+  const held = projectOrderRow({ ...base, payment_status: "held" });
+  assert.deepEqual(held.order.fulfillment, { status: "not_requested", safeCode: null });
+});
