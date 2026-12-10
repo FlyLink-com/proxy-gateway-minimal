@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { types } from "node:util";
+import { assertWritable } from "./single-writer-authority.mjs";
 
 export const REFERRAL_CODE = /^[A-Za-z0-9_-]{32}$/;
 export const REFERRAL_COOKIE = "__Host-PortalReferral";
@@ -84,6 +85,9 @@ export function recordReferralRegistration(
 ) {
   if (db.inTransaction !== true)
     throw referralError("referral_transaction_required");
+  // P0-2 phase fence inside the caller's transaction (defense in depth:
+  // current callers fence too, but this write must not depend on them).
+  assertWritable(db);
   requireRef(accountId);
   const now = timestamp(registeredAt);
   const existing = db

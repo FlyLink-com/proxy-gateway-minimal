@@ -367,3 +367,28 @@ test("unresolved placeholder REALITY key node dropped, valid key renders", async
   assert.equal(ok.status, 200, await ok.clone().text());
   assert.match(await ok.text(), /public-key: "?A{43}"?/);
 });
+
+test("P0-2: rendering metadata writes are epoch-fenced, render stays read-only when rejected", async (t) => {
+  const { db, env } = await setup(t);
+  const ok = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env, "synthetic-artifact-secret", "full");
+  assert.equal(ok.status, 200);
+  let row = await db.prepare(
+    `SELECT a.refresh_count, a.last_seen_at, t.last_used_at
+       FROM subscription_artifacts a JOIN subscription_tenants t ON t.id = a.tenant_id
+      WHERE a.id = 'art1'`).first();
+  assert.equal(row.refresh_count, 1);
+  assert.ok(row.last_seen_at && row.last_used_at);
+  // Authority leaves D1_ACTIVE: the fence must reject the metadata
+  // batch while rendering itself continues.
+  await db.prepare(
+    "UPDATE platform_writer_authority SET phase='RECOVERY', epoch=4").run();
+  const again = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env, "synthetic-artifact-secret", "full");
+  assert.equal(again.status, 200);
+  const after = await db.prepare(
+    `SELECT a.refresh_count, a.last_seen_at, t.last_used_at
+       FROM subscription_artifacts a JOIN subscription_tenants t ON t.id = a.tenant_id
+      WHERE a.id = 'art1'`).first();
+  assert.deepEqual(after, row);
+});

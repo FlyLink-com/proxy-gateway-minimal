@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { digest, referralError, units } from "./portal-referral-contract.mjs";
+import { assertWritable } from "./single-writer-authority.mjs";
 
 // Wallet-owned operation: caller holds the same SQLite IMMEDIATE transaction.
 // Never reinterpret a reversal as consumption or expiration.
@@ -13,6 +14,9 @@ export function reverseReferralReward(
 ) {
   if (!database.inTransaction)
     throw referralError("referral_transaction_required");
+  // P0-2 phase fence inside the caller's transaction (defense in depth:
+  // current callers fence too, but this write must not depend on them).
+  assertWritable(database);
   units(amount);
   units(cumulative);
   const actorType = actor?.actorType ?? "referral_service";

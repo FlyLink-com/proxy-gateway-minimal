@@ -13,7 +13,13 @@
 //   `credential.tokenSha256` (digest) and material digests only.
 // - The live writer authority row is read first and publishing refuses
 //   unless authority=D1 / phase=D1_ACTIVE; the epoch is reported from
-//   that live read, never hardcoded.
+//   that live read, never hardcoded. P0-2: all writes then land as ONE
+//   multi-statement D1 REST batch whose first statement is the writer
+//   gate upsert at that exact epoch (same fence as the Worker), so an
+//   authority change between the pre-read and the batch aborts the
+//   whole publish atomically instead of leaving a partial state. This
+//   is a transition guard only; the end state remains retiring this
+//   direct-write CLI in favour of a Worker-internal publish interface.
 // - Idempotent: re-running with the same desiredStateRef/generation and
 //   identical materials is a no-op success; a conflicting existing row
 //   fails closed instead of overwriting.
@@ -36,6 +42,7 @@
 // }
 
 import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 
 const REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const DIGEST_PATTERN = /^[0-9a-f]{64}$/;
@@ -100,6 +107,64 @@ function validateInput(input) {
   return input;
 }
 
+// Values inlined into the batch SQL are exactly the validated domain
+// above (refs, digests, ISO timestamps, JSON of validated refs); the
+// literal encoder still escapes quotes and rejects anything else, so
+// no input string can break out of its literal. The D1 REST /query
+// endpoint rejects array bodies and params with multiple statements,
+// so one multi-statement string is the atomic batch form (proven by
+// the c1 D1 REST write transport).
+export function sqlLiteral(value) {
+  if (typeof value !== "string" || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw new Error("publish batch value is not a safe string literal");
+  }
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+export function buildPublishBatch(input, { epoch, now, credentialExists, stateExists }) {
+  if (!Number.isSafeInteger(epoch) || epoch < 1 || epoch > 2147483647) {
+    throw new Error("publish batch epoch is invalid");
+  }
+  const lit = sqlLiteral;
+  const statements = [
+    "INSERT INTO platform_writer_gate (singleton, accepted_epoch) "
+      + `VALUES (1, ${epoch}) ON CONFLICT(singleton) `
+      + "DO UPDATE SET accepted_epoch = excluded.accepted_epoch",
+    "INSERT INTO agent_nodes (node_ref, status, created_at, updated_at) "
+      + `VALUES (${lit(input.nodeRef)}, 'active', ${lit(now)}, ${lit(now)}) `
+      + "ON CONFLICT(node_ref) DO UPDATE SET status = 'active', "
+      + "updated_at = excluded.updated_at",
+    ...input.channelRefs.map((channelRef) =>
+      "INSERT INTO agent_node_channels (node_ref, channel_ref, status) "
+      + `VALUES (${lit(input.nodeRef)}, ${lit(channelRef)}, 'active') `
+      + "ON CONFLICT(node_ref, channel_ref) DO UPDATE SET status = 'active'"),
+  ];
+  if (input.credential && !credentialExists) {
+    statements.push(
+      "INSERT INTO agent_api_credentials "
+      + "(key_id, token_sha256, node_ref, channel_refs_json, status, activated_at, created_at) "
+      + `VALUES (${lit(input.credential.keyId)}, ${lit(input.credential.tokenSha256)}, `
+      + `${lit(input.nodeRef)}, ${lit(JSON.stringify([...input.credential.channelRefs].sort()))}, `
+      + `'active', ${lit(now)}, ${lit(now)}) ON CONFLICT(key_id) DO NOTHING`);
+  }
+  if (!stateExists) {
+    statements.push(
+      "UPDATE agent_desired_states SET status = 'superseded' "
+      + `WHERE node_ref = ${lit(input.nodeRef)} AND status = 'active'`,
+      "INSERT INTO agent_desired_states "
+      + "(desired_state_ref, node_ref, generation, status, issued_at, expires_at, created_at) "
+      + `VALUES (${lit(input.desiredStateRef)}, ${lit(input.nodeRef)}, ${lit(input.generation)}, `
+      + `'active', ${lit(now)}, ${lit(input.expiresAt)}, ${lit(now)})`,
+      ...input.materials.map((material) =>
+        "INSERT INTO agent_desired_state_materials "
+        + "(desired_state_ref, channel_ref, edge_credential_ref, digest) "
+        + `VALUES (${lit(input.desiredStateRef)}, ${lit(material.channelRef)}, `
+        + `${lit(material.edgeCredentialRef)}, ${lit(material.digest)})`),
+    );
+  }
+  return statements.join(";\n") + ";";
+}
+
 async function readStdin() {
   let data = "";
   process.stdin.setEncoding("utf8");
@@ -136,19 +201,10 @@ async function main() {
   }
 
   const now = new Date().toISOString();
-  await query(
-    "INSERT INTO agent_nodes (node_ref, status, created_at, updated_at) VALUES (?, 'active', ?, ?) "
-    + "ON CONFLICT(node_ref) DO UPDATE SET status = 'active', updated_at = excluded.updated_at",
-    [input.nodeRef, now, now],
-  );
-  for (const channelRef of input.channelRefs) {
-    await query(
-      "INSERT INTO agent_node_channels (node_ref, channel_ref, status) VALUES (?, ?, 'active') "
-      + "ON CONFLICT(node_ref, channel_ref) DO UPDATE SET status = 'active'",
-      [input.nodeRef, channelRef],
-    );
-  }
 
+  // Conflict pre-reads happen before any write: a conflicting credential
+  // or desired state now fails with zero writes, not a partial publish.
+  let credentialExists = false;
   if (input.credential) {
     const existing = await query(
       "SELECT token_sha256, node_ref, status FROM agent_api_credentials WHERE key_id = ?",
@@ -159,17 +215,8 @@ async function main() {
             || existing[0].node_ref !== input.nodeRef)) {
       fail("credential keyId already exists with a different digest/node; refusing to overwrite");
     }
-    if (existing.length === 0) {
-      await query(
-        "INSERT INTO agent_api_credentials "
-        + "(key_id, token_sha256, node_ref, channel_refs_json, status, activated_at, created_at) "
-        + "VALUES (?, ?, ?, ?, 'active', ?, ?)",
-        [input.credential.keyId, input.credential.tokenSha256, input.nodeRef,
-         JSON.stringify([...input.credential.channelRefs].sort()), now, now],
-      );
-    }
+    credentialExists = existing.length > 0;
   }
-
   const existingState = await query(
     "SELECT desired_state_ref, generation, status FROM agent_desired_states WHERE desired_state_ref = ?",
     [input.desiredStateRef],
@@ -177,25 +224,14 @@ async function main() {
   if (existingState.length > 0 && existingState[0].generation !== input.generation) {
     fail("desiredStateRef already exists with a different generation; refusing to overwrite");
   }
-  if (existingState.length === 0) {
-    await query(
-      "UPDATE agent_desired_states SET status = 'superseded' WHERE node_ref = ? AND status = 'active'",
-      [input.nodeRef],
-    );
-    await query(
-      "INSERT INTO agent_desired_states "
-      + "(desired_state_ref, node_ref, generation, status, issued_at, expires_at, created_at) "
-      + "VALUES (?, ?, ?, 'active', ?, ?, ?)",
-      [input.desiredStateRef, input.nodeRef, input.generation, now, input.expiresAt, now],
-    );
-    for (const material of input.materials) {
-      await query(
-        "INSERT INTO agent_desired_state_materials "
-        + "(desired_state_ref, channel_ref, edge_credential_ref, digest) VALUES (?, ?, ?, ?)",
-        [input.desiredStateRef, material.channelRef, material.edgeCredentialRef, material.digest],
-      );
-    }
-  }
+
+  // One atomic batch, writer gate first at the pre-read epoch.
+  await query(buildPublishBatch(input, {
+    epoch: authority.epoch,
+    now,
+    credentialExists,
+    stateExists: existingState.length > 0,
+  }));
 
   const readback = await query(
     "SELECT (SELECT COUNT(*) FROM agent_nodes WHERE node_ref = ? AND status = 'active') AS nodes, "
@@ -215,4 +251,6 @@ async function main() {
   }));
 }
 
-main().catch((error) => fail(String(error?.message ?? error)));
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => fail(String(error?.message ?? error)));
+}

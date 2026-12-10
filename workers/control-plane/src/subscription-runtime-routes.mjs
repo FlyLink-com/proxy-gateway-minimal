@@ -48,6 +48,8 @@ import { resolveThirdPartyPlanIdFromBinding } from "../../../server/services/pla
 import {
   cycleUsageFromRollup, usageCycleFiltersForBinding,
 } from "../../../server/services/platform/usage-billing-cycle.mjs";
+import { createEpochFencedD1 } from "./epoch-fenced-d1.mjs";
+import { resolveServerEpoch } from "./writer-authority.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(String(value), "utf8").digest("hex");
 
@@ -505,10 +507,29 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   }
 }
 
-async function touchTenant(db, tenantId) {
+// P0-2 single-writer guard: rendering metadata (tenant last_used_at,
+// artifact last_seen_at/refresh_count) is a D1 business-table write, so
+// it goes through the same epoch-fenced batch as every other Worker
+// write. When authority is not D1/D1_ACTIVE the fence rejects the batch
+// and rendering continues read-only; the metadata write never breaks
+// rendering and never lands unfenced.
+async function touchMetadata(db, { tenantId, artifactId = null }) {
   try {
-    await db.prepare("UPDATE subscription_tenants SET last_used_at=? WHERE id=?")
-      .bind(new Date().toISOString(), tenantId).run();
+    const epoch = await resolveServerEpoch(db);
+    const fenced = createEpochFencedD1(db, epoch);
+    const now = new Date().toISOString();
+    const statements = [];
+    if (artifactId) {
+      statements.push(fenced.prepare(
+        `UPDATE subscription_artifacts
+            SET last_seen_at=?, first_seen_at=COALESCE(first_seen_at,?),
+                refresh_count=refresh_count+1, updated_at=?
+          WHERE id=?`).bind(now, now, now, artifactId));
+    }
+    statements.push(fenced.prepare(
+      "UPDATE subscription_tenants SET last_used_at=? WHERE id=?")
+      .bind(now, tenantId));
+    await fenced.batch(statements);
   } catch { /* metadata write never breaks rendering */ }
 }
 
@@ -538,15 +559,8 @@ export async function handleSubscriptionArtifact(request, env, rawArtifact, kind
   }
   const response = await renderForTenant(request, env, artifact, kind, secret);
   if (response.status === 200) {
-    try {
-      const now = new Date().toISOString();
-      await env.CONTROL_DB.prepare(
-        `UPDATE subscription_artifacts
-            SET last_seen_at=?, first_seen_at=COALESCE(first_seen_at,?),
-                refresh_count=refresh_count+1, updated_at=?
-          WHERE id=?`).bind(now, now, now, artifact.artifact_id).run();
-    } catch { /* metadata only */ }
-    await touchTenant(env.CONTROL_DB, artifact.id);
+    await touchMetadata(env.CONTROL_DB,
+      { tenantId: artifact.id, artifactId: artifact.artifact_id });
   }
   return response;
 }
@@ -579,7 +593,9 @@ export async function handleSubscriptionToken(request, env) {
     return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
   }
   const response = await renderForTenant(request, env, tenant, "full", "");
-  if (response.status === 200) await touchTenant(env.CONTROL_DB, tenant.id);
+  if (response.status === 200) {
+    await touchMetadata(env.CONTROL_DB, { tenantId: tenant.id });
+  }
   return response;
 }
 
