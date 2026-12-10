@@ -703,7 +703,9 @@ test("CLI --live runs the agent module end to end and keeps the standard report"
   // pass count from the actual runtime and agent suite instead of
   // hardcoding the authoring machine's values.
   const agentSuite = await readFile(new URL("./agent-g4-contract.test.mjs", import.meta.url), "utf8");
-  const agentTestCount = agentSuite.match(/^test\(/gm).length;
+  // Todo tests run but do not count as passes in the standard report.
+  const agentTodoCount = agentSuite.match(/^\s+todo:/gm)?.length ?? 0;
+  const agentTestCount = agentSuite.match(/^test\(/gm).length - agentTodoCount;
   const nodeVersion = process.version.replaceAll(".", "\\.");
   assert.match(r.stdout, new RegExp(
     `^Test: passed \\(focused; Node ${nodeVersion}; exit 0; pass ${agentTestCount}, fail 0, skipped 0\\)$`, "m"));
