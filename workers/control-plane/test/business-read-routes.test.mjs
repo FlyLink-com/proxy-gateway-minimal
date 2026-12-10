@@ -472,6 +472,26 @@ test("catalog and commerce orders carry the full Portal contract", async () => {
   assert.deepEqual(orders.orders[0].fulfillment, { status: "delivered", safeCode: null });
 });
 
+test("captured order without a delivery command reads pending, never not_requested", async () => {
+  resetCognitoJwksCacheForTests();
+  const base = syncRows.platform_coin_commerce_orders[0];
+  const rowsFor = (paymentStatus) => ({
+    ...syncRows,
+    platform_coin_commerce_orders: [{
+      ...base, payment_status: paymentStatus,
+      fulfillment_status: null, fulfillment_safe_code: null,
+    }],
+  });
+  // The strict client rejects captured + not_requested; the read
+  // projection must mirror the write projection (#1067).
+  const captured = await (await handleMyCommerceOrder(
+    request(jwt()), envWith(syncDb(rowsFor("captured"))), options, "ord-1")).json();
+  assert.deepEqual(captured.order.fulfillment, { status: "pending", safeCode: null });
+  const held = await (await handleMyCommerceOrder(
+    request(jwt()), envWith(syncDb(rowsFor("held"))), options, "ord-1")).json();
+  assert.deepEqual(held.order.fulfillment, { status: "not_requested", safeCode: null });
+});
+
 test("plan-switch state: current renew at catalog price, others ordinary", async () => {
   resetCognitoJwksCacheForTests();
   const rows = {
