@@ -507,6 +507,15 @@ export async function acceptRechargeCallbackIsolated({
         fact.providerOrderRef, fact.providerCaptureRef, providerEventRef,
         keys.write, fact.merchantScopeDigest, fact.payloadDigest,
         amountMinor, currency, order.expected_paid_coin_units, at),
+      // Production status-transition trigger only allows
+      // created->pending->payment_verified->credited (and
+      // entry_ready->payment_verified); a direct jump to credited
+      // aborts the whole batch. Walk the legal steps in-batch.
+      s(`UPDATE platform_payment_orders SET status='pending',updated_at=?
+        WHERE payment_order_ref=? AND status='created'`, at, paymentOrderRef),
+      s(`UPDATE platform_payment_orders SET status='payment_verified',updated_at=?
+        WHERE payment_order_ref=? AND status IN ('entry_ready','pending')`,
+        at, paymentOrderRef),
       s(`UPDATE platform_payment_orders SET status='credited',latest_receipt_ref=?,
         wallet_operation_ref=?,wallet_lot_ref=?,
         provider_order_ref=COALESCE(provider_order_ref,?),updated_at=?
