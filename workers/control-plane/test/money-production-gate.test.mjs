@@ -193,6 +193,21 @@ async function paymentFixture(t) {
           AND provider_order_ref IS NOT NULL AND provider_capture_ref IS NOT NULL
           AND event_dedupe_key_digest IS NOT NULL
           AND length(merchant_scope_digest)=64 AND length(payload_digest)=64)))`,
+    `CREATE TRIGGER platform_payment_orders_status_transition
+      BEFORE UPDATE OF status ON platform_payment_orders
+      WHEN new.status <> old.status BEGIN
+        SELECT CASE
+          WHEN old.status='created' AND new.status IN
+            ('entry_ready','pending','failed_no_charge','reconciliation_required','expired') THEN NULL
+          WHEN old.status='entry_ready' AND new.status IN
+            ('pending','payment_verified','failed_no_charge','reconciliation_required','expired') THEN NULL
+          WHEN old.status='pending' AND new.status IN
+            ('payment_verified','failed_no_charge','reconciliation_required','expired') THEN NULL
+          WHEN old.status='payment_verified' AND new.status IN
+            ('credited','reconciliation_required') THEN NULL
+          WHEN old.status='credited' AND new.status='reconciliation_required' THEN NULL
+          ELSE RAISE(ABORT,'payment_order_status_transition') END;
+      END`,
   ]) await f.db.prepare(sql).run();
   await f.db.prepare(
     `INSERT INTO platform_payment_orders(payment_order_ref,account_id,offer_ref,
