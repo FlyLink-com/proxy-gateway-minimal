@@ -353,9 +353,15 @@ function projectOrderRow(r) {
     orderRef: r.order_ref, offer,
     amountUnits: num(r.amount_units), allocation,
     paymentStatus: r.payment_status, cancelUntil: r.cancel_until,
+    // Mirror the write projection: a captured order whose delivery
+    // command row does not exist yet is pending delivery, never
+    // not_requested (the strict client rejects captured + not_requested,
+    // which froze the purchase popup on "settling" after delivery).
     fulfillment: r.fulfillment_status
       ? { status: r.fulfillment_status, safeCode: r.fulfillment_safe_code ?? null }
-      : { status: "not_requested", safeCode: null },
+      : r.payment_status === "captured"
+        ? { status: "pending", safeCode: null }
+        : { status: "not_requested", safeCode: null },
     createdAt: r.created_at, updatedAt: r.updated_at,
   };
 }
