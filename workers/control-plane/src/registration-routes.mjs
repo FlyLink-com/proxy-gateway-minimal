@@ -38,11 +38,12 @@ function jsonError(status, code, message) {
 }
 
 function randomRef(prefix) {
+  // Lowercase hex suffix: account/binding refs must satisfy the
+  // commerce reference shape (^[a-z][a-z0-9_]{2,95}$); base64url
+  // mixed-case ids made every checkout quote fail validation.
   const bytes = new Uint8Array(18);
   crypto.getRandomValues(bytes);
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  const suffix = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  const suffix = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   return `${prefix}_${suffix}`;
 }
 

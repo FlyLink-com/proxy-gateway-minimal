@@ -6,6 +6,11 @@ export const DEFAULT_COIN_COMMERCE_CANCEL_WINDOW_MS = 3_000;
 export const DEFAULT_COIN_COMMERCE_HOLD_RECOVERY_GRACE_MS = 24 * 60 * 60 * 1_000;
 
 const COMMERCE_REFERENCE = /^[a-z][a-z0-9_]{2,95}$/;
+// Self-service registration provisioned account ids as
+// acct_<base64url> (mixed case, '-'/'_') before switching to hex;
+// those accounts must still quote/confirm/cancel, so accountId
+// accepts that issued form. Other references stay strict.
+const ACCOUNT_REFERENCE = /^(?:[a-z][a-z0-9_]{2,95}|acct_[A-Za-z0-9_-]{10,64})$/;
 const OFFER_FIELDS = [
   "offerRef", "offerVersionRef", "version", "category", "title", "summary",
   "importantNotices", "baseCoinUnits", "referencePrice", "acceptedCoinTypes", "delivery"
@@ -76,7 +81,8 @@ function normalizeReference(value, field) {
   if (typeof value !== "string" || value.length === 0 || value.trim() !== value) {
     throw commerceError("non_normalized_commerce_request", field);
   }
-  if (!COMMERCE_REFERENCE.test(value)) {
+  const pattern = field === "accountId" ? ACCOUNT_REFERENCE : COMMERCE_REFERENCE;
+  if (!pattern.test(value)) {
     throw commerceError("invalid_commerce_reference", field);
   }
   return value;
