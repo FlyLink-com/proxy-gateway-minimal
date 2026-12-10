@@ -516,6 +516,19 @@ export async function handleRechargeCallback(request, env) {
       { paymentOrder: { ref: result.paymentOrderRef, status: result.status } },
       result.replayed ? { "idempotency-replayed": "true" } : {});
   } catch (error) {
+    // Desensitized diagnostics: error code, form field names and
+    // provider status only (never values/signatures), so a failed
+    // provider resend can be diagnosed from Worker logs.
+    let keys = [];
+    let providerStatus = null;
+    try {
+      const entries = [...new URLSearchParams(rawBody).entries()];
+      keys = entries.map(([key]) => key).sort();
+      providerStatus = entries.find(([key]) => key === "status")?.[1] ?? null;
+    } catch { /* keep empty */ }
+    console.error("xsd_callback_rejected",
+      typeof error?.code === "string" ? error.code : "unknown",
+      JSON.stringify(keys), providerStatus);
     return domainError(error);
   }
 }
@@ -835,6 +848,8 @@ export async function handleXsdRechargeCallback(request, env) {
     // webhookSuccessAck): 200 text/plain "SUCCESS" for both the
     // first credit and an idempotent replay, so XSD stops
     // retrying. A JSON body is not the provider's ack shape.
+    console.log("xsd_callback_accepted", result.status,
+      result.replayed ? "replayed" : "credited");
     return new Response("SUCCESS", {
       status: 200,
       headers: {
