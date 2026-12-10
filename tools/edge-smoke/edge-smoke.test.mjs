@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import { createServer } from 'node:http';
-import { runChecks } from './edge-smoke.mjs';
+import { DEFAULT_CHECKS, runChecks } from './edge-smoke.mjs';
 
 function serve(html, bundle) {
   return new Promise((resolve) => {
@@ -51,4 +51,20 @@ test('dummy bearer probe forwards authorization header', async () => {
   }], quiet);
   s.close();
   assert.equal(failures, 0);
+});
+
+test('default checks probe both subscription domains with invalid credentials', () => {
+  const byName = new Map(DEFAULT_CHECKS.map((c) => [c.name, c]));
+  assert.deepEqual(byName.get('sub-invalid-token').expect, [401]);
+  assert.match(byName.get('sub-invalid-token').url, /^https:\/\/sub\.gccwebos\.com\//);
+  assert.deepEqual(byName.get('sub-invalid-artifact').expect, [404]);
+  assert.deepEqual(byName.get('sub-flink-invalid-token').expect, [401]);
+  assert.match(byName.get('sub-flink-invalid-token').url, /^https:\/\/sub\.flinkvpn\.com\//);
+  assert.deepEqual(byName.get('sub-flink-invalid-artifact').expect, [404]);
+  assert.match(byName.get('sub-flink-invalid-artifact').url, /^https:\/\/sub\.flinkvpn\.com\//);
+  // Probe tokens must satisfy the relay token charset, or the relay
+  // answers 404 before the Worker can answer 401.
+  for (const name of ['sub-invalid-token', 'sub-flink-invalid-token']) {
+    assert.match(byName.get(name).url, /[?&]token=[A-Za-z0-9_-]+$/);
+  }
 });

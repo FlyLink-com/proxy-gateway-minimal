@@ -36,8 +36,8 @@ import {
 } from "../../../server/services/platform/third-party-subscription-render.mjs";
 import {
   applyThirdPartyCountryFlag, isThirdPartyCountryCode,
-} from "../../../server/services/platform/third-party-node-country.mjs";
-import { proxyDisplayName } from "../../../server/services/proxy-display-name.mjs";
+} from "../../../shared/domain/subscription/third-party-node-country.mjs";
+import { proxyDisplayName } from "../../../shared/domain/subscription/proxy-display-name.mjs";
 import { createNodeRegistry } from
   "../../../server/services/subscriptions/node-registry.mjs";
 

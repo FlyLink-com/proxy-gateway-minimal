@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import Database from "better-sqlite3";
-import { DISTRIBUTION_CLIENT_ROUTING, rotateSubscriptionDistributionServers } from "../subscription-distribution-routing.mjs";
+import { DISTRIBUTION_CLIENT_ROUTING, rotateSubscriptionDistributionServers } from "../../../shared/domain/subscription/subscription-distribution-routing.mjs";
 import { createNodeRegistry } from "../subscriptions/node-registry.mjs";
-import { proxyDisplayName, validateProxyDisplayNames } from "../proxy-display-name.mjs";
-import { applyThirdPartyCountryFlag, isThirdPartyCountryCode } from "./third-party-node-country.mjs";
+import { proxyDisplayName, validateProxyDisplayNames } from "../../../shared/domain/subscription/proxy-display-name.mjs";
+import { applyThirdPartyCountryFlag, isThirdPartyCountryCode } from "../../../shared/domain/subscription/third-party-node-country.mjs";
 import { decorateThirdPartyServers, safeThirdPartyDisplayLabel } from "./third-party-subscription-render.mjs";
 import { resolveThirdPartyPlanIdForTenant, THIRD_PARTY_PLAN_IDS } from "./third-party-subscription-tier.mjs";
 import {

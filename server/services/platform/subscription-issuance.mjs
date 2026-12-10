@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { normalizeNote } from "../subscriptions/validation.mjs";
+import { normalizeNote } from "../../../shared/domain/subscription/validation.mjs";
 import { trafficLimitBytesForPlan } from "./subscription-package-policy.mjs";
 
 function safeRef(prefix, value) {

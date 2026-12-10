@@ -44,10 +44,10 @@ on:
       - "server/services/platform/portal-totp-verifier.mjs"
       - "server/services/platform/third-party-subscription-render.mjs"
       - "server/services/platform/third-party-subscription-tier.mjs"
-      - "server/services/platform/third-party-node-country.mjs"
-      - "server/services/proxy-display-name.mjs"
       - "server/services/subscriptions/node-registry.mjs"
-      - "server/services/subscriptions/validation.mjs"
+      # P0-1 dependency inversion: shared domain layer imported by both
+      # Server and Worker; any change under it must trigger this workflow.
+      - "shared/domain/**"
   workflow_dispatch:
 
 permissions:
