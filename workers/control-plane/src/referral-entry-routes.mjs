@@ -25,6 +25,7 @@ import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { createEpochFencedD1 } from "./epoch-fenced-d1.mjs";
 import { sha256Hex } from "./digests.mjs";
+import { currentReferralPolicy as currentPolicy } from "./referral-policy.mjs";
 
 const REFERRAL_CODE = /^[A-Za-z0-9_-]{32}$/;
 const REFERRAL_COOKIE = "__Host-PortalReferral";
@@ -61,38 +62,6 @@ function randomCode() {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function validPolicy(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const {
-    policyRef, version, effectiveAt, rateBps, rounding,
-    attributionDays, confirmationDays,
-  } = value;
-  if (typeof policyRef !== "string"
-      || !/^[A-Za-z0-9][A-Za-z0-9_:-]{0,127}$/.test(policyRef)
-      || !Number.isSafeInteger(version) || version < 1
-      || typeof effectiveAt !== "string"
-      || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(effectiveAt)
-      || !Number.isSafeInteger(rateBps) || rateBps < 1 || rateBps > 10000
-      || (rounding !== "floor" && rounding !== "half_up")
-      || !Number.isSafeInteger(attributionDays)
-      || attributionDays < 1 || attributionDays > 365
-      || !Number.isSafeInteger(confirmationDays)
-      || confirmationDays < 0 || confirmationDays > 365) return null;
-  return {
-    policyRef, version, effectiveAt, rateBps, rounding,
-    attributionDays, confirmationDays,
-  };
-}
-
-async function currentPolicy(db, at) {
-  const row = await db.prepare(
-    `SELECT policy_json FROM platform_referral_policies
-      WHERE effective_at <= ? ORDER BY effective_at DESC LIMIT 1`,
-  ).bind(at).first();
-  if (!row) return null;
-  try { return validPolicy(JSON.parse(row.policy_json)); } catch { return null; }
 }
 
 async function gateOrNull(env) {
