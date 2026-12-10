@@ -369,9 +369,10 @@ function adaptCognitoReadBody(path: string, body: unknown): unknown {
   }
   if (path === "/api/portal/referral/profile") {
     const profile = (record.profile ?? {}) as Record<string, unknown>;
-    // Policy/attribution config is not D1-projected in the Worker batch;
-    // null is the contract's explicit "unavailable", not a fabricated link.
-    return { profile: { ...profile, policy: null, attributionDays: null } };
+    // Preserve Worker policy/attribution projection; absent stays explicit null.
+    return { profile: { ...profile,
+      policy: profile.policy ?? null,
+      attributionDays: profile.attributionDays ?? null } };
   }
   return body;
 }
