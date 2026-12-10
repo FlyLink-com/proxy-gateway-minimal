@@ -93,6 +93,10 @@ import { createPortalAccountAdminAuthService } from "./services/platform/admin-a
 import { createHysteria2UsageCollector } from "./services/edge/hysteria2-usage-collector.mjs";
 import { createMihomoTuicUsageCollector } from "./services/edge/mihomo-tuic-usage-collector.mjs";
 import { createMihomoExternalControllerUsageSnapshotReader } from "./services/edge/mihomo-external-controller-usage-reader.mjs";
+import {
+  createInMemoryMihomoConnectionDeltaStateStore,
+  createMihomoConnectionDeltaUsageReader
+} from "./services/edge/mihomo-connection-delta-usage-reader.mjs";
 import { createXrayVlessUsageCollector } from "./services/edge/xray-vless-usage-collector.mjs";
 import { createXrayStatsCliUsageSnapshotReader } from "./services/edge/xray-stats-cli-usage-reader.mjs";
 import { createRuntimeUsageAccountingService, normalizeTrafficUsageCollectionScope } from "./services/platform/runtime-usage-accounting.mjs";
@@ -884,6 +888,43 @@ function createMihomoUsageCredentialMap(env = {}, source = {}) {
   };
 }
 
+// Mihomo reports TUIC usage per connection keyed by the runtime user
+// (the credential UUID), never by edge credential ref. The protected
+// credential material store on this host already maps each credential
+// ref to its material, so derive the runtime-user map from it instead
+// of requiring a separately maintained env map (which production never
+// had, leaving TUIC usage unmetered). Only refs for this channel are
+// included; material values never leave this process. A missing or
+// unreadable store yields an empty map (collector reports unresolved)
+// rather than failing runtime startup.
+function mihomoMaterialCredentialMap(env = {}, channelRef = "") {
+  const materialPath = optionalEnvText(
+    env.EDGE_CREDENTIAL_MATERIAL_PATH || env.USER_PORTAL_EDGE_MATERIAL_PATH
+  );
+  if (!materialPath || !channelRef) {
+    return {};
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(materialPath, "utf8"));
+  } catch {
+    return {};
+  }
+  const records = Array.isArray(parsed)
+    ? parsed
+    : (Array.isArray(parsed?.records) ? parsed.records : []);
+  const suffix = `_${channelRef}`;
+  const map = {};
+  for (const record of records) {
+    const credentialRef = optionalEnvText(record?.credentialRef);
+    const runtimeUser = optionalEnvText(record?.material?.uuid);
+    if (credentialRef.endsWith(suffix) && runtimeUser) {
+      map[runtimeUser] = credentialRef;
+    }
+  }
+  return map;
+}
+
 function parseUsageSourceArray(value, field) {
   return parseJsonArrayEnv(value, field).map((source, index) => {
     if (!source || typeof source !== "object" || Array.isArray(source)) {
@@ -1211,25 +1252,58 @@ function createEnvEdgeUsageCollectors({
         && (allowedChannelRefs.size === 0 || allowedChannelRefs.has(channelRef))
         && (allowedMihomoUsageChannelRefs.size === 0 || allowedMihomoUsageChannelRefs.has(channelRef))
       );
-    const snapshotReader = createMihomoExternalControllerUsageSnapshotReader({
-      controllerUrl: mihomoUsageSource.controllerUrl,
-      metricsPath: mihomoUsageSource.metricsPath,
-      sourceRef: mihomoUsageSource.sourceRef || undefined,
-      controllerSecret: mihomoUsageSource.controllerSecret,
-      credentialRefByRuntimeUser: createMihomoUsageCredentialMap(env, mihomoUsageSource),
-      fetchFn,
-      nowFn
-    });
-
-    collectors.push(...[...new Set(tuicChannelRefs)].map((channelRef) => ({
-      channelRef,
-      ...createMihomoTuicUsageCollector({
+    const envCredentialMap = createMihomoUsageCredentialMap(env, mihomoUsageSource);
+    // The Mihomo controller's default metrics path (/traffic) is a
+    // streaming rate feed, not per-credential usage, and /connections
+    // totals are live-connection sums that shrink as connections
+    // close, so neither can be read as a cumulative counter. Default
+    // (and explicit /connections) sources therefore use the
+    // connection-delta reader: per-connection byte deltas between
+    // polls, recorded as delta observations. A custom metrics path
+    // keeps the legacy cumulative snapshot reader for sources that
+    // genuinely emit cumulative per-credential entries.
+    const metricsPath = optionalEnvText(mihomoUsageSource.metricsPath);
+    const useConnectionDelta = !metricsPath || metricsPath === "/connections";
+    collectors.push(...[...new Set(tuicChannelRefs)].map((channelRef) => {
+      // Each channel gets its own reader/state: channels sharing one
+      // controller must not consume each other's connection deltas.
+      const deltaStateStore = createInMemoryMihomoConnectionDeltaStateStore();
+      const snapshotReader = useConnectionDelta
+        ? (args) => createMihomoConnectionDeltaUsageReader({
+          controllerUrl: mihomoUsageSource.controllerUrl,
+          metricsPath: "/connections",
+          sourceRef: mihomoUsageSource.sourceRef || undefined,
+          controllerSecret: mihomoUsageSource.controllerSecret,
+          // Rebuilt per poll so newly issued credentials resolve
+          // without a restart; an explicit env map wins over the
+          // material-derived map.
+          credentialRefByRuntimeUser: {
+            ...mihomoMaterialCredentialMap(env, channelRef),
+            ...envCredentialMap
+          },
+          stateStore: deltaStateStore,
+          fetchFn,
+          nowFn
+        })(args)
+        : createMihomoExternalControllerUsageSnapshotReader({
+          controllerUrl: mihomoUsageSource.controllerUrl,
+          metricsPath,
+          sourceRef: mihomoUsageSource.sourceRef || undefined,
+          controllerSecret: mihomoUsageSource.controllerSecret,
+          credentialRefByRuntimeUser: envCredentialMap,
+          fetchFn,
+          nowFn
+        });
+      return {
         channelRef,
-        sourceRef: mihomoUsageSource.sourceRef || undefined,
-        snapshotReader,
-        nowFn
-      })
-    })));
+        ...createMihomoTuicUsageCollector({
+          channelRef,
+          sourceRef: mihomoUsageSource.sourceRef || undefined,
+          snapshotReader,
+          nowFn
+        })
+      };
+    }));
   }
 
   for (const xrayUsageSource of scopedVlessUsageSources || createXrayUsageSourceConfigs(env)) {
