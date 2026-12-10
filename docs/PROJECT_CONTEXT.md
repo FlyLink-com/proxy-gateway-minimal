@@ -1,6 +1,6 @@
 # Project Context
 
-Last updated: 2026-11-12 UTC.
+Last updated: 2026-12-10 UTC.
 
 ```yaml
 document_metadata:
@@ -8,22 +8,26 @@ document_metadata:
   lifecycle: active
   authority_scope: project_context
   superseded_by: null
-  last_verified_at: 2026-11-12
+  last_verified_at: 2026-12-10
   production_authority: false
 ```
 
 > Status:
 > - Type: Active current-state handoff
 > - Risk: C
-> - Most recent full source reconciliation record:
->   `master@eadefd98357a6bb616c5dd54c984ec265695acad` (2026-10-23 UTC; historical snapshot, not current Master)
-> - Source/production boundary: #764 reset/collector and preserved #767 guard
->   are recorded BWH overlays; #769 is desktop Portal only. Later merged
->   deploy notes record the #785 three-module BWH overlay and the #786
->   application `control-plane-pr786-c7b094592662-mixed` layered on it.
->   None establishes a whole-master backend deployment. Merged source after 2026-10-11,
->   through the 2026-10-23 source cutoff, does not change this boundary. Current
->   runtime alignment was not read
+> - Most recent source cutoff: `master@9e033a4a` (#1071, 2026-12-10).
+>   The earlier full source reconciliation record
+>   `master@eadefd98357a6bb616c5dd54c984ec265695acad` (2026-10-23 UTC) is a
+>   historical snapshot, not current Master.
+> - Source/production boundary (2026-12-10): production control plane is
+>   Cloudflare Worker + D1, including the Admin backend; all frontends
+>   (company site / mobile / web / portal / sub / Admin) are hosted on
+>   Vercel and do not pass through BWH; BWH remains only as a child node
+>   plus a few legacy endpoints; metering is reported by the Agent to
+>   Worker/D1 every 60 seconds. Monthly-card-after-annual-card queueing is
+>   in progress, not yet merged or deployed. Dated BWH overlay records
+>   below (#764/#767/#769/#785/#786) are historical and do not describe
+>   current serving.
 > - Delivery navigation projection:
 >   [GCC WebOS — Delivery Project #1](https://github.com/orgs/FlyLink-com/projects/1)
 > - Earlier A3, expiry, source-capability and provider observations retain
@@ -41,6 +45,14 @@ This file is the compact entrypoint for continuing
 records under `docs/`, not in this handoff. It does not authorize production,
 provider, DNS, Nginx, systemd, firewall, schema, deploy, promotion, rollback,
 credential, payment, subscription-material, or customer-data actions.
+
+## Scoped continuation (2026-12-10)
+
+Production has cut over to Cloudflare Worker + D1 with Vercel frontends;
+BWH is a child node plus a few legacy endpoints. See
+[CURRENT_RELEASE_STATE.md](CURRENT_RELEASE_STATE.md) for the dated
+2026-12-10 production summary. Older scoped continuations below retain
+their original dates.
 
 ## Scoped continuation (2026-10-12)
 

@@ -13,8 +13,8 @@
 <p align="center">
   <img src="https://github.com/FlyLink-com/proxy-gateway-minimal/actions/workflows/ci.yml/badge.svg?branch=master&event=push" alt="Master CI">
   <img src="https://img.shields.io/badge/Node.js-supported-2563EB?logo=node.js&logoColor=white" alt="Node.js">
-  <img src="https://img.shields.io/badge/Express-5-2563EB?logo=express&logoColor=white" alt="Express 5">
-  <img src="https://img.shields.io/badge/SQLite-better--sqlite3-2563EB?logo=sqlite&logoColor=white" alt="SQLite">
+  <img src="https://img.shields.io/badge/Cloudflare-Workers%20%2B%20D1-2563EB?logo=express&logoColor=white" alt="Cloudflare Workers + D1">
+  <img src="https://img.shields.io/badge/Vercel-Frontends-2563EB?logo=sqlite&logoColor=white" alt="Vercel">
 </p>
 
 > The CI badge shows the latest push workflow on master. Documentation-only changes may run only documentation and governance checks; a green badge does not imply that application tests or builds ran. See the [Validation Baseline](docs/VALIDATION_BASELINE.md).
@@ -27,63 +27,53 @@ FlyLink Gateway is a Node.js engineering project for subscription lifecycle mana
 
 It is not a proxy client, and the presence of a capability in the repository does not mean that capability is deployed or publicly enabled. This page describes the source tree, its boundaries, and the entrypoints developers can use.
 
+> **Current production state (2026-12-10):** All frontends (company site / mobile / web / portal / sub / Admin) are hosted on Vercel and do not pass through BWH; the backend is Cloudflare Worker + D1, including the Admin backend; BWH remains only as a child node plus a few legacy endpoints; metering is reported by the Agent to Worker/D1 every 60 seconds. The purchase-status popup has been removed and new-account quoting is fixed. Monthly-card-after-annual-card queueing is in progress and not yet merged or deployed. Dated deployment evidence: [Current Release State](docs/CURRENT_RELEASE_STATE.md).
+
 ## What the project provides
 
 | Area | Scope | Source boundary |
 | --- | --- | --- |
 | Operator CLI | Unified command entrypoint, capability discovery, project checks, and controlled workflow routing | A command being available does not authorize production operations |
-| Control Plane | Node.js / Express service, account and subscription domains, orders and entitlements, usage evidence, and audit projections | Current source control plane; runtime state requires separate evidence |
-| Admin & Portal | React management UI, user portal, and company-site frontend source | The three surfaces share the Admin workspace and toolchain; each release unit must be verified independently |
-| Agent & Delivery | Local Agent, node execution adapters, subscription rendering, and delivery contracts | Real node access, configuration apply, and runtime changes remain separately gated |
-| Cloudflare Worker | Local validation slice for the Workers + D1 control-plane migration direction | Synthetic data under Miniflare; not the production control plane and not deployed to remote D1 |
+| Control Plane | Cloudflare Worker + D1, account and subscription domains, orders and entitlements, usage evidence, and audit projections | Production control plane; Node.js / Express + SQLite is the legacy control plane and local-dev/legacy-endpoint source |
+| Admin & Portal | React management UI, user portal, and company-site frontend source | Frontends hosted on Vercel; Admin backend served by the Worker |
+| Agent & Delivery | Agent, node execution adapters, subscription rendering, and delivery contracts; metering reported to Worker/D1 every 60 seconds | BWH serves only as a child node plus a few legacy endpoints |
+| Cloudflare Worker | Production Workers + D1 control plane (accounts, subscriptions, orders, Admin, metering) | Local tests still use Miniflare synthetic data; production deployment stays separately gated |
 
 ## Architecture overview
 
 ~~~mermaid
 flowchart TB
-    subgraph ENTRY["Access & Operator Entry Points"]
-        CLI["gccgw CLI"]
-        ADMIN["Protected Admin"]
-        PORTAL["User Portal"]
+    subgraph ENTRY["Entry Points · Vercel"]
+        SITE["Company site / mobile / web / portal"]
+        ADMIN["Admin"]
+        SUB["sub subscription entry"]
         CLIENT["Clash / Mihomo Client"]
     end
 
-    subgraph CURRENT["Current Source Control Plane"]
-        API["Node.js / Express"]
-        DOMAIN["Accounts · Subscriptions · Orders · Entitlements · Audit"]
-        DB[("SQLite")]
-        DELIVERY["Subscription Rendering & Delivery API"]
-        API --> DOMAIN
-        DOMAIN --> DB
-        API --> DELIVERY
-    end
-
-    subgraph DATA["Agent & Data Plane"]
-        AGENT["Agent / Node Adapters"]
-        NODES["Node / Channel Runtime"]
-        AGENT --> NODES
-    end
-
-    subgraph FUTURE["Future Target · Local Synthetic Validation"]
-        WORKER["Cloudflare Workers"]
+    subgraph CP["Production Control Plane · Cloudflare"]
+        WORKER["Cloudflare Worker"]
         D1[("Cloudflare D1")]
         WORKER --> D1
     end
 
-    CLI --> API
-    ADMIN --> API
-    PORTAL --> API
-    DELIVERY --> CLIENT
-    API --> AGENT
-    WORKER -. "Replaces the control plane only after separate migration gates" .-> API
+    subgraph DATA["Agent & Data Plane"]
+        AGENT["Agent / Node Adapters"]
+        NODES["Child nodes (incl. BWH)"]
+        AGENT --> NODES
+    end
+
+    SITE --> WORKER
+    ADMIN --> WORKER
+    SUB --> WORKER
+    WORKER --> CLIENT
+    AGENT -- "metering every 60 seconds" --> WORKER
+    WORKER -- "desired state / credential sync" --> AGENT
 
     classDef current fill:#EFF6FF,stroke:#60A5FA,color:#1E3A8A
-    classDef future fill:#F8FAFC,stroke:#94A3B8,color:#475569,stroke-dasharray:5 5
-    class API,DOMAIN,DB,DELIVERY current
-    class WORKER,D1 future
+    class WORKER,D1 current
 ~~~
 
-> **Phase boundary:** This is a logical source architecture for developers, not a production deployment topology or live health view. The current source control plane remains Node.js / Express + SQLite. Cloudflare Workers + D1 is an approved future migration direction; the Worker slice in this repository runs locally under Miniflare with synthetic data. It has not taken over production reads or writes, and no remote D1 has been deployed. Migration requires its own implementation, data-migration, and cutover gates.
+> **Phase boundary:** This is a logical architecture view for developers, not a live health view. The production control plane has cut over to Cloudflare Worker + D1, all frontends are on Vercel, and BWH remains only as a child node plus a few legacy endpoints. The Node.js / Express + SQLite source is the legacy control plane and local development environment; Worker local tests still use Miniflare synthetic data.
 
 ## Quick start
 
@@ -135,22 +125,24 @@ Do not copy production .env files, databases, subscription links, user data, or 
 | Layer | Technology |
 | --- | --- |
 | Runtime | Node.js |
-| HTTP service | Express 5 |
-| Data store | SQLite / better-sqlite3 |
+| Production backend | Cloudflare Worker |
+| Production data store | Cloudflare D1 |
+| Frontend hosting | Vercel |
+| Legacy control plane / local dev | Express 5 + SQLite / better-sqlite3 |
 | Web UI | React 19 / Vite |
 | Operator tooling | gccgw CLI |
 | Agent | Node.js Agent and node adapters |
-| Future control plane | Cloudflare Workers + D1 (local synthetic validation phase) |
+| Identity | AWS Cognito (Portal / Admin) |
 
 ## Repository map
 
 | Path | Responsibility |
 | --- | --- |
 | bin/ | gccgw CLI routing and compatibility entrypoints |
-| server/ | Express application, routes, domain services, and persistence adapters |
+| server/ | Legacy Express control plane, routes, domain services, and persistence adapters (local dev and legacy endpoints) |
 | admin/ | React / Vite source for Admin, User Portal, and company site |
 | agent/ | Local Edge Agent, data-plane Agent Runner, and adapters |
-| workers/control-plane/ | Local synthetic validation slice for Workers + D1 |
+| workers/control-plane/ | Production Cloudflare Worker + D1 control-plane source |
 | schemas/ | Shared data shapes and versioned contracts |
 | docs/ | Architecture, development, API, validation, and project-governance documentation |
 
@@ -161,13 +153,13 @@ Do not copy production .env files, databases, subscription links, user data, or 
 | Developer onboarding and repository map | [Community & Developer Guide](docs/COMMUNITY_GUIDE.md) |
 | Full document taxonomy and authoritative entrypoints | [Documentation Index](docs/README.md) |
 | Project context and domain boundaries | [Project Context](docs/PROJECT_CONTEXT.md) |
-| Project architecture and current / future phases | [Project Context](docs/PROJECT_CONTEXT.md) |
+| Project architecture and current state | [Project Context](docs/PROJECT_CONTEXT.md) |
 | API compatibility notes | [API Compatibility](docs/API_COMPATIBILITY.md) |
 | CLI entrypoint | [CLI Workspace](bin/README.md) |
 | Backend service | [Server Workspace](server/README.md) |
 | Frontend workspace | [Admin Workspace](admin/README.md) |
 | Agent and node adapters | [Edge Agent Workspace](agent/README.md) |
-| Local Worker validation | [Control-Plane Worker](workers/control-plane/README.md) |
+| Worker control plane | [Control-Plane Worker](workers/control-plane/README.md) |
 | Validation commands and risk tiers | [Validation Baseline](docs/VALIDATION_BASELINE.md) |
 | Vulnerability reporting | [Security Policy](SECURITY.md) |
 
