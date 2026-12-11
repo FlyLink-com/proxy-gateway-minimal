@@ -167,3 +167,120 @@ test("portal subscription generate/reveal/reset forward exact bodies", async () 
   }), bad);
   assert.equal(bad.status, 400);
 });
+
+// Support Center writes (B-05): independent support_write kind on its
+// own flag. Bearer values are built by concatenation (never a literal).
+const SUPPORT_ENV = {
+  PORTAL_SUPPORT_WRITE_ENABLED: "true",
+  PORTAL_WRITE_RELAY_INGRESS_KEY: "test-write-ingress-key",
+};
+const ADMIN_BEARER = ["Bearer", "test-admin-1"].join(" ");
+const supportReq = (over = {}) => ({
+  url: "/api/write/v1/admin/support/tickets/supt_abc123/messages",
+  method: "POST",
+  headers: {
+    authorization: ADMIN_BEARER,
+    "idempotency-key": "support-key-0000000001",
+  },
+  body: { message: "您好，已收到您的工单，正在处理中。", visibility: "user" },
+  ...over,
+});
+
+test("support_write forwards bearer + idempotency key on its own flag, money flag off", async () => {
+  let seen;
+  const handler = createPortalWriteProxyHandler({
+    env: SUPPORT_ENV,
+    fetchImpl: async (url, init) => {
+      seen = { url, init };
+      return Response.json({ ticket: { id: "supt_abc123", status: "IN_PROGRESS" } });
+    },
+  });
+  const res = mockRes();
+  await handler(supportReq(), res);
+  assert.equal(res.status, 200);
+  assert.match(seen.url, /\/api\/write\/v1\/admin\/support\/tickets\/supt_abc123\/messages$/);
+  assert.equal(seen.init.method, "POST");
+  assert.equal(seen.init.headers.authorization, ADMIN_BEARER);
+  assert.equal(seen.init.headers["idempotency-key"], "support-key-0000000001");
+  assert.equal(seen.init.headers["x-flylink-ingress-key"], "test-write-ingress-key");
+  assert.equal(seen.init.headers.cookie, undefined);
+  assert.deepEqual(JSON.parse(seen.init.body), {
+    message: "您好，已收到您的工单，正在处理中。", visibility: "user",
+  });
+  assert.equal(isPortalWriteProxyPath("/api/write/v1/admin/support/tickets/supt_abc123/messages"), true);
+  assert.equal(isPortalWriteProxyPath("/api/write/v1/admin/support/tickets/supt_abc123/status"), true);
+  assert.equal(isPortalWriteProxyPath("/api/write/v1/admin/support/tickets/supt_abc123/assignment"), true);
+  assert.equal(isPortalWriteProxyPath("/api/write/v1/admin/support/tickets/supt_abc123/delete"), false);
+});
+
+test("support_write validates bodies per action and requires the idempotency key", async () => {
+  let calls = 0;
+  const handler = createPortalWriteProxyHandler({
+    env: SUPPORT_ENV,
+    fetchImpl: async () => { calls += 1; return Response.json({ ok: true }); },
+  });
+  const cases = [
+    // close without reason -> 400
+    [supportReq({ url: "/api/write/v1/admin/support/tickets/supt_abc123/status", body: { status: "CLOSED", version: 3 } }), 400],
+    // close reason=other without detail -> 400
+    [supportReq({ url: "/api/write/v1/admin/support/tickets/supt_abc123/status", body: { status: "CLOSED", version: 3, reason: "other" } }), 400],
+    // reasonDetail with a non-other reason -> 400
+    [supportReq({ url: "/api/write/v1/admin/support/tickets/supt_abc123/status", body: { status: "CLOSED", version: 3, reason: "resolved", reasonDetail: "extra" } }), 400],
+    // unknown status -> 400
+    [supportReq({ url: "/api/write/v1/admin/support/tickets/supt_abc123/status", body: { status: "DONE", version: 3 } }), 400],
+    // extra key -> 400
+    [supportReq({ body: { message: "这条消息足够长可以提交。", visibility: "user", extra: 1 } }), 400],
+    // short message -> 400
+    [supportReq({ body: { message: "太短" } }), 400],
+    // missing idempotency key -> 400 invalid_idempotency_key
+    [supportReq({ headers: { authorization: ADMIN_BEARER } }), 400],
+    // missing bearer -> 401
+    [supportReq({ headers: { "idempotency-key": "support-key-0000000001" } }), 401],
+    // wrong method on a support path -> 405
+    [supportReq({ method: "GET" }), 405],
+  ];
+  for (const [request, expected] of cases) {
+    const res = mockRes();
+    await handler(request, res);
+    assert.equal(res.status, expected, JSON.stringify(request));
+  }
+  assert.equal(calls, 0);
+  // Valid close + valid assignment forward.
+  const res = mockRes();
+  await handler(supportReq({
+    url: "/api/write/v1/admin/support/tickets/supt_abc123/status",
+    body: { status: "CLOSED", version: 3, reason: "other", reasonDetail: "用户要求关闭。" },
+  }), res);
+  assert.equal(res.status, 200);
+  assert.equal(calls, 1);
+  const res2 = mockRes();
+  await handler(supportReq({
+    url: "/api/write/v1/admin/support/tickets/supt_abc123/assignment",
+    method: "PATCH",
+    body: { assignee: null, version: 4 },
+  }), res2);
+  assert.equal(res2.status, 200);
+  assert.equal(calls, 2);
+});
+
+test("support_write flag is independent of the money flag in both directions", async () => {
+  const fetchImpl = async () => Response.json({ ok: true });
+  // Money flag on, support flag off: money forwards, support is 503.
+  const moneyOnly = createPortalWriteProxyHandler({ env, fetchImpl });
+  const supportRes = mockRes();
+  await moneyOnly(supportReq(), supportRes);
+  assert.equal(supportRes.status, 503);
+  assert.equal(JSON.parse(supportRes.body).error, "support_write_proxy_not_configured");
+  const moneyRes = mockRes();
+  await moneyOnly(req(), moneyRes);
+  assert.equal(moneyRes.status, 200);
+  // Support flag on, money flag off: support forwards, money is 503.
+  const supportOnly = createPortalWriteProxyHandler({ env: SUPPORT_ENV, fetchImpl });
+  const moneyRes2 = mockRes();
+  await supportOnly(req(), moneyRes2);
+  assert.equal(moneyRes2.status, 503);
+  assert.equal(JSON.parse(moneyRes2.body).error, "write_proxy_not_configured");
+  const supportRes2 = mockRes();
+  await supportOnly(supportReq(), supportRes2);
+  assert.equal(supportRes2.status, 200);
+});

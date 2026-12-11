@@ -6,7 +6,11 @@ import {
   PORTAL_READ_PROXY_PATTERNS,
   isPortalReadProxyPath,
 } from "../routes/portal-read-proxy.mjs";
-import { PORTAL_WRITE_PROXY_ROUTES } from "../routes/portal-write-proxy.mjs";
+import {
+  PORTAL_WRITE_PROXY_ROUTES,
+  PORTAL_SUPPORT_WRITE_TEMPLATES,
+  resolveSupportWriteRoute,
+} from "../routes/portal-write-proxy.mjs";
 
 const registry = JSON.parse(readFileSync(
   new URL("../../contracts/portal-contract-registry.json", import.meta.url),
@@ -42,4 +46,33 @@ test("registry writes match the write proxy routes and visibility", () => {
       assert.equal(write.path.includes("/admin/"), false, write.path);
     }
   }
+});
+
+test("registry writePatterns match the support_write routes (independent kind, never admin_write)", () => {
+  const templates = [...PORTAL_SUPPORT_WRITE_TEMPLATES].sort();
+  const registered = registry.writePatterns.map((w) => w.path).sort();
+  assert.deepEqual(registered, templates);
+  for (const pattern of registry.writePatterns) {
+    assert.equal(pattern.visibility, "admin", pattern.path);
+    assert.equal(pattern.path.includes("/admin/"), true, pattern.path);
+    const route = resolveSupportWriteRoute(pattern.path.replace("{ref}", "supt_abc123"));
+    assert.ok(route, pattern.path);
+    assert.equal(route.kind, "support_write", pattern.path);
+    assert.equal(route.method, pattern.method, pattern.path);
+    assert.notEqual(route.kind, "admin_write", pattern.path);
+  }
+});
+
+test("registry readPatterns include the support admin read templates", () => {
+  for (const template of [
+    "/api/read/v1/admin/support/tickets/{ref}",
+    "/api/read/v1/admin/support/tickets/{ref}/events",
+  ]) {
+    assert.ok(registry.readPatterns.includes(template), template);
+    assert.equal(isPortalReadProxyPath(template.replace("{ref}", "ref-1")), true, template);
+    assert.equal(
+      isPortalReadProxyPath(`${template.replace("{ref}", "ref-1")}/extra`),
+      false, template);
+  }
+  assert.equal(isPortalReadProxyPath("/api/read/v1/admin/support/tickets"), true);
 });
