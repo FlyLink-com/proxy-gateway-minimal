@@ -6,7 +6,7 @@ import {fixture} from "./fixtures/checkout-fixture.mjs";
 import {PortalAuthState} from "../src/portal-auth-state.mjs";
 import {createPortalSession,logoutPortalSession} from "../src/portal-auth.mjs";
 import {createD1KeyRing,createD1IdempotencyEnvelope}
-  from "../../../server/services/platform/d1-t2-security-primitives.mjs";
+  from "../../../shared/domain/security/d1-t2-security-primitives.mjs";
 import {confirmCheckoutFromPortalSession,fixtureRepositoryReceiptCodec} from "../src/commerce/checkout-portal-isolated.mjs";
 
 const issuer="https://issuer.fixture.test/", audience="https://portal.fixture.test/",

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { COIN_COMMERCE_PRODUCTION_OFFERS } from "../services/platform/coin-commerce-production-catalog.mjs";
+import { COIN_COMMERCE_PRODUCTION_OFFERS } from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import { createCoinCommerceCoordinator } from "../services/platform/coin-commerce-coordinator.mjs";
 import * as commerceMigrations from "../services/platform/coin-commerce-migrations.mjs";
 import {

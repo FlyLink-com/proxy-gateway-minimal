@@ -1,8 +1,8 @@
 // Synthetic-only capture participant for an already claimed ordinary plan order.
 import {createEpochFencedD1} from "../epoch-fenced-d1.mjs";
 import {WriterAuthorityRepository,WriterAuthorityError} from "../writer-authority.mjs";
-import {deriveCommerceOperationRefs} from "../../../../server/services/platform/coin-commerce-domain.mjs";
-import {canonicalWalletRequestDigest} from "../../../../server/services/platform/coin-wallet-domain.mjs";
+import {deriveCommerceOperationRefs} from "../../../../shared/domain/commerce/coin-commerce-domain.mjs";
+import {canonicalWalletRequestDigest} from "../../../../shared/domain/commerce/coin-wallet-domain.mjs";
 import {PLAN50,PLAN50_ID,readPlan50RenewalGuard} from "./checkout-plan50-scope.mjs";
 
 const time="strftime('%Y-%m-%dT%H:%M:%fZ','now')";

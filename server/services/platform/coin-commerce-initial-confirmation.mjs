@@ -5,7 +5,7 @@ import {
   createCoinCommerceAdsRecoveryControls,
   createCoinCommerceInitialConfirmationParticipant
 } from "./coin-commerce-store.mjs";
-import { COIN_COMMERCE_PRODUCTION_FULFILLMENT_OFFER_VERSIONS } from "./coin-commerce-production-catalog.mjs";
+import { COIN_COMMERCE_PRODUCTION_FULFILLMENT_OFFER_VERSIONS } from "../../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import { coinCommerceSubscriptionFulfillmentMetadataJson } from "./control-json-contracts.mjs";
 
 // Operator-only capability. Intentionally not composed into HTTP or the coordinator.

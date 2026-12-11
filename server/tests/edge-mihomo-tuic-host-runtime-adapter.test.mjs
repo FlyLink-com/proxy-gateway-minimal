@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { buildCredentialReconciliationApplyPlan } from "../services/edge/credential-reconciliation-gateway.mjs";
-import { createMihomoTuicHostRuntimeAdapter } from "../services/edge/mihomo-tuic-host-runtime-adapter.mjs";
+import { createMihomoTuicHostRuntimeAdapter } from "../../shared/edge-node/mihomo-tuic-host-runtime-adapter.mjs";
 
 function desiredState() {
   return {

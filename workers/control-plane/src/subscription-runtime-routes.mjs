@@ -37,7 +37,7 @@ import {
   generateSubscriptionExpiryNotice,
   SUBSCRIPTION_RENEWAL_URL,
 } from "../../../shared/domain/subscription/subscription-expiry-notice.mjs";
-import { createPortalTotpSecretProtector } from "../../../server/services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../../shared/domain/security/portal-totp-verifier.mjs";
 import {
   decorateThirdPartyServers,
   THIRD_PARTY_NAME_INDEX,
@@ -47,7 +47,7 @@ import {
 import { resolveThirdPartyPlanIdFromBinding } from "../../../server/services/platform/third-party-subscription-tier.mjs";
 import {
   cycleUsageFromRollup, usageCycleFiltersForBinding,
-} from "../../../server/services/platform/usage-billing-cycle.mjs";
+} from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(String(value), "utf8").digest("hex");
 

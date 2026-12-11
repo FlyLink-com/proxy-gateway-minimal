@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { DATA_PACK_TECHNICAL_VALID_UNTIL, lifetimeDataPackQuotaBytesFor } from "../../server/services/platform/usage-billing-cycle.mjs";
+import { DATA_PACK_TECHNICAL_VALID_UNTIL, lifetimeDataPackQuotaBytesFor } from "../../shared/domain/billing/usage-billing-cycle.mjs";
 import { assertNoDuplicateObjectKeys } from "../../server/services/deployment/strict-json-scan.mjs";
 
 const PURPOSE = "coin_commerce_data_pack_fulfillment";

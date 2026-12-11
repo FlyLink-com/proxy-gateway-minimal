@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
-import cryptoWorker from "../../workers/crypto/src/index.mjs";
+import cryptoWorker from "../src/index.mjs";
 
 const PATH = "/internal/v1/digests";
 const TOKEN = "synthetic-crypto-caller-token-20261108";
@@ -239,7 +239,7 @@ test("responses never expose raw key material or caller credentials", async () =
 
 test("Wrangler config disables public exposure and remote data bindings", () => {
   const config = readFileSync(
-    new URL("../../workers/crypto/wrangler.crypto.jsonc", import.meta.url),
+    new URL("../wrangler.crypto.jsonc", import.meta.url),
     "utf8"
   );
   assert.match(config, /"workers_dev"\s*:\s*false/u);

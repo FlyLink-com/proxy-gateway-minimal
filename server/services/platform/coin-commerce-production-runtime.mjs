@@ -1,6 +1,6 @@
 import {
   COIN_COMMERCE_PRODUCTION_PUBLISHED_OFFERS
-} from "./coin-commerce-production-catalog.mjs";
+} from "../../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import {
   createCoinCommerceProductionSubscriptionFulfillment
 } from "./coin-commerce-production-subscription-fulfillment.mjs";

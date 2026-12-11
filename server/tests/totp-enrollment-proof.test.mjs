@@ -12,7 +12,7 @@ import { createPortalAccountAdminAuthService } from "../services/platform/admin-
 import {
   createPortalTotpSecretProtector,
   createPortalTotpVerifier
-} from "../services/platform/portal-totp-verifier.mjs";
+} from "../../shared/domain/security/portal-totp-verifier.mjs";
 
 // B2-9 (G-08): TOTP enrollment lifecycle proof. Every test asserts the
 // audit evidence by querying platform_audit_events directly (the

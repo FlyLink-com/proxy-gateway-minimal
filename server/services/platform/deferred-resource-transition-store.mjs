@@ -10,7 +10,7 @@ import {
 import {
   applyCoinDiscount,
   normalizeCoinCommerceOffer
-} from "./coin-commerce-domain.mjs";
+} from "../../../shared/domain/commerce/coin-commerce-domain.mjs";
 import {
   assessReservationAtActivation,
   planRank,

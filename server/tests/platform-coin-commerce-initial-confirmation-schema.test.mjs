@@ -11,7 +11,7 @@ import { applyCoinWalletMigrations, COIN_WALLET_MIGRATIONS,
   REQUIRED_COIN_WALLET_MIGRATION_ID } from "../services/platform/coin-wallet-migrations.mjs";
 import { createSqliteSubscriptionControlStore } from "../services/platform/subscription-control-db.mjs";
 import { createSqliteCoinCommerceStore } from "../services/platform/coin-commerce-store.mjs";
-import { COIN_COMMERCE_PRODUCTION_OFFERS } from "../services/platform/coin-commerce-production-catalog.mjs";
+import { COIN_COMMERCE_PRODUCTION_OFFERS } from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 
 const NOW = "2026-09-06T12:00:00.000Z";
 const TABLE = "platform_coin_commerce_initial_confirmations";

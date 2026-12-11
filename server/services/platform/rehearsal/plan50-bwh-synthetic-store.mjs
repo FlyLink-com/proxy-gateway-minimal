@@ -7,10 +7,13 @@ import {createHash} from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
 import {createSqliteSubscriptionControlStore} from "../subscription-control-db.mjs";
 import {createCoinCommerceProductionSubscriptionFulfillment} from "../coin-commerce-production-subscription-fulfillment.mjs";
-import {deriveCommerceOperationRefs} from "../coin-commerce-domain.mjs";
+import {deriveCommerceOperationRefs} from "../../../../shared/domain/commerce/coin-commerce-domain.mjs";
 import {createSubscriptionCore} from "../../subscriptions/core.mjs";
 import {createSqliteSubscriptionStore} from "../../subscriptions/repository.mjs";
-import {PLAN50,PLAN50_ID} from "../../../../workers/control-plane/src/commerce/checkout-plan50-scope.mjs";
+import {COIN_COMMERCE_PRODUCTION_PUBLISHED_OFFERS} from "../../../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
+import {PLAN50_ID, selectPlan50Offer} from "../../../../shared/domain/commerce/checkout-plan50-scope.mjs";
+
+const PLAN50=selectPlan50Offer(COIN_COMMERCE_PRODUCTION_PUBLISHED_OFFERS);
 
 const acct="acct", eid="e1", req="r1", tenant="tenant_fixture", artifact="artifact_fixture";
 const safe=(prefix,value)=>prefix+"ref_"+createHash("sha256").update(value).digest("hex").slice(0,16);

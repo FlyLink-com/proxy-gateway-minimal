@@ -7,8 +7,8 @@ import {WriterAuthorityRepository, WriterAuthorityError} from "../writer-authori
 import {assertGateMarker, markerGuardSql} from "../business-write-gate.mjs";
 import {readCheckoutLotPlan} from "./checkout-lot-parity.mjs";
 import {projectDataPackQuote} from "./checkout-quote-parity.mjs";
-import {canonicalCommerceRequestDigest, deriveCommerceOperationRefs, normalizeConfirmOrderRequest} from "../../../../server/services/platform/coin-commerce-domain.mjs";
-import {canonicalWalletRequestDigest} from "../../../../server/services/platform/coin-wallet-domain.mjs";
+import {canonicalCommerceRequestDigest, deriveCommerceOperationRefs, normalizeConfirmOrderRequest} from "../../../../shared/domain/commerce/coin-commerce-domain.mjs";
+import {canonicalWalletRequestDigest} from "../../../../shared/domain/commerce/coin-wallet-domain.mjs";
 
 const clock="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 const keyDigest=(kind,key)=>createHmac("sha256","isolated fixtures only: not a migration key").update(kind+"\0"+key).digest("hex");

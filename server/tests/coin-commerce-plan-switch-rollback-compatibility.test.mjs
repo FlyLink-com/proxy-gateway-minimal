@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 
-import { COIN_COMMERCE_PRODUCTION_OFFERS } from "../services/platform/coin-commerce-production-catalog.mjs";
+import { COIN_COMMERCE_PRODUCTION_OFFERS } from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import { createCoinCommerceCoordinator } from "../services/platform/coin-commerce-coordinator.mjs";
 import { applyCoinCommerceMigrations, COIN_COMMERCE_MIGRATIONS, REQUIRED_COIN_COMMERCE_MIGRATION_ID } from "../services/platform/coin-commerce-migrations.mjs";
 import { createSqliteCoinCommerceStore } from "../services/platform/coin-commerce-store.mjs";

@@ -1,6 +1,6 @@
 import {
   usageCycleFiltersForBinding
-} from "./usage-billing-cycle.mjs";
+} from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 
 const ACTIVITY_LEVELS = new Set([
   "never_seen",

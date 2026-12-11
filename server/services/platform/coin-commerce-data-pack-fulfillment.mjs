@@ -1,5 +1,5 @@
 import { types as utilTypes } from "node:util";
-import { COIN_COMMERCE_DATA_PACK_CANDIDATES } from "./coin-commerce-production-catalog.mjs";
+import { COIN_COMMERCE_DATA_PACK_CANDIDATES } from "../../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import {
   createCoinCommerceFulfillmentReconciliationError,
   createCoinCommerceFulfillmentRetryableError

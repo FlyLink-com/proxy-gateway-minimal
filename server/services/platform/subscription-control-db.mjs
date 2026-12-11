@@ -19,7 +19,7 @@ import {
   isLifetimeDataPackBinding,
   lifetimeDataPackQuotaBytesFor,
   DATA_PACK_TECHNICAL_VALID_UNTIL
-} from "./usage-billing-cycle.mjs";
+} from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import {
   createAccountResourceAuthorityStore
 } from "./account-resource-authority.mjs";

@@ -44,7 +44,7 @@ import { WriterAuthorityRepository, WriterAuthorityError } from "../writer-autho
 import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import {
   cycleUsageFromRollup, rollupCycleBaselineForWrite,
-} from "../../../../server/services/platform/usage-billing-cycle.mjs";
+} from "../../../../shared/domain/billing/usage-billing-cycle.mjs";
 
 const REF = /^[A-Za-z0-9._:-]{1,128}$/;
 const DIGEST = /^[0-9a-f]{64}$/;

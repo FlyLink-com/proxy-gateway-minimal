@@ -110,7 +110,7 @@ document_metadata:
    `user-portal-types.ts`，`PortalPlanId` 还含 `trial` 与 `monthly`；`trial` 已下线，不作为分配档位）。
    “Go / Plus / Year”曾是 Ethan 的叫法，不再使用；2026-10-10 只读检索 `server/`、`docs/`（排除 `docs/superpowers/` 与
    `docs/archive/` 的历史计划）、`admin/` 未发现任何叫 Go 的套餐标签。
-   与币套餐的对应（仓库已核实的数字）：`server/services/platform/coin-commerce-production-catalog.mjs` 的
+   与币套餐的对应（仓库已核实的数字）：`shared/domain/commerce/coin-commerce-production-catalog.mjs` 的
    `baseCoinUnits` 为 20 / 30 / 200，对应商城 offer：
    20 币 `offerv_plan_30d_50gb_monthly_v1`（50 GB 月度套餐，对外 plan id `monthly_30d_50gb`）；
    30 币 `offerv_plan_30d_100gb_monthly_v1`（100 GB 月度套餐，`monthly_30d_100gb`）；
@@ -198,7 +198,7 @@ offerVersionRef；只存 `monthly` / `yearly` / `trial` / `pilot` 的旧权益�
 - 商城产品中的月卡（30 天，50 GB 或 100 GB 每月重置）对应 offer 版本
   `offerv_plan_30d_50gb_monthly_v1`、`offerv_plan_30d_100gb_monthly_v1`，年卡为
   `offerv_plan_365d_200gb_monthly_v1`：`docs/COINS_FIRST_COMMERCIAL_DECISION.md`、
-  `server/services/platform/coin-commerce-production-catalog.mjs`。
+  `shared/domain/commerce/coin-commerce-production-catalog.mjs`。
 - offer 到 `portalPlan` 的映射（时长为 365 天记为 `yearly`，其余记为 `monthly`）
   与对外 plan id（`monthly_30d_50gb`、`monthly_30d_100gb`、`yearly_365d_200gb`）：
   `server/services/platform/coin-commerce-production-subscription-fulfillment.mjs`、

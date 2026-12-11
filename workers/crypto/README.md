@@ -19,7 +19,7 @@ This Worker is the narrow cryptographic boundary approved by the C2 owner decisi
 
 From the repository root, run:
 
-    node --test server/tests/d1-t2-crypto-worker.test.mjs
+    node --test workers/crypto/test/d1-t2-crypto-worker.test.mjs
 
 The test uses synthetic-only key material and caller tokens. It does not create Cloudflare resources or use production data.
 
