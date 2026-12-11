@@ -31,6 +31,9 @@ import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
 import { WriterAuthorityRepository, WriterAuthorityError } from "../writer-authority.mjs";
 import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import { captureClaimedIsolated, claimDueCapturesIsolated } from "./checkout-generic-isolated.mjs";
+import { CommerceRepository } from "../repositories/commerce-repository.mjs";
+import { SubscriptionRepository } from "../repositories/subscription-repository.mjs";
+import { MeteringRepository } from "../repositories/metering-repository.mjs";
 
 const clock = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 const GIB = 1024 ** 3;
@@ -313,26 +316,27 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
   // also chains multiple queued purchases in delivery order.
   let validFrom = at;
   if (delivery.kind === "subscription_plan") {
-    const queued = await p(`SELECT MAX(valid_until) AS until
-      FROM platform_entitlements
-      WHERE account_id=? AND status='active' AND id<>? AND valid_until>?
-        AND valid_until<'9000' AND plan NOT LIKE 'offerv_pack_%'`,
-      command.accountId, entitlementRef, at).first().catch(() => null);
-    if (queued?.until && queued.until > validFrom) validFrom = queued.until;
+    const queuedUntil = await new SubscriptionRepository(db)
+      .findLatestActiveEntitlementEnd({
+        accountId: command.accountId, excludeId: entitlementRef, now: at,
+      })
+      .catch(() => null);
+    if (queuedUntil && queuedUntil > validFrom) validFrom = queuedUntil;
   }
   const validUntil = delivery.neverExpires ? TECHNICAL_VALID_UNTIL
     : new Date(Date.parse(validFrom) + (delivery.durationDays ?? 0) * 86_400_000).toISOString();
   try {
-    await f.batch([
-      s(`INSERT INTO platform_entitlements(id,account_id,plan,status,valid_from,valid_until,
-          max_artifacts,max_devices,traffic_limit_bytes,created_at,updated_at)
-        SELECT ?,?,?,'active',?,?,1,1,?,?,?
-        WHERE ${leaseGuard}
-          AND ${markerGuardSql(gateMode)}
-          AND NOT EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)`,
-        entitlementRef, command.accountId, command.payload.offerVersionRef, validFrom, validUntil,
-        trafficLimitBytes, at, at, ...leaseArgs, entitlementRef),
-    ]);
+    await new SubscriptionRepository(f).createEntitlementIfAbsent({
+      entitlementRef,
+      accountId: command.accountId,
+      plan: command.payload.offerVersionRef,
+      validFrom,
+      validUntil,
+      trafficLimitBytes,
+      at,
+      guardSql: `${leaseGuard} AND ${markerGuardSql(gateMode)}`,
+      guardArgs: leaseArgs,
+    });
   } catch (e) {
     if (e instanceof WriterAuthorityError) throw e;
     if (/no such table/i.test(String(e?.message ?? e))) {
@@ -361,20 +365,9 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
   // absent in synthetic fixtures; that is not a delivery failure.
   if (delivery.kind === "subscription_plan") {
     try {
-      await f.batch([
-        s(`UPDATE subscription_tenants SET expires_at=?,updated_at=?
-          WHERE expires_at<? AND id IN (SELECT tenant_id
-            FROM platform_portal_access_requests
-            WHERE portal_user_ref=? AND status IN ('delivered','issued')
-              AND tenant_id IS NOT NULL)`,
-          validUntil, at, validUntil, command.accountId),
-        s(`UPDATE platform_portal_access_requests
-          SET valid_until=CASE WHEN valid_until<? THEN ? ELSE valid_until END,
-              expires_at=CASE WHEN expires_at<? THEN ? ELSE expires_at END,
-              updated_at=?
-          WHERE portal_user_ref=? AND status IN ('delivered','issued')`,
-          validUntil, validUntil, validUntil, validUntil, at, command.accountId),
-      ]);
+      await new SubscriptionRepository(f).extendTenantAndAccessRequestExpiry({
+        accountId: command.accountId, validUntil, now: at,
+      });
     } catch (e) {
       if (e instanceof WriterAuthorityError) throw e;
       if (!/no such table/i.test(String(e?.message ?? e))) throw e;
@@ -460,36 +453,22 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
 
 async function releaseLease(db, epoch, command) {
   const f = createEpochFencedD1(db, epoch);
-  await f.batch([
-    f.prepare(`UPDATE platform_coin_commerce_fulfillment_commands
-      SET status='pending',lease_token_hash=NULL,lease_until=NULL,
-        safe_failure_code=NULL,updated_at=${clock}
-      WHERE command_ref=? AND status='processing' AND lease_generation=?
-        AND lease_token_hash=?`)
-      .bind(command.commandRef, command.leaseGeneration, leaseHash(command.leaseToken)),
-  ]);
+  await new CommerceRepository(f).releaseCommandLease({
+    commandRef: command.commandRef,
+    leaseGeneration: command.leaseGeneration,
+    leaseTokenHash: leaseHash(command.leaseToken),
+  });
 }
 
 async function failCommand(db, epoch, command, safeCode) {
   const f = createEpochFencedD1(db, epoch);
-  const s = (sql, ...args) => f.prepare(sql).bind(...args);
-  const at = (await db.prepare("SELECT " + clock + " AS utc").first()).utc;
-  const eventRef = digestRef("event", command.commandRef + "\0failed\0" + command.leaseGeneration);
-  await f.batch([
-    s(`UPDATE platform_coin_commerce_fulfillment_commands
-      SET status='failed',lease_token_hash=NULL,lease_until=NULL,
-        safe_failure_code=?,updated_at=?
-      WHERE command_ref=? AND status='processing' AND lease_generation=?
-        AND lease_token_hash=?`,
-      safeCode, at, command.commandRef, command.leaseGeneration, leaseHash(command.leaseToken)),
-    s(`INSERT INTO platform_coin_commerce_order_events(event_ref,order_ref,event_type,safe_code,
-        actor_type,actor_ref,occurred_at)
-      SELECT ?,?,'fulfillment_failed',?,'commerce_system','coin_commerce_fulfillment',?
-      WHERE EXISTS(SELECT 1 FROM platform_coin_commerce_fulfillment_commands
-          WHERE command_ref=? AND status='failed' AND safe_failure_code=? AND updated_at=?)
-        AND NOT EXISTS(SELECT 1 FROM platform_coin_commerce_order_events WHERE event_ref=?)`,
-      eventRef, command.orderRef, safeCode, at, command.commandRef, safeCode, at, eventRef),
-  ]);
+  await new CommerceRepository(f).failCommand({
+    commandRef: command.commandRef,
+    orderRef: command.orderRef,
+    leaseGeneration: command.leaseGeneration,
+    leaseTokenHash: leaseHash(command.leaseToken),
+    safeCode,
+  });
 }
 
 // Queued-plan promotion: when the entitlement a subscription is
@@ -503,18 +482,7 @@ export async function promoteQueuedEntitlementsIsolated({ db, epoch, limit = 8, 
   const p = (sql, ...args) => db.prepare(sql).bind(...args);
   let rows;
   try {
-    ({ results: rows } = await p(`SELECT p.id AS request_id,p.portal_user_ref AS account_id,
-        p.entitlement_ref AS old_ref,e.id AS new_ref,
-        e.valid_from AS new_from,e.valid_until AS new_until
-      FROM platform_portal_access_requests p
-      JOIN platform_entitlements old ON old.id=p.entitlement_ref
-      JOIN platform_entitlements e ON e.account_id=p.portal_user_ref
-        AND e.id<>p.entitlement_ref AND e.status='active'
-        AND e.valid_from<=${clock} AND e.valid_until>${clock}
-        AND e.valid_until<'9000' AND e.plan NOT LIKE 'offerv_pack_%'
-      WHERE p.status IN ('delivered','issued')
-        AND (old.status<>'active' OR old.valid_until<=${clock})
-      ORDER BY e.valid_until DESC,p.id LIMIT ?`, limit).all());
+    rows = await new SubscriptionRepository(db).findPromotableBindings({ limit });
   } catch (e) {
     if (/no such table/i.test(String(e?.message ?? e))) return 0;
     throw e;
@@ -522,41 +490,47 @@ export async function promoteQueuedEntitlementsIsolated({ db, epoch, limit = 8, 
   let promoted = 0;
   const seen = new Set();
   for (const row of rows) {
-    if (seen.has(row.request_id)) continue;
-    seen.add(row.request_id);
+    if (seen.has(row.requestId)) continue;
+    seen.add(row.requestId);
     const at = (await p("SELECT " + clock + " AS utc").first()).utc;
     const f = createEpochFencedD1(db, epoch);
-    const s = (sql, ...args) => f.prepare(sql).bind(...args);
-    const results = await f.batch([
-      s(`UPDATE platform_portal_access_requests
-        SET entitlement_ref=?,
-            valid_until=CASE WHEN valid_until<? THEN ? ELSE valid_until END,
-            expires_at=CASE WHEN expires_at<? THEN ? ELSE expires_at END,
-            updated_at=?
-        WHERE id=? AND entitlement_ref=? AND ${markerGuardSql(gateMode)}`,
-        row.new_ref, row.new_until, row.new_until, row.new_until, row.new_until,
-        at, row.request_id, row.old_ref),
-      s(`UPDATE platform_issuance_requests SET entitlement_id=?,updated_at=?
-        WHERE account_id=? AND entitlement_id=? AND status='issued'`,
-        row.new_ref, at, row.account_id, row.old_ref),
-    ]).catch((e) => {
-      if (/no such table/i.test(String(e?.message ?? e))) return null;
+    const subscription = new SubscriptionRepository(f);
+    // The two rebinds ran as one gated batch before; they are now two
+    // gated batches (one per repository call). The mixed case — the
+    // access-request table present while the issuance table is absent —
+    // cannot occur: issuance_requests ships in the base migrations and
+    // the SELECT above already fails closed when access_requests is
+    // absent. A missing table on either call still skips the row.
+    let rebindCount;
+    try {
+      rebindCount = await subscription.rebindAccessRequestEntitlement({
+        requestId: row.requestId,
+        oldRef: row.oldRef,
+        newRef: row.newRef,
+        validUntil: row.newUntil,
+        now: at,
+        guardSql: markerGuardSql(gateMode),
+        guardArgs: [],
+      });
+      await subscription.rebindIssuanceEntitlement({
+        accountId: row.accountId, oldRef: row.oldRef, newRef: row.newRef, now: at,
+      });
+    } catch (e) {
+      if (/no such table/i.test(String(e?.message ?? e))) continue;
       throw e;
-    });
-    if (results?.[0]?.meta?.changes === 1) {
+    }
+    if (rebindCount === 1) {
       promoted += 1;
       // Metering follows the running plan: move rollup ownership and
       // restart the quota cycle at the queued plan's start so the
       // predecessor's usage does not count against its quota.
-      await f.batch([
-        s(`UPDATE platform_usage_rollups
-          SET entitlement_id=?,cycle_started_at=?,
-              cycle_baseline_upload_bytes=upload_bytes,
-              cycle_baseline_download_bytes=download_bytes,
-              cycle_baseline_total_bytes=total_bytes,updated_at=?
-          WHERE account_id=? AND entitlement_id=?`,
-          row.new_ref, row.new_from, at, row.account_id, row.old_ref),
-      ]).catch((e) => {
+      await new MeteringRepository(f).moveRollupEntitlement({
+        accountId: row.accountId,
+        oldEntitlementId: row.oldRef,
+        newEntitlementId: row.newRef,
+        cycleStartedAt: row.newFrom,
+        now: at,
+      }).catch((e) => {
         if (!/no such table/i.test(String(e?.message ?? e))) throw e;
       });
     }
