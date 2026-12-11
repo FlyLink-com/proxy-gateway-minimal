@@ -12,7 +12,7 @@ import {
   normalizeCoinCommerceOffer,
   normalizeConfirmOrderRequest,
   normalizeFulfillmentResult
-} from "../services/platform/coin-commerce-domain.mjs";
+} from "../../shared/domain/commerce/coin-commerce-domain.mjs";
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 

@@ -1,7 +1,7 @@
 // Isolated checkout component. No routes, Cloudflare calls, or writes by itself.
 import {
   allocateCoinLots, COIN_ALLOCATION_PRIORITY, normalizeAcceptedCoinTypes,
-} from "../../../../server/services/platform/coin-wallet-domain.mjs";
+} from "../../../../shared/domain/commerce/coin-wallet-domain.mjs";
 
 function reject(code) {
   throw Object.assign(new Error(code), { code });

@@ -6,7 +6,7 @@ import {
   PLAN_SWITCH_MIGRATIONS,
   REQUIRED_PLAN_SWITCH_MIGRATION_ID
 } from "../../server/services/platform/coin-commerce-plan-switch-migrations.mjs";
-import { COIN_COMMERCE_PRODUCTION_OFFERS } from "../../server/services/platform/coin-commerce-production-catalog.mjs";
+import { COIN_COMMERCE_PRODUCTION_OFFERS } from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import { createCoinCommerceProductionSubscriptionFulfillment } from "../../server/services/platform/coin-commerce-production-subscription-fulfillment.mjs";
 import { usageCycleForBinding } from "../../shared/domain/billing/usage-billing-cycle.mjs";
 

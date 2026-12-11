@@ -7,10 +7,10 @@ import {createHash} from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
 import {createSqliteSubscriptionControlStore} from "../subscription-control-db.mjs";
 import {createCoinCommerceProductionSubscriptionFulfillment} from "../coin-commerce-production-subscription-fulfillment.mjs";
-import {deriveCommerceOperationRefs} from "../coin-commerce-domain.mjs";
+import {deriveCommerceOperationRefs} from "../../../../shared/domain/commerce/coin-commerce-domain.mjs";
 import {createSubscriptionCore} from "../../subscriptions/core.mjs";
 import {createSqliteSubscriptionStore} from "../../subscriptions/repository.mjs";
-import {COIN_COMMERCE_PRODUCTION_PUBLISHED_OFFERS} from "../coin-commerce-production-catalog.mjs";
+import {COIN_COMMERCE_PRODUCTION_PUBLISHED_OFFERS} from "../../../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import {PLAN50_ID, selectPlan50Offer} from "../../../../shared/domain/commerce/checkout-plan50-scope.mjs";
 
 const PLAN50=selectPlan50Offer(COIN_COMMERCE_PRODUCTION_PUBLISHED_OFFERS);

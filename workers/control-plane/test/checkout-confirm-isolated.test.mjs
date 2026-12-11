@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {fixture} from "./fixtures/checkout-fixture.mjs";
-import {canonicalCommerceRequestDigest} from "../../../server/services/platform/coin-commerce-domain.mjs";
+import {canonicalCommerceRequestDigest} from "../../../shared/domain/commerce/coin-commerce-domain.mjs";
 
 const clean={version:0,held:0,orders:0,holds:0,allocations:0,ledger:0,commerceReceipts:0,walletReceipts:0,events:0,consumed:0,gate:0};
 const committed={version:1,held:55,orders:1,holds:1,allocations:4,ledger:4,commerceReceipts:1,walletReceipts:1,events:1,consumed:1,gate:3};

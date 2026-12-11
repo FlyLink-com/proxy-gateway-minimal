@@ -22,7 +22,7 @@ import {
 import {
   COIN_COMMERCE_DATA_PACK_CANDIDATES,
   COIN_COMMERCE_PRODUCTION_OFFERS
-} from "../services/platform/coin-commerce-production-catalog.mjs";
+} from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import { createSqliteSubscriptionControlStore } from "../services/platform/subscription-control-db.mjs";
 import { createCoinCommerceDataPackRuntimeIssuer } from "../services/platform/coin-commerce-data-pack-runtime-issuer.mjs";
 import { createCoinCommerceDataPackMaterialEscrow } from "../services/platform/coin-commerce-data-pack-material-escrow.mjs";

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   COIN_COMMERCE_PRODUCTION_OFFERS
-} from "../services/platform/coin-commerce-production-catalog.mjs";
+} from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import {
   createCoinCommerceCoordinator
 } from "../services/platform/coin-commerce-coordinator.mjs";

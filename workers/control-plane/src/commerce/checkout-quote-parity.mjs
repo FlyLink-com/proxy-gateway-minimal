@@ -3,7 +3,7 @@ import {
   applyCoinDiscount, normalizeCoinCommerceOffer,
   DEFAULT_COIN_COMMERCE_CANCEL_WINDOW_MS,
   DEFAULT_COIN_COMMERCE_HOLD_RECOVERY_GRACE_MS,
-} from "../../../../server/services/platform/coin-commerce-domain.mjs";
+} from "../../../../shared/domain/commerce/coin-commerce-domain.mjs";
 
 export function projectDataPackQuote({ quote, row, at, pinnedPlan=null, allowPlan=false }) {
   const planOk = pinnedPlan || allowPlan;

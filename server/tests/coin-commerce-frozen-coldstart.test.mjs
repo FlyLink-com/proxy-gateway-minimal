@@ -31,7 +31,7 @@ import {
 } from "../services/platform/coin-commerce-coordinator.mjs";
 import {
   COIN_COMMERCE_PRODUCTION_OFFERS
-} from "../services/platform/coin-commerce-production-catalog.mjs";
+} from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import {
   ensureWriterAuthority,
   readWriterAuthority,

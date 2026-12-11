@@ -31,8 +31,8 @@ import { readCheckoutLotPlan } from "./checkout-lot-parity.mjs";
 import {
   applyCoinDiscount, canonicalCommerceRequestDigest, deriveCommerceOperationRefs,
   normalizeCancelOrderRequest, normalizeCheckoutQuoteRequest, normalizeCoinCommerceOffer,
-} from "../../../../server/services/platform/coin-commerce-domain.mjs";
-import { canonicalWalletRequestDigest } from "../../../../server/services/platform/coin-wallet-domain.mjs";
+} from "../../../../shared/domain/commerce/coin-commerce-domain.mjs";
+import { canonicalWalletRequestDigest } from "../../../../shared/domain/commerce/coin-wallet-domain.mjs";
 
 const clock = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 const keyDigest = (kind, key) => createHmac("sha256", "isolated fixtures only: not a migration key")

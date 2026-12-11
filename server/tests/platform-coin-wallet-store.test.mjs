@@ -11,7 +11,7 @@ import Database from "better-sqlite3";
 
 import {
   canonicalWalletRequestDigest
-} from "../services/platform/coin-wallet-domain.mjs";
+} from "../../shared/domain/commerce/coin-wallet-domain.mjs";
 import {
   COIN_WALLET_MIGRATIONS,
   REQUIRED_COIN_WALLET_MIGRATION_ID,

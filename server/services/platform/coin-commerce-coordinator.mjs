@@ -1,7 +1,7 @@
 import {
   normalizeCoinCommerceOffer,
   normalizeFulfillmentResult
-} from "./coin-commerce-domain.mjs";
+} from "../../../shared/domain/commerce/coin-commerce-domain.mjs";
 import {
   isCoinCommerceFulfillmentReconciliationError,
   isCoinCommerceFulfillmentRetryableError

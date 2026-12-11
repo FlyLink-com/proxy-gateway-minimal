@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { fullMeteringDigest } from "./full-metering-journal.mjs";
 import { fullMeteringBindingIdentity } from "./full-metering-sample-writer.mjs";
-import { deriveCommerceOperationRefs } from "../../server/services/platform/coin-commerce-domain.mjs";
+import { deriveCommerceOperationRefs } from "../../shared/domain/commerce/coin-commerce-domain.mjs";
 import { planSwitchDueCommandRef, planSwitchScheduledEffectRef } from "../../server/services/platform/coin-commerce-plan-switch-runtime.mjs";
 import { planSwitchTierForOfferVersionRef } from "../../server/services/platform/coin-commerce-plan-switch-policy.mjs";
 import { usageCycleForBinding } from "../../shared/domain/billing/usage-billing-cycle.mjs";
