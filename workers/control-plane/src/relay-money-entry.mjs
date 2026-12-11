@@ -28,6 +28,116 @@
 // Authorization (provider signature instead), ingress/Access
 // credentials never forwarded to the browser and never logged.
 // Anything else is 404 at the relay.
+//
+// Support Center (FL-SUPPORT-CENTER-002, B-05): independent kind
+// "support_write" (never "admin_write") for the three Admin write
+// entries, and kind "support_read" for the three Admin read entries.
+// Both forward only Authorization (+ Idempotency-Key on writes) —
+// no Admin session cookie, no Origin — because the Worker verifies
+// the Cognito Admin Bearer and re-checks the six support.*
+// capabilities itself. Support reads are the ONLY routes that may
+// carry a query string: allowlisted keys only (list: status,
+// assignee, category, limit, cursor; detail/events: limit, cursor),
+// validated here and rebuilt in canonical order onto workerPath.
+// The relay handler passes workerPath verbatim to new URL(), so the
+// rebuilt query reaches the Worker unchanged.
+
+const SUPPORT_WRITE_PATH =
+  /^\/api\/write\/v1\/admin\/support\/tickets\/([A-Za-z0-9._:-]{1,128})\/(messages|status|assignment)$/;
+const SUPPORT_READ_LIST_PATH = /^\/api\/read\/v1\/admin\/support\/tickets$/;
+const SUPPORT_READ_TICKET_PATH =
+  /^\/api\/read\/v1\/admin\/support\/tickets\/([A-Za-z0-9._:-]{1,128})$/;
+const SUPPORT_READ_EVENTS_PATH =
+  /^\/api\/read\/v1\/admin\/support\/tickets\/([A-Za-z0-9._:-]{1,128})\/events$/;
+const SUPPORT_STATUSES = new Set(["OPEN", "IN_PROGRESS", "WAITING_USER", "RESOLVED", "CLOSED"]);
+const SUPPORT_CATEGORIES = new Set(["subscription", "client_import", "account_security", "other"]);
+
+// Validate a support_read query string and rebuild it in canonical
+// order; returns the rebuilt "?..." string, "" for no query, or null
+// when any key/value is outside the allowlist.
+function supportReadQuery(pathname, search) {
+  if (search === "") return "";
+  const params = new URLSearchParams(search);
+  const keys = [...params.keys()];
+  const allowed = SUPPORT_READ_LIST_PATH.test(pathname)
+    ? ["status", "assignee", "category", "limit", "cursor"]
+    : ["limit", "cursor"];
+  if (keys.length === 0) return null;
+  for (const key of keys) {
+    if (!allowed.includes(key) || params.getAll(key).length !== 1) return null;
+  }
+  const out = new URLSearchParams();
+  const status = params.get("status");
+  if (status !== null && !SUPPORT_STATUSES.has(status)) return null;
+  if (status !== null) out.set("status", status);
+  const assignee = params.get("assignee");
+  if (assignee !== null && (assignee.length < 1 || assignee.length > 128)) return null;
+  if (assignee !== null) out.set("assignee", assignee);
+  const category = params.get("category");
+  if (category !== null && !SUPPORT_CATEGORIES.has(category)) return null;
+  if (category !== null) out.set("category", category);
+  const limit = params.get("limit");
+  if (limit !== null && !/^[1-9][0-9]{0,2}$/.test(limit)) return null;
+  if (limit !== null && Number(limit) > 100) return null;
+  if (limit !== null) out.set("limit", limit);
+  const cursor = params.get("cursor");
+  if (cursor !== null && !/^[A-Za-z0-9_-]{1,512}$/.test(cursor)) return null;
+  if (cursor !== null) out.set("cursor", cursor);
+  const rebuilt = out.toString();
+  return rebuilt === "" ? "" : `?${rebuilt}`;
+}
+
+export function resolveRelaySupportRoute(pathname, search = "") {
+  // Callers may pass the query string embedded in the first argument
+  // ("/api/read/...?status=OPEN&limit=20"); the handler passes it
+  // split (pathname, search). Accept both, split here only, so no other
+  // route's behaviour changes.
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  const write = SUPPORT_WRITE_PATH.exec(pathname);
+  if (write) {
+    if (search !== "") return null;
+    const segment = write[2];
+    return Object.freeze({
+      workerPath: `/v1/admin/support/tickets/${write[1]}/${segment}`,
+      kind: "support_write",
+      method: segment === "assignment" ? "PATCH" : "POST",
+    });
+  }
+  if (SUPPORT_READ_LIST_PATH.test(pathname)) {
+    const query = supportReadQuery(pathname, search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/admin/support/tickets${query}`,
+      kind: "support_read",
+      method: "GET",
+    });
+  }
+  const ticket = SUPPORT_READ_TICKET_PATH.exec(pathname);
+  if (ticket) {
+    const query = supportReadQuery(pathname, search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/admin/support/tickets/${ticket[1]}${query}`,
+      kind: "support_read",
+      method: "GET",
+    });
+  }
+  const events = SUPPORT_READ_EVENTS_PATH.exec(pathname);
+  if (events) {
+    const query = supportReadQuery(pathname, search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/admin/support/tickets/${events[1]}/events${query}`,
+      kind: "support_read",
+      method: "GET",
+    });
+  }
+  return null;
+}
 
 export const RELAY_MONEY_ROUTES = Object.freeze({
   "/api/write/v1/me/checkout/quote": Object.freeze({
@@ -108,6 +218,11 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
       kind: "subscription_public", method: "GET",
     });
   }
+  // Support Center reads are the only routes that may carry a query
+  // string (allowlisted keys, validated in resolveRelaySupportRoute),
+  // so they are resolved before the no-query guard below.
+  const support = resolveRelaySupportRoute(pathname, search);
+  if (support) return support;
   if (search !== "") return null;
   if (Object.hasOwn(RELAY_MONEY_ROUTES, pathname)) {
     return RELAY_MONEY_ROUTES[pathname];
@@ -154,6 +269,19 @@ export function relayForwardHeaders(kind, headers = {}) {
     const origin = get("origin");
     if (typeof cookie === "string" && cookie) out.cookie = cookie;
     if (typeof origin === "string" && origin) out.origin = origin;
+    return out;
+  }
+  if (kind === "support_write" || kind === "support_read") {
+    // Support Admin traffic: only the Cognito Admin Bearer (+ the
+    // Idempotency-Key on writes). No session cookie, no Origin, no
+    // referral token — the Worker re-checks capabilities itself.
+    const authorization = get("authorization");
+    const idempotencyKey = get("idempotency-key");
+    if (typeof authorization === "string" && authorization) out.authorization = authorization;
+    if (kind === "support_write"
+        && typeof idempotencyKey === "string" && idempotencyKey) {
+      out["idempotency-key"] = idempotencyKey;
+    }
     return out;
   }
   const authorization = get("authorization");

@@ -34,6 +34,14 @@ const migrationPaths = [
   fileURLToPath(new URL("../migrations/0009_subscription_metering_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0011_admin_cognito_binding_per_surface.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0013_usage_rollup_cycle_baseline.sql", import.meta.url)),
+  // 0015 Support Center slice (FL-SUPPORT-CENTER-002, B-03 path A):
+  // the single source of truth is the explicit-directory file, NOT a
+  // copy under migrations/ (no duplicate to drift). The harness reads
+  // it from migrations-staging-explicit-only/ so the migration test
+  // pins the exact Staging-application list. 0015 enters the explicit
+  // list only; Staging application itself still needs B-02/B-03
+  // verification + approval and is NOT done by this change.
+  fileURLToPath(new URL("../migrations-staging-explicit-only/0015_support_requests_slice.sql", import.meta.url)),
 ];
 
 // Split a migration file into statements the same way applyMigration does.

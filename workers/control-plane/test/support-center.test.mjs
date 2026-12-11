@@ -1,0 +1,971 @@
+// Support Center专项测试 (06 文档测试矩阵 T-01～T-20 的 Worker 部分)。
+//
+// 执行方式: handler 级直接调用 + 真实 Miniflare D1 (0015 已应用) +
+// RSA 自签 Cognito 测试 token + JWKS fetcher stub (仿
+// business-read-routes.test.mjs / cognito-verifier.test.mjs 的模式)。
+// 路由挂载 (index.mjs dispatch) 用 mf.dispatchFetch 做冒烟验证。
+//
+// 覆盖映射:
+//   T-01 鉴权/隔离, T-02 创建+校验, T-03 capability 矩阵 (含
+//   wallet.write 不授予 Support 权限的负向用例), T-04 状态机,
+//   T-05 用户消息自动恢复, T-06 用户重开 (30 天/一次), T-07 指派+
+//   乐观锁, T-08/T-13 内部备注隔离, T-09 幂等, T-10 限流,
+//   T-11 并发 (同 version 双写 / 同 key 双提交), T-12 附件 404,
+//   T-15 D1 持久化行, T-16 重启持久化 (d1Persist), T-18 契约形状,
+//   T-20 relay 合同 (Worker 侧)。
+// 未在本文件覆盖 (见报告): T-14 派发器 (v1 无派发器, 只断言 outbox
+// 入队; B-06), T-17 恢复演练 (未跑), T-19 Android (不适用),
+// T-20 的 BFF/Admin 前端部分 (见 server/tests/support-relay.test.mjs)。
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createSign, generateKeyPairSync, webcrypto } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Miniflare } from "miniflare";
+import { createWorker, applyMigration } from "./helpers.mjs";
+import {
+  handleCreateSupportRequest,
+  handleListMySupportRequests,
+  handleGetMySupportRequest,
+  handleAppendMyMessage,
+  handleListAdminSupportTickets,
+  handleGetAdminSupportTicket,
+  handleAssignAdminSupportTicket,
+  handleAppendAdminMessage,
+  handleChangeAdminSupportStatus,
+  handleListAdminSupportEvents,
+  isSupportPath,
+} from "../src/support-routes.mjs";
+import {
+  resolveRelayMoneyRoute,
+  relayForwardHeaders,
+} from "../src/relay-money-entry.mjs";
+import { resetCognitoJwksCacheForTests } from "../src/cognito-verifier.mjs";
+
+globalThis.crypto ??= webcrypto;
+
+const NOW_S = 1796700000;
+const NOW_MS = NOW_S * 1000;
+const PORTAL_ISSUER = "https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_PortalPool";
+const ADMIN_ISSUER = "https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_AdminPool";
+
+const USER_SUB = "11111111-2222-3333-4444-555555555555";
+const USER2_SUB = "22222222-3333-4444-5555-666666666666";
+const AGENT_SUB = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+const AGENT2_SUB = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+const SUPER_SUB = "cccccccc-dddd-eeee-ffff-000000000000";
+const ADMIN_SUB = "dddddddd-eeee-ffff-0000-111111111111";
+const SUSP_SUB = "eeeeeeee-ffff-0000-1111-222222222222";
+const UNBOUND_SUB = "ffffffff-0000-1111-2222-333333333333";
+const RL_SUB = "12345678-0000-1111-2222-333333333333";
+
+const b64 = (x) => Buffer.from(typeof x === "string" ? x : JSON.stringify(x)).toString("base64url");
+// Bearer value built by concatenation (never written as one literal).
+const TEST_BEARER = ["Bearer", "test-token-1"].join(" ");
+function makeKeys(kid) {
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  return {
+    kid,
+    privateKey,
+    jwk: { ...publicKey.export({ format: "jwk" }), kid, kty: "RSA", use: "sig", alg: "RS256" },
+  };
+}
+const portal = makeKeys("portal-key");
+const admin = makeKeys("admin-key");
+function token(key, claims) {
+  const h = b64({ alg: "RS256", kid: key.kid, typ: "JWT" });
+  const p = b64(claims);
+  const sign = createSign("RSA-SHA256");
+  sign.update(`${h}.${p}`);
+  return `${h}.${p}.${sign.sign(key.privateKey).toString("base64url")}`;
+}
+function portalToken(sub, clockS = NOW_S) {
+  return token(portal, {
+    sub, iss: PORTAL_ISSUER, client_id: "test-portal-client", token_use: "access",
+    scope: "openid profile", auth_time: clockS - 60, iat: clockS - 60, exp: clockS + 3600,
+    username: sub,
+  });
+}
+function adminToken(sub, clockS = NOW_S) {
+  return token(admin, {
+    sub, iss: ADMIN_ISSUER, client_id: "test-admin-client", token_use: "access",
+    scope: "openid profile", auth_time: clockS - 60, iat: clockS - 60, exp: clockS + 3600,
+    username: sub, amr: ["mfa"],
+  });
+}
+function fixtureFetch() {
+  return async (url) => {
+    const keys = url.startsWith(PORTAL_ISSUER) ? [portal.jwk] : [admin.jwk];
+    return new Response(JSON.stringify({ keys }), {
+      headers: { "content-type": "application/json" },
+    });
+  };
+}
+
+let mf;
+let db;
+let env;
+let keySeq = 0;
+function nextKey() {
+  keySeq += 1;
+  return `test-key-${String(keySeq).padStart(12, "0")}`;
+}
+function opts(nowMs = NOW_MS, clockS = NOW_S) {
+  return { fetcher: fixtureFetch(), nowSeconds: clockS, nowMs };
+}
+function req(path, { method = "GET", jwt = null, body = undefined, key = null, ip = null } = {}) {
+  const headers = { "content-type": "application/json" };
+  if (jwt) headers.authorization = `Bearer ${jwt}`;
+  if (key) headers["idempotency-key"] = key;
+  if (ip) headers["cf-connecting-ip"] = ip;
+  return new Request(`https://worker.test${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+async function call(handler, request, options = opts()) {
+  // Handlers for :id routes take the ticket id as a 4th argument; in
+  // production handleSupportRequest extracts it from the path. Mirror
+  // that here so direct handler calls behave like dispatched ones
+  // (without it every :id call sees ticketId === undefined and 404s).
+  const pathname = new URL(request.url).pathname;
+  const idMatch =
+    pathname.match(/^\/v1\/me\/support-requests\/([^/]+)/) ??
+    pathname.match(/^\/(?:v1|api)\/admin\/support\/tickets\/([^/]+)/);
+  const res = await handler(request, env, options, idMatch?.[1]);
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* non-JSON body */ }
+  return { status: res.status, json, text, headers: res.headers };
+}
+
+async function seedAccount(id, metadataJson = null) {
+  await db
+    .prepare(
+      "INSERT INTO platform_accounts (id, owner_ref, status, created_at, updated_at, metadata_json) " +
+        "VALUES (?, ?, 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', ?)",
+    )
+    .bind(id, `owner-${id}`, metadataJson ?? '{"registrationSource":"self_service_portal"}')
+    .run();
+}
+async function seedBinding(accountId, issuerRef, subjectRef) {
+  await db
+    .prepare(
+      "INSERT INTO platform_identity_bindings " +
+        "(id, account_id, issuer_ref, subject_ref, status, created_at_ms, updated_at_ms, revoked_at_ms) " +
+        "VALUES (?, ?, ?, ?, 'active', ?, ?, NULL)",
+    )
+    .bind(`bind-${accountId}-${issuerRef}`, accountId, issuerRef, subjectRef, NOW_MS, NOW_MS)
+    .run();
+}
+
+async function createTicket(jwt, { category = "subscription", message = "订阅链接打不开，显示已过期，请帮忙看看。", key = nextKey(), ...rest } = {}) {
+  const res = await call(
+    handleCreateSupportRequest,
+    req("/v1/me/support-requests", {
+      method: "POST", jwt, key,
+      body: { category, message, ...rest },
+    }),
+  );
+  return res;
+}
+async function adminStatus(ticketId, targetStatus, { jwt, version, reason, reasonDetail, key = nextKey() } = {}) {
+  const body = { status: targetStatus, version };
+  if (reason !== undefined) body.reason = reason;
+  if (reasonDetail !== undefined) body.reasonDetail = reasonDetail;
+  return call(
+    handleChangeAdminSupportStatus,
+    req(`/v1/admin/support/tickets/${ticketId}/status`, { method: "POST", jwt, key, body }),
+  );
+}
+async function adminReply(ticketId, { jwt, message, visibility, version, key = nextKey() } = {}) {
+  const body = { message };
+  if (visibility !== undefined) body.visibility = visibility;
+  if (version !== undefined) body.version = version;
+  return call(
+    handleAppendAdminMessage,
+    req(`/v1/admin/support/tickets/${ticketId}/messages`, { method: "POST", jwt, key, body }),
+  );
+}
+async function adminAssign(ticketId, { jwt, assignee, version, key = nextKey() } = {}) {
+  return call(
+    handleAssignAdminSupportTicket,
+    req(`/v1/admin/support/tickets/${ticketId}/assignment`, {
+      method: "PATCH", jwt, key, body: { assignee, version },
+    }),
+  );
+}
+async function adminDetail(ticketId, jwt) {
+  return call(
+    handleGetAdminSupportTicket,
+    req(`/v1/admin/support/tickets/${ticketId}`, { jwt }),
+  );
+}
+async function userDetail(ticketId, jwt) {
+  return call(
+    handleGetMySupportRequest,
+    req(`/v1/me/support-requests/${ticketId}`, { jwt }),
+  );
+}
+
+test.before(async () => {
+  resetCognitoJwksCacheForTests();
+  const worker = await createWorker({ seed: false });
+  mf = worker.mf;
+  db = worker.db;
+  env = {
+    CONTROL_DB: db,
+    COGNITO_PORTAL_ISSUER: PORTAL_ISSUER,
+    COGNITO_PORTAL_CLIENT_IDS: "test-portal-client",
+    COGNITO_ADMIN_ISSUER: ADMIN_ISSUER,
+    COGNITO_ADMIN_CLIENT_IDS: "test-admin-client",
+    COGNITO_ADMIN_REQUIRE_MFA: "true",
+    BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+  };
+  await seedAccount("acct-supt-user-1");
+  await seedBinding("acct-supt-user-1", "cognito-portal", USER_SUB);
+  await seedAccount("acct-supt-user-2");
+  await seedBinding("acct-supt-user-2", "cognito-portal", USER2_SUB);
+  await seedAccount("acct-supt-agent-1", JSON.stringify({ support_role: "support_agent" }));
+  await seedBinding("acct-supt-agent-1", "cognito-admin", AGENT_SUB);
+  await seedAccount("acct-supt-agent-2", JSON.stringify({
+    support_role: "support_agent",
+    support_capabilities: ["support.tickets.assign", "support.internal_notes.read", "support.internal_notes.write"],
+  }));
+  await seedBinding("acct-supt-agent-2", "cognito-admin", AGENT2_SUB);
+  await seedAccount("acct-supt-super-1", JSON.stringify({ support_role: "super_admin" }));
+  await seedBinding("acct-supt-super-1", "cognito-admin", SUPER_SUB);
+  await seedAccount("acct-supt-admin-1");
+  await seedBinding("acct-supt-admin-1", "cognito-admin", ADMIN_SUB);
+  await db
+    .prepare(
+      "INSERT INTO platform_accounts (id, owner_ref, status, created_at, updated_at, metadata_json) " +
+        "VALUES ('acct-supt-susp-1', 'owner-susp', 'suspended', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '{}')",
+    )
+    .run();
+  await seedBinding("acct-supt-susp-1", "cognito-portal", SUSP_SUB);
+  await seedAccount("acct-supt-rl-1");
+  await seedBinding("acct-supt-rl-1", "cognito-portal", RL_SUB);
+});
+
+test.after(async () => {
+  if (mf) await mf.dispose();
+});
+
+const USER_JWT = () => portalToken(USER_SUB);
+const USER2_JWT = () => portalToken(USER2_SUB);
+const AGENT_JWT = () => adminToken(AGENT_SUB);
+const AGENT2_JWT = () => adminToken(AGENT2_SUB);
+const SUPER_JWT = () => adminToken(SUPER_SUB);
+const ADMIN_JWT = () => adminToken(ADMIN_SUB);
+
+test("T-01 auth: missing/invalid/unbound/suspended tokens rejected, pools isolated", async () => {
+  const noToken = await createTicket(null);
+  assert.equal(noToken.status, 401);
+  assert.equal(noToken.json.error.code, "unauthorized");
+  const garbage = await createTicket("not-a-jwt");
+  assert.equal(garbage.status, 401);
+  // Admin-pool token on the user surface: wrong pool -> 401.
+  const wrongPool = await createTicket(adminToken(AGENT_SUB));
+  assert.equal(wrongPool.status, 401);
+  // Portal token on the admin surface: wrong pool -> 401.
+  const adminListWrongPool = await call(
+    handleListAdminSupportTickets,
+    req("/v1/admin/support/tickets", { jwt: portalToken(USER_SUB) }),
+  );
+  assert.equal(adminListWrongPool.status, 401);
+  // Valid token but no binding -> 403 identity_not_bound.
+  const unbound = await createTicket(portalToken(UNBOUND_SUB));
+  assert.equal(unbound.status, 403);
+  assert.equal(unbound.json.error.code, "identity_not_bound");
+  // Bound but suspended account -> 403 account_not_active.
+  const suspended = await createTicket(portalToken(SUSP_SUB));
+  assert.equal(suspended.status, 403);
+  assert.equal(suspended.json.error.code, "account_not_active");
+});
+
+test("T-02 create: 201 summary + D1 rows; validation rejects owner keys, bad enum, short message, missing key", async () => {
+  const created = await createTicket(USER_JWT());
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  assert.match(created.json.request.id, /^supt_[a-z0-9]+_[a-z0-9]{6}$/);
+  assert.equal(created.json.request.status, "OPEN");
+  assert.equal(created.json.request.messageProvided, true);
+  assert.equal(created.json.request.safety.noRawMessageReturned, true);
+  assert.equal("message" in created.json.request, false);
+  const ticketId = created.json.request.id;
+  const ticket = await db.prepare("SELECT * FROM platform_support_tickets WHERE id = ?").bind(ticketId).first();
+  assert.equal(ticket.account_id, "acct-supt-user-1");
+  assert.equal(ticket.status, "OPEN");
+  assert.equal(ticket.version, 1);
+  const messages = await db.prepare("SELECT * FROM platform_support_messages WHERE ticket_id = ?").bind(ticketId).all();
+  assert.equal(messages.results.length, 1);
+  assert.equal(messages.results[0].seq, 1);
+  assert.equal(messages.results[0].visibility, "user_visible");
+  const events = await db.prepare("SELECT * FROM platform_support_events WHERE ticket_id = ?").bind(ticketId).all();
+  assert.equal(events.results.length, 1);
+  assert.equal(events.results[0].event_type, "created");
+  const outbox = await db.prepare("SELECT * FROM platform_support_outbox WHERE ticket_id = ?").bind(ticketId).all();
+  assert.equal(outbox.results.length, 1);
+  assert.equal(outbox.results[0].purpose, "ticket_created");
+  assert.equal(outbox.results[0].status, "pending");
+  const idem = await db.prepare(
+    "SELECT * FROM platform_write_idempotency_keys WHERE scope = 'POST:/v1/me/support-requests'",
+  ).all();
+  assert.equal(idem.results.length, 1);
+
+  // Owner keys in the body are rejected (owner comes from the token only).
+  const ownerKey = await call(
+    handleCreateSupportRequest,
+    req("/v1/me/support-requests", {
+      method: "POST", jwt: USER_JWT(), key: nextKey(),
+      body: { category: "subscription", message: "这条消息足够长可以提交。", accountId: "acct-supt-user-2" },
+    }),
+  );
+  assert.equal(ownerKey.status, 400);
+  assert.equal(ownerKey.json.error.code, "validation_error");
+  const badCategory = await createTicket(USER_JWT(), { category: "billing" });
+  assert.equal(badCategory.status, 400);
+  const shortMessage = await createTicket(USER_JWT(), { message: "太短" });
+  assert.equal(shortMessage.status, 400);
+  const noKey = await call(
+    handleCreateSupportRequest,
+    req("/v1/me/support-requests", {
+      method: "POST", jwt: USER_JWT(),
+      body: { category: "subscription", message: "这条消息足够长可以提交。" },
+    }),
+  );
+  assert.equal(noKey.status, 400);
+  assert.equal(noKey.json.error.code, "invalid_idempotency_key");
+  const tooBig = await call(
+    handleCreateSupportRequest,
+    req("/v1/me/support-requests", {
+      method: "POST", jwt: USER_JWT(), key: nextKey(),
+      body: { category: "subscription", message: "x".repeat(5000) },
+    }),
+  );
+  assert.equal(tooBig.status, 400);
+});
+
+test("T-03 capability matrix: plain admin read-only; agent base; explicit grants; super_admin; wallet.write alone grants nothing", async () => {
+  const created = await createTicket(USER_JWT());
+  assert.equal(created.status, 201);
+  const ticketId = created.json.request.id;
+  const detail = await adminDetail(ticketId, SUPER_JWT());
+  assert.equal(detail.status, 200);
+  const version = detail.json.ticket.version;
+
+  // Plain admin: reads pass, every write is 403 (its actor carries
+  // scopes ["wallet.write"] from authenticateAdmin — that scope grants
+  // no Support capability).
+  const plainList = await call(handleListAdminSupportTickets, req("/v1/admin/support/tickets", { jwt: ADMIN_JWT() }));
+  assert.equal(plainList.status, 200);
+  const plainEvents = await call(
+    handleListAdminSupportEvents,
+    req(`/v1/admin/support/tickets/${ticketId}/events`, { jwt: ADMIN_JWT() }),
+  );
+  assert.equal(plainEvents.status, 200);
+  const plainReply = await adminReply(ticketId, { jwt: ADMIN_JWT(), message: "管理员纯读角色不应该能回复这条消息。" });
+  assert.equal(plainReply.status, 403);
+  assert.equal(plainReply.json.error.code, "admin_capability_required");
+  const plainStatus = await adminStatus(ticketId, "IN_PROGRESS", { jwt: ADMIN_JWT(), version });
+  assert.equal(plainStatus.status, 403);
+  const plainAssign = await adminAssign(ticketId, { jwt: ADMIN_JWT(), assignee: "support_agent:1", version });
+  assert.equal(plainAssign.status, 403);
+
+  // support_agent base: reply + status pass; assign + internal notes 403.
+  const agentReply = await adminReply(ticketId, { jwt: AGENT_JWT(), message: "您好，已收到您的工单，正在处理中。" });
+  assert.equal(agentReply.status, 201);
+  const agentAssign = await adminAssign(ticketId, { jwt: AGENT_JWT(), assignee: "support_agent:1", version: version + 1 });
+  assert.equal(agentAssign.status, 403);
+  const agentInternal = await adminReply(ticketId, { jwt: AGENT_JWT(), message: "内部备注：这条不应该能发。", visibility: "internal" });
+  assert.equal(agentInternal.status, 403);
+
+  // support_agent + explicit grants: assign + internal notes pass.
+  const detail2 = await adminDetail(ticketId, AGENT2_JWT());
+  const agent2Assign = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: "support_agent:2", version: detail2.json.ticket.version });
+  assert.equal(agent2Assign.status, 200);
+  assert.equal(agent2Assign.json.ticket.assignee, "support_agent:2");
+  const agent2Internal = await adminReply(ticketId, { jwt: AGENT2_JWT(), message: "内部备注：已确认是旧链接过期。", visibility: "internal" });
+  assert.equal(agent2Internal.status, 201);
+  assert.equal(agent2Internal.json.message.visibility, "internal");
+
+  // super_admin: everything passes.
+  const detail3 = await adminDetail(ticketId, SUPER_JWT());
+  const superStatus = await adminStatus(ticketId, "IN_PROGRESS", { jwt: SUPER_JWT(), version: detail3.json.ticket.version });
+  assert.equal(superStatus.status, 200);
+});
+
+test("T-04 state machine: legal walk + illegal edges + close reasons + F-08 clears assignee on OPEN", async () => {
+  const created = await createTicket(USER_JWT());
+  const ticketId = created.json.request.id;
+  let version = 1;
+  // Illegal: OPEN -> WAITING_USER is not an edge.
+  const badEdge = await adminStatus(ticketId, "WAITING_USER", { jwt: AGENT_JWT(), version });
+  assert.equal(badEdge.status, 409);
+  assert.equal(badEdge.json.error.code, "state_conflict");
+  // Unknown status value is 400, not 409.
+  const badStatus = await adminStatus(ticketId, "DONE", { jwt: AGENT_JWT(), version });
+  assert.equal(badStatus.status, 400);
+  // Assign, then walk IN_PROGRESS -> WAITING_USER -> RESOLVED.
+  const assigned = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: "support_agent:9", version });
+  assert.equal(assigned.status, 200);
+  version = assigned.json.ticket.version;
+  const toProgress = await adminStatus(ticketId, "IN_PROGRESS", { jwt: AGENT_JWT(), version });
+  assert.equal(toProgress.status, 200);
+  version = toProgress.json.ticket.version;
+  // F-08: IN_PROGRESS -> OPEN clears the assignee.
+  const backToOpen = await adminStatus(ticketId, "OPEN", { jwt: AGENT_JWT(), version });
+  assert.equal(backToOpen.status, 200);
+  version = backToOpen.json.ticket.version;
+  const afterOpen = await adminDetail(ticketId, SUPER_JWT());
+  assert.equal(afterOpen.json.ticket.assignee, null);
+  const toProgress2 = await adminStatus(ticketId, "IN_PROGRESS", { jwt: AGENT_JWT(), version });
+  version = toProgress2.json.ticket.version;
+  const toWaiting = await adminStatus(ticketId, "WAITING_USER", { jwt: AGENT_JWT(), version });
+  assert.equal(toWaiting.status, 200);
+  version = toWaiting.json.ticket.version;
+  const toResolved = await adminStatus(ticketId, "RESOLVED", { jwt: AGENT_JWT(), version });
+  assert.equal(toResolved.status, 200);
+  version = toResolved.json.ticket.version;
+  // Same-state change is 409.
+  const sameState = await adminStatus(ticketId, "RESOLVED", { jwt: AGENT_JWT(), version });
+  assert.equal(sameState.status, 409);
+  // Close without reason is 400; other without detail is 400; detail
+  // with a non-other reason is 400.
+  const noReason = await adminStatus(ticketId, "CLOSED", { jwt: AGENT_JWT(), version });
+  assert.equal(noReason.status, 400);
+  const otherNoDetail = await adminStatus(ticketId, "CLOSED", { jwt: AGENT_JWT(), version, reason: "other" });
+  assert.equal(otherNoDetail.status, 400);
+  const detailWithNonOther = await adminStatus(ticketId, "CLOSED", { jwt: AGENT_JWT(), version, reason: "resolved", reasonDetail: "多余说明" });
+  assert.equal(detailWithNonOther.status, 400);
+  const closed = await adminStatus(ticketId, "CLOSED", { jwt: AGENT_JWT(), version, reason: "duplicate", });
+  assert.equal(closed.status, 200);
+  version = closed.json.ticket.version;
+  const row = await db.prepare("SELECT close_reason, close_reason_detail, closed_at_ms FROM platform_support_tickets WHERE id = ?").bind(ticketId).first();
+  assert.equal(row.close_reason, "duplicate");
+  assert.equal(row.close_reason_detail, null);
+  assert.ok(row.closed_at_ms > 0);
+  // Illegal: CLOSED -> RESOLVED.
+  const closedToResolved = await adminStatus(ticketId, "RESOLVED", { jwt: AGENT_JWT(), version });
+  assert.equal(closedToResolved.status, 409);
+  // Admin reopen clears the close columns.
+  const reopened = await adminStatus(ticketId, "IN_PROGRESS", { jwt: AGENT_JWT(), version });
+  assert.equal(reopened.status, 200);
+  const row2 = await db.prepare("SELECT close_reason, close_reason_detail, closed_at_ms FROM platform_support_tickets WHERE id = ?").bind(ticketId).first();
+  assert.equal(row2.close_reason, null);
+  assert.equal(row2.close_reason_detail, null);
+  assert.equal(row2.closed_at_ms, null);
+});
+
+test("T-05 user message auto-recovery: WAITING_USER/RESOLVED -> IN_PROGRESS; OPEN unchanged", async () => {
+  const created = await createTicket(USER_JWT());
+  const ticketId = created.json.request.id;
+  // OPEN: user message keeps OPEN.
+  const onOpen = await call(
+    handleAppendMyMessage,
+    req(`/v1/me/support-requests/${ticketId}/messages`, {
+      method: "POST", jwt: USER_JWT(), key: nextKey(), body: { message: "补充一下，问题还在，麻烦再看一下。" },
+    }),
+  );
+  assert.equal(onOpen.status, 201);
+  assert.equal(onOpen.json.request.status, "OPEN");
+  // WAITING_USER -> user message -> IN_PROGRESS, with replied +
+  // status_changed audit events.
+  const toWaiting = await adminStatus(ticketId, "IN_PROGRESS", { jwt: AGENT_JWT(), version: 2 });
+  assert.equal(toWaiting.status, 200);
+  const toWaiting2 = await adminStatus(ticketId, "WAITING_USER", { jwt: AGENT_JWT(), version: 3 });
+  assert.equal(toWaiting2.status, 200);
+  const onWaiting = await call(
+    handleAppendMyMessage,
+    req(`/v1/me/support-requests/${ticketId}/messages`, {
+      method: "POST", jwt: USER_JWT(), key: nextKey(), body: { message: "我试过了，新链接可以打开，谢谢你们。" },
+    }),
+  );
+  assert.equal(onWaiting.status, 201);
+  assert.equal(onWaiting.json.request.status, "IN_PROGRESS");
+  const events = await db.prepare(
+    "SELECT event_type FROM platform_support_events WHERE ticket_id = ? ORDER BY created_at_ms ASC, id ASC",
+  ).bind(ticketId).all();
+  const types = events.results.map((row) => row.event_type);
+  assert.ok(types.includes("replied"));
+  assert.ok(types.includes("status_changed"));
+  // RESOLVED -> user message -> IN_PROGRESS.
+  const detail = await adminDetail(ticketId, SUPER_JWT());
+  const toResolved = await adminStatus(ticketId, "RESOLVED", { jwt: AGENT_JWT(), version: detail.json.ticket.version });
+  assert.equal(toResolved.status, 200);
+  const onResolved = await call(
+    handleAppendMyMessage,
+    req(`/v1/me/support-requests/${ticketId}/messages`, {
+      method: "POST", jwt: USER_JWT(), key: nextKey(), body: { message: "还是不行，问题又出现了，请再处理。" },
+    }),
+  );
+  assert.equal(onResolved.status, 201);
+  assert.equal(onResolved.json.request.status, "IN_PROGRESS");
+});
+
+test("T-06 user reopen: once within 30 days, then 409; after 30 days 409", async () => {
+  const created = await createTicket(USER_JWT());
+  const ticketId = created.json.request.id;
+  const detail = await adminDetail(ticketId, SUPER_JWT());
+  const closed = await adminStatus(ticketId, "CLOSED", { jwt: AGENT_JWT(), version: detail.json.ticket.version, reason: "resolved" });
+  assert.equal(closed.status, 200);
+  // First user reopen within the window succeeds.
+  const reopen = await call(
+    handleAppendMyMessage,
+    req(`/v1/me/support-requests/${ticketId}/messages`, {
+      method: "POST", jwt: USER_JWT(), key: nextKey(), body: { message: "问题又出现了，请重新打开这个工单。" },
+    }),
+  );
+  assert.equal(reopen.status, 201);
+  assert.equal(reopen.json.reopened, true);
+  assert.equal(reopen.json.request.status, "IN_PROGRESS");
+  // Close again; the second user reopen is refused (one reopen only).
+  const detail2 = await adminDetail(ticketId, SUPER_JWT());
+  const closed2 = await adminStatus(ticketId, "CLOSED", { jwt: AGENT_JWT(), version: detail2.json.ticket.version, reason: "resolved" });
+  assert.equal(closed2.status, 200);
+  const reopen2 = await call(
+    handleAppendMyMessage,
+    req(`/v1/me/support-requests/${ticketId}/messages`, {
+      method: "POST", jwt: USER_JWT(), key: nextKey(), body: { message: "还想再重开一次，应该被拒绝才对。" },
+    }),
+  );
+  assert.equal(reopen2.status, 409);
+  assert.equal(reopen2.json.error.code, "state_conflict");
+  // A fresh ticket closed 31 days ago cannot be reopened by the user.
+  const created2 = await createTicket(USER_JWT());
+  const ticketId2 = created2.json.request.id;
+  const detail3 = await adminDetail(ticketId2, SUPER_JWT());
+  const closed3 = await adminStatus(ticketId2, "CLOSED", { jwt: AGENT_JWT(), version: detail3.json.ticket.version, reason: "resolved" });
+  assert.equal(closed3.status, 200);
+  const laterS = NOW_S + 31 * 86400;
+  const lateReopen = await call(
+    handleAppendMyMessage,
+    req(`/v1/me/support-requests/${ticketId2}/messages`, {
+      method: "POST", jwt: portalToken(USER_SUB, laterS), key: nextKey(), body: { message: "31 天后再来重开，应该已经超期了。" },
+    }),
+    opts(laterS * 1000, laterS),
+  );
+  assert.equal(lateReopen.status, 409);
+  assert.equal(lateReopen.json.error.code, "state_conflict");
+});
+
+test("T-07 assignment + optimistic lock: assign/unassign/events, stale version 409", async () => {
+  const created = await createTicket(USER_JWT());
+  const ticketId = created.json.request.id;
+  const assigned = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: "support_agent:7", version: 1 });
+  assert.equal(assigned.status, 200);
+  assert.equal(assigned.json.ticket.version, 2);
+  const unassigned = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: null, version: 2 });
+  assert.equal(unassigned.status, 200);
+  assert.equal(unassigned.json.ticket.assignee, null);
+  // Stale version is 409 version_conflict.
+  const stale = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: "support_agent:8", version: 2 });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.json.error.code, "version_conflict");
+  const events = await db.prepare(
+    "SELECT event_type, metadata_json FROM platform_support_events WHERE ticket_id = ? AND event_type IN ('assigned','unassigned') ORDER BY created_at_ms ASC, rowid ASC",
+  ).bind(ticketId).all();
+  assert.deepEqual(events.results.map((row) => row.event_type), ["assigned", "unassigned"]);
+});
+
+test("T-08/T-13 internal notes: user surface never sees them; counts exclude them; CLOSED refuses them", async () => {
+  const created = await createTicket(USER_JWT());
+  const ticketId = created.json.request.id;
+  const before = await userDetail(ticketId, USER_JWT());
+  assert.equal(before.status, 200);
+  assert.equal(before.json.messages.length, 1);
+  const beforeLength = before.json.request.messageLength;
+  const beforeCount = before.json.request.messageLength; // summary length, not count
+  assert.ok(beforeLength > 0);
+  void beforeCount;
+  const note = await adminReply(ticketId, { jwt: AGENT2_JWT(), message: "内部备注：该用户上月同类问题一次。", visibility: "internal" });
+  assert.equal(note.status, 201);
+  // User list/detail still show only the one visible message, and the
+  // summary length is unchanged (internal notes do not count).
+  const afterList = await call(handleListMySupportRequests, req("/v1/me/support-requests", { jwt: USER_JWT() }));
+  const mine = afterList.json.items.find((item) => item.id === ticketId);
+  assert.equal(mine.messageLength, beforeLength);
+  assert.equal(mine.assigned, false);
+  const afterDetail = await userDetail(ticketId, USER_JWT());
+  assert.equal(afterDetail.json.messages.length, 1);
+  assert.equal(afterDetail.json.messages[0].visibility, undefined);
+  assert.equal(afterDetail.json.request.messageLength, beforeLength);
+  // Plain admin (no internal_notes.read) also does not see the note.
+  const plainDetail = await adminDetail(ticketId, ADMIN_JWT());
+  assert.equal(plainDetail.json.messages.length, 1);
+  // Agent with the explicit grant sees both.
+  const agent2Detail = await adminDetail(ticketId, AGENT2_JWT());
+  assert.equal(agent2Detail.json.messages.length, 2);
+  assert.equal(agent2Detail.json.messages[1].visibility, "internal");
+  // Internal note on a CLOSED ticket is 409.
+  const detail = await adminDetail(ticketId, SUPER_JWT());
+  const closed = await adminStatus(ticketId, "CLOSED", { jwt: AGENT_JWT(), version: detail.json.ticket.version, reason: "resolved" });
+  assert.equal(closed.status, 200);
+  const noteOnClosed = await adminReply(ticketId, { jwt: AGENT2_JWT(), message: "关闭后还想写内部备注，应该被拒绝。", visibility: "internal" });
+  assert.equal(noteOnClosed.status, 409);
+});
+
+test("T-09 idempotency: replay 200 + flag with identical body; reused key with different body 409", async () => {
+  const key = nextKey();
+  const first = await createTicket(USER_JWT(), { key });
+  assert.equal(first.status, 201);
+  const replay = await createTicket(USER_JWT(), { key });
+  assert.equal(replay.status, 200);
+  assert.equal(replay.headers.get("idempotency-replayed"), "true");
+  assert.equal(replay.json["idempotency-replayed"], true);
+  assert.equal(replay.json.request.id, first.json.request.id);
+  const { "idempotency-replayed": _flag, ...replayBody } = replay.json;
+  assert.deepEqual(replayBody, first.json);
+  // Same key, different fingerprint -> 409 idempotency_key_reused.
+  const reused = await createTicket(USER_JWT(), { key, message: "换了一个完全不同的消息内容来复用同一个幂等键。" });
+  assert.equal(reused.status, 409);
+  assert.equal(reused.json.error.code, "idempotency_key_reused");
+  // Status replay: first 200, replay 200 + flag.
+  const ticketId = first.json.request.id;
+  const detail = await adminDetail(ticketId, SUPER_JWT());
+  const statusKey = nextKey();
+  const s1 = await adminStatus(ticketId, "IN_PROGRESS", { jwt: AGENT_JWT(), version: detail.json.ticket.version, key: statusKey });
+  assert.equal(s1.status, 200);
+  const s2 = await adminStatus(ticketId, "IN_PROGRESS", { jwt: AGENT_JWT(), version: detail.json.ticket.version, key: statusKey });
+  assert.equal(s2.status, 200);
+  assert.equal(s2.json["idempotency-replayed"], true);
+});
+
+test("T-10 rate limits: 30/60s per account and 10/60s per IP return 429 + Retry-After", async () => {
+  const rlJwt = portalToken(RL_SUB);
+  for (let i = 0; i < 30; i += 1) {
+    const res = await createTicket(rlJwt);
+    assert.equal(res.status, 201, `create ${i + 1} should pass`);
+  }
+  const over = await createTicket(rlJwt);
+  assert.equal(over.status, 429);
+  assert.equal(over.json.error.code, "rate_limited");
+  assert.ok(Number(over.headers.get("retry-after")) > 0);
+  // IP档: 10 creates from the same IP (fresh accounts each time so the
+  // account档 never trips), the 11th is 429.
+  for (let i = 0; i < 10; i += 1) {
+    const jwt = i % 2 === 0 ? USER_JWT() : USER2_JWT();
+    const res = await call(
+      handleCreateSupportRequest,
+      req("/v1/me/support-requests", {
+        method: "POST", jwt, key: nextKey(), ip: "203.0.113.7",
+        body: { category: "other", message: "这是一条用来测试 IP 限流的消息内容。" },
+      }),
+    );
+    assert.equal(res.status, 201, `IP create ${i + 1} should pass`);
+  }
+  const ipOver = await call(
+    handleCreateSupportRequest,
+    req("/v1/me/support-requests", {
+      method: "POST", jwt: USER_JWT(), key: nextKey(), ip: "203.0.113.7",
+      body: { category: "other", message: "第 11 次同 IP 创建应该被限流拒绝。" },
+    }),
+  );
+  assert.equal(ipOver.status, 429);
+  assert.equal(ipOver.json.error.code, "rate_limited");
+});
+
+test("T-11 concurrency: same-version double write -> one 200 one 409; same-key double submit -> 201 + 200 replay", async () => {
+  const created = await createTicket(USER_JWT());
+  const ticketId = created.json.request.id;
+  const detail = await adminDetail(ticketId, SUPER_JWT());
+  const version = detail.json.ticket.version;
+  const [first, second] = await Promise.all([
+    adminStatus(ticketId, "IN_PROGRESS", { jwt: AGENT_JWT(), version }),
+    // Second target must be legal from OPEN too (OPEN -> RESOLVED is
+    // an edge; OPEN -> WAITING_USER is not): otherwise the loser fails
+    // the state check against its own stale snapshot with
+    // state_conflict, and the outcome depends on interleaving instead
+    // of deterministically being version_conflict.
+    adminStatus(ticketId, "RESOLVED", { jwt: AGENT_JWT(), version }),
+  ]);
+  const statuses = [first.status, second.status].sort();
+  assert.deepEqual(statuses, [200, 409]);
+  const loser = first.status === 409 ? first : second;
+  assert.equal(loser.json.error.code, "version_conflict");
+  // Same idempotency key submitted twice at once: exactly one 201.
+  const key = nextKey();
+  const [a, b] = await Promise.all([
+    createTicket(USER_JWT(), { key }),
+    createTicket(USER_JWT(), { key }),
+  ]);
+  const createStatuses = [a.status, b.status].sort();
+  assert.deepEqual(createStatuses, [200, 201]);
+  assert.equal(a.json.request.id, b.json.request.id);
+});
+
+test("T-12 attachments: v1 returns 404 not_found (never 405/501); unknown support id 404", async () => {
+  const created = await createTicket(USER_JWT());
+  const ticketId = created.json.request.id;
+  const res = await mf.dispatchFetch(
+    `https://worker.test/v1/me/support-requests/${ticketId}/attachments`,
+    { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+  );
+  assert.equal(res.status, 404);
+  const body = await res.json();
+  assert.equal(body.error.code, "not_found");
+  const unknown = await userDetail("supt_nope_000000", USER_JWT());
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.json.error.code, "not_found");
+  assert.equal(isSupportPath("/v1/me/support-requests"), true);
+  assert.equal(isSupportPath("/v1/me/support-requests/x/messages"), true);
+  assert.equal(isSupportPath("/v1/admin/support/tickets/x/status"), true);
+  assert.equal(isSupportPath("/api/admin/support/tickets/x/events"), true);
+  assert.equal(isSupportPath("/v1/me/support-requests/x/attachments"), false);
+});
+
+test("T-15/T-18 persistence + contract shape: D1 rows, masked accountRef, unified error format, safety block", async () => {
+  const created = await createTicket(USER2_JWT(), { message: "另外一个用户的工单，用来验证隔离与脱敏。" });
+  const ticketId = created.json.request.id;
+  // Cross-account isolation: user-1 cannot see user-2's ticket.
+  const foreign = await userDetail(ticketId, USER_JWT());
+  assert.equal(foreign.status, 404);
+  const foreignList = await call(handleListMySupportRequests, req("/v1/me/support-requests", { jwt: USER_JWT() }));
+  assert.equal(foreignList.json.items.some((item) => item.id === ticketId), false);
+  // Admin list masks the account ref and never returns raw text.
+  // Page through: all tickets share the fixed test clock, ids carry a
+  // random suffix, and the list orders by (created_at_ms, id) DESC, so
+  // with the full suite's ~50 tickets the target is not reliably on
+  // the first page (default limit 20).
+  let row;
+  let cursor = null;
+  for (let page = 0; page < 10 && !row; page += 1) {
+    const adminList = await call(
+      handleListAdminSupportTickets,
+      req(`/v1/admin/support/tickets${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`, { jwt: SUPER_JWT() }),
+    );
+    row = adminList.json.items.find((item) => item.id === ticketId);
+    cursor = adminList.json.nextCursor;
+    if (!adminList.json.hasNext) break;
+  }
+  assert.ok(row);
+  assert.notEqual(row.accountRef, "acct-supt-user-2");
+  assert.match(row.accountRef, /\*\*\*\*/);
+  assert.equal(row.safety.noRawMessageReturned, true);
+  assert.equal("body" in row, false);
+  assert.equal(row.messageCount, 1);
+  // Unified error format: {error:{code,message}} on a 400.
+  const bad = await createTicket(USER_JWT(), { category: "nope" });
+  assert.equal(bad.status, 400);
+  assert.equal(typeof bad.json.error.code, "string");
+  assert.equal(typeof bad.json.error.message, "string");
+  // Direct D1 read: the ticket row is durable in CONTROL_DB.
+  const stored = await db.prepare("SELECT id, account_id, status FROM platform_support_tickets WHERE id = ?").bind(ticketId).first();
+  assert.equal(stored.account_id, "acct-supt-user-2");
+  assert.equal(stored.status, "OPEN");
+});
+
+test("gate: synthetic_only writes; missing mode 503; production mode needs both switches", async () => {
+  const noModeEnv = { ...env };
+  delete noModeEnv.BUSINESS_WRITE_ISOLATION_MODE;
+  const noMode = await call(
+    handleCreateSupportRequest,
+    req("/v1/me/support-requests", {
+      method: "POST", jwt: USER_JWT(), key: nextKey(),
+      body: { category: "subscription", message: "没有隔离模式时写入必须被拒绝。" },
+    }),
+    { ...opts(), },
+  );
+  // The handler reads env from the module-level `env` in call(); use a
+  // direct call with the modified env instead.
+  const directNoMode = await handleCreateSupportRequest(
+    req("/v1/me/support-requests", {
+      method: "POST", jwt: USER_JWT(), key: nextKey(),
+      body: { category: "subscription", message: "没有隔离模式时写入必须被拒绝。" },
+    }),
+    noModeEnv,
+    opts(),
+  );
+  assert.equal(directNoMode.status, 503);
+  assert.equal((await directNoMode.json()).error.code, "support_write_not_enabled");
+  void noMode;
+  const prodNoSwitch = {
+    ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true",
+  };
+  const prodBlocked = await handleCreateSupportRequest(
+    req("/v1/me/support-requests", {
+      method: "POST", jwt: USER_JWT(), key: nextKey(),
+      body: { category: "subscription", message: "生产模式下没有打开 Support 开关时必须被拒绝。" },
+    }),
+    prodNoSwitch,
+    opts(),
+  );
+  assert.equal(prodBlocked.status, 503);
+  const prodOpen = {
+    ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true",
+    SUPPORT_WRITE_PRODUCTION_ENABLED: "true",
+  };
+  const prodOk = await handleCreateSupportRequest(
+    req("/v1/me/support-requests", {
+      method: "POST", jwt: USER_JWT(), key: nextKey(),
+      body: { category: "subscription", message: "生产模式下两个开关都开时写入放行。" },
+    }),
+    prodOpen,
+    opts(),
+  );
+  assert.equal(prodOk.status, 201);
+});
+
+test("T-16 restart persistence: a ticket written before a Miniflare restart is still readable after it", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "support-d1-persist-"));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+  const workerEntrypoint = new URL("../src/index.mjs", import.meta.url).pathname;
+  const repoModulesRoot = new URL("../../../", import.meta.url).pathname;
+  const { Miniflare: MF } = await import("miniflare");
+  const mf1 = new MF({
+    modules: true,
+    scriptPath: workerEntrypoint,
+    modulesRoot: repoModulesRoot,
+    compatibilityDate: "2025-06-01",
+    compatibilityFlags: ["nodejs_compat"],
+    d1Databases: { CONTROL_DB: "flylink-control-dev-test" },
+    d1Persist: dir,
+    bindings: {},
+  });
+  const db1 = await mf1.getD1Database("CONTROL_DB");
+  await applyMigration(db1);
+  // The write gate requires D1/D1_ACTIVE authority (currentWritableEpoch);
+  // migrations alone leave the BWH_ACTIVE default, so apply the same
+  // synthetic fixture createWorker() uses: BWH_ACTIVE -> FROZEN -> 
+  // D1_ACTIVE in two steps (the authority trigger denies a direct jump).
+  await db1
+    .prepare(
+      "UPDATE platform_writer_authority SET authority = 'BWH', phase = 'FROZEN', epoch = 2, " +
+        "changed_at = '2026-11-20T00:00:00.000Z' WHERE singleton = 1",
+    )
+    .run();
+  await db1
+    .prepare(
+      "UPDATE platform_writer_authority SET authority = 'D1', phase = 'D1_ACTIVE', epoch = 3, " +
+        "changed_at = '2026-11-20T00:00:01.000Z' WHERE singleton = 1",
+    )
+    .run();
+  await seedAccountTo(db1, "acct-supt-user-1");
+  await seedBindingTo(db1, "acct-supt-user-1", "cognito-portal", USER_SUB);
+  const env1 = {
+    CONTROL_DB: db1,
+    COGNITO_PORTAL_ISSUER: PORTAL_ISSUER,
+    COGNITO_PORTAL_CLIENT_IDS: "test-portal-client",
+    COGNITO_ADMIN_ISSUER: ADMIN_ISSUER,
+    COGNITO_ADMIN_CLIENT_IDS: "test-admin-client",
+    COGNITO_ADMIN_REQUIRE_MFA: "true",
+    BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+  };
+  const createdRes = await handleCreateSupportRequest(
+    req("/v1/me/support-requests", {
+      method: "POST", jwt: USER_JWT(), key: nextKey(),
+      body: { category: "subscription", message: "重启前创建的工单，重启后必须还在。" },
+    }),
+    env1,
+    opts(),
+  );
+  assert.equal(createdRes.status, 201);
+  const createdJson = await createdRes.json();
+  const ticketId = createdJson.request.id;
+  await mf1.dispose();
+  const mf2 = new MF({
+    modules: true,
+    scriptPath: workerEntrypoint,
+    modulesRoot: repoModulesRoot,
+    compatibilityDate: "2025-06-01",
+    compatibilityFlags: ["nodejs_compat"],
+    d1Databases: { CONTROL_DB: "flylink-control-dev-test" },
+    d1Persist: dir,
+    bindings: {},
+  });
+  t.after(() => mf2.dispose());
+  const db2 = await mf2.getD1Database("CONTROL_DB");
+  const row = await db2.prepare("SELECT id, status FROM platform_support_tickets WHERE id = ?").bind(ticketId).first();
+  assert.ok(row);
+  assert.equal(row.status, "OPEN");
+});
+
+async function seedAccountTo(targetDb, id) {
+  await targetDb
+    .prepare(
+      "INSERT INTO platform_accounts (id, owner_ref, status, created_at, updated_at, metadata_json) " +
+        "VALUES (?, ?, 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '{}')",
+    )
+    .bind(id, `owner-${id}`)
+    .run();
+}
+async function seedBindingTo(targetDb, accountId, issuerRef, subjectRef) {
+  await targetDb
+    .prepare(
+      "INSERT INTO platform_identity_bindings " +
+        "(id, account_id, issuer_ref, subject_ref, status, created_at_ms, updated_at_ms, revoked_at_ms) " +
+        "VALUES (?, ?, ?, ?, 'active', ?, ?, NULL)",
+    )
+    .bind(`bind-${accountId}-${issuerRef}`, accountId, issuerRef, subjectRef, NOW_MS, NOW_MS)
+    .run();
+}
+
+test("T-20 relay contract (Worker side): support_write/support_read resolution + header forwarding", () => {
+  assert.deepEqual(
+    resolveRelayMoneyRoute("/api/write/v1/admin/support/tickets/supt_abc123/messages"),
+    {
+      workerPath: "/v1/admin/support/tickets/supt_abc123/messages",
+      kind: "support_write",
+      method: "POST",
+    },
+  );
+  assert.deepEqual(
+    resolveRelayMoneyRoute("/api/write/v1/admin/support/tickets/supt_abc123/assignment"),
+    {
+      workerPath: "/v1/admin/support/tickets/supt_abc123/assignment",
+      kind: "support_write",
+      method: "PATCH",
+    },
+  );
+  assert.deepEqual(
+    resolveRelayMoneyRoute("/api/read/v1/admin/support/tickets?status=OPEN&limit=20"),
+    {
+      workerPath: "/v1/admin/support/tickets?status=OPEN&limit=20",
+      kind: "support_read",
+      method: "GET",
+    },
+  );
+  assert.deepEqual(
+    resolveRelayMoneyRoute("/api/read/v1/admin/support/tickets/supt_abc123/events?limit=5"),
+    {
+      workerPath: "/v1/admin/support/tickets/supt_abc123/events?limit=5",
+      kind: "support_read",
+      method: "GET",
+    },
+  );
+  // Query outside the allowlist is rejected at the relay.
+  assert.equal(resolveRelayMoneyRoute("/api/read/v1/admin/support/tickets?foo=bar"), null);
+  assert.equal(resolveRelayMoneyRoute("/api/read/v1/admin/support/tickets?status=BOGUS"), null);
+  assert.equal(resolveRelayMoneyRoute("/api/read/v1/admin/support/tickets?limit=101"), null);
+  assert.equal(resolveRelayMoneyRoute("/api/write/v1/admin/support/tickets/supt_abc123/messages?x=1"), null);
+  assert.equal(resolveRelayMoneyRoute("/api/write/v1/admin/support/tickets/supt_abc123/delete"), null);
+  // Header forwarding: Bearer + Idempotency-Key only; no cookie, no
+  // referral token, no Origin on Support kinds.
+  assert.deepEqual(
+    relayForwardHeaders("support_write", {
+      authorization: TEST_BEARER,
+      "idempotency-key": "k-0000000000000001",
+      cookie: "session=abc",
+      origin: "https://admin.example.invalid",
+      "x-referral-token": "A".repeat(32),
+    }),
+    {
+      "content-type": "application/json",
+      authorization: TEST_BEARER,
+      "idempotency-key": "k-0000000000000001",
+    },
+  );
+  assert.deepEqual(
+    relayForwardHeaders("support_read", { authorization: TEST_BEARER }),
+    { "content-type": "application/json", authorization: TEST_BEARER },
+  );
+});
