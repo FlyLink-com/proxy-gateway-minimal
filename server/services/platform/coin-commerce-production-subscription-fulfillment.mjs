@@ -6,10 +6,10 @@ import {
 import {
   COIN_COMMERCE_PRODUCTION_FULFILLMENT_OFFER_VERSIONS,
   COIN_COMMERCE_PRODUCTION_PUBLISHED_OFFERS
-} from "./coin-commerce-production-catalog.mjs";
+} from "../../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import {
   normalizeCoinCommerceOffer
-} from "./coin-commerce-domain.mjs";
+} from "../../../shared/domain/commerce/coin-commerce-domain.mjs";
 import {
   createCoinCommerceFulfillmentReconciliationError,
   createCoinCommerceFulfillmentRetryableError,

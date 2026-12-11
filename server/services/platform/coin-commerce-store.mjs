@@ -17,7 +17,7 @@ import {
   normalizeCheckoutQuoteRequest,
   normalizeCoinCommerceOffer,
   normalizeConfirmOrderRequest
-} from "./coin-commerce-domain.mjs";
+} from "../../../shared/domain/commerce/coin-commerce-domain.mjs";
 import {
   validateCoinCommerceSchema
 } from "./coin-commerce-migrations.mjs";
@@ -38,7 +38,7 @@ import { createPlanSwitchCaptureParticipant } from "./coin-commerce-plan-switch-
 import {
   validateCoinWalletSchema
 } from "./coin-wallet-migrations.mjs";
-import { canonicalWalletRequestDigest } from "./coin-wallet-domain.mjs";
+import { canonicalWalletRequestDigest } from "../../../shared/domain/commerce/coin-wallet-domain.mjs";
 import {
   createCoinWalletTransactionParticipant,
   createSqliteCoinWalletStore

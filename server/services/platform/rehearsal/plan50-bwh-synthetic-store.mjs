@@ -7,7 +7,7 @@ import {createHash} from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
 import {createSqliteSubscriptionControlStore} from "../subscription-control-db.mjs";
 import {createCoinCommerceProductionSubscriptionFulfillment} from "../coin-commerce-production-subscription-fulfillment.mjs";
-import {deriveCommerceOperationRefs} from "../coin-commerce-domain.mjs";
+import {deriveCommerceOperationRefs} from "../../../../shared/domain/commerce/coin-commerce-domain.mjs";
 import {createSubscriptionCore} from "../../subscriptions/core.mjs";
 import {createSqliteSubscriptionStore} from "../../subscriptions/repository.mjs";
 import {PLAN50,PLAN50_ID} from "../../../../workers/control-plane/src/commerce/checkout-plan50-scope.mjs";

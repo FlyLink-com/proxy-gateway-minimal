@@ -4,7 +4,7 @@ import { types as utilTypes } from "node:util";
 import {
   applyCoinDiscount,
   normalizeCoinCommerceOffer
-} from "../services/platform/coin-commerce-domain.mjs";
+} from "../../shared/domain/commerce/coin-commerce-domain.mjs";
 import { PLAN_SWITCH_CONFLICT_CODES } from "../services/platform/coin-commerce-plan-switch-policy.mjs";
 import { describePlanSwitchPortalState } from "../services/platform/coin-commerce-plan-switch-runtime.mjs";
 import {

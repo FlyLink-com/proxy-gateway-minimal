@@ -1,5 +1,5 @@
 import {COIN_COMMERCE_PRODUCTION_PUBLISHED_OFFERS}
-  from "../../../../server/services/platform/coin-commerce-production-catalog.mjs";
+  from "../../../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 export const PLAN50_ID="offerv_plan_30d_50gb_monthly_v1";
 export const PLAN50=COIN_COMMERCE_PRODUCTION_PUBLISHED_OFFERS.find(o=>o.offerVersionRef===PLAN50_ID);
 const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";

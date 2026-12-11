@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { readFullMeteringPlanSwitchProof } from "../../scripts/lib/full-metering-plan-switch-proof.mjs";
-import { deriveCommerceOperationRefs } from "../services/platform/coin-commerce-domain.mjs";
+import { deriveCommerceOperationRefs } from "../../shared/domain/commerce/coin-commerce-domain.mjs";
 import { planSwitchDueCommandRef, planSwitchScheduledEffectRef } from "../services/platform/coin-commerce-plan-switch-runtime.mjs";
 import { PLAN_SWITCH_TIERS } from "../services/platform/coin-commerce-plan-switch-policy.mjs";
 

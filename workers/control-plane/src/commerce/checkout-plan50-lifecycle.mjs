@@ -4,8 +4,8 @@ import {WriterAuthorityRepository} from "../writer-authority.mjs";
 import {capturePlan50ClaimedIsolated,root,fields,vector} from "./checkout-plan50-capture.mjs";
 import {PLAN50,PLAN50_ID,readPlan50RenewalGuard} from "./checkout-plan50-scope.mjs";
 import {deriveCommerceOperationRefs,canonicalCommerceRequestDigest}
-  from "../../../../server/services/platform/coin-commerce-domain.mjs";
-import {canonicalWalletRequestDigest} from "../../../../server/services/platform/coin-wallet-domain.mjs";
+  from "../../../../shared/domain/commerce/coin-commerce-domain.mjs";
+import {canonicalWalletRequestDigest} from "../../../../shared/domain/commerce/coin-wallet-domain.mjs";
 import {createD1IdempotencyEnvelope,createD1IdempotencyLookupCandidates}
   from "../../../../server/services/platform/d1-t2-security-primitives.mjs";
 

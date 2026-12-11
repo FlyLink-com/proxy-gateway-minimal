@@ -41,7 +41,7 @@ import {
 } from "../services/platform/portal-registration-welcome-bonus-migrations.mjs";
 import {
   COIN_COMMERCE_PRODUCTION_OFFERS
-} from "../services/platform/coin-commerce-production-catalog.mjs";
+} from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import { createSqliteCoinCommerceStore } from "../services/platform/coin-commerce-store.mjs";
 import { applyPaymentStoreMigrations } from "../services/platform/payment-store-migrations.mjs";
 import { buildSubscriptionUsageMonitor } from "../services/platform/subscription-usage-monitor.mjs";

@@ -1,6 +1,6 @@
 import { createSqliteSubscriptionControlStore } from "./subscription-control-db.mjs";
-import { deriveCommerceOperationRefs } from "./coin-commerce-domain.mjs";
-import { COIN_COMMERCE_PRODUCTION_FULFILLMENT_OFFER_VERSIONS } from "./coin-commerce-production-catalog.mjs";
+import { deriveCommerceOperationRefs } from "../../../shared/domain/commerce/coin-commerce-domain.mjs";
+import { COIN_COMMERCE_PRODUCTION_FULFILLMENT_OFFER_VERSIONS } from "../../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import { readPlanSwitchQuoteForOrder } from "./coin-commerce-plan-switch-runtime.mjs";
 import {
   PLAN_SWITCH_ERROR,

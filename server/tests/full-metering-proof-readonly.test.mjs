@@ -13,7 +13,7 @@ import { readFullMeteringPlanSwitchProof } from '../../scripts/lib/full-metering
 import { assertFullMeteringCheckpointScope as assertScope, fullMeteringChannels } from '../../scripts/lib/full-metering-scope.mjs';
 import { transitionFullMeteringCounters } from '../services/edge/full-metering-counter-transition.mjs';
 import { assertNoDuplicateObjectKeys as scan } from '../services/deployment/strict-json-scan.mjs';
-import { deriveCommerceOperationRefs } from '../services/platform/coin-commerce-domain.mjs';
+import { deriveCommerceOperationRefs } from '../../shared/domain/commerce/coin-commerce-domain.mjs';
 import { PLAN_SWITCH_TIERS } from '../services/platform/coin-commerce-plan-switch-policy.mjs';
 import { execFileSync } from 'node:child_process';
 
