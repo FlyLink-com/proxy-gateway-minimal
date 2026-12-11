@@ -2,20 +2,28 @@
 // from the same DDL sources, so one contract suite runs identical
 // scenarios against Miniflare D1 and better-sqlite3 :memory:.
 //
-// D1 side: createWorker() (real migrations 0001-0009, 0011_admin, 0013
-// + the 12-account seed) plus the synthetic checkout schema (53
-// statements: wallet / commerce tables + immutability triggers +
-// indexes), migration 0010 (tenants / temp_links / artifacts), the
-// entitlements + access_requests tables from rc0000, and the payment
-// orders / receipts + referral tables verbatim from the recharge and
-// referral-entry test setups.
+// D1 side: createWorker() (real migrations 0001-0010, 0011_admin,
+// 0011_refund, 0012-0019 + the 12-account seed) plus the synthetic
+// checkout schema (53 statements: wallet / commerce tables +
+// immutability triggers + indexes), the entitlements +
+// access_requests tables from rc0000, and the payment orders /
+// receipts + referral tables verbatim from the recharge and
+// referral-entry test setups. Since S2-A landed (migrations
+// 0015-0019), most of those fixture tables already exist when
+// createWorker() returns, so each fixture statement is applied only
+// when its table / index / trigger does not exist yet (see
+// applyDdlIfAbsent). The migration definitions are the authority:
+// S2-A derived them from the same sources, and the wallet / commerce
+// / entitlements / access_requests definitions are identical.
 //
 // SQLite side: the same DDL list via db.exec, with the five
 // digest-column renames of DAL_COLUMN_MAPPING applied — the only
 // schema difference between the two backends (runbook Appendix E) —
-// plus the real migration files 0001 / 0004 / 0009 / 0013 verbatim
-// (accounts, identity bindings, metering tables, rollup cycle
-// columns), which createWorker already applies on the D1 side.
+// plus the real migration files verbatim (0001 / 0004 / 0009 / 0010 /
+// 0011_refund / 0012 / 0013 / 0014 / 0015-0018, renames applied), so
+// both backends run the strict S2-A schema. Migration 0019 (the 0011
+// contents check) is not applied on the SQLite side: it requires the
+// 0011_admin index, which the SQLite fixture does not install.
 // Account seeds mirror FIXTURE_ACCOUNTS so both sides hold the same
 // rows. Writes on the SQLite side are fenced by assertWritable inside
 // the repositories; the fixture installs no authority row — the first
@@ -187,14 +195,44 @@ const PAYMENT_AND_REFERRAL_DDL = [
       observed_at TEXT NOT NULL, expires_at TEXT NOT NULL)`,
 ];
 
-// Real migration files the SQLite side applies verbatim; createWorker
-// already applies these on the D1 side.
+// Real migration files the SQLite side applies verbatim (with the
+// DAL_COLUMN_MAPPING renames); createWorker already applies these on
+// the D1 side. 0019 is excluded (see the header comment).
 const SQLITE_MIGRATION_FILES = [
   "0001_accounts_slice.sql",
   "0004_identity_bindings_slice.sql",
   "0009_subscription_metering_slice.sql",
+  "0010_subscription_runtime_distribution.sql",
+  "0011_refund_slice.sql",
+  "0012_subscription_credential_materials.sql",
   "0013_usage_rollup_cycle_baseline.sql",
+  "0014_admin_supply_desired.sql",
+  "0015_coin_wallet_core_slice.sql",
+  "0016_commerce_orders_slice.sql",
+  "0017_plan50_slice.sql",
+  "0018_payment_referral_slice.sql",
 ];
+
+// The table / index / trigger a CREATE statement defines, or null
+// for anything else. Used to skip fixture DDL the migrations
+// already installed (S2-A: 0015-0019).
+function ddlObjectName(sql) {
+  const match = /^\s*CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|TRIGGER)\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?/i.exec(sql);
+  return match ? match[1] : null;
+}
+
+// Apply each statement unless its object already exists. `existing`
+// is a Set of sqlite_master names, updated as statements land, so a
+// repeated statement in the list is also skipped. `run` executes one
+// statement on the backend.
+async function applyDdlIfAbsent(existing, statements, run) {
+  for (const sql of statements) {
+    const name = ddlObjectName(sql);
+    if (name && existing.has(name)) continue;
+    await run(sql);
+    if (name) existing.add(name);
+  }
+}
 
 async function loadDalStatements() {
   const synthetic = JSON.parse(
@@ -216,18 +254,32 @@ export async function createDalD1(t) {
   const { mf, db } = await createWorker();
   if (t) t.after(() => mf.dispose());
   const { d1 } = await loadDalStatements();
-  for (const sql of d1) await db.prepare(sql).run();
+  const existing = new Set(
+    (await db.prepare(
+      "SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')",
+    ).all()).results.map((row) => row.name),
+  );
+  await applyDdlIfAbsent(existing, d1, (sql) => db.prepare(sql).run());
   return { mf, db };
 }
 
 export async function createDalSqlite() {
   const { server } = await loadDalStatements();
   const db = new Database(":memory:");
+  const existing = new Set(
+    db.prepare(
+      "SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')",
+    ).all().map((row) => row.name),
+  );
   for (const name of SQLITE_MIGRATION_FILES) {
     const sql = await readFile(new URL(`../migrations/${name}`, import.meta.url), "utf8");
-    for (const statement of splitMigrationStatements(sql)) db.exec(statement);
+    await applyDdlIfAbsent(
+      existing,
+      splitMigrationStatements(sql).map(toServerSql),
+      (statement) => db.exec(statement),
+    );
   }
-  for (const sql of server) db.exec(sql);
+  await applyDdlIfAbsent(existing, server, (sql) => db.exec(sql));
   const insert = db.prepare(
     `INSERT INTO platform_accounts (id, owner_ref, status, created_at, updated_at, metadata_json)
      VALUES (?, ?, ?, ?, ?, ?)`,

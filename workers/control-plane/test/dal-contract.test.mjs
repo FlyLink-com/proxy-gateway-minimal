@@ -820,7 +820,18 @@ describe("DAL contract: five new repositories, dual backend", () => {
     await both(async (ctx) => {
       const t = tag();
       const accountId = `acct-${t}`;
+      const referrerId = `acct-ref-${t}`;
+      const referrerCode = `R${t}${t}`.slice(0, 32);
       await seedAccount(ctx, accountId);
+      await seedAccount(ctx, referrerId);
+      const repos = reposFor(ctx.backend, ctx.db);
+      // S2-A schema authority: the referral tables carry foreign keys
+      // (accrual -> origin + lot, binding -> profile + touch, origin
+      // -> lot + payment order), so the parents are seeded first.
+      await repos.referral.createProfileIfAbsent({ accountId: referrerId, code: referrerCode, now: NOW });
+      await repos.referral.recordTouch({
+        tokenDigest: `touch-${t}`, code: referrerCode, observedAt: NOW, expiresAt: FUTURE,
+      });
       await runSql(
         ctx,
         `INSERT INTO platform_referral_policies (policy_ref, version, effective_at, policy_json, digest)
@@ -832,6 +843,21 @@ describe("DAL contract: five new repositories, dual backend", () => {
         `INSERT INTO platform_referral_policies (policy_ref, version, effective_at, policy_json, digest)
          VALUES (?, 2, ?, '{}', 'digest')`,
         [`policy-${t}`, "2026-02-01T00:00:00.000Z"],
+      );
+      await seedWallet(ctx, `wallet-${t}`, accountId);
+      await seedLot(ctx, {
+        lotRef: `lot-reward-${t}`, walletRef: `wallet-${t}`,
+        originRef: `origin-reward-${t}`, sourceRef: `src-reward-${t}`,
+      });
+      await seedPaymentOrder(ctx, {
+        payRef: `pay-${t}`, accountId, lotRef: `lot-reward-${t}`, status: "credited",
+      });
+      await runSql(
+        ctx,
+        `INSERT INTO platform_referral_origins
+           (account_id, lot_ref, payment_order_ref, referrer_id, paid_units, credited_at, policy_json, created_at)
+         VALUES (?, ?, ?, ?, 100, ?, NULL, ?)`,
+        [accountId, `lot-reward-${t}`, `pay-${t}`, referrerId, NOW, NOW],
       );
       await runSql(
         ctx,
@@ -845,9 +871,8 @@ describe("DAL contract: five new repositories, dual backend", () => {
         ctx,
         `INSERT INTO platform_referral_bindings (account_id, referrer_id, touch_digest, registered_at)
          VALUES (?, ?, ?, ?)`,
-        [accountId, `acct-ref-${t}`, `touch-${t}`, NOW],
+        [accountId, referrerId, `touch-${t}`, NOW],
       );
-      const repos = reposFor(ctx.backend, ctx.db);
       const accrual = await repos.referral.findAccrualByAccount(accountId);
       assert.equal(accrual.rewardUnits, 25);
       assert.equal(accrual.rewardLotRef, `lot-reward-${t}`);
@@ -911,6 +936,16 @@ describe("DAL contract: five new repositories, dual backend", () => {
         payRef: `pay-${t}`, accountId, lotRef: `lot-paid-${t}`, status: "credited",
       });
       const repos = reposFor(ctx.backend, ctx.db);
+      // S2-A schema authority: the built origin references the
+      // referrer profile and the accrual references the reward lot,
+      // so both parents are seeded first.
+      await seedAccount(ctx, `acct-ref-${t}`);
+      await repos.referral.createProfileIfAbsent({
+        accountId: `acct-ref-${t}`, code: `R${t}${t}`.slice(0, 32), now: NOW,
+      });
+      await seedLot(ctx, {
+        lotRef: `lot-reward-${t}`, walletRef, originRef: `origin-reward-${t}`, sourceRef: `src-reward-${t}`,
+      });
       const built = repos.referral.buildAccrualStatements({
         accountId,
         paidLotRef: `lot-paid-${t}`,
@@ -959,6 +994,12 @@ describe("DAL contract: five new repositories, dual backend", () => {
         payRef: `pay-${t}`, accountId, lotRef: `lot-paid-${t}`, status: "credited",
       });
       const repos = reposFor(ctx.backend, ctx.db);
+      // S2-A schema authority: the origin references the referrer
+      // profile, so it is seeded first.
+      await seedAccount(ctx, `acct-ref-${t}`);
+      await repos.referral.createProfileIfAbsent({
+        accountId: `acct-ref-${t}`, code: `R${t}${t}`.slice(0, 32), now: NOW,
+      });
       await repos.referral.recordPolicyMissingAccrual({
         accountId,
         paidLotRef: `lot-paid-${t}`,
