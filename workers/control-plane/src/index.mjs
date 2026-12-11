@@ -75,6 +75,10 @@ import { handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptio
 import { handleGenerateSubscriptionLink, handleMySubscriptionRequests, handleResetSubscriptionLink, handleRevealSubscriptionLink, handleCredentialMaterialSync } from "./portal-subscription-routes.mjs";
 import { handleRegistrationProvision } from "./registration-routes.mjs";
 import { handleAdminBackend } from "./admin-backend-routes.mjs";
+import {
+  WRITER_AUTHORITY_GLOBAL_TRANSITION_PATH,
+  handleAdminWriterAuthorityGlobalTransition,
+} from "./admin-writer-authority-routes.mjs";
 import { handleSupportRequest, isSupportPath } from "./support-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
@@ -346,6 +350,14 @@ export default {
       if (isSupportPath(pathname)) {
         const handled = await handleSupportRequest(request, env);
         if (handled) return handled;
+      }
+      // Worker fencing (batch 3): the global authority transition
+      // route. Admin face only, behind fresh-MFA Admin auth + the
+      // default-off WRITER_AUTHORITY_WRITE_ENABLED gate inside the
+      // handler. Dispatched before the generic /api/admin/* branch,
+      // which is GET-only reads and would otherwise 405 this POST.
+      if (pathname === WRITER_AUTHORITY_GLOBAL_TRANSITION_PATH) {
+        return await handleAdminWriterAuthorityGlobalTransition(request, env);
       }
       // Admin backend surface the Admin frontend calls (/api/admin/*,
       // /api/admin-auth/*), served from D1 behind authenticateAdmin.
