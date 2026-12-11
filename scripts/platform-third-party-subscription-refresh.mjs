@@ -37,7 +37,7 @@
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createPortalTotpSecretProtector } from "../server/services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../shared/domain/security/portal-totp-verifier.mjs";
 import { createSqliteThirdPartySubscriptionStore } from "../server/services/platform/third-party-subscription-store.mjs";
 
 export const DEFAULT_REFRESH_MIN_INTERVAL_SECONDS = 18000;

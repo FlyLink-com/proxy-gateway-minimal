@@ -52,7 +52,7 @@ import {
 import {
   validateAccountResourceAuthorityCommerceSchema
 } from "./account-resource-authority-commerce-migrations.mjs";
-import { DATA_PACK_TECHNICAL_VALID_UNTIL } from "./usage-billing-cycle.mjs";
+import { DATA_PACK_TECHNICAL_VALID_UNTIL } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import { assertWritable, isWriterAuthorityError, readWriterAuthority, WRITER_PHASES } from "./single-writer-authority.mjs";
 
 const BUSY_TIMEOUT_MS = 2_000;

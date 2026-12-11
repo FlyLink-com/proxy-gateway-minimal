@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import { applyCoinDiscount } from "./coin-commerce-domain.mjs";
 import { assertWritable } from "./single-writer-authority.mjs";
-import { usageCycleForBinding } from "./usage-billing-cycle.mjs";
+import { usageCycleForBinding } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import {
   COIN_COMMERCE_PRODUCTION_FULFILLMENT_OFFER_VERSIONS
 } from "./coin-commerce-production-catalog.mjs";

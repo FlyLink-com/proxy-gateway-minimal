@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import Database from "better-sqlite3";
-import { usageCycleForBinding } from "../../server/services/platform/usage-billing-cycle.mjs";
+import { usageCycleForBinding } from "../../shared/domain/billing/usage-billing-cycle.mjs";
 import { readFullMeteringDataPackBindings } from "./full-metering-data-pack-bindings.mjs";
 import { verifyPortalSubscriptionLinkResetLineage } from "../../server/services/platform/portal-subscription-link-reset-store.mjs";
 

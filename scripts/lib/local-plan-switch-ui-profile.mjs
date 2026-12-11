@@ -8,7 +8,7 @@ import {
 } from "../../server/services/platform/coin-commerce-plan-switch-migrations.mjs";
 import { COIN_COMMERCE_PRODUCTION_OFFERS } from "../../server/services/platform/coin-commerce-production-catalog.mjs";
 import { createCoinCommerceProductionSubscriptionFulfillment } from "../../server/services/platform/coin-commerce-production-subscription-fulfillment.mjs";
-import { usageCycleForBinding } from "../../server/services/platform/usage-billing-cycle.mjs";
+import { usageCycleForBinding } from "../../shared/domain/billing/usage-billing-cycle.mjs";
 
 const DAY_MS = 86400000;
 const ENTITLEMENT = "ent_local_plan_switch_ui";

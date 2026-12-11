@@ -3,7 +3,7 @@
 import { types as utilTypes } from "node:util";
 import { fullMeteringDigest } from "./full-metering-journal.mjs";
 import { fullMeteringBindingIdentity } from "./full-metering-sample-writer.mjs";
-import { lifetimeDataPackQuotaBytesFor } from "../../server/services/platform/usage-billing-cycle.mjs";
+import { lifetimeDataPackQuotaBytesFor } from "../../shared/domain/billing/usage-billing-cycle.mjs";
 
 const HASH = /^[a-f0-9]{64}$/, MATERIAL = /^sha256:[a-f0-9]{64}$/;
 const REF = /^[A-Za-z0-9._:-]{1,128}$/;

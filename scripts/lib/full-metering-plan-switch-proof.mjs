@@ -6,7 +6,7 @@ import { fullMeteringBindingIdentity } from "./full-metering-sample-writer.mjs";
 import { deriveCommerceOperationRefs } from "../../server/services/platform/coin-commerce-domain.mjs";
 import { planSwitchDueCommandRef, planSwitchScheduledEffectRef } from "../../server/services/platform/coin-commerce-plan-switch-runtime.mjs";
 import { planSwitchTierForOfferVersionRef } from "../../server/services/platform/coin-commerce-plan-switch-policy.mjs";
-import { usageCycleForBinding } from "../../server/services/platform/usage-billing-cycle.mjs";
+import { usageCycleForBinding } from "../../shared/domain/billing/usage-billing-cycle.mjs";
 
 const MAX_STEPS = 32, MAX_EFFECTS = 64, DAY = 86400000;
 const IDENTITY_FIELDS = ["sourceRef", "channelRef", "edgeCredentialRef", "accountId", "entitlementId", "requestId", "materialDigest"];
