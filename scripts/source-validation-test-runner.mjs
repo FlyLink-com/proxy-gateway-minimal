@@ -251,6 +251,10 @@ function sourceValidationTestBatches(files, argv) {
   return batches;
 }
 
+export function countSourceValidationTestBatches({ repositoryRoot, argv = [] } = {}) {
+  return sourceValidationTestBatches(listSourceValidationTestFiles({ repositoryRoot }), argv).length;
+}
+
 export function runSourceValidationTests({
   argv = process.argv.slice(2),
   repositoryRoot = resolve(MODULE_DIRECTORY, ".."),
