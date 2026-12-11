@@ -10,9 +10,9 @@ import {
   createDataPlaneAgentService, hashDataPlaneAgentToken
 } from "../services/edge/data-plane-agent-service.mjs";
 import { createTrafficAccountingService } from "../services/platform/traffic-accounting.mjs";
-import { createEdgeCredentialMaterialStore } from "../services/edge/credential-material-store.mjs";
+import { createEdgeCredentialMaterialStore } from "../../shared/edge-node/credential-material-store.mjs";
 import { createProductionEdgeAgentRunner } from "../../agent/production-edge-agent.mjs";
-import { createHysteria2ExplicitRestartAdapter } from "../services/edge/hysteria2-runtime-adapter.mjs";
+import { createHysteria2ExplicitRestartAdapter } from "../../shared/edge-node/hysteria2-runtime-adapter.mjs";
 
 const CHANNEL_REF = "channel_sg_pack";
 const NODE_REF = "node_sg_pack";
