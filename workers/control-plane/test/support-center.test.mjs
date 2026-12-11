@@ -599,7 +599,12 @@ test("T-08/T-13 internal notes: user surface never sees them; counts exclude the
   // Agent with the explicit grant sees both.
   const agent2Detail = await adminDetail(ticketId, AGENT2_JWT());
   assert.equal(agent2Detail.json.messages.length, 2);
-  assert.equal(agent2Detail.json.messages[1].visibility, "internal");
+  // Do not assert by index: the message list orders by
+  // (created_at_ms, id) and ids carry a random suffix, so two
+  // messages sharing the fixed test clock come back in either
+  // order. The internal note is found by its visibility flag.
+  const internalNote = agent2Detail.json.messages.find((m) => m.visibility === "internal");
+  assert.ok(internalNote);
   // Internal note on a CLOSED ticket is 409.
   const detail = await adminDetail(ticketId, SUPER_JWT());
   const closed = await adminStatus(ticketId, "CLOSED", { jwt: AGENT_JWT(), version: detail.json.ticket.version, reason: "resolved" });
