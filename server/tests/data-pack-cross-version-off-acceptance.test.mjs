@@ -256,8 +256,8 @@ test("explicit old-source -> pack-off -> old-source same-db compatibility (not p
       await handle.stop(); handle = null;
     });
     await t.test("old material -> new normal put/transaction -> old read keeps all material digests", async () => {
-      const oldMaterial = await moduleAt(oldRoot, "server/services/edge/credential-material-store.mjs");
-      const newMaterial = await moduleAt(ROOT, "server/services/edge/credential-material-store.mjs");
+      const oldMaterial = await moduleAt(oldRoot, "shared/edge-node/credential-material-store.mjs");
+      const newMaterial = await moduleAt(ROOT, "shared/edge-node/credential-material-store.mjs");
       const filePath = join(runtimeRoot, "synthetic-material.json");
       const records = ["old", "new_put", "new_transaction"].map((suffix) => {
         const material = { uuid: `synthetic-uuid-${suffix}`, password: `synthetic-password-${suffix}` };

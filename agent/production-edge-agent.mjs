@@ -1,15 +1,15 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { createFileBackedEdgeCredentialMaterialStore } from "../server/services/edge/credential-material-store.mjs";
+import { createFileBackedEdgeCredentialMaterialStore } from "../shared/edge-node/credential-material-store.mjs";
 import {
   buildDataPlaneCredentialScopeDigest,
   validateDataPlaneApplyReceipt,
   validateDataPlaneDesiredState,
   validateDataPlaneMaterialResponse
-} from "../server/services/edge/data-plane-agent-protocol.mjs";
-import { createHysteria2HostRuntimeAdapter } from "../server/services/edge/hysteria2-runtime-adapter.mjs";
-import { createMihomoTuicHostRuntimeAdapter } from "../server/services/edge/mihomo-tuic-host-runtime-adapter.mjs";
-import { createXrayVlessRealityHostRuntimeAdapter } from "../server/services/edge/xray-vless-reality-runtime-adapter.mjs";
+} from "../shared/edge-node/data-plane-agent-protocol.mjs";
+import { createHysteria2HostRuntimeAdapter } from "../shared/edge-node/hysteria2-runtime-adapter.mjs";
+import { createMihomoTuicHostRuntimeAdapter } from "../shared/edge-node/mihomo-tuic-host-runtime-adapter.mjs";
+import { createXrayVlessRealityHostRuntimeAdapter } from "../shared/edge-node/xray-vless-reality-runtime-adapter.mjs";
 
 const SAFE_REF_PATTERN = /^[A-Za-z0-9._:-]{1,160}$/;
 const PRIVATE_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);

@@ -23,7 +23,7 @@ import { createCoinCommerceDataPackOrderDelivery } from "../services/platform/co
 import { createCoinCommerceDataPackArtifactRotation } from "../services/platform/coin-commerce-data-pack-artifact-rotation.mjs";
 import { createCoinCommerceDataPackCredentialReset } from "../services/platform/coin-commerce-data-pack-credential-reset.mjs";
 import { createCoinCommerceDataPackProductionFulfillment } from "../services/platform/coin-commerce-data-pack-production-binding.mjs";
-import { createFileBackedEdgeCredentialMaterialStore } from "../services/edge/credential-material-store.mjs";
+import { createFileBackedEdgeCredentialMaterialStore } from "../../shared/edge-node/credential-material-store.mjs";
 import { createOrderEdgeCredentialIssuer } from "../services/edge/order-credential-issuer.mjs";
 import { createDataPlaneDesiredStateNotifier } from "../services/edge/data-plane-desired-state-notifier.mjs";
 import { listen } from "./helpers/listen.mjs";

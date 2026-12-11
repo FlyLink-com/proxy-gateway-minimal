@@ -20,7 +20,7 @@ import {
   runProxyGatewayCli
 } from "../server/services/cli/router.mjs";
 import { installProcessHandlers, startProxyGateway } from "../server/start.mjs";
-import { createFileBackedEdgeCredentialMaterialStore } from "../server/services/edge/credential-material-store.mjs";
+import { createFileBackedEdgeCredentialMaterialStore } from "../shared/edge-node/credential-material-store.mjs";
 import { buildProtectedMaterialHandoffPreflight } from "../server/services/edge/material-handoff-preflight.mjs";
 import { createReadOnlyMaterialHandoffControlStore } from "../server/services/edge/material-handoff-readonly-control-store.mjs";
 import { createSqliteSubscriptionControlStore } from "../server/services/platform/subscription-control-db.mjs";
