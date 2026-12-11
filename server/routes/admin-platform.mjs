@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { Router } from "express";
+import { rateLimit } from "express-rate-limit";
 import { buildChannelLabTargetDecision } from "../services/channel-lab-target-decision.mjs";
 import { buildChannelRuntimeExecutionHandoff } from "../services/channel-runtime-execution-handoff.mjs";
 import { buildChannelRuntimeEvidenceBridge } from "../services/channel-runtime-evidence-bridge.mjs";
@@ -502,6 +503,19 @@ export function adminPlatformRoutes(state, options = {}) {
     env: portalProxyEnv,
     fetchImpl: portalProxyFetch,
   });
+  // The support relay routes are capability-gated AND rate-limited
+  // (30/min, matching the repo's sub rate-limit default): without
+  // this CodeQL flags js/missing-rate-limiting, and a bare capability
+  // gate does not blunt a flood of relayed writes. The Worker
+  // re-checks capabilities and applies its own per-account/IP
+  // limits downstream; this limiter protects the BFF itself.
+  const supportRelayRateLimit = rateLimit({
+    windowMs: 60_000,
+    limit: 30,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    message: { error: "Too Many Requests" },
+  });
   function supportRelay(req, res, proxy, originPrefix) {
     const targetPath = req.path.replace(
       /^\/api\/admin\/platform\/support\//,
@@ -523,21 +537,27 @@ export function adminPlatformRoutes(state, options = {}) {
     return requireAdminCapability(capability)(req, res, next);
   }
   router.get("/api/admin/platform/support/tickets",
+    supportRelayRateLimit,
     requireAdminCapability("support.tickets.read"),
     (req, res) => supportRelay(req, res, supportReadProxy, "/api/read/v1"));
   router.get("/api/admin/platform/support/tickets/:ticketId",
+    supportRelayRateLimit,
     requireAdminCapability("support.tickets.read"),
     (req, res) => supportRelay(req, res, supportReadProxy, "/api/read/v1"));
   router.get("/api/admin/platform/support/tickets/:ticketId/events",
+    supportRelayRateLimit,
     requireAdminCapability("support.tickets.read"),
     (req, res) => supportRelay(req, res, supportReadProxy, "/api/read/v1"));
   router.patch("/api/admin/platform/support/tickets/:ticketId/assignment",
+    supportRelayRateLimit,
     requireAdminCapability("support.tickets.assign"),
     (req, res) => supportRelay(req, res, supportWriteProxy, "/api/write/v1"));
   router.post("/api/admin/platform/support/tickets/:ticketId/messages",
+    supportRelayRateLimit,
     requireSupportMessageCapability,
     (req, res) => supportRelay(req, res, supportWriteProxy, "/api/write/v1"));
   router.post("/api/admin/platform/support/tickets/:ticketId/status",
+    supportRelayRateLimit,
     requireAdminCapability("support.tickets.status.write"),
     (req, res) => supportRelay(req, res, supportWriteProxy, "/api/write/v1"));
   const leadQueue = state.platform?.leadQueue;
