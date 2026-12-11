@@ -6,7 +6,7 @@ import Database from "better-sqlite3";
 import { createApp } from "../app.mjs";
 import { createPortalAccessRequestService } from "../services/platform/portal-access-requests.mjs";
 import { ensurePortalSubscriptionLinkResetSchema } from "../services/platform/portal-subscription-link-reset-store.mjs";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 import { createSqliteSubscriptionControlStore } from "../services/platform/subscription-control-db.mjs";
 import {
   applyThirdPartySubscriptionMigrations,

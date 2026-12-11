@@ -49,7 +49,7 @@ import {
   COIN_WALLET_MIGRATIONS,
   REQUIRED_COIN_WALLET_MIGRATION_ID
 } from "../services/platform/coin-wallet-migrations.mjs";
-import { usageCycleForBinding } from "../services/platform/usage-billing-cycle.mjs";
+import { usageCycleForBinding } from "../../shared/domain/billing/usage-billing-cycle.mjs";
 import { createSubscriptionCore } from "../services/subscriptions/core.mjs";
 import { createSqliteSubscriptionStore } from "../services/subscriptions/repository.mjs";
 import { hashSubscriptionToken } from "../services/subscriptions/tokens.mjs";

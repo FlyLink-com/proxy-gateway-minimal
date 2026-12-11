@@ -232,7 +232,7 @@ test("distribution production gateMode writes without synthetic marker", async (
 test("third-party blob decrypts and appends for bound plan; missing secret fails closed", async (t) => {
   const { db, env } = await setup(t);
   const { createPortalTotpSecretProtector } = await import(
-    "../../../server/services/platform/portal-totp-verifier.mjs");
+    "../../../shared/domain/security/portal-totp-verifier.mjs");
   const key = "ab".repeat(32);
   const protector = createPortalTotpSecretProtector({ key });
   const now = new Date().toISOString();
@@ -295,7 +295,7 @@ test("per-order node renders with tenant material from D1, 403 without", async (
     "../migrations/0012_subscription_credential_materials.sql", import.meta.url), "utf8");
   await db.batch(splitMigrationStatements(sql).map((s) => db.prepare(s)));
   const { createPortalTotpSecretProtector } = await import(
-    "../../../server/services/platform/portal-totp-verifier.mjs");
+    "../../../shared/domain/security/portal-totp-verifier.mjs");
   const key = "cd".repeat(32);
   const protector = createPortalTotpSecretProtector({ key });
   const now = new Date().toISOString();

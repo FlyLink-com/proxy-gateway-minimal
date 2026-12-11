@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import {
   summarizeUsageSamples,
   usageCycleFiltersForBinding
-} from "./usage-billing-cycle.mjs";
+} from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 
 function trafficError(code, message) {
   const error = new Error(message);

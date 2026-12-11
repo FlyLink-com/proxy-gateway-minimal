@@ -13,11 +13,11 @@ import {
   createD1TotpSecretProtector,
   destroyD1KeyRing,
   parseD1KeyRingSecret
-} from "../services/platform/d1-t2-security-primitives.mjs";
+} from "../../shared/domain/security/d1-t2-security-primitives.mjs";
 import {
   createPortalTotpSecretProtector,
   createVersionedTotpVerifier
-} from "../services/platform/portal-totp-verifier.mjs";
+} from "../../shared/domain/security/portal-totp-verifier.mjs";
 import { createSqliteSubscriptionControlStore } from "../services/platform/subscription-control-db.mjs";
 import { createPortalPasswordCredentialService } from "../services/platform/portal-password-credentials.mjs";
 import { createUserPortalAuthService } from "../services/platform/user-portal-auth.mjs";

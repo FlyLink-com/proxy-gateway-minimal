@@ -9,7 +9,7 @@ import {
   summarizeUsageSamples,
   usageCycleForBinding,
   usageCycleFiltersForBinding
-} from "./usage-billing-cycle.mjs";
+} from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import {
   WALLET_FIRST_COMMERCIAL_MODEL
 } from "./coin-commerce-deferred-transition-policy.mjs";

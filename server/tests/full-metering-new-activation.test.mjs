@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 import Database from 'better-sqlite3';
 import { createSqliteSubscriptionControlStore } from '../services/platform/subscription-control-db.mjs';
-import { summarizeUsageSamples, usageCycleForBinding } from '../services/platform/usage-billing-cycle.mjs';
+import { summarizeUsageSamples, usageCycleForBinding } from '../../shared/domain/billing/usage-billing-cycle.mjs';
 import { runFullMeteringCollection } from '../../scripts/lib/full-metering-collection.mjs';
 import { fullMeteringChannels, LOCAL_METERING_SCOPE } from '../../scripts/lib/full-metering-scope.mjs';
 import { createFullMeteringSampleWriter, makeFullMeteringSample } from '../../scripts/lib/full-metering-sample-writer.mjs';
