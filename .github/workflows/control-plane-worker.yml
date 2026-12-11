@@ -38,10 +38,10 @@ on:
       - "server/services/platform/d1-stage2-source-export.mjs"
       - "tools/d1-stage2/offline-rehearsal.mjs"
       # Admin backend Worker routes import these server modules
-      # directly (protector, third-party render/country, owned-node
-      # registry); a server-only change to any must trigger this
-      # workflow.
-      - "server/services/platform/portal-totp-verifier.mjs"
+      # directly (third-party render/country, owned-node registry);
+      # a server-only change to any must trigger this workflow.
+      # The TOTP protector moved to shared/domain/security/ (covered
+      # by the shared/domain/** entry below).
       - "server/services/platform/third-party-subscription-render.mjs"
       - "server/services/platform/third-party-subscription-tier.mjs"
       - "server/services/subscriptions/node-registry.mjs"

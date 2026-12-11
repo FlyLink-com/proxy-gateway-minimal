@@ -14,7 +14,7 @@ import {
 import {
   summarizeUsageSamples,
   usageCycleFiltersForBinding
-} from "../services/platform/usage-billing-cycle.mjs";
+} from "../../shared/domain/billing/usage-billing-cycle.mjs";
 import {
   generateSubscriptionExpiryNotice,
   SUBSCRIPTION_RENEWAL_URL

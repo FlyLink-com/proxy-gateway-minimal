@@ -19,7 +19,7 @@ import { verifyCognitoAccessToken } from "./cognito-verifier.mjs";
 import { AccountRepository } from "./repositories/account-repository.mjs";
 import { IdentityBindingRepository } from "./repositories/identity-binding-repository.mjs";
 import { projectOfferRow as projectCatalogOfferRow } from "./write-response-projection.mjs";
-import { cycleUsageFromRollup } from "../../../server/services/platform/usage-billing-cycle.mjs";
+import { cycleUsageFromRollup } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import { currentReferralPolicy } from "./referral-policy.mjs";
 
 function jsonResponse(status, body) {

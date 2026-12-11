@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { validateDataPlaneApplyReceipt } from "../../server/services/edge/data-plane-agent-protocol.mjs";
+import { validateDataPlaneApplyReceipt } from "../../shared/edge-node/data-plane-agent-protocol.mjs";
 import { isSafeWireguardPlanRef } from "../../server/services/node-image-first-boot-packet.mjs";
 import {
   buildEdgeNodeRegistrationRecordFromFirstBootPacket,

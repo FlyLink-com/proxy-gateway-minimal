@@ -17,7 +17,7 @@ import {
   normalizeCheckoutQuoteRequest,
   normalizeCoinCommerceOffer,
   normalizeConfirmOrderRequest
-} from "./coin-commerce-domain.mjs";
+} from "../../../shared/domain/commerce/coin-commerce-domain.mjs";
 import {
   validateCoinCommerceSchema
 } from "./coin-commerce-migrations.mjs";
@@ -38,7 +38,7 @@ import { createPlanSwitchCaptureParticipant } from "./coin-commerce-plan-switch-
 import {
   validateCoinWalletSchema
 } from "./coin-wallet-migrations.mjs";
-import { canonicalWalletRequestDigest } from "./coin-wallet-domain.mjs";
+import { canonicalWalletRequestDigest } from "../../../shared/domain/commerce/coin-wallet-domain.mjs";
 import {
   createCoinWalletTransactionParticipant,
   createSqliteCoinWalletStore
@@ -52,7 +52,7 @@ import {
 import {
   validateAccountResourceAuthorityCommerceSchema
 } from "./account-resource-authority-commerce-migrations.mjs";
-import { DATA_PACK_TECHNICAL_VALID_UNTIL } from "./usage-billing-cycle.mjs";
+import { DATA_PACK_TECHNICAL_VALID_UNTIL } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import { assertWritable, isWriterAuthorityError, readWriterAuthority, WRITER_PHASES } from "./single-writer-authority.mjs";
 
 const BUSY_TIMEOUT_MS = 2_000;

@@ -43,10 +43,8 @@ async function fixture(t) {
       "table_name TEXT NOT NULL,batch_index INTEGER NOT NULL,row_count INTEGER NOT NULL," +
       "last_pk TEXT NOT NULL,batch_digest TEXT NOT NULL,PRIMARY KEY(run_id,table_name,batch_index))",
     "CREATE TABLE stage2_rehearsal_assertions(value INTEGER NOT NULL CHECK(value = 1))",
-    "CREATE TABLE platform_entitlements(id TEXT PRIMARY KEY,account_id TEXT NOT NULL REFERENCES platform_accounts(id), " +
-      "plan TEXT NOT NULL,status TEXT NOT NULL,valid_from TEXT NOT NULL,valid_until TEXT NOT NULL," +
-      "max_artifacts INTEGER NOT NULL,max_devices INTEGER NOT NULL,traffic_limit_bytes INTEGER NOT NULL, " +
-      "created_at TEXT NOT NULL,updated_at TEXT NOT NULL)",
+    // platform_entitlements is provided by the migration chain (0016) via
+    // createWorker; the pre-0016 duplicate CREATE TABLE was removed.
   ];
   for (const q of ddl) await db.prepare(q).run();
   await db.prepare(

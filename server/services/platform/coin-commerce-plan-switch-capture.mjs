@@ -1,6 +1,6 @@
 import { createSqliteSubscriptionControlStore } from "./subscription-control-db.mjs";
-import { deriveCommerceOperationRefs } from "./coin-commerce-domain.mjs";
-import { COIN_COMMERCE_PRODUCTION_FULFILLMENT_OFFER_VERSIONS } from "./coin-commerce-production-catalog.mjs";
+import { deriveCommerceOperationRefs } from "../../../shared/domain/commerce/coin-commerce-domain.mjs";
+import { COIN_COMMERCE_PRODUCTION_FULFILLMENT_OFFER_VERSIONS } from "../../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import { readPlanSwitchQuoteForOrder } from "./coin-commerce-plan-switch-runtime.mjs";
 import {
   PLAN_SWITCH_ERROR,
@@ -8,7 +8,7 @@ import {
   planSwitchTierForOfferVersionRef,
   precheckPlanSwitchAccount
 } from "./coin-commerce-plan-switch-policy.mjs";
-import { usageCycleForBinding } from "./usage-billing-cycle.mjs";
+import { usageCycleForBinding } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 
 function isoMs(value) {
   if (typeof value !== "string") return null;

@@ -1,8 +1,8 @@
 // Fixture-only evidence reader. Opens both stores read-only, never runs fulfillment.
 import Database from "better-sqlite3";
 import {createHash} from "node:crypto";
-import {deriveCommerceOperationRefs} from "../coin-commerce-domain.mjs";
-import {PLAN50_ID} from "../../../../workers/control-plane/src/commerce/checkout-plan50-scope.mjs";
+import {deriveCommerceOperationRefs} from "../../../../shared/domain/commerce/coin-commerce-domain.mjs";
+import {PLAN50_ID} from "../../../../shared/domain/commerce/checkout-plan50-scope.mjs";
 
 const iso=value=>typeof value==="string"&&Number.isFinite(Date.parse(value))&&new Date(value).toISOString()===value;
 export function readBwhEvidence({controlPath,runtimePath,input,baseline}) {

@@ -9,7 +9,7 @@ import {
   normalizeAcceptedCoinTypes,
   normalizeCoinType,
   projectCoinWalletBalance
-} from "./coin-wallet-domain.mjs";
+} from "../../../shared/domain/commerce/coin-wallet-domain.mjs";
 import {
   validateCoinWalletSchema
 } from "./coin-wallet-migrations.mjs";

@@ -6,7 +6,7 @@ import { subscriptionRoutes } from "../routes/subscription.mjs";
 import { createSubscriptionCore } from "../services/subscriptions/core.mjs";
 import { createSubscriptionRepository } from "../services/subscriptions/repository.mjs";
 import { hashSubscriptionToken } from "../services/subscriptions/tokens.mjs";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 import {
   applyThirdPartySubscriptionMigrations,
   REQUIRED_THIRD_PARTY_SUBSCRIPTION_MIGRATION_ID,

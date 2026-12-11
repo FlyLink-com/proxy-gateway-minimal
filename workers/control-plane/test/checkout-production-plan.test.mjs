@@ -8,7 +8,7 @@ import { captureClaimedIsolated, claimDueCapturesIsolated } from "../src/commerc
 import {
   canonicalCommerceRequestDigest, normalizeCancelOrderRequest,
   normalizeCheckoutQuoteRequest, normalizeConfirmOrderRequest,
-} from "../../../server/services/platform/coin-commerce-domain.mjs";
+} from "../../../shared/domain/commerce/coin-commerce-domain.mjs";
 
 globalThis.crypto ??= webcrypto;
 const ISSUER = "https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_PortalPool";
