@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { parse } from "yaml";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 import {
   REQUIRED_THIRD_PARTY_SUBSCRIPTION_DDL_CHECKSUM,
   REQUIRED_THIRD_PARTY_SUBSCRIPTION_MIGRATION_ID,

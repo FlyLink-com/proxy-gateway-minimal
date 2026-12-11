@@ -12,7 +12,7 @@ import { createPortalAccessRequestService } from "../services/platform/portal-ac
 import { createSqliteSubscriptionControlStore } from "../services/platform/subscription-control-db.mjs";
 import { ensurePortalSubscriptionLinkResetSchema } from "../services/platform/portal-subscription-link-reset-store.mjs";
 import { createCoinCommerceProductionSubscriptionFulfillment } from "../services/platform/coin-commerce-production-subscription-fulfillment.mjs";
-import { COIN_COMMERCE_PRODUCTION_OFFERS } from "../services/platform/coin-commerce-production-catalog.mjs";
+import { COIN_COMMERCE_PRODUCTION_OFFERS } from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import { createSubscriptionCore } from "../services/subscriptions/core.mjs";
 import { createSubscriptionRepository } from "../services/subscriptions/repository.mjs";
 import { listen } from "./helpers/listen.mjs";

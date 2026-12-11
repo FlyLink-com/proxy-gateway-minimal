@@ -1,7 +1,7 @@
 // Step 5 synthetic contract: Portal/Admin isolation, built directly on the
 // approved primitives from PR #842's head (bc3f8c9a):
 //   - d1-t2-identity-boundary.mjs  (actor context, bindings)
-//   - d1-t2-security-primitives.mjs (key families, TOTP protectors) — used by tests
+//   - shared/domain/security/d1-t2-security-primitives.mjs (key families, TOTP protectors) — used by tests
 //
 // LOCAL SYNTHETIC ONLY. Issuer refs below are illustrative placeholders for
 // the two future Auth0 tenants; no tenant exists and none is created here.

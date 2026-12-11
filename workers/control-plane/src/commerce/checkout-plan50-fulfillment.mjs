@@ -3,7 +3,7 @@ import {createHash} from "node:crypto";
 import {createEpochFencedD1} from "../epoch-fenced-d1.mjs";
 const leaseHash=t=>createHash("sha256").update(t).digest("hex");
 import {WriterAuthorityRepository,WriterAuthorityError} from "../writer-authority.mjs";
-import {deriveCommerceOperationRefs} from "../../../../server/services/platform/coin-commerce-domain.mjs";
+import {deriveCommerceOperationRefs} from "../../../../shared/domain/commerce/coin-commerce-domain.mjs";
 import {PLAN50,PLAN50_ID} from "./checkout-plan50-scope.mjs";
 
 export const PLAN50_PAYLOAD=JSON.stringify({offerVersionRef:PLAN50_ID,delivery:PLAN50.delivery});

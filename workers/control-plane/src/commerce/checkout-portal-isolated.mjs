@@ -2,7 +2,7 @@
 import {resolvePortalSession} from "../portal-auth.mjs";
 import {confirmCheckoutIsolated} from "./checkout-confirm-isolated.mjs";
 import {createD1IdempotencyEnvelope, createD1IdempotencyLookupCandidates}
-  from "../../../../server/services/platform/d1-t2-security-primitives.mjs";
+  from "../../../../shared/domain/security/d1-t2-security-primitives.mjs";
 
 export function fixtureRepositoryReceiptCodec(keyRing) {
   return {

@@ -14,7 +14,7 @@ import {
   validateThirdPartySubscriptionSchema
 } from "../services/platform/third-party-subscription-migrations.mjs";
 import { createSqliteThirdPartySubscriptionStore } from "../services/platform/third-party-subscription-store.mjs";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 
 const NOW = "2026-10-10T00:00:00.000Z";
 const REPOSITORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   COIN_COMMERCE_PRODUCTION_OFFERS
-} from "../services/platform/coin-commerce-production-catalog.mjs";
+} from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import {
   createCoinCommerceCoordinator
 } from "../services/platform/coin-commerce-coordinator.mjs";
@@ -49,7 +49,7 @@ import {
   COIN_WALLET_MIGRATIONS,
   REQUIRED_COIN_WALLET_MIGRATION_ID
 } from "../services/platform/coin-wallet-migrations.mjs";
-import { usageCycleForBinding } from "../services/platform/usage-billing-cycle.mjs";
+import { usageCycleForBinding } from "../../shared/domain/billing/usage-billing-cycle.mjs";
 import { createSubscriptionCore } from "../services/subscriptions/core.mjs";
 import { createSqliteSubscriptionStore } from "../services/subscriptions/repository.mjs";
 import { hashSubscriptionToken } from "../services/subscriptions/tokens.mjs";

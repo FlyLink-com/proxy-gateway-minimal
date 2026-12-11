@@ -4,7 +4,7 @@ import Database from "better-sqlite3";
 import { parseDocument } from "yaml";
 
 import { generateClashSubscription } from "../services/clash-subscription.mjs";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 import { applyThirdPartyProxyConfig } from "../services/platform/third-party-subscription-render.mjs";
 import { parseThirdPartyYaml } from "../services/platform/third-party-subscription-yaml.mjs";
 import { createSqliteThirdPartySubscriptionStore } from "../services/platform/third-party-subscription-store.mjs";

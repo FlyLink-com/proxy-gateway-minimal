@@ -11,7 +11,7 @@ import {
   verifyD1IdempotencyEnvelope,
   verifyD1PiiDigestEnvelopeFromDigest,
   verifyD1ProviderEventEnvelope
-} from "../../../server/services/platform/d1-t2-security-primitives.mjs";
+} from "../../../shared/domain/security/d1-t2-security-primitives.mjs";
 
 const INTERNAL_PATH = "/internal/v1/digests";
 const MAX_BODY_BYTES = 16 * 1024;

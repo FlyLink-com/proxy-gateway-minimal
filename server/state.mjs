@@ -77,13 +77,13 @@ import {
 import {
   createWalletFirstSetupDeliveryEscrow
 } from "./services/platform/wallet-first-setup-delivery-escrow.mjs";
-import { createPortalTotpSecretProtector, createVersionedTotpVerifier } from "./services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector, createVersionedTotpVerifier } from "../shared/domain/security/portal-totp-verifier.mjs";
 import {
   assertDistinctKeyRings,
   createD1TotpSecretProtector,
   destroyD1KeyRing,
   parseD1KeyRingSecret
-} from "./services/platform/d1-t2-security-primitives.mjs";
+} from "../shared/domain/security/d1-t2-security-primitives.mjs";
 import { createSqliteThirdPartySubscriptionStore } from "./services/platform/third-party-subscription-store.mjs";
 import { createSqliteSubscriptionDistributionStore } from "./services/platform/subscription-distribution-store.mjs";
 import { createBwhSupplyService } from "./services/platform/bwh-supply-service.mjs";
