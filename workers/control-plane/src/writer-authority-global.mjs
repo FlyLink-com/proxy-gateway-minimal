@@ -51,6 +51,31 @@ export class WriterAuthorityGlobalRepository {
     return { authority: row.authority, phase: row.phase, epoch: row.epoch };
   }
 
+  // Same row as currentGlobal(), plus the durable receipt_ref. The
+  // Admin transition route (batch 3) needs the receipt to cross-check the
+  // coordinator receipt at the switch point (FROZEN -> D1_ACTIVE): the
+  // seed row's receiptRef must equal the freeze digest carried by the
+  // receipt. A separate reader (instead of widening currentGlobal())
+  // keeps the batch 2 return shape -- and its tests -- untouched.
+  async currentGlobalWithReceipt() {
+    let row;
+    try {
+      row = await this.db.prepare(
+        "SELECT authority, phase, epoch, receipt_ref FROM platform_writer_authority_global WHERE singleton = 1"
+      ).first();
+    } catch {
+      throw new WriterAuthorityGlobalError("writer_authority_global_unavailable");
+    }
+    if (!row || typeof row.receipt_ref !== "string" ||
+        !["BWH", "D1"].includes(row.authority) ||
+        !["BWH_ACTIVE", "FROZEN", "D1_ACTIVE", "RECOVERY"].includes(row.phase) ||
+        !Number.isSafeInteger(row.epoch) || row.epoch < 1 ||
+        row.epoch > MAX_WRITER_GLOBAL_EPOCH) {
+      throw new WriterAuthorityGlobalError("writer_authority_global_unavailable");
+    }
+    return { authority: row.authority, phase: row.phase, epoch: row.epoch, receiptRef: row.receipt_ref };
+  }
+
   // Server-side epoch injection for the global domain (design §3.2):
   // money-write gates read the current global epoch from the D1 global
   // authority row instead of trusting a caller-supplied header.
