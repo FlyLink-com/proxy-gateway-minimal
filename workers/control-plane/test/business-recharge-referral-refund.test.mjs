@@ -522,7 +522,6 @@ test("production refund gate: flag closed zero writes, flag open refunds once", 
   const prod = { ...env,
     BUSINESS_WRITE_ISOLATION_MODE: "production",
     BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
-    BUSINESS_WRITE_EXPECTED_EPOCH: "3",
     MONEY_DIGEST_HMAC_KEY: "synthetic-money-digest-key-00000001",
   };
   // Domain switch absent (default closed): 503, zero writes.

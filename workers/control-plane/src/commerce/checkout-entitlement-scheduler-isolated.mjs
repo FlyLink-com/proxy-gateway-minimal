@@ -27,8 +27,8 @@
 // failed terminally and never marked delivered.
 
 import { createHash } from "node:crypto";
-import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
-import { WriterAuthorityRepository, WriterAuthorityError } from "../writer-authority.mjs";
+import { createEpochFencedD1Global } from "../epoch-fenced-d1.mjs";
+import { WriterAuthorityGlobalRepository, WriterAuthorityGlobalError } from "../writer-authority-global.mjs";
 import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import { captureClaimedIsolated, claimDueCapturesIsolated } from "./checkout-generic-isolated.mjs";
 import { CommerceRepository } from "../repositories/commerce-repository.mjs";
@@ -48,7 +48,7 @@ function reject(code) { throw Object.assign(new Error(code), { code }); }
 async function assertIsolated(db, epoch, gateMode = "synthetic") {
   try { await assertGateMarker(db, gateMode); }
   catch (error) { reject(error?.code ?? "checkout_isolation_required"); }
-  await new WriterAuthorityRepository(db).assertWritable(epoch);
+  await new WriterAuthorityGlobalRepository(db).assertWritableGlobal(epoch);
 }
 
 const lotsSnapshot = `SELECT coalesce(json_group_array(json(item)),'[]') FROM (
@@ -119,7 +119,7 @@ export async function recoverExpiredHoldsIsolated({ db, epoch, limit = 8, gateMo
       .update("release_coin_hold\0" + r.hold_ref).digest("hex");
     const walletOp = ref("walletop");
     const nextStatus = r.payment_status === "held" ? "cancelled" : "capture_failed";
-    const f = createEpochFencedD1(db, epoch);
+    const f = createEpochFencedD1Global(db, epoch);
     const s = (sql, ...args) => f.prepare(sql).bind(...args);
     try {
       await f.batch([
@@ -166,7 +166,7 @@ export async function recoverExpiredHoldsIsolated({ db, epoch, limit = 8, gateMo
       ]);
       recovered.push(r.order_ref);
     } catch (e) {
-      if (e instanceof WriterAuthorityError) throw e;
+      if (e instanceof WriterAuthorityGlobalError) throw e;
       const done = await p(`SELECT 1 FROM platform_coin_operation_receipts
         WHERE actor_scope=? AND operation_type='release_coin_hold'
           AND idempotency_key_digest=? AND status='succeeded'`, scope, keyDigest).first();
@@ -220,7 +220,7 @@ export async function claimNextFulfillmentCommandIsolated({
   const leaseToken = [...crypto.getRandomValues(new Uint8Array(32))]
     .map((b) => b.toString(16).padStart(2, "0")).join("");
   const leaseGeneration = candidate.lease_generation + 1;
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const results = await f.batch([
     f.prepare(`UPDATE platform_coin_commerce_fulfillment_commands
       SET status='processing',attempt_count=?,lease_generation=?,lease_token_hash=?,
@@ -302,7 +302,7 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
     WHERE command_ref=? AND status='processing' AND lease_generation=?
       AND lease_token_hash=? AND lease_until>${clock})`;
   const leaseArgs = [command.commandRef, command.leaseGeneration, leaseHash(command.leaseToken)];
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
 
   // Entitlement generation: insert-or-replay under the lease. An
@@ -338,7 +338,7 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
       guardArgs: leaseArgs,
     });
   } catch (e) {
-    if (e instanceof WriterAuthorityError) throw e;
+    if (e instanceof WriterAuthorityGlobalError) throw e;
     if (/no such table/i.test(String(e?.message ?? e))) {
       await releaseLease(db, epoch, command).catch(() => {});
       return { commandRef: command.commandRef, status: "deferred", code: "entitlement_source_unavailable" };
@@ -369,7 +369,7 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
         accountId: command.accountId, validUntil, now: at,
       });
     } catch (e) {
-      if (e instanceof WriterAuthorityError) throw e;
+      if (e instanceof WriterAuthorityGlobalError) throw e;
       if (!/no such table/i.test(String(e?.message ?? e))) throw e;
     }
   }
@@ -435,7 +435,7 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
         doneAt, ...leaseArgs, receiptRef, command.commandRef),
     ]);
   } catch (e) {
-    if (e instanceof WriterAuthorityError) throw e;
+    if (e instanceof WriterAuthorityGlobalError) throw e;
     // fall through to readback: a duplicate claimer may have delivered
   }
   const final = await p(`SELECT c.status,r.effect_ref
@@ -452,7 +452,7 @@ export async function processFulfillmentCommandIsolated({ db, epoch, command, no
 }
 
 async function releaseLease(db, epoch, command) {
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   await new CommerceRepository(f).releaseCommandLease({
     commandRef: command.commandRef,
     leaseGeneration: command.leaseGeneration,
@@ -461,7 +461,7 @@ async function releaseLease(db, epoch, command) {
 }
 
 async function failCommand(db, epoch, command, safeCode) {
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   await new CommerceRepository(f).failCommand({
     commandRef: command.commandRef,
     orderRef: command.orderRef,
@@ -493,7 +493,7 @@ export async function promoteQueuedEntitlementsIsolated({ db, epoch, limit = 8, 
     if (seen.has(row.requestId)) continue;
     seen.add(row.requestId);
     const at = (await p("SELECT " + clock + " AS utc").first()).utc;
-    const f = createEpochFencedD1(db, epoch);
+    const f = createEpochFencedD1Global(db, epoch);
     const subscription = new SubscriptionRepository(f);
     // The two rebinds ran as one gated batch before; they are now two
     // gated batches (one per repository call). The mixed case — the
@@ -563,7 +563,7 @@ export async function runSchedulerTickIsolated({
       await captureClaimedIsolated({ db, epoch, orderRef, receiptCodec, gateMode });
       summary.capturesProcessed += 1;
     } catch (e) {
-      if (e instanceof WriterAuthorityError) throw e;
+      if (e instanceof WriterAuthorityGlobalError) throw e;
       summary.capturesDeferred += 1;
     }
   }
@@ -582,7 +582,7 @@ export async function runSchedulerTickIsolated({
       await captureClaimedIsolated({ db, epoch, orderRef, receiptCodec, gateMode });
       summary.capturesProcessed += 1;
     } catch (e) {
-      if (e instanceof WriterAuthorityError) throw e;
+      if (e instanceof WriterAuthorityGlobalError) throw e;
       summary.capturesDeferred += 1;
     }
   }

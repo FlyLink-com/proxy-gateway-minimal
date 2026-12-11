@@ -65,7 +65,7 @@ async function portal(t,opts,prepared) {
   const request=(body='{"quoteRef":"quotea"}',key="idem-order",session=sessionToken)=>new Request(
     "https://worker.fixture.test/internal/checkout",{method:"POST",
       headers:{"content-type":"application/json",authorization:"Bearer "+session,"idempotency-key":key},body});
-  const confirm=(over={})=>confirmCheckoutFromPortalSession({request:request(),env,epoch:3,receiptCodec:oldCodec,...over});
+  const confirm=(over={})=>confirmCheckoutFromPortalSession({request:request(),env,epoch:21,receiptCodec:oldCodec,...over});
   return {...f,env,request,confirm,sessionToken};
 }
 
@@ -181,7 +181,7 @@ test("the pinned BWH production catalog does not give a data-pack candidate a li
   assert.equal(isPackInPinnedProductionCatalog("offerv_plan_30d_50gb_monthly_v1"),false);
   let policyCalls=0;
   await assert.rejects(confirmPackAgainstPinnedBwhCatalog({
-    request:f.request(),env:f.env,epoch:3,receiptCodec:oldCodec,
+    request:f.request(),env:f.env,epoch:21,receiptCodec:oldCodec,
     accountPolicy:()=>{policyCalls++;return true;}
   }),/purchase_eligibility_denied/);
   assert.equal(policyCalls,0);
@@ -238,7 +238,7 @@ async function plan50Portal(t,opts) {
       ref,p.offerVersionRef,units,discount,JSON.stringify([{coinType:"bonus_coins",amountUnits:units}]),now,expiry)),
   ]);
   const confirm=(opts={})=>confirmCheckoutFromPortalSession({
-    request:f.request('{"quoteRef":"quotep"}'),env:f.env,epoch:3,receiptCodec:oldCodec,plan50Renewal:true,...opts
+    request:f.request('{"quoteRef":"quotep"}'),env:f.env,epoch:21,receiptCodec:oldCodec,plan50Renewal:true,...opts
   });
   return {...f,confirm};
 }
