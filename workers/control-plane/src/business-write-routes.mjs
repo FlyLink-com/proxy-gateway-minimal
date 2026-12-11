@@ -53,6 +53,7 @@
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { isWriteAuthorized } from "./auth.mjs";
 import { WriterAuthorityError } from "./writer-authority.mjs";
+import { WriterAuthorityGlobalError } from "./writer-authority-global.mjs";
 import { BusinessWriteGateError, resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { projectOfferRow, projectOrderRow, projectQuoteResponse } from "./write-response-projection.mjs";
 import { moneyReceiptCodecFromEnv } from "./money-digest-construction.mjs";
@@ -162,6 +163,15 @@ function domainError(error) {
   if (error instanceof WriterAuthorityError) {
     const status = error.code === "writer_epoch_required" ? 400
       : error.code === "writer_epoch_stale" ? 409 : 503;
+    return jsonError(status, error.code, "write authority does not permit this request");
+  }
+  // Worker fencing batch 4: money paths fence on the GLOBAL row now.
+  // Same mapping as the Agent error above, on the global codes:
+  // stale global epoch -> 409, missing/required -> 400, everything
+  // else (empty table, non-D1 phase) -> 503 fail-closed.
+  if (error instanceof WriterAuthorityGlobalError) {
+    const status = error.code === "writer_epoch_global_required" ? 400
+      : error.code === "writer_epoch_global_stale" ? 409 : 503;
     return jsonError(status, error.code, "write authority does not permit this request");
   }
   const code = typeof error?.code === "string" ? error.code : null;

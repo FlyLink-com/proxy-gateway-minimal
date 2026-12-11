@@ -4,7 +4,7 @@ import {fixture} from "./fixtures/checkout-fixture.mjs";
 import {canonicalCommerceRequestDigest} from "../../../shared/domain/commerce/coin-commerce-domain.mjs";
 
 const clean={version:0,held:0,orders:0,holds:0,allocations:0,ledger:0,commerceReceipts:0,walletReceipts:0,events:0,consumed:0,gate:0};
-const committed={version:1,held:55,orders:1,holds:1,allocations:4,ledger:4,commerceReceipts:1,walletReceipts:1,events:1,consumed:1,gate:3};
+const committed={version:1,held:55,orders:1,holds:1,allocations:4,ledger:4,commerceReceipts:1,walletReceipts:1,events:1,consumed:1,gate:21};
 test("complete mixed-lot checkout and replay, with canonical request digest",async t=>{
   const {db,call,state}=await fixture(t);
   const {orderRef}=await call();
@@ -69,9 +69,12 @@ test("response loss after actual commit uses one submission and durable readback
 test("writer authority moves to recovery after preflight, so the batch writes nothing",async t=>{
   const f=await fixture(t);
   const db={prepare:f.db.prepare.bind(f.db),async batch(s){
-    await f.db.prepare("UPDATE platform_writer_authority SET phase='RECOVERY', epoch=4").run();
+    // Worker fencing batch 4: the confirm batch is fenced on the
+    // GLOBAL row now, so the race is a global-row flip
+    // (D1_ACTIVE/21 -> RECOVERY/22), not an Agent-row flip.
+    await f.db.prepare("UPDATE platform_writer_authority_global SET phase='RECOVERY', epoch=22").run();
     return f.db.batch(s);
   }};
-  await assert.rejects(f.call({db}),/writer_epoch_stale/);
+  await assert.rejects(f.call({db}),/writer_epoch_global_stale/);
   assert.deepEqual(await f.state(),clean);
 });

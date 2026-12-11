@@ -67,7 +67,7 @@ function request({ token = jwt(), quoteRef = "quotea", key = "confirm-key-0001",
   });
 }
 
-const committed = { version: 1, held: 55, orders: 1, holds: 1, allocations: 4, ledger: 4, commerceReceipts: 1, walletReceipts: 1, events: 1, consumed: 1, gate: 3 };
+const committed = { version: 1, held: 55, orders: 1, holds: 1, allocations: 4, ledger: 4, commerceReceipts: 1, walletReceipts: 1, events: 1, consumed: 1, gate: 21 };
 const clean = { version: 0, held: 0, orders: 0, holds: 0, allocations: 0, ledger: 0, commerceReceipts: 0, walletReceipts: 0, events: 0, consumed: 0, gate: 0 };
 
 test("Cognito-bound confirm creates order+hold atomically; replay does not double-hold", async (t) => {
@@ -137,7 +137,8 @@ test("isolation gate and header validation fail closed; epoch is server-injected
 
   // Server-injected epoch (2026-12-08): a stale/forged header is
   // ignored, and no header at all is fine — the epoch comes from
-  // the D1 authority row (fixture epoch 3).
+  // the D1 GLOBAL authority row (fixture global epoch 21; the old
+  // Agent row stays 3 and is never read by this gate).
   const staleHeader = await handleConfirmCheckout(request({ epoch: "2" }), env, options);
   assert.equal(staleHeader.status, 201);
   const noHeaderReplay = await handleConfirmCheckout(request({ epoch: null }), env, options);
@@ -149,12 +150,15 @@ test("isolation gate and header validation fail closed; epoch is server-injected
 test("server epoch injection fails closed when D1 is not the active writer", async (t) => {
   resetCognitoJwksCacheForTests();
   const { env, db, state } = await setup(t);
+  // The money gate reads the GLOBAL row now: flipping the old Agent
+  // row would no longer fail it. Flip the global row instead
+  // (D1_ACTIVE/21 -> RECOVERY/22, a legal +1 transition).
   await db.prepare(
-    "UPDATE platform_writer_authority SET phase='RECOVERY', epoch=4 WHERE singleton=1",
+    "UPDATE platform_writer_authority_global SET phase='RECOVERY', epoch=22 WHERE singleton=1",
   ).run();
   const res = await handleConfirmCheckout(request({ epoch: "4" }), env, options);
   assert.equal(res.status, 503);
-  assert.equal((await res.json()).error.code, "writer_authority_not_d1");
+  assert.equal((await res.json()).error.code, "writer_authority_global_not_d1");
   assert.deepEqual(await state(), clean);
 });
 

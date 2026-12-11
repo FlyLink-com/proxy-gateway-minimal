@@ -13,7 +13,7 @@
 
 import { authenticateAdmin } from "./admin-auth.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
-import { createEpochFencedD1 } from "./epoch-fenced-d1.mjs";
+import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import { sha256Hex } from "./digests.mjs";
 
 export const ADMIN_WRITE_PRODUCTION_FLAG = "ADMIN_WRITE_PRODUCTION_ENABLED";
@@ -81,7 +81,7 @@ export async function requireAdminWrite(request, env, options) {
   return {
     gate,
     actor: session.actor,
-    fenced: createEpochFencedD1(env.CONTROL_DB, gate.epoch),
+    fenced: createEpochFencedD1Global(env.CONTROL_DB, gate.epoch),
   };
 }
 

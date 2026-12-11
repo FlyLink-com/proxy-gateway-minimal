@@ -91,6 +91,13 @@ test("referral production switch defaults closed while money gate is open", asyn
       return {
         bind() { return this; },
         async first() {
+          // The money gate reads the GLOBAL row now (batch 4): the
+          // fake answers the global table with epoch 21 and keeps
+          // the old Agent row at 3, so the test proves the gate
+          // takes the global value, not the Agent one.
+          if (sql.includes("platform_writer_authority_global")) {
+            return { authority: "D1", phase: "D1_ACTIVE", epoch: 21 };
+          }
           if (sql.includes("platform_writer_authority")) {
             return { authority: "D1", phase: "D1_ACTIVE", epoch: 3 };
           }
@@ -114,7 +121,7 @@ test("referral production switch defaults closed while money gate is open", asyn
   const gate = await resolveMoneyWriteGate(
     { ...env, REFERRAL_WRITE_PRODUCTION_ENABLED: "true" },
     { allowProduction: true, productionFlag: "REFERRAL_WRITE_PRODUCTION_ENABLED" });
-  assert.deepEqual(gate, { mode: "production", epoch: 3 });
+  assert.deepEqual(gate, { mode: "production", epoch: 21 });
 
   const closed = await handleReferralStep(
     request("/v1/internal/referral/settle", "POST", { accountId: "acct" }),
@@ -124,9 +131,9 @@ test("referral production switch defaults closed while money gate is open", asyn
 
 test("referral tick settles due pending reward exactly once", async (t) => {
   const { db } = await setup(t);
-  const first = await runReferralTickIsolated({ db, epoch: 3 });
+  const first = await runReferralTickIsolated({ db, epoch: 21 });
   assert.deepEqual(first, { accrued: 0, settled: 1, failed: 0 });
-  const second = await runReferralTickIsolated({ db, epoch: 3 });
+  const second = await runReferralTickIsolated({ db, epoch: 21 });
   assert.deepEqual(second, { accrued: 0, settled: 0, failed: 0 });
   const lot = await db.prepare(
     "SELECT pending_units, available_units FROM platform_coin_lots WHERE lot_ref='reward_lot1'")
@@ -168,7 +175,7 @@ test("admin settlement rate publishes next policy version, retroactive rejected"
 
 test("admin clawback reverses available reward once, replay idempotent", async (t) => {
   const { env, db } = await setup(t);
-  await runReferralTickIsolated({ db, epoch: 3 });
+  await runReferralTickIsolated({ db, epoch: 21 });
   const clawback = () => handleAdminRewardClawback(
     request("/v1/admin/user-commerce/reward-clawbacks", "POST", {
       accountId: "referrer", coins: "4", reason: "synthetic-test",

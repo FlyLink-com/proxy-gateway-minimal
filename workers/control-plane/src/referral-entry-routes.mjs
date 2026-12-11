@@ -23,7 +23,7 @@
 
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
-import { createEpochFencedD1 } from "./epoch-fenced-d1.mjs";
+import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import { sha256Hex } from "./digests.mjs";
 import { currentReferralPolicy as currentPolicy } from "./referral-policy.mjs";
 import { ReferralRepository } from "./repositories/referral-repository.mjs";
@@ -114,7 +114,7 @@ export async function handleCreateReferralLink(request, env, options) {
     const policy = await currentPolicy(env.CONTROL_DB, at);
     if (!policy) return referralError(503, "referral_policy_unavailable");
     if (!existing) {
-      const fenced = createEpochFencedD1(env.CONTROL_DB, gate.epoch);
+      const fenced = createEpochFencedD1Global(env.CONTROL_DB, gate.epoch);
       await new ReferralRepository(fenced).createProfileIfAbsent({
         accountId, code: randomCode(), now: at,
       });
@@ -156,7 +156,7 @@ export async function handleReferralTouch(request, env, code) {
     const token = randomCode();
     const expiresAt = new Date(
       at.getTime() + policy.attributionDays * 86_400_000).toISOString();
-    const fenced = createEpochFencedD1(env.CONTROL_DB, gate.epoch);
+    const fenced = createEpochFencedD1Global(env.CONTROL_DB, gate.epoch);
     const touched = await new ReferralRepository(fenced).recordTouch({
       tokenDigest: await sha256Hex(token),
       code,

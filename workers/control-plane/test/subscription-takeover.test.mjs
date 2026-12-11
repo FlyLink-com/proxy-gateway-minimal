@@ -213,7 +213,7 @@ test("distribution production gateMode writes without synthetic marker", async (
   // path: drop the fixture marker so production mode is the only way.
   await db.prepare("DELETE FROM checkout_candidate_marker").run().catch(() => {});
   const result = await distributeSubscriptionIsolated({
-    db, epoch: 3, gateMode: "production", accountId: "acct", entitlementId: "ent1",
+    db, epoch: 21, gateMode: "production", accountId: "acct", entitlementId: "ent1",
     nodeRef: "node1", channelRef: "chan1", edgeCredentialRef: "cred1",
     materialDigest: sha256("synthetic-material"),
     idempotencyKey: "distribute-prod-key-0001",
@@ -222,7 +222,7 @@ test("distribution production gateMode writes without synthetic marker", async (
   assert.equal(result.replayed, false);
   // Synthetic mode must now refuse (marker gone).
   await assert.rejects(() => distributeSubscriptionIsolated({
-    db, epoch: 3, gateMode: "synthetic", accountId: "acct", entitlementId: "ent1",
+    db, epoch: 21, gateMode: "synthetic", accountId: "acct", entitlementId: "ent1",
     nodeRef: "node1", channelRef: "chan1", edgeCredentialRef: "cred1",
     materialDigest: sha256("synthetic-material"),
     idempotencyKey: "distribute-synth-key-0002",

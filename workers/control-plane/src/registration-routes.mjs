@@ -17,7 +17,7 @@
 
 import { verifyCognitoAccessToken } from "./cognito-verifier.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
-import { createEpochFencedD1 } from "./epoch-fenced-d1.mjs";
+import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import { sha256Hex } from "./digests.mjs";
 
 const MAX_BODY_BYTES = 4096;
@@ -145,7 +145,7 @@ export async function handleRegistrationProvision(request, env, options) {
       ? await sha256Hex(referralToken)
       : null;
 
-    const fenced = createEpochFencedD1(db, gate.epoch);
+    const fenced = createEpochFencedD1Global(db, gate.epoch);
     const statements = [
       fenced.prepare(
         `INSERT INTO platform_accounts

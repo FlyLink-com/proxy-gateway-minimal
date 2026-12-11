@@ -116,7 +116,7 @@ test("tick: capture -> entitlement -> desired-state applied -> delivered receipt
   const order = await quoteConfirmAndWait(env);
   const calls = [];
   const notifier = { notify: async (input) => { calls.push(input); return { status: "applied" }; } };
-  const summary = await runSchedulerTickIsolated({ db, epoch: 3, notifier });
+  const summary = await runSchedulerTickIsolated({ db, epoch: 21, notifier });
   assert.deepEqual(summary, {
     recoveredHolds: 0, capturesClaimed: 1, capturesProcessed: 1, capturesDeferred: 0,
     commandsClaimed: 1, commandsDelivered: 1, commandsFailed: 0, commandsDeferred: 0,
@@ -141,7 +141,7 @@ test("tick: capture -> entitlement -> desired-state applied -> delivered receipt
   assert.equal(await count(db,
     "SELECT count(*) AS n FROM platform_coin_commerce_order_events WHERE event_type='fulfillment_delivered'"), 1);
 
-  const again = await runSchedulerTickIsolated({ db, epoch: 3, notifier });
+  const again = await runSchedulerTickIsolated({ db, epoch: 21, notifier });
   assert.equal(again.commandsClaimed, 0);
   assert.equal(calls.length, 1);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_entitlements"), 1);
@@ -155,7 +155,7 @@ test("desired-state pending defers without receipt; retry delivers, entitlement 
   const notifier = {
     notify: async () => { calls += 1; return { status: calls === 1 ? "pending" : "applied" }; },
   };
-  const first = await runSchedulerTickIsolated({ db, epoch: 3, notifier });
+  const first = await runSchedulerTickIsolated({ db, epoch: 21, notifier });
   assert.equal(first.commandsDeferred, 1);
   assert.equal(first.commandsDelivered, 0);
   const pending = await db.prepare(
@@ -166,7 +166,7 @@ test("desired-state pending defers without receipt; retry delivers, entitlement 
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_entitlements"), 1);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_coin_commerce_fulfillment_receipts"), 0);
 
-  const second = await runSchedulerTickIsolated({ db, epoch: 3, notifier });
+  const second = await runSchedulerTickIsolated({ db, epoch: 21, notifier });
   assert.equal(second.commandsDelivered, 1);
   assert.equal(calls, 2);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_entitlements"), 1);
@@ -185,8 +185,8 @@ test("concurrent ticks claim the command once (lease CAS), notify once", async (
     },
   };
   const [a, b] = await Promise.all([
-    runSchedulerTickIsolated({ db, epoch: 3, notifier }),
-    runSchedulerTickIsolated({ db, epoch: 3, notifier }),
+    runSchedulerTickIsolated({ db, epoch: 21, notifier }),
+    runSchedulerTickIsolated({ db, epoch: 21, notifier }),
   ]);
   assert.equal(a.commandsDelivered + b.commandsDelivered, 1);
   assert.equal(calls, 1);
@@ -201,8 +201,8 @@ test("duplicate delivery after lease expiry: notify twice, entitlement and recei
   const { env, db } = await setup(t);
   await quoteConfirmAndWait(env);
   // Capture first (no notifier tick leaves the command pending).
-  await runSchedulerTickIsolated({ db, epoch: 3 });
-  const first = await claimNextFulfillmentCommandIsolated({ db, epoch: 3, leaseMs: 60_000 });
+  await runSchedulerTickIsolated({ db, epoch: 21 });
+  const first = await claimNextFulfillmentCommandIsolated({ db, epoch: 21, leaseMs: 60_000 });
   assert.ok(first);
   let calls = 0;
   const applied = { notify: async () => { calls += 1; return { status: "applied" }; } };
@@ -213,17 +213,17 @@ test("duplicate delivery after lease expiry: notify twice, entitlement and recei
       await db.prepare(
         "UPDATE platform_coin_commerce_fulfillment_commands SET lease_until=? WHERE command_ref=?")
         .bind(new Date(Date.now() - 1000).toISOString(), first.commandRef).run();
-      const second = await claimNextFulfillmentCommandIsolated({ db, epoch: 3, leaseMs: 60_000 });
+      const second = await claimNextFulfillmentCommandIsolated({ db, epoch: 21, leaseMs: 60_000 });
       assert.ok(second);
       assert.equal(second.leaseGeneration, first.leaseGeneration + 1);
       const inner = await processFulfillmentCommandIsolated(
-        { db, epoch: 3, command: second, notifier: applied });
+        { db, epoch: 21, command: second, notifier: applied });
       assert.equal(inner.status, "delivered");
       return { status: "applied" };
     },
   };
   const outer = await processFulfillmentCommandIsolated(
-    { db, epoch: 3, command: first, notifier: slowNotifier });
+    { db, epoch: 21, command: first, notifier: slowNotifier });
   assert.equal(outer.status, "delivered"); // readback, not a second effect
   assert.equal(calls, 2);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_entitlements"), 1);
@@ -236,7 +236,7 @@ test("notifier failure fails the command with a safe code and event, no receipt"
   const { env, db } = await setup(t);
   await quoteConfirmAndWait(env);
   const notifier = { notify: async () => { throw Object.assign(new Error("boom"), { code: "edge_down" }); } };
-  const summary = await runSchedulerTickIsolated({ db, epoch: 3, notifier });
+  const summary = await runSchedulerTickIsolated({ db, epoch: 21, notifier });
   assert.equal(summary.commandsFailed, 1);
   const command = await db.prepare(
     "SELECT status,safe_failure_code,lease_token_hash FROM platform_coin_commerce_fulfillment_commands").first();
@@ -271,7 +271,7 @@ test("expired hold recovery releases lots and closes the order exactly once", as
       'alloc_expired1','hold_expired1','paid',1,30,?)`).bind(past),
     db.prepare("UPDATE platform_coin_lots SET available_units=0,held_units=30 WHERE lot_ref='paid'"),
   ]);
-  const summary = await runSchedulerTickIsolated({ db, epoch: 3 });
+  const summary = await runSchedulerTickIsolated({ db, epoch: 21 });
   assert.equal(summary.recoveredHolds, 1);
   const order = await db.prepare(
     "SELECT payment_status FROM platform_coin_commerce_orders WHERE order_ref='order_expired1'").first();
@@ -282,7 +282,7 @@ test("expired hold recovery releases lots and closes the order exactly once", as
   const lot = await db.prepare(
     "SELECT available_units,held_units FROM platform_coin_lots WHERE lot_ref='paid'").first();
   assert.deepEqual([lot.available_units, lot.held_units], [30, 0]);
-  const again = await runSchedulerTickIsolated({ db, epoch: 3 });
+  const again = await runSchedulerTickIsolated({ db, epoch: 21 });
   assert.equal(again.recoveredHolds, 0);
   assert.equal(await count(db,
     "SELECT count(*) AS n FROM platform_coin_operation_receipts WHERE safe_result_code='hold_expired'"), 1);
@@ -291,7 +291,7 @@ test("expired hold recovery releases lots and closes the order exactly once", as
 test("no notifier: tick captures but never claims or fakes delivery; manual route is gated", async (t) => {
   const { env, db } = await setup(t);
   await quoteConfirmAndWait(env);
-  const summary = await runSchedulerTickIsolated({ db, epoch: 3 });
+  const summary = await runSchedulerTickIsolated({ db, epoch: 21 });
   assert.equal(summary.capturesProcessed, 1);
   assert.equal(summary.fulfillmentSkippedNoNotifier, true);
   assert.equal(summary.commandsClaimed, 0);
@@ -318,7 +318,7 @@ test("isolation marker off: tick fails closed with zero writes", async (t) => {
   await quoteConfirmAndWait(env);
   await db.prepare("UPDATE checkout_candidate_marker SET mode='off' WHERE singleton=1").run();
   await assert.rejects(
-    runSchedulerTickIsolated({ db, epoch: 3, notifier: { notify: async () => ({ status: "applied" }) } }),
+    runSchedulerTickIsolated({ db, epoch: 21, notifier: { notify: async () => ({ status: "applied" }) } }),
     /checkout_isolation_required/);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_coin_commerce_fulfillment_commands"), 0);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_entitlements"), 0);
@@ -329,7 +329,7 @@ test("isolation marker off: tick fails closed with zero writes", async (t) => {
 test("subscription_plan command delivers monthly entitlement via effect notifier", async (t) => {
   const { env, db } = await setup(t);
   await quoteConfirmAndWait(env);
-  const captureOnly = await runSchedulerTickIsolated({ db, epoch: 3 });
+  const captureOnly = await runSchedulerTickIsolated({ db, epoch: 21 });
   assert.equal(captureOnly.capturesProcessed, 1);
   // Re-shape the captured command into a captured monthly plan order
   // (50 GB / 30 days), the production shape that stayed pending.
@@ -340,7 +340,7 @@ test("subscription_plan command delivers monthly entitlement via effect notifier
         monthlyTrafficGb: 50, trafficGb: null, neverExpires: false },
     })).run();
   const summary = await runSchedulerTickIsolated(
-    { db, epoch: 3, notifier: entitlementEffectNotifier });
+    { db, epoch: 21, notifier: entitlementEffectNotifier });
   assert.equal(summary.commandsClaimed, 1);
   assert.equal(summary.commandsDelivered, 1);
   const entitlement = await db.prepare("SELECT * FROM platform_entitlements").first();
@@ -397,7 +397,7 @@ test("monthly bought on annual queues behind it; promotion rebinds after annual 
       .bind(now.toISOString(), now.toISOString()),
   ]);
   await quoteConfirmAndWait(env);
-  await runSchedulerTickIsolated({ db, epoch: 3 });
+  await runSchedulerTickIsolated({ db, epoch: 21 });
   await db.prepare(`UPDATE platform_coin_commerce_fulfillment_commands
     SET payload_json=?`).bind(JSON.stringify({
       offerVersionRef: "offerv2",
@@ -405,7 +405,7 @@ test("monthly bought on annual queues behind it; promotion rebinds after annual 
         monthlyTrafficGb: 50, trafficGb: null, neverExpires: false },
     })).run();
   const summary = await runSchedulerTickIsolated(
-    { db, epoch: 3, notifier: entitlementEffectNotifier });
+    { db, epoch: 21, notifier: entitlementEffectNotifier });
   assert.equal(summary.commandsDelivered, 1);
   assert.equal(summary.entitlementsPromoted, 0);
   const monthly = await db.prepare(
@@ -424,7 +424,7 @@ test("monthly bought on annual queues behind it; promotion rebinds after annual 
       .bind(past, future, monthly.id),
   ]);
   const promoted = await runSchedulerTickIsolated(
-    { db, epoch: 3, notifier: entitlementEffectNotifier });
+    { db, epoch: 21, notifier: entitlementEffectNotifier });
   assert.equal(promoted.entitlementsPromoted, 1);
   const req = await db.prepare(
     "SELECT entitlement_ref,valid_until FROM platform_portal_access_requests").first();
@@ -436,6 +436,6 @@ test("monthly bought on annual queues behind it; promotion rebinds after annual 
   assert.equal(rollup.entitlement_id, monthly.id);
   assert.equal(rollup.cycle_baseline_total_bytes, 300);
   const again = await runSchedulerTickIsolated(
-    { db, epoch: 3, notifier: entitlementEffectNotifier });
+    { db, epoch: 21, notifier: entitlementEffectNotifier });
   assert.equal(again.entitlementsPromoted, 0);
 });

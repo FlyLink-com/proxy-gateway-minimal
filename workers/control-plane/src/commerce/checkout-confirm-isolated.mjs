@@ -2,8 +2,8 @@
 import {PLAN50,readPlan50RenewalGuard} from "./checkout-plan50-scope.mjs";
 import {readL1QuoteAuthority} from "./checkout-l1-authority.mjs";
 import {createHmac} from "node:crypto";
-import {createEpochFencedD1} from "../epoch-fenced-d1.mjs";
-import {WriterAuthorityRepository, WriterAuthorityError} from "../writer-authority.mjs";
+import {createEpochFencedD1Global} from "../epoch-fenced-d1.mjs";
+import {WriterAuthorityGlobalRepository, WriterAuthorityGlobalError} from "../writer-authority-global.mjs";
 import {assertGateMarker, markerGuardSql} from "../business-write-gate.mjs";
 import {readCheckoutLotPlan} from "./checkout-lot-parity.mjs";
 import {projectDataPackQuote} from "./checkout-quote-parity.mjs";
@@ -38,7 +38,7 @@ export async function confirmCheckoutIsolated({db,epoch,accountId,quoteRef,idemp
   ({accountId,quoteRef}=normalizeConfirmOrderRequest({accountId,quoteRef}));
   if(actor?.accountId!==accountId||actor?.type!=="portal_user")reject("checkout_actor_denied");
   if(typeof idempotencyKey!=="string"||!/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey))reject("invalid_idempotency_key");
-  await new WriterAuthorityRepository(db).assertWritable(epoch);
+  await new WriterAuthorityGlobalRepository(db).assertWritableGlobal(epoch);
   const scope="portal:"+accountId;
   const keys=receiptCodec ? await receiptCodec.commerce(scope,idempotencyKey)
     : {write:keyDigest("confirm_order",idempotencyKey),read:[keyDigest("confirm_order",idempotencyKey)]};
@@ -115,7 +115,7 @@ export async function confirmCheckoutIsolated({db,epoch,accountId,quoteRef,idemp
   });
   const walletKey=receiptCodec ? await receiptCodec.wallet(scope,holdOperationRef)
     : keyDigest("create_coin_hold",holdOperationRef);
-  const f=createEpochFencedD1(db,epoch);
+  const f=createEpochFencedD1Global(db,epoch);
   const s=(sql,...args)=>f.prepare(sql).bind(...args);
   const statements=[
     s(`INSERT INTO platform_coin_commerce_operation_receipts(operation_ref,account_id,actor_scope,
@@ -176,7 +176,7 @@ export async function confirmCheckoutIsolated({db,epoch,accountId,quoteRef,idemp
   ];
   try { await f.batch(statements); }
   catch (e) {
-    if(e instanceof WriterAuthorityError)throw e;
+    if(e instanceof WriterAuthorityGlobalError)throw e;
     const completed=await readback(true);
     if(completed)return completed;
     reject("checkout_not_confirmed");

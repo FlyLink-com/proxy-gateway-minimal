@@ -23,8 +23,8 @@
 // not a payment provider integration.
 
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
-import { WriterAuthorityRepository, WriterAuthorityError } from "../writer-authority.mjs";
+import { createEpochFencedD1Global } from "../epoch-fenced-d1.mjs";
+import { WriterAuthorityGlobalRepository, WriterAuthorityGlobalError } from "../writer-authority-global.mjs";
 import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import { CommerceRepository } from "../repositories/commerce-repository.mjs";
 import { WalletRepository } from "../repositories/wallet-repository.mjs";
@@ -97,7 +97,7 @@ const attemptRefFor = (orderRef) =>
 async function assertIsolated(db, epoch, gateMode = "synthetic") {
   try { await assertGateMarker(db, gateMode); }
   catch (error) { reject(error?.code ?? "checkout_isolation_required"); }
-  await new WriterAuthorityRepository(db).assertWritable(epoch);
+  await new WriterAuthorityGlobalRepository(db).assertWritableGlobal(epoch);
 }
 
 function identityGuard(identity, accountId) {
@@ -172,7 +172,7 @@ async function obtainEntryAndMarkReady({
   if (!entry || typeof entry.url !== "string" || !entry.url.startsWith("https://")) {
     reject("recharge_order_not_created");
   }
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const acceptedAt = new Date().toISOString();
   // next_action trio stays NULL: the entry URL is transient (never
   // stored), and the receipts CHECK requires type/url/expires to be
@@ -263,7 +263,7 @@ export async function createRechargeOrderIsolated({
   const at = new Date().toISOString();
   const expiresAt = new Date(Date.now() + 900_000).toISOString();
   const paymentOrderRef = ref("payorder");
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -290,7 +290,7 @@ export async function createRechargeOrderIsolated({
         expiresAt, at, at),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       `SELECT * FROM platform_payment_orders WHERE account_id=?
          AND create_idempotency_key_digest IN (SELECT value FROM json_each(?))`)
@@ -415,7 +415,7 @@ export async function acceptRechargeCallbackIsolated({
   const wallet = await walletOf(db, order.account_id);
   const at = new Date().toISOString();
   const settlementRef = "payment_settlement_" + digest("settlement", dedupeRaw).slice(0, 32);
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   const credit = new WalletRepository(db).buildCreditStatements({
     wallet, coinType: "paid_coins", amountUnits: order.expected_paid_coin_units,
@@ -471,7 +471,7 @@ export async function acceptRechargeCallbackIsolated({
         fact.providerOrderRef, at, paymentOrderRef),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       `SELECT * FROM platform_payment_receipts
          WHERE event_dedupe_key_digest IN (SELECT value FROM json_each(?))`)
@@ -506,7 +506,7 @@ export async function accrueReferralIsolated({ db, epoch, accountId, gateMode = 
   const at = new Date().toISOString();
   const sourceRef = "referral_origin_" + digest("referral_origin", accountId).slice(0, 32);
   if (!policy) {
-    const f = createEpochFencedD1(db, epoch);
+    const f = createEpochFencedD1Global(db, epoch);
     await new ReferralRepository(f).recordPolicyMissingAccrual({
       accountId,
       paidLotRef: first.paidLotRef,
@@ -527,7 +527,7 @@ export async function accrueReferralIsolated({ db, epoch, accountId, gateMode = 
   const referrerWallet = await walletOf(db, binding.referrerId);
   const confirmationAt = new Date(
     Date.parse(first.updatedAt) + (parsed.confirmationDays ?? 0) * 86_400_000).toISOString();
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   const credit = new WalletRepository(db).buildCreditStatements({
     wallet: referrerWallet, coinType: "reward_coins", amountUnits: rewardUnits,
@@ -565,7 +565,7 @@ export async function accrueReferralIsolated({ db, epoch, accountId, gateMode = 
       ...accrual.statements.map(({ sql, args }) => s(sql, ...args)),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       "SELECT * FROM platform_referral_accruals WHERE account_id=?")
       .bind(accountId).first();
@@ -598,7 +598,7 @@ export async function settleReferralIsolated({ db, epoch, accountId, gateMode = 
   if (!lot || lot.pending_units < release) reject("referral_settle_reconciliation_required");
   const at = new Date().toISOString();
   const operationRef = ref("walletop");
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -639,7 +639,7 @@ export async function settleReferralIsolated({ db, epoch, accountId, gateMode = 
         accountId, digest("referral_event", "confirm:" + accountId), at),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       "SELECT status FROM platform_referral_accruals WHERE account_id=?")
       .bind(accountId).first();
@@ -686,7 +686,7 @@ export async function reverseReferralForRefundIsolated({
   const operationRef = ref("walletop");
   const newReversed = accrual.reversed_units + difference;
   const newStatus = newReversed >= accrual.reward_units ? "reversed" : accrual.status;
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   const ledger = (operation, amount) => amount > 0 ? [s(
     `INSERT INTO platform_coin_ledger_entries(entry_ref,operation_ref,wallet_ref,lot_ref,
@@ -730,7 +730,7 @@ export async function reverseReferralForRefundIsolated({
         observationRef, accountId, digest("referral_event", observationRef), at),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       "SELECT * FROM platform_referral_accruals WHERE account_id=?")
       .bind(accountId).first();
@@ -780,7 +780,7 @@ export async function publishReferralPolicyIsolated({
     rateBps,
   };
   const json = JSON.stringify(next);
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -793,7 +793,7 @@ export async function publishReferralPolicyIsolated({
         next.policyRef, next.version),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     reject("referral_policy_conflict");
   }
   return { policyRef: next.policyRef, version: next.version, effectiveAt, rateBps };
@@ -851,7 +851,7 @@ export async function clawbackReferralRewardIsolated({
   const wallet = await walletOf(db, accountId);
   const at = new Date().toISOString();
   const operationRef = ref("walletop");
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -893,7 +893,7 @@ export async function clawbackReferralRewardIsolated({
         clawbackRef, accountId, eventDigest, at),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       `SELECT digest FROM platform_referral_events
         WHERE event_ref=? AND kind='admin_reward_clawback'`)
@@ -1003,7 +1003,7 @@ export async function refundCapturedOrderIsolated({
   const at = new Date().toISOString();
   const refundRef = ref("refund");
   const operationRef = ref("walletop");
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -1050,7 +1050,7 @@ export async function refundCapturedOrderIsolated({
          WHERE id=? AND status='active'`, at, entitlement.id)] : []),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       `SELECT * FROM platform_coin_commerce_refunds
         WHERE idempotency_key_digest IN (SELECT value FROM json_each(?))`)

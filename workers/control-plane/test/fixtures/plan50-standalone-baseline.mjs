@@ -11,7 +11,7 @@ export async function createStandalonePlan50(t) {
   const s=(sql,...args)=>db.prepare(sql).bind(...args);
   const file=rel=>readFileSync(new URL(rel,import.meta.url),"utf8").replace(/^--.*$/gm,"").trim();
   const blocks=rel=>file(rel).split(/\n[ \t]*\n+/).map(x=>x.trim()).filter(Boolean);
-  for(const name of ["0005_writer_authority_guard_slice.sql","0006_writer_authority_insert_guard_slice.sql"]){
+  for(const name of ["0005_writer_authority_guard_slice.sql","0006_writer_authority_insert_guard_slice.sql","0020_writer_authority_global_slice.sql"]){
     const sql=blocks("../../migrations/"+name).flatMap(x=>x.startsWith("CREATE TABLE")?x.split(/;\s*(?=INSERT)/):[x]);
     await db.batch(sql.map(x=>db.prepare(x)));
   }
@@ -20,6 +20,18 @@ export async function createStandalonePlan50(t) {
     .map(x=>db.prepare(x.trim())));
   for(const name of ["rc0001_plan50_receipt_supplements.sql","rc0002_plan50_permits.sql","rc0003_plan50_handoff.sql","rc0004_plan50_order_resource.sql"])
     await db.batch(blocks("../../release-candidate-migrations/"+name).map(x=>db.prepare(x)));
+  // Worker fencing batch 4: the confirm batch is fenced on the GLOBAL
+  // row now (rc0004 follows it), so this DB needs the global row in
+  // the post-takeover shape (FROZEN/20 receipted seed ->
+  // D1_ACTIVE/21). The Agent row stays at its 0005 seed
+  // (BWH_ACTIVE/1); the test advances it to D1_ACTIVE/3 itself.
+  await db.prepare(
+    "INSERT INTO platform_writer_authority_global " +
+    "(singleton, authority, phase, epoch, changed_at, receipt_ref) " +
+    "VALUES (1, 'BWH', 'FROZEN', 20, '2026-12-12T00:00:00.000Z', 'synth-takeover-freeze-20')").run();
+  await db.prepare(
+    "UPDATE platform_writer_authority_global SET phase='D1_ACTIVE', authority='D1', epoch=21, " +
+    "changed_at='2026-12-12T00:00:01.000Z' WHERE singleton=1").run();
   const now=new Date().toISOString(), since=new Date(Date.parse(now)-5000).toISOString(),
     expiry=new Date(Date.parse(now)+3600000).toISOString();
   const seed=()=>db.batch([

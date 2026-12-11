@@ -5,7 +5,7 @@ export async function fixture(t,{bonusLifetimeMs=3600000, secondBonusUnits=8}={}
   const mf=new Miniflare({host:"127.0.0.1",modules:true,script:"export default {}",d1Databases:{DB:"integrated-checkout"},d1Persist:false});
   t.after(()=>mf.dispose());
   const db=await mf.getD1Database("DB");
-  for (const migration of ["0005_writer_authority_guard_slice.sql", "0006_writer_authority_insert_guard_slice.sql"]) {
+  for (const migration of ["0005_writer_authority_guard_slice.sql", "0006_writer_authority_insert_guard_slice.sql", "0020_writer_authority_global_slice.sql"]) {
     const sql=readFileSync(new URL("../../migrations/"+migration,import.meta.url),"utf8");
     for(const group of sql.replace(/^--.*$/gm,"").trim().split(/\n[ \t]*\n+/)) {
       // The two initial tables are followed by their bootstrap INSERT in the
@@ -16,6 +16,19 @@ export async function fixture(t,{bonusLifetimeMs=3600000, secondBonusUnits=8}={}
   }
   await db.prepare("UPDATE platform_writer_authority SET phase='FROZEN',epoch=2").run();
   await db.prepare("UPDATE platform_writer_authority SET phase='D1_ACTIVE',authority='D1',epoch=3").run();
+  // Worker fencing batch 4: the money domain fences on the GLOBAL row
+  // now, so the fixture seeds it in the post-takeover shape
+  // (FROZEN/20 receipted seed -> D1_ACTIVE/21), exactly the batch 3
+  // takeover path. The Agent singleton row above stays D1_ACTIVE/3:
+  // the two epochs are deliberately different (21 vs 3) so a test
+  // that confuses the domains fails instead of passing by accident.
+  await db.prepare(
+    "INSERT INTO platform_writer_authority_global " +
+    "(singleton, authority, phase, epoch, changed_at, receipt_ref) " +
+    "VALUES (1, 'BWH', 'FROZEN', 20, '2026-12-12T00:00:00.000Z', 'synth-takeover-freeze-20')").run();
+  await db.prepare(
+    "UPDATE platform_writer_authority_global SET phase='D1_ACTIVE', authority='D1', epoch=21, " +
+    "changed_at='2026-12-12T00:00:01.000Z' WHERE singleton=1").run();
   const stmts=JSON.parse(readFileSync(new URL("./checkout-synthetic-schema.json",import.meta.url),"utf8"));
   for(const sql of [
     "CREATE TABLE platform_accounts(id TEXT PRIMARY KEY,status TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT '2026-01-01',updated_at TEXT NOT NULL DEFAULT '2026-01-01')",
@@ -66,7 +79,7 @@ export async function fixture(t,{bonusLifetimeMs=3600000, secondBonusUnits=8}={}
         VALUES(?,'wallet',?,?,?,0,?,0,0,0,0,'fixture',?,?,?,?,?,?)`,id,type,"origin_"+id,n,n,id,type==='reward_coins'?'policy':null,type==='reward_coins'?1:null,e,now,now),
     ]),
   ]);
-  const call=(over={})=>confirmCheckoutIsolated({db,epoch:3,accountId:"acct",quoteRef:"quotea",
+  const call=(over={})=>confirmCheckoutIsolated({db,epoch:21,accountId:"acct",quoteRef:"quotea",
     idempotencyKey:"retry-key",actor:{type:"portal_user",accountId:"acct"},...over});
   const state=()=>s(`SELECT
     (SELECT version FROM platform_coin_wallets) AS version,
@@ -79,6 +92,6 @@ export async function fixture(t,{bonusLifetimeMs=3600000, secondBonusUnits=8}={}
     (SELECT count(*) FROM platform_coin_operation_receipts WHERE operation_type='create_coin_hold') AS walletReceipts,
     (SELECT count(*) FROM platform_coin_commerce_order_events) AS events,
     (SELECT count(*) FROM platform_coin_commerce_quotes WHERE status='consumed') AS consumed,
-    (SELECT accepted_epoch FROM platform_writer_gate) AS gate`).first();
+    (SELECT accepted_epoch FROM platform_writer_gate_global) AS gate`).first();
   return {db,call,state,s};
 }
