@@ -41,11 +41,8 @@ async function setup(db) {
     "CREATE TABLE stage2_rehearsal_batches (run_id TEXT NOT NULL REFERENCES stage2_rehearsal_runs(run_id), " +
       "table_name TEXT NOT NULL, batch_index INTEGER NOT NULL, row_count INTEGER NOT NULL, " +
       "last_pk TEXT NOT NULL, batch_digest TEXT NOT NULL, PRIMARY KEY(run_id,table_name,batch_index))",
-    "CREATE TABLE platform_entitlements (id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES platform_accounts(id), " +
-      "plan TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('active','expired')), " +
-      "valid_from TEXT NOT NULL,valid_until TEXT NOT NULL,max_artifacts INTEGER NOT NULL, " +
-      "max_devices INTEGER NOT NULL,traffic_limit_bytes INTEGER NOT NULL, " +
-      "created_at TEXT NOT NULL,updated_at TEXT NOT NULL)",
+    // platform_entitlements is provided by the migration chain (0016) via
+    // createWorker; the pre-0016 duplicate CREATE TABLE was removed.
   ];
   for (const sql of ddl) await db.prepare(sql).run();
   await db.prepare(
@@ -178,6 +175,10 @@ test("stage2 absent local sentinel and missing target schema abort with zero wri
   assert.equal(await count(db, "platform_accounts", "WHERE id LIKE 's2s-%'"), 0);
   await db.prepare("CREATE TABLE stage2_local_rehearsal_sentinel(singleton INTEGER PRIMARY KEY,marker TEXT)").run();
   await db.prepare("INSERT INTO stage2_local_rehearsal_sentinel VALUES(1,'local-miniflare-synthetic-only-v1')").run();
+  // The chain (0016) now provides platform_entitlements, so the "missing
+  // target schema" case is simulated by dropping it instead of relying on
+  // createWorker not having the table.
+  await db.prepare("DROP TABLE platform_entitlements").run();
   await assert.rejects(runSyntheticOfflineMigration(db, fixtures()), {
     code: "stage2_target_schema_mismatch",
   });

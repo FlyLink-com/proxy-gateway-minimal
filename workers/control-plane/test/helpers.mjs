@@ -32,8 +32,19 @@ const migrationPaths = [
   fileURLToPath(new URL("../migrations/0007_c1_delta_progress_guard_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0008_cognito_identity_bindings_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0009_subscription_metering_slice.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0010_subscription_runtime_distribution.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0011_admin_cognito_binding_per_surface.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0011_refund_slice.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0012_subscription_credential_materials.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0013_usage_rollup_cycle_baseline.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0014_admin_supply_desired.sql", import.meta.url)),
+  // Stage 2A schema authority (2026-12-11): coin wallet core, commerce
+  // orders, plan50, payment/referral, 0011 verification.
+  fileURLToPath(new URL("../migrations/0015_coin_wallet_core_slice.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0016_commerce_orders_slice.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0017_plan50_slice.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0018_payment_referral_slice.sql", import.meta.url)),
+  fileURLToPath(new URL("../migrations/0019_verify_0011_contents.sql", import.meta.url)),
 ];
 
 // Split a migration file into statements the same way applyMigration does.
