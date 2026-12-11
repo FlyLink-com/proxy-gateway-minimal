@@ -48,6 +48,10 @@ on:
       # P0-1 dependency inversion: shared domain layer imported by both
       # Server and Worker; any change under it must trigger this workflow.
       - "shared/domain/**"
+      # S2-B DAL: the Worker DAL contract tests import the Server SQLite
+      # adapters directly, so a server-only change under the repository
+      # directory must trigger this workflow.
+      - "server/services/platform/repositories/**"
   workflow_dispatch:
 
 permissions:

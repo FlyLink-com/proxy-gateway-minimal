@@ -24,6 +24,16 @@
 // 503. Only the whitelisted routes below are proxied; referral
 // lifecycle steps and internal surfaces are not.
 // Upstream failure is 502, never a BWH retry.
+//
+// Support Center (FL-SUPPORT-CENTER-002, B-05): the three Admin
+// Support writes ride this proxy as an independent kind
+// "support_write" (never "admin_write", never the money-write
+// permission system). They are gated by their own flag
+// PORTAL_SUPPORT_WRITE_ENABLED="true" (default off, independent of
+// the money flag). The BFF forwards only the Cognito Admin Bearer +
+// Idempotency-Key + ingress key; the Worker re-checks the six
+// support.* capabilities itself. The relay maps these origin paths
+// to Worker /v1/admin/support/tickets/* (relay-money-entry.mjs).
 
 export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
   "/api/write/v1/me/checkout/quote": Object.freeze({
@@ -70,6 +80,41 @@ export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
 const REFERRAL_TOUCH_PATH = /^\/api\/write\/v1\/referral\/touch\/[A-Za-z0-9_-]{32}$/;
 const PUBLIC_REFERRAL_PATH = /^\/r\/[A-Za-z0-9_-]{32}$/;
 
+// Support Center Admin writes (B-05): parameterized ticket-id paths,
+// resolved like the referral touch pattern. `action` selects the
+// per-endpoint field whitelist + body validator below.
+const SUPPORT_WRITE_PATH =
+  /^\/api\/write\/v1\/admin\/support\/tickets\/([A-Za-z0-9._:-]{1,128})\/(messages|status|assignment)$/;
+
+export const PORTAL_SUPPORT_WRITE_ROUTES = Object.freeze({
+  messages: Object.freeze({
+    kind: "support_write", method: "POST", action: "messages",
+    fields: ["message"], optionalFields: ["visibility", "version"],
+  }),
+  status: Object.freeze({
+    kind: "support_write", method: "POST", action: "status",
+    fields: ["status", "version"], optionalFields: ["reason", "reasonDetail"],
+  }),
+  assignment: Object.freeze({
+    kind: "support_write", method: "PATCH", action: "assignment",
+    fields: ["assignee", "version"],
+  }),
+});
+
+// Registry template forms (contracts/portal-contract-registry.json
+// writePatterns; {ref} is the ticket-id placeholder).
+export const PORTAL_SUPPORT_WRITE_TEMPLATES = Object.freeze([
+  "/api/write/v1/admin/support/tickets/{ref}/messages",
+  "/api/write/v1/admin/support/tickets/{ref}/status",
+  "/api/write/v1/admin/support/tickets/{ref}/assignment",
+]);
+
+export function resolveSupportWriteRoute(pathname) {
+  const match = SUPPORT_WRITE_PATH.exec(pathname);
+  if (!match) return null;
+  return PORTAL_SUPPORT_WRITE_ROUTES[match[2]];
+}
+
 function resolveRoute(pathname) {
   if (Object.hasOwn(PORTAL_WRITE_PROXY_ROUTES, pathname)) {
     return PORTAL_WRITE_PROXY_ROUTES[pathname];
@@ -77,7 +122,7 @@ function resolveRoute(pathname) {
   if (REFERRAL_TOUCH_PATH.test(pathname) || PUBLIC_REFERRAL_PATH.test(pathname)) {
     return { kind: "referral_touch", method: "GET" };
   }
-  return null;
+  return resolveSupportWriteRoute(pathname);
 }
 
 export function isPortalWriteProxyPath(pathname) {
@@ -117,6 +162,57 @@ function validAdminBody(route, parsed) {
         && /^[A-Za-z0-9._:-]{1,128}$/.test(parsed.idempotencyKey)));
 }
 
+// Support body validator (BFF-side whitelist, mirroring the Worker
+// contract in workers/control-plane/src/support-routes.mjs). The Worker
+// re-validates everything; this layer rejects stray keys at the BFF so
+// they never reach the relay. Money validation above is untouched.
+const SUPPORT_STATUSES = ["OPEN", "IN_PROGRESS", "WAITING_USER", "RESOLVED", "CLOSED"];
+const SUPPORT_CLOSE_REASONS = ["resolved", "duplicate", "invalid", "out_of_scope", "user_requested", "other"];
+
+function validSupportBody(route, parsed) {
+  const keys = Object.keys(parsed).sort();
+  const required = [...route.fields].sort();
+  const optional = route.optionalFields ?? [];
+  const allowed = [...required, ...optional].sort();
+  if (!required.every((key) => keys.includes(key))
+      || !keys.every((key) => allowed.includes(key))) return false;
+  const isPositiveInt = (value) => Number.isSafeInteger(value) && value >= 1;
+  const foldedLength = (value) =>
+    typeof value === "string" ? [...value.replace(/\s+/g, " ").trim()].length : -1;
+  if (route.action === "messages") {
+    const length = foldedLength(parsed.message);
+    if (length < 6 || length > 1200) return false;
+    if (parsed.visibility !== undefined && !["user", "internal"].includes(parsed.visibility)) return false;
+    if (parsed.version !== undefined && !isPositiveInt(parsed.version)) return false;
+    return true;
+  }
+  if (route.action === "assignment") {
+    if (parsed.assignee !== null
+        && (typeof parsed.assignee !== "string"
+          || parsed.assignee.trim().length < 1
+          || parsed.assignee.length > 128)) return false;
+    return isPositiveInt(parsed.version);
+  }
+  // status
+  if (typeof parsed.status !== "string" || !SUPPORT_STATUSES.includes(parsed.status)) return false;
+  if (!isPositiveInt(parsed.version)) return false;
+  if (parsed.status === "CLOSED") {
+    if (typeof parsed.reason !== "string" || !SUPPORT_CLOSE_REASONS.includes(parsed.reason)) return false;
+    if (parsed.reason === "other") {
+      return typeof parsed.reasonDetail === "string"
+        && parsed.reasonDetail.trim().length >= 1
+        && [...parsed.reasonDetail.trim()].length <= 500;
+    }
+    return parsed.reasonDetail === undefined || parsed.reasonDetail === null;
+  }
+  if (parsed.reason !== undefined && parsed.reason !== null) {
+    if (typeof parsed.reason !== "string"
+        || parsed.reason.trim().length < 1
+        || [...parsed.reason.trim()].length > 500) return false;
+  }
+  return parsed.reasonDetail === undefined || parsed.reasonDetail === null;
+}
+
 export function createPortalWriteProxyHandler({
   env = process.env,
   fetchImpl = fetch,
@@ -133,8 +229,15 @@ export function createPortalWriteProxyHandler({
       return;
     }
     const ingressKey = env.PORTAL_WRITE_RELAY_INGRESS_KEY || "";
-    if (env.PORTAL_MONEY_WRITE_ENABLED !== "true" || !ingressKey) {
-      sendJson(res, 503, { error: "write_proxy_not_configured" });
+    // Support writes have their own flag, independent of the money flag.
+    const supportWrite = route.kind === "support_write";
+    const enabled = supportWrite
+      ? env.PORTAL_SUPPORT_WRITE_ENABLED === "true"
+      : env.PORTAL_MONEY_WRITE_ENABLED === "true";
+    if (!enabled || !ingressKey) {
+      sendJson(res, 503, {
+        error: supportWrite ? "support_write_proxy_not_configured" : "write_proxy_not_configured",
+      });
       return;
     }
     const relayOrigin = env.PORTAL_WRITE_RELAY_ORIGIN || DEFAULT_RELAY_ORIGIN;
@@ -146,7 +249,23 @@ export function createPortalWriteProxyHandler({
         if (typeof value === "string" && value) upstreamHeaders[name] = value;
       }
     } else {
-      if (route.kind === "admin_write") {
+      if (route.kind === "support_write") {
+        // Support Admin write: Cognito Admin Bearer + Idempotency-Key
+        // only. No Origin, no session cookie — the Worker verifies the
+        // Bearer against the Admin pool and re-checks capabilities.
+        const authorization = req.headers?.authorization || "";
+        if (!/^Bearer [A-Za-z0-9._-]+$/.test(authorization)) {
+          sendJson(res, 401, { error: "unauthorized" });
+          return;
+        }
+        const idempotencyKey = req.headers?.["idempotency-key"] || "";
+        if (!IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
+          sendJson(res, 400, { error: "invalid_idempotency_key" });
+          return;
+        }
+        upstreamHeaders.authorization = authorization;
+        upstreamHeaders["idempotency-key"] = idempotencyKey;
+      } else if (route.kind === "admin_write") {
         const authorization = req.headers?.authorization || "";
         if (!/^Bearer [A-Za-z0-9._-]+$/.test(authorization)) {
           sendJson(res, 401, { error: "unauthorized" });
@@ -192,8 +311,11 @@ export function createPortalWriteProxyHandler({
         sendJson(res, 400, { error: "invalid_body" });
         return;
       }
-      if (route.kind === "admin_write") {
-        if (!validAdminBody(route, parsed)) {
+      if (route.kind === "admin_write" || route.kind === "support_write") {
+        const valid = route.kind === "support_write"
+          ? validSupportBody(route, parsed)
+          : validAdminBody(route, parsed);
+        if (!valid) {
           sendJson(res, 400, { error: "invalid_body" });
           return;
         }

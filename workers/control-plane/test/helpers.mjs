@@ -45,6 +45,16 @@ const migrationPaths = [
   fileURLToPath(new URL("../migrations/0017_plan50_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0018_payment_referral_slice.sql", import.meta.url)),
   fileURLToPath(new URL("../migrations/0019_verify_0011_contents.sql", import.meta.url)),
+  // 0015 Support Center slice (FL-SUPPORT-CENTER-002, B-03 path A):
+  // the single source of truth is the explicit-directory file, NOT a
+  // copy under migrations/ (no duplicate to drift). The harness reads
+  // it from migrations-staging-explicit-only/ so the migration test
+  // pins the exact Staging-application list. Note the number 0015 is
+  // reused across directories (migrations/0015 is the coin wallet
+  // core slice); the two files are distinct paths and both are
+  // applied. Staging application itself still needs B-02/B-03
+  // verification + approval and is NOT done by this change.
+  fileURLToPath(new URL("../migrations-staging-explicit-only/0015_support_requests_slice.sql", import.meta.url)),
   // Worker fencing batch 1 (2026-12-12): global authority domain, parallel
   // to the Agent domain in 0005/0006. No authority seed row in this batch.
   fileURLToPath(new URL("../migrations/0020_writer_authority_global_slice.sql", import.meta.url)),
