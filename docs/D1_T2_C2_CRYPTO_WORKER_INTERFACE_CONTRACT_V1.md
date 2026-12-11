@@ -148,7 +148,7 @@ Added:
 - workers/crypto/src/index.mjs
 - workers/crypto/wrangler.crypto.jsonc
 - workers/crypto/README.md
-- server/tests/d1-t2-crypto-worker.test.mjs
+- workers/crypto/test/d1-t2-crypto-worker.test.mjs
 
 Updated the shared security primitive with digest-only PII candidate generation and verification so raw PII never needs to cross the Worker request boundary.
 

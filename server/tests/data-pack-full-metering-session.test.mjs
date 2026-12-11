@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { packFixture, CHANNELS, NOW } from "./full-metering-data-pack-bindings.fixture.mjs";
-import { createFileBackedEdgeCredentialMaterialStore } from "../services/edge/credential-material-store.mjs";
+import { createFileBackedEdgeCredentialMaterialStore } from "../../shared/edge-node/credential-material-store.mjs";
 import { fullMeteringRuntimeFingerprint } from "../../scripts/lib/full-metering-source-driver.mjs";
 
 async function fixture(t) {

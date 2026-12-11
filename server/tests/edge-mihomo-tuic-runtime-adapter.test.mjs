@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildCredentialReconciliationApplyPlan } from "../services/edge/credential-reconciliation-gateway.mjs";
-import { createMihomoTuicExplicitRestartAdapter } from "../services/edge/mihomo-tuic-runtime-adapter.mjs";
+import { createMihomoTuicExplicitRestartAdapter } from "../../shared/edge-node/mihomo-tuic-runtime-adapter.mjs";
 
 function reconciliationState() {
   return {
