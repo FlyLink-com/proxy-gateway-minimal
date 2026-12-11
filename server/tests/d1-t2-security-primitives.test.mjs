@@ -22,7 +22,7 @@ import {
   verifyD1PiiDigestEnvelope,
   verifyD1PiiDigestEnvelopeFromDigest,
   verifyD1ProviderEventEnvelope
-} from "../services/platform/d1-t2-security-primitives.mjs";
+} from "../../shared/domain/security/d1-t2-security-primitives.mjs";
 // Synthetic RFC 6238 demo TOTP secret, built at runtime so the literal
 // never appears in source (GitHub Push Protection flags it as a secret).
 const DEMO_TOTP_SECRET = ["JBSW", "Y3DP", "EHPK", "3PXP"].join("");

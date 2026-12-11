@@ -3,7 +3,7 @@ import test from "node:test";
 import {
   createPortalTotpSecretProtector,
   createPortalTotpVerifier
-} from "../services/platform/portal-totp-verifier.mjs";
+} from "../../shared/domain/security/portal-totp-verifier.mjs";
 // Synthetic RFC 6238 demo TOTP secret, built at runtime so the literal
 // never appears in source (GitHub Push Protection flags it as a secret).
 const DEMO_TOTP_SECRET = ["JBSW", "Y3DP", "EHPK", "3PXP"].join("");

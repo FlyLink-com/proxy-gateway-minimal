@@ -8,7 +8,7 @@ import {
   planSwitchTierForOfferVersionRef,
   precheckPlanSwitchAccount
 } from "./coin-commerce-plan-switch-policy.mjs";
-import { usageCycleForBinding } from "./usage-billing-cycle.mjs";
+import { usageCycleForBinding } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 
 function isoMs(value) {
   if (typeof value !== "string") return null;

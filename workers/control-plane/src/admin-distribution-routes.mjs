@@ -30,7 +30,7 @@ import { createEpochFencedD1 } from "./epoch-fenced-d1.mjs";
 import { classifyAuthorityBatchFailure } from "./writer-authority.mjs";
 import { sha256Hex } from "./digests.mjs";
 import { createPortalTotpSecretProtector } from
-  "../../../server/services/platform/portal-totp-verifier.mjs";
+  "../../../shared/domain/security/portal-totp-verifier.mjs";
 import {
   decorateThirdPartyServers, safeThirdPartyDisplayLabel,
 } from "../../../server/services/platform/third-party-subscription-render.mjs";

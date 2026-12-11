@@ -7,7 +7,7 @@ import {deriveCommerceOperationRefs,canonicalCommerceRequestDigest}
   from "../../../../shared/domain/commerce/coin-commerce-domain.mjs";
 import {canonicalWalletRequestDigest} from "../../../../shared/domain/commerce/coin-wallet-domain.mjs";
 import {createD1IdempotencyEnvelope,createD1IdempotencyLookupCandidates}
-  from "../../../../server/services/platform/d1-t2-security-primitives.mjs";
+  from "../../../../shared/domain/security/d1-t2-security-primitives.mjs";
 
 const utc="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 const newRef=p=>p+"_"+crypto.randomUUID().replaceAll("-","");

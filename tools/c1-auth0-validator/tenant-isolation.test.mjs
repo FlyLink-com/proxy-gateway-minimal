@@ -11,7 +11,7 @@ import {
 } from "../../server/services/platform/d1-t2-identity-boundary.mjs";
 import {
   createD1KeyRing, createD1TotpSecretProtector, reencryptLegacyD1TotpV2, assertDistinctD1KeyRingSet
-} from "../../server/services/platform/d1-t2-security-primitives.mjs";
+} from "../../shared/domain/security/d1-t2-security-primitives.mjs";
 
 const NOW = 1794000000000;
 const PORTAL = SURFACES.portal.issuerRef;

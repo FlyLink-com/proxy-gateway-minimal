@@ -4,7 +4,7 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import { createSqliteSubscriptionControlStore } from "../services/platform/subscription-control-db.mjs";
 import { COIN_COMMERCE_DATA_PACK_CANDIDATES } from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
-import { DATA_PACK_TECHNICAL_VALID_UNTIL } from "../services/platform/usage-billing-cycle.mjs";
+import { DATA_PACK_TECHNICAL_VALID_UNTIL } from "../../shared/domain/billing/usage-billing-cycle.mjs";
 import { resolveThirdPartyPlanIdForTenant } from "../services/platform/third-party-subscription-tier.mjs";
 
 const FROM = "2026-10-01T00:00:00.000Z";

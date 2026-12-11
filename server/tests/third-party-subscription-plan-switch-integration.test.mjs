@@ -13,7 +13,7 @@ import { applyPlanSwitchMigrations, PLAN_SWITCH_MIGRATIONS, REQUIRED_PLAN_SWITCH
 import { applyDueScheduledPlanSwitches, createPlanSwitchReader } from "../services/platform/coin-commerce-plan-switch-runtime.mjs";
 import { applyCoinWalletMigrations, COIN_WALLET_MIGRATIONS, REQUIRED_COIN_WALLET_MIGRATION_ID } from "../services/platform/coin-wallet-migrations.mjs";
 import { createSqliteSubscriptionControlStore } from "../services/platform/subscription-control-db.mjs";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 import { applyThirdPartySubscriptionMigrations, REQUIRED_THIRD_PARTY_SUBSCRIPTION_DDL_CHECKSUM, REQUIRED_THIRD_PARTY_SUBSCRIPTION_MIGRATION_ID } from "../services/platform/third-party-subscription-migrations.mjs";
 import { createSqliteThirdPartySubscriptionStore } from "../services/platform/third-party-subscription-store.mjs";
 import { createSubscriptionCore } from "../services/subscriptions/core.mjs";

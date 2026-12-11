@@ -26,7 +26,7 @@ import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { createEpochFencedD1 } from "./epoch-fenced-d1.mjs";
 import { isWriteAuthorized } from "./auth.mjs";
 import { createPortalTotpSecretProtector } from
-  "../../../server/services/platform/portal-totp-verifier.mjs";
+  "../../../shared/domain/security/portal-totp-verifier.mjs";
 
 const MAX_BODY_BYTES = 4096;
 const REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;

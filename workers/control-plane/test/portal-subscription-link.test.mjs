@@ -201,7 +201,7 @@ test("portal reset rotates node credential material and blocks old", async (t) =
     "../migrations/0012_subscription_credential_materials.sql", import.meta.url), "utf8");
   await db.batch(splitMigrationStatements(sql).map((x) => db.prepare(x)));
   const { createPortalTotpSecretProtector } = await import(
-    "../../../server/services/platform/portal-totp-verifier.mjs");
+    "../../../shared/domain/security/portal-totp-verifier.mjs");
   const key = "ab".repeat(32);
   const protector = createPortalTotpSecretProtector({ key });
   const now = new Date().toISOString();
@@ -276,7 +276,7 @@ test("retro-rotate covers pre-rotation resets once, owned channels only", async 
     "../migrations/0012_subscription_credential_materials.sql", import.meta.url), "utf8");
   await db.batch(splitMigrationStatements(sql).map((x) => db.prepare(x)));
   const { createPortalTotpSecretProtector } = await import(
-    "../../../server/services/platform/portal-totp-verifier.mjs");
+    "../../../shared/domain/security/portal-totp-verifier.mjs");
   const key = "cd".repeat(32);
   const protector = createPortalTotpSecretProtector({ key });
   const old = "2026-12-09T15:00:00.000Z";
@@ -340,7 +340,7 @@ test("portal reset rotates material across all tenant requests", async (t) => {
     "../migrations/0012_subscription_credential_materials.sql", import.meta.url), "utf8");
   await db.batch(splitMigrationStatements(sql).map((x) => db.prepare(x)));
   const { createPortalTotpSecretProtector } = await import(
-    "../../../server/services/platform/portal-totp-verifier.mjs");
+    "../../../shared/domain/security/portal-totp-verifier.mjs");
   const key = "ef".repeat(32);
   const protector = createPortalTotpSecretProtector({ key });
   const now = new Date().toISOString();

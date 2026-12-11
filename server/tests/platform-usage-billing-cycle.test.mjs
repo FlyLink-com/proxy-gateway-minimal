@@ -5,7 +5,7 @@ import {
   isQuotaRolloverManagedBinding,
   usageCycleForBinding,
   usageCycleFiltersForBinding
-} from "../services/platform/usage-billing-cycle.mjs";
+} from "../../shared/domain/billing/usage-billing-cycle.mjs";
 
 test("a single 30-day Coins entitlement stays in one fixed-duration quota cycle across February", () => {
   const binding = {
@@ -133,7 +133,7 @@ test("default-off deployment preserves existing monthly anniversary handling for
 
 test("rollup cycle baseline: monthly refresh without deleting cumulative history", async () => {
   const { cycleUsageFromRollup, rollupCycleBaselineForWrite } = await import(
-    "../services/platform/usage-billing-cycle.mjs");
+    "../../shared/domain/billing/usage-billing-cycle.mjs");
   const binding = {
     plan: "yearly",
     validFrom: "2026-09-05T00:00:00.000Z",

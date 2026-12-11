@@ -45,7 +45,7 @@ import {
 import { createSqliteCoinCommerceStore } from "../services/platform/coin-commerce-store.mjs";
 import { applyPaymentStoreMigrations } from "../services/platform/payment-store-migrations.mjs";
 import { buildSubscriptionUsageMonitor } from "../services/platform/subscription-usage-monitor.mjs";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 
 function fakeSubscriptionStore(overrides = {}) {
   return {

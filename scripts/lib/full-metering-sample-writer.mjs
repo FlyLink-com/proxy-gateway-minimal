@@ -1,5 +1,5 @@
 import { fullMeteringDigest } from "./full-metering-journal.mjs";
-import { usageCycleForBinding } from "../../server/services/platform/usage-billing-cycle.mjs";
+import { usageCycleForBinding } from "../../shared/domain/billing/usage-billing-cycle.mjs";
 import { fullMeteringChannels, FULL_METERING_SCOPE, LOCAL_METERING_SCOPE } from "./full-metering-scope.mjs";
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
