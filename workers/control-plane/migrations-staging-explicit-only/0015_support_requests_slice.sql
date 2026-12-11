@@ -1,6 +1,6 @@
 -- 0015_support_requests_slice.sql (DRAFT — FL-SUPPORT-CENTER-002, 2026-12-11)
 -- Support Center slice: tickets / messages / events / attachments / outbox / rate limits.
--- 草稿状态：未提交、未合并、未应用到任何环境（本地 / Staging / 生产均未应用）。
+-- 草稿状态：已提交为 PR #1097（Draft，未合并）、未应用到任何环境（本地 / Staging / 生产均未应用）。
 -- 位置：独立检出 ~/workspace/pgm-lanes/worker-cognito-verifier/support-center-phase1/repo
 --   下 workers/control-plane/migrations-staging-explicit-only/（路径 A 显式目录草稿）。
 --   不得把本文件直接复制进 workers/control-plane/migrations/；Staging 应用须先完成

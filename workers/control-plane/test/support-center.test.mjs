@@ -578,9 +578,7 @@ test("T-08/T-13 internal notes: user surface never sees them; counts exclude the
   assert.equal(before.status, 200);
   assert.equal(before.json.messages.length, 1);
   const beforeLength = before.json.request.messageLength;
-  const beforeCount = before.json.request.messageLength; // summary length, not count
   assert.ok(beforeLength > 0);
-  void beforeCount;
   const note = await adminReply(ticketId, { jwt: AGENT2_JWT(), message: "内部备注：该用户上月同类问题一次。", visibility: "internal" });
   assert.equal(note.status, 201);
   // User list/detail still show only the one visible message, and the
@@ -840,7 +838,7 @@ test("T-16 restart persistence: a ticket written before a Miniflare restart is s
   await applyMigration(db1);
   // The write gate requires D1/D1_ACTIVE authority (currentWritableEpoch);
   // migrations alone leave the BWH_ACTIVE default, so apply the same
-  // synthetic fixture createWorker() uses: BWH_ACTIVE -> FROZEN -> 
+  // synthetic fixture createWorker() uses: BWH_ACTIVE -> FROZEN ->
   // D1_ACTIVE in two steps (the authority trigger denies a direct jump).
   await db1
     .prepare(

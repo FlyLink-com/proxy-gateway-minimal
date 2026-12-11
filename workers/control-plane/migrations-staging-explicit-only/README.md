@@ -1,8 +1,8 @@
 # migrations-staging-explicit-only/ — DRAFT（FL-SUPPORT-CENTER-002，2026-12-11）
 
-状态：**草稿目录，未提交、未合并、未应用到任何环境。**
+状态：**草稿目录，已提交为 PR #1097（Draft，未合并）、未应用到任何环境。**
 位置：独立检出 `support-center-phase1/repo/workers/control-plane/migrations-staging-explicit-only/`。
-基线：主干 `1b1022c6ac427bb6cc1a777ef56cd3ebb1ba10da`（检出 `git status` 除本目录两个未跟踪草稿文件外干净）。
+基底：主干 `ea665bb205722ca6ce3cda57a099888e09ef8672`（PR #1097 分支基底；`1b1022c6` 为其祖先，即写草稿时的主干）。
 
 ## 为什么是这个目录
 
@@ -43,6 +43,6 @@
 
 ## 未做的事
 
-- 未提交、未合并、未建 PR；未改 `wrangler.staging.jsonc`、`policy.json`、`check.mjs`；
+- 已提交为 PR #1097（Draft，未合并）；未改 `wrangler.staging.jsonc`、`policy.json`、`check.mjs`；
 - 未在 Staging D1 应用 0015；未在任何远程库建表；未碰生产库。
 - Staging 实际应用须先完成 B-02、B-03 核验和批准（裁决 §四）。
