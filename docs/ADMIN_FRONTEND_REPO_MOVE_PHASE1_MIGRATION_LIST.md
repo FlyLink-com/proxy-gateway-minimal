@@ -60,7 +60,7 @@
 
 ## 5. Phase 2 清理准备（本轮已做，供 Phase 3 复用）
 
-- **密钥扫描（gitleaks 8.28.0）**：快照整树（fix 尖）7 命中、主仓 `admin/` 整树 5 命中、快照 git 全历史（2 提交）7 命中，**全部 adjudicated 为误报，无真实密钥**：(a) `ADMIN_FIGMA_FILE_KEY`（`oZuKNtGPhP6oOQ0MSzpfvn`）是 Figma 文件公开 key，用于拼 `figma.com/design/` 链接；(b) `portal-current-resource-client.test.ts` 内的 4 处 UUID 是测试固件里的合成 `idempotencyKey`；(c) `verify-admin-build.mjs` 内的 `-----BEGIN PRIVATE KEY-----` 等 7 串是 `PRIVATE_KEY_MARKERS` 拒检清单的字面量（校验构建产物是否含有私钥，找到即判失败），主仓版脚本同样含有该清单。**无须轮换。** 主仓 `admin/` 全历史（347 提交）扫描进行中，收据定稿前补结论；若有命中，处理方式同上逐条 adjudicate，发现真实密钥先报轮换、不搬。
+- **密钥扫描（gitleaks 8.28.0）**：快照整树（fix 尖）7 命中、主仓 `admin/` 整树 5 命中、快照 git 全历史（2 提交）7 命中，**全部 adjudicated 为误报，无真实密钥**：(a) `ADMIN_FIGMA_FILE_KEY`（`oZuKNtGPhP6oOQ0MSzpfvn`）是 Figma 文件公开 key，用于拼 `figma.com/design/` 链接；(b) `portal-current-resource-client.test.ts` 内的 4 处 UUID 是测试固件里的合成 `idempotencyKey`；(c) `verify-admin-build.mjs` 内的 `-----BEGIN PRIVATE KEY-----` 等 7 串是 `PRIVATE_KEY_MARKERS` 拒检清单的字面量（校验构建产物是否含有私钥，找到即判失败），主仓版脚本同样含有该清单。**无须轮换。** 主仓 `admin/` 全历史（347 提交，6.48 MB，10 分 41 秒）扫描完成：5 命中，与整树扫描的 5 处完全相同（4 处测试固件 UUID，首现于 `fbe95b43` 2026-08-15；Figma key 首现于 `e4c042c0` 2026-06-22），无新增命中。结论：两边源码 + 全部历史均无真实密钥，无须轮换。
 - **测试固件逐条审读**：`JBSWY3DPEHPK3PXP`（`JBSW Y3DP EHPK 3PXP`）是 RFC 6238 附录 B 公开测试向量（"12345678901234567890" 的 base32），两边测试共用，非真实 TOTP 种子；`secret-passphrase`、`register-passphrase-1`、`synthetic-*`、`acct_test`、`admin_session_test` 均为合成值；邮箱固件全为 `*.example.test` / `*.example.com`；非测试源码内无密码字面量。树内无 `.env`、`.pem`、`.key`、credentials 类文件，无 `.sqlite` 文件。
 - **`.gitignore` 审计**：新仓取并集（见 §1），`.env*`、`*.sqlite`、dist 产物、`.proxy-gateway/`（本地镜像库目录）均在列。
 - **冻结**：在途 Admin 相关开放 PR #1027、#892、#798、#797、#793、#787 冻结期内不合入（Phase 0 已列）；本清单与裁决表是文档 PR，不含代码改动。
