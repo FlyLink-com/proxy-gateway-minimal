@@ -7,7 +7,7 @@ import {
   validateDataPlaneDesiredState,
   validateDataPlaneMaterialRequest,
   validateDataPlaneMaterialResponse
-} from "./data-plane-agent-protocol.mjs";
+} from "../../../shared/edge-node/data-plane-agent-protocol.mjs";
 
 const DEFAULT_LEASE_TTL_MS = 120000;
 const SAFE_NODE_REF_PATTERN = /^[A-Za-z0-9._:-]{1,160}$/;

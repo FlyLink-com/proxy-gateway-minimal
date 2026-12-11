@@ -5,7 +5,7 @@ import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createEdgeCredentialMaterialStore } from "../services/edge/credential-material-store.mjs";
+import { createEdgeCredentialMaterialStore } from "../../shared/edge-node/credential-material-store.mjs";
 import { createOrderEdgeCredentialIssuer } from "../services/edge/order-credential-issuer.mjs";
 import { createOrderCredentialLifecycleService } from "../services/edge/order-credential-lifecycle.mjs";
 import { createDataPlaneDesiredStateNotifier } from "../services/edge/data-plane-desired-state-notifier.mjs";

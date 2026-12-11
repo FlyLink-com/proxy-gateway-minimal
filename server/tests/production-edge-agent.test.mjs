@@ -5,7 +5,7 @@ import {
   createProductionEdgeAgentRunner,
   normalizeProductionEdgeAgentConfig
 } from "../../agent/production-edge-agent.mjs";
-import { createEdgeCredentialMaterialStore } from "../services/edge/credential-material-store.mjs";
+import { createEdgeCredentialMaterialStore } from "../../shared/edge-node/credential-material-store.mjs";
 
 const NOW = "2026-06-11T12:00:00.000Z";
 
