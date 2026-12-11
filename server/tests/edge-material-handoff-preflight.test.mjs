@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createEdgeCredentialMaterialStore } from "../services/edge/credential-material-store.mjs";
+import { createEdgeCredentialMaterialStore } from "../../shared/edge-node/credential-material-store.mjs";
 import { createDataPlaneDesiredStateNotifier } from "../services/edge/data-plane-desired-state-notifier.mjs";
 import { buildProtectedMaterialHandoffPreflight } from "../services/edge/material-handoff-preflight.mjs";
 import { createReadOnlyMaterialHandoffControlStore } from "../services/edge/material-handoff-readonly-control-store.mjs";

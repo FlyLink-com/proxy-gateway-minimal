@@ -105,7 +105,7 @@ import { meteringWorkerRecorderFromEnv } from "./services/platform/metering-work
 import { createFileTrafficCollectorStatusStore } from "./services/platform/traffic-collector-admin-projection.mjs";
 import { createJapanTuicRepairObservationStore } from "./services/platform/japan-tuic-repair-observation.mjs";
 import { createOrderUsageQuotaLifecycleGate } from "./services/platform/order-usage-quota-lifecycle-gate.mjs";
-import { createFileBackedEdgeCredentialMaterialStore } from "./services/edge/credential-material-store.mjs";
+import { createFileBackedEdgeCredentialMaterialStore } from "../shared/edge-node/credential-material-store.mjs";
 import {
   createOrderEdgeCredentialIssuer,
   edgeCredentialRefForOrderChannel
@@ -114,10 +114,10 @@ import {
   createOrderCredentialLifecycleFanoutService,
   createOrderCredentialLifecycleService
 } from "./services/edge/order-credential-lifecycle.mjs";
-import { createMihomoTuicHostRuntimeAdapter } from "./services/edge/mihomo-tuic-host-runtime-adapter.mjs";
+import { createMihomoTuicHostRuntimeAdapter } from "../shared/edge-node/mihomo-tuic-host-runtime-adapter.mjs";
 import { createSingBoxSsHostRuntimeAdapter } from "./services/edge/sing-box-ss-runtime-adapter.mjs";
-import { createXrayVlessRealityHostRuntimeAdapter } from "./services/edge/xray-vless-reality-runtime-adapter.mjs";
-import { createHysteria2HostRuntimeAdapter } from "./services/edge/hysteria2-runtime-adapter.mjs";
+import { createXrayVlessRealityHostRuntimeAdapter } from "../shared/edge-node/xray-vless-reality-runtime-adapter.mjs";
+import { createHysteria2HostRuntimeAdapter } from "../shared/edge-node/hysteria2-runtime-adapter.mjs";
 import { createDataPlaneHandoffRuntimeAdapter } from "./services/edge/data-plane-handoff-runtime-adapter.mjs";
 import { createDataPlaneHandoffQueue } from "./services/edge/data-plane-handoff-queue.mjs";
 import { createDataPlaneDesiredStateNotifier } from "./services/edge/data-plane-desired-state-notifier.mjs";

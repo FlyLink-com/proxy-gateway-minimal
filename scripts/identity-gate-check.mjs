@@ -4,8 +4,8 @@ import { lstatSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { assertNoDuplicateObjectKeys } from "../server/services/deployment/strict-json-scan.mjs";
-import { normalizeCredentialMaterialRecord } from "../server/services/edge/credential-material-store.mjs";
-import { readActiveConfigFile } from "../server/services/edge/runtime-config-readonly-proof.mjs";
+import { normalizeCredentialMaterialRecord } from "../shared/edge-node/credential-material-store.mjs";
+import { readActiveConfigFile } from "../shared/edge-node/runtime-config-readonly-proof.mjs";
 
 const REF = /^[A-Za-z0-9._:-]{1,160}$/;
 // Same credentialRef alphabet the Hysteria2 adapter writes as a userpass username.
