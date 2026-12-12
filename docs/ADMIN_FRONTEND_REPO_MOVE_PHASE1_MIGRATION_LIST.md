@@ -1,5 +1,15 @@
 # Admin 前端 Phase 1 待移植清单（方案 B：主仓 admin/ 为种子新建私有仓 gccltd/flylink-admin）
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: admin_frontend_repo_move_phase1_migration_list
+  superseded_by: null
+  last_verified_at: 2026-12-12
+  production_authority: false
+```
+
 - 基线：主仓 `FlyLink-com/proxy-gateway-minimal` 主干 `ea665bb2`（2026-12-11T14:17:17Z）；快照 `gccltd/gccwebos-admin-local` fix 分支尖 `8d00c8b3`（2026-10-23T14:09:48Z）。
 - 逐文件裁决表：`docs/ADMIN_FRONTEND_REPO_MOVE_PHASE1_DECISION_TABLE.md`（112 行：内容不同 65、仅快照有 26、仅主仓有 21；内容相同 271）。
 - 状态：对齐完成，待评审。本清单只含文档与种子组装说明；**不含任何 Admin 代码改动**，Admin 代码冻结继续有效。

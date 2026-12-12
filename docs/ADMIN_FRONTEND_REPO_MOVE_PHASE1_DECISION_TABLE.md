@@ -1,5 +1,15 @@
 # Admin 前端 Phase 1 逐文件裁决表
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: admin_frontend_repo_move_phase1_decision_table
+  superseded_by: null
+  last_verified_at: 2026-12-12
+  production_authority: false
+```
+
 - 基线：主仓 `FlyLink-com/proxy-gateway-minimal` 主干 `ea665bb2`（2026-12-11T14:17:17Z）；快照 `gccltd/gccwebos-admin-local` fix 分支尖 `8d00c8b3`（2026-10-23T14:09:48Z，比 main `1fa11b8` 多 1 提交）。
 - SHA 为 SHA-256 前 12 位；完整 SHA 与字节数见 `inventory.json`（同目录工作区）。
 - 裁决含义：MAIN = 种子取主仓版；RETAIN = 主仓独有，种子保留；PORT（有条件）= 不进种子，列入 Phase 3 后移植 backlog，须满足理由中写明的前置；PORT（必须）= 种子组装时即带入的补丁；DROP = 不移植，快照归档后仍可找回。
