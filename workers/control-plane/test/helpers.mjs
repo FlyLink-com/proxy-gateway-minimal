@@ -58,6 +58,10 @@ const migrationPaths = [
   // Worker fencing batch 1 (2026-12-12): global authority domain, parallel
   // to the Agent domain in 0005/0006. No authority seed row in this batch.
   fileURLToPath(new URL("../migrations/0020_writer_authority_global_slice.sql", import.meta.url)),
+  // Admin giftcard batch 1 (2026-12-12): 0021 giftcard slice (3 design
+  // tables + audit + rate-limit tables). migrations/ only; deliberately
+  // NOT in migrations-staging-explicit-only/.
+  fileURLToPath(new URL("../migrations/0021_giftcard_slice.sql", import.meta.url)),
 ];
 
 // Split a migration file into statements the same way applyMigration does.
