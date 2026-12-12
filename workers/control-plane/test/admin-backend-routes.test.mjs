@@ -436,3 +436,145 @@ test("third-party source lifecycle and distribution writes", async (t) => {
   assert.equal(patched.status, 200);
   assert.equal(patched.body.enabled, false);
 });
+
+test("user monitor registrations share/organic detail", async (t) => {
+  const { mf, db, call } = await setup();
+  t.after(() => mf.dispose());
+  const account = (id, createdAt, metadata) => db.prepare(
+    "INSERT INTO platform_accounts VALUES (?, ?, 'active', ?, ?, ?)",
+  ).bind(id, id, createdAt, createdAt, JSON.stringify(metadata));
+  const binding = (accountId, referrerId) => db.prepare(
+    "INSERT INTO platform_referral_bindings VALUES (?, ?, '2026-12-09T00:00:00.000Z')",
+  ).bind(accountId, referrerId);
+  const portal = (extra) => ({ registrationSource: "self_service_portal", ...extra });
+  await db.batch([
+    account("acct-ref", "2026-11-01T00:00:00.000Z", { loginRef: "Ada@Example.com" }),
+    account("acct-ref2", "2026-11-01T00:00:00.000Z", {}),
+    account("acct-share-1", "2026-12-09T01:00:00.000Z",
+      portal({ loginRef: "share+tag@example.com" })),
+    account("acct-share-2", "2026-12-08T01:00:00.000Z", portal({})),
+    account("acct-organic-1", "2026-12-09T02:00:00.000Z",
+      portal({ loginRef: "organic@example.com" })),
+    // Cognito-source registrations are growth "other", not this split.
+    account("acct-cognito-1", "2026-12-09T03:00:00.000Z",
+      { registrationSource: "self_service_cognito", loginRef: "cog@example.com" }),
+    binding("acct-share-1", "acct-ref"),
+    binding("acct-share-2", "acct-ref2"),
+    binding("acct-organic-1", null),
+    binding("acct-cognito-1", "acct-ref"),
+  ]);
+  const range = "from=2026-12-08T00:00:00.000Z&to=2026-12-10T00:00:00.000Z";
+  const base = "/api/admin/platform/user-monitor/registrations";
+
+  const share = await call(`${base}?${range}&kind=share`);
+  assert.equal(share.status, 200, JSON.stringify(share.body));
+  assert.equal(share.body.schemaVersion, "admin-user-monitor/v1");
+  assert.equal(share.body.kind, "share");
+  assert.equal(share.body.attribution, "ready");
+  assert.equal(share.body.total, 2);
+  assert.equal(share.body.truncated, false);
+  assert.deepEqual(share.body.links, [
+    { label: "ad***@example.com", count: 1 },
+    { label: "未记录邮箱", count: 1 },
+  ]);
+  assert.equal(
+    share.body.links.reduce((sum, link) => sum + link.count, 0),
+    share.body.total,
+  );
+  assert.deepEqual(share.body.accounts, [
+    {
+      email: "sh***@example.com",
+      createdAt: "2026-12-09T01:00:00.000Z",
+      linkLabel: "ad***@example.com",
+    },
+    {
+      email: null,
+      createdAt: "2026-12-08T01:00:00.000Z",
+      linkLabel: "未记录邮箱",
+    },
+  ]);
+  assert.doesNotMatch(JSON.stringify(share.body),
+    /share\+tag|ada@example|acct-share|loginRef/i);
+
+  // Organic = the rest of the growth registered population:
+  // acct-organic-1 plus seeded acct-1 (no binding row).
+  const organic = await call(`${base}?${range}&kind=organic`);
+  assert.equal(organic.status, 200);
+  assert.equal(organic.body.total, 2);
+  assert.deepEqual(organic.body.links, []);
+  assert.ok(organic.body.accounts.every((a) => a.linkLabel === null));
+  assert.deepEqual(organic.body.accounts.map((a) => a.email),
+    ["us***@example.com", "or***@example.com"]);
+
+  // Day drill-down clips the effective window to that UTC day.
+  const day = await call(
+    `${base}?${range}&kind=share&day=2026-12-09T00:00:00.000Z`);
+  assert.equal(day.status, 200);
+  assert.equal(day.body.from, "2026-12-09T00:00:00.000Z");
+  assert.equal(day.body.to, "2026-12-10T00:00:00.000Z");
+  assert.equal(day.body.total, 1);
+
+  for (const bad of [
+    `${base}?${range}`,
+    `${base}?${range}&kind=paid`,
+    `${base}?${range}&kind=share&day=2026-12-09T01:00:00.000Z`,
+    `${base}?${range}&kind=share&day=2026-12-11T00:00:00.000Z`,
+    `${base}?from=2026-11-01T00:00:00.000Z&to=2026-12-10T00:00:00.000Z&kind=share`,
+    `${base}?${range}&kind=share&limit=10`,
+    `${base}?kind=share`,
+  ]) {
+    const rejected = await call(bad);
+    assert.equal(rejected.status, 400, bad);
+    assert.equal(rejected.body.error, "invalid_query");
+  }
+  const post = await call(`${base}?${range}&kind=share`, { method: "POST" });
+  assert.equal(post.status, 405);
+  const denied = await call(`${base}?${range}&kind=share`, {}, undefined, {
+    now: NOW,
+    sessionValidator: async () => ({
+      response: new Response(JSON.stringify({ error: "unauthorized" }),
+        { status: 401 }),
+    }),
+  });
+  assert.equal(denied.status, 401);
+
+  // Accounts cap at 80 with truncated标记; total stays exact.
+  const bulk = [];
+  for (let i = 0; i < 85; i++) {
+    bulk.push(account(`acct-bulk-${i}`, "2026-12-09T04:00:00.000Z",
+      portal({ loginRef: `bulk${i}@example.com` })));
+  }
+  await db.batch(bulk);
+  const capped = await call(`${base}?${range}&kind=organic`);
+  assert.equal(capped.body.total, 87);
+  assert.equal(capped.body.accounts.length, 80);
+  assert.equal(capped.body.truncated, true);
+
+  // Links cap at 40 distinct masked labels.
+  const pairs = [];
+  for (let i = 0; i < 45; i++) {
+    const local = `${String.fromCharCode(97 + Math.floor(i / 26))}`
+      + `${String.fromCharCode(97 + (i % 26))}x`;
+    pairs.push(account(`acct-lref-${i}`, "2026-10-01T00:00:00.000Z",
+      { loginRef: `${local}@example.com` }));
+    pairs.push(account(`acct-lshare-${i}`, "2026-11-05T01:00:00.000Z",
+      portal({ loginRef: `ls${i}@example.com` })));
+    pairs.push(binding(`acct-lshare-${i}`, `acct-lref-${i}`));
+  }
+  await db.batch(pairs);
+  const linkCapped = await call(
+    `${base}?from=2026-11-05T00:00:00.000Z&to=2026-11-06T00:00:00.000Z&kind=share`);
+  assert.equal(linkCapped.body.total, 45);
+  assert.equal(linkCapped.body.links.length, 40);
+  assert.equal(linkCapped.body.truncated, true);
+
+  // No bindings table: attribution unavailable, empty set, no split.
+  await db.prepare("DROP TABLE platform_referral_bindings").run();
+  const unavailable = await call(`${base}?${range}&kind=share`);
+  assert.equal(unavailable.status, 200);
+  assert.equal(unavailable.body.attribution, "unavailable");
+  assert.equal(unavailable.body.total, 0);
+  assert.equal(unavailable.body.truncated, false);
+  assert.deepEqual(unavailable.body.links, []);
+  assert.deepEqual(unavailable.body.accounts, []);
+});
