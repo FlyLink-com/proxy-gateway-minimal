@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createSign, generateKeyPairSync } from "node:crypto";
 import express from "express";
+import { rateLimit } from "express-rate-limit";
 import { adminPlatformRoutes } from "../routes/admin-platform.mjs";
 import { createAdminSessionGatewayMiddleware } from "../routes/admin-auth.mjs";
 import { resetAdminCognitoJwksCacheForTests } from "../services/platform/admin-cognito-verifier.mjs";
@@ -324,6 +325,9 @@ async function buildGatewayApp(t, { adminAuth = null } = {}) {
   const seen = [];
   const app = express();
   app.use(express.json());
+  // Rate-limit the test app like production mounts do (CodeQL
+  // js/missing-rate-limiting); the gateway performs authorization.
+  app.use(rateLimit({ windowMs: 60_000, limit: 100, standardHeaders: "draft-7", legacyHeaders: false }));
   app.use("/api/admin", createAdminSessionGatewayMiddleware({
     adminAuth,
     consoleToken: "test-console-token",
