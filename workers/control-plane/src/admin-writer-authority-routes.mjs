@@ -19,13 +19,21 @@
 //      matching phase).
 //   4. Cross-check before the write: the live D1 global row (re-read
 //      through the batch 2 module) must equal `from`. At the switch point
-//      (FROZEN -> D1_ACTIVE) the coordinator-attested BWH snapshot must
-//      also equal `from`, and the seed row's receiptRef must equal the
-//      receipt freezeDigest -- before the switch BWH is still the source
-//      of truth. After the switch BWH stays a frozen mirror (FROZEN/20)
-//      and no longer tracks D1 epochs, so the BWH equality check applies
-//      only at activation; later transitions record the BWH snapshot in
-//      the log for audit without requiring equality.
+//      the coordinator-attested BWH snapshot must also equal `from`, and
+//      the seed row's receiptRef must equal the receipt freezeDigest --
+//      before the switch BWH is still the source of truth. Route B
+//      (Yi 2026-12-12) seeds D1/RECOVERY/20, so the switch point is
+//      RECOVERY -> D1_ACTIVE while the global gate is still at its
+//      initial 0 (no money write has ever been accepted under the
+//      global domain: the takeover activation). The gate condition is
+//      what separates takeover activation from an ordinary post-takeover
+//      recovery (RECOVERY -> D1_ACTIVE after the gate has advanced),
+//      which must NOT require BWH equality: after the switch BWH stays a
+//      RECOVERY/20 mirror and no longer tracks D1 epochs. FROZEN ->
+//      D1_ACTIVE keeps the cross-check unconditionally (unreachable
+//      under route B, but never weaker if a FROZEN row ever exists).
+//      Later transitions record the BWH snapshot in the log for audit
+//      without requiring equality.
 //   5. The transition itself is an atomic compare-and-swap UPDATE pinned
 //      on the from-state, then re-read to prove it landed. The D1
 //      transition trigger aborts any illegal move the route missed.
@@ -192,14 +200,6 @@ export async function handleAdminWriterAuthorityGlobalTransition(request, env, o
   if (!sameState(current, from)) {
     return bareError(409, "writer_authority_global_state_mismatch");
   }
-  // Switch-point cross-check (see header): BWH is the source of truth
-  // until the activation lands.
-  const isActivation = from.phase === "FROZEN" && to.phase === "D1_ACTIVE";
-  if (isActivation) {
-    if (!sameState(receipt.bwh, from) || current.receiptRef !== receipt.freezeDigest) {
-      return bareError(409, "writer_authority_global_crosscheck_mismatch");
-    }
-  }
 
   let gateRow;
   try {
@@ -211,6 +211,20 @@ export async function handleAdminWriterAuthorityGlobalTransition(request, env, o
   }
   if (!gateRow || !Number.isSafeInteger(gateRow.accepted_epoch)) {
     return bareError(503, "source_unavailable");
+  }
+
+  // Switch-point cross-check (see header): BWH is the source of truth
+  // until the takeover activation lands. Route B activation is
+  // RECOVERY -> D1_ACTIVE with the gate still at its initial 0; an
+  // ordinary recovery after the gate has advanced is not activation.
+  const isActivation = to.phase === "D1_ACTIVE" && (
+    from.phase === "FROZEN" ||
+    (from.phase === "RECOVERY" && gateRow.accepted_epoch === 0)
+  );
+  if (isActivation) {
+    if (!sameState(receipt.bwh, from) || current.receiptRef !== receipt.freezeDigest) {
+      return bareError(409, "writer_authority_global_crosscheck_mismatch");
+    }
   }
 
   const now = options?.now ?? Date.now();

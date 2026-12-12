@@ -599,14 +599,19 @@ export function createD1DataDeltaAdapter({session, pinned, now = () => new Date(
 // hold for a global row that already lived in BWH at epoch 19.
 //
 // The takeover carries the BWH global row 19 -> 20 -> 21 under one
-// coordinator receipt:
-//   freeze (server-side, T1): BWH D1_ACTIVE/19 -> FROZEN/20, receipt_ref
-//     set to the freeze receipt ref;
-//   seed: INSERT the FROZEN/20 row into the new global table with
+// coordinator receipt (route B, Yi 2026-12-12: RECOVERY is the freeze
+// equivalent -- D1_ACTIVE -> FROZEN is illegal in the state machine and
+// FROZEN's authority BWH would contradict the no-switch-back rule, so
+// the freeze step is the existing legal T3 transition):
+//   freeze (server-side, T3): BWH D1_ACTIVE/19 -> RECOVERY/20 (authority
+//     stays D1), receipt_ref set to the freeze receipt ref;
+//   seed: INSERT the D1/RECOVERY/20 row into the new global table with
 //     receipt_ref = freezeDigest (the 0020 insert-guard exactly-once
-//     exception: table empty + non-empty receipt_ref, first row only);
-//   activate: standard FROZEN -> D1_ACTIVE transition to 21, through the
-//     0020 transition trigger, then re-read to prove it landed.
+//     exception: table empty + non-empty receipt_ref, first row only;
+//     the guard does not restrict the seed phase, and the table CHECK
+//     admits D1/RECOVERY);
+//   activate: standard RECOVERY -> D1_ACTIVE transition to 21, through
+//     the 0020 transition trigger, then re-read to prove it landed.
 //
 // `source` is a transport bound to the BWH SQLite (query only); `target`
 // is a transport bound to the target D1 (query + atomic batch). Tests
@@ -621,18 +626,19 @@ export function createD1DataDeltaAdapter({session, pinned, now = () => new Date(
 //   transitionId: coordinator receipt id (REF pattern)
 //   approver: the coordinator operator ref
 //   freezeReceiptRef: the freeze receipt ref recorded on the source BWH
-//     row (T1 transitionWriterAuthority receiptRef) -- "the freeze
+//     row (T3 transitionWriterAuthority receiptRef) -- "the freeze
 //     receipt is in place" means the source row carries exactly this ref.
 //   freezeDigest: hex64 digest of the freeze receipt, from the durable
 //     coordinator log; the seed row's receipt_ref is set to exactly this
 //     value, so the digest is pinned on the target row and the Admin
 //     transition route can cross-check it at activation.
 //   snapshotDigest: hex64 digest of the BWH global-row snapshot.
-//   frozenEpoch: the frozen source epoch (20 in the real takeover:
-//     19 -> 20 -> 21); initialEpoch must be frozenEpoch - 1.
+//   frozenEpoch: the frozen (RECOVERY) source epoch (20 in the real
+//     takeover: 19 -> 20 -> 21); initialEpoch must be frozenEpoch - 1.
+//     Field names keep the freeze vocabulary of the receipt.
 //
 // Preconditions (verifyTakeoverPreconditions, read-only):
-//   1. source BWH global row is BWH/FROZEN/frozenEpoch, receipt_ref
+//   1. source BWH global row is D1/RECOVERY/frozenEpoch, receipt_ref
 //      non-empty and equal to freezeReceiptRef;
 //   2. target global table exists, holds NO row (exactly-once: a second
 //      run refuses with takeover_already_seeded), and its gate row is at
@@ -640,10 +646,11 @@ export function createD1DataDeltaAdapter({session, pinned, now = () => new Date(
 //   3. the seed receiptRef equals the freeze digest (checked by re-read
 //      after the seed insert: the row must carry freezeDigest).
 // After the seed, runTakeover immediately runs the standard
-// FROZEN -> D1_ACTIVE transition (trigger-enforced) and re-reads the row
-// to verify D1/D1_ACTIVE/(frozenEpoch+1) with receipt_ref still equal to
-// the freeze digest. A failure at any step stops the run; a seed that
-// landed but whose activation is refused leaves the FROZEN seed row in
+// RECOVERY -> D1_ACTIVE transition (trigger-enforced) and re-reads the
+// row to verify D1/D1_ACTIVE/(frozenEpoch+1) with receipt_ref still
+// equal to the freeze digest. A failure at any step stops the run; a
+// seed that landed but whose activation is refused leaves the RECOVERY
+// seed row in
 // place for the operator to inspect -- it is never silently re-seeded
 // (the exactly-once guard refuses a second seed).
 
@@ -735,14 +742,14 @@ export function createGlobalTakeoverAdapter({ source, target, now = () => new Da
     return { count: countRows[0].n, gateAcceptedEpoch: gateRows[0].accepted_epoch };
   }
 
-  // Steps 1-2, read-only: source frozen at the receipt epoch with the
-  // freeze receipt in place; target fresh and exactly-once empty.
+  // Steps 1-2, read-only: source in RECOVERY at the receipt epoch with
+  // the freeze receipt in place; target fresh and exactly-once empty.
   async function verifyTakeoverPreconditions(receiptInput) {
     const receipt = validateReceipt(receiptInput);
     const source = await readSourceRow();
-    if (source.authority !== 'BWH' || source.phase !== 'FROZEN' ||
+    if (source.authority !== 'D1' || source.phase !== 'RECOVERY' ||
         source.epoch !== receipt.frozenEpoch) {
-      fail('takeover_source_not_frozen', { step: 1, detail: 'source BWH global row is not FROZEN at the receipt epoch' });
+      fail('takeover_source_not_recovery', { step: 1, detail: 'source BWH global row is not D1/RECOVERY at the receipt epoch' });
     }
     if (!source.receiptRef || source.receiptRef !== receipt.freezeReceiptRef) {
       fail('takeover_freeze_receipt_mismatch', { step: 1, detail: 'freeze receipt is not in place on the source row' });
@@ -758,7 +765,7 @@ export function createGlobalTakeoverAdapter({ source, target, now = () => new Da
   }
 
   // Full takeover run: preconditions, seed (step 3, 0020 insert-guard
-  // exception), then the standard FROZEN -> D1_ACTIVE transition (step 4,
+  // exception), then the standard RECOVERY -> D1_ACTIVE transition (step 4,
   // trigger-enforced) with a re-read proving the activated row and its
   // receiptRef. Returns the transition evidence; throws (and writes
   // nothing further) on any failed step.
@@ -767,7 +774,7 @@ export function createGlobalTakeoverAdapter({ source, target, now = () => new Da
     const toEpoch = receipt.frozenEpoch + 1;
     const seedAt = now().toISOString();
     const seed = {
-      sql: 'INSERT INTO platform_writer_authority_global (singleton, authority, phase, epoch, changed_at, receipt_ref) VALUES (1, \'BWH\', \'FROZEN\', ?, ?, ?)',
+      sql: 'INSERT INTO platform_writer_authority_global (singleton, authority, phase, epoch, changed_at, receipt_ref) VALUES (1, \'D1\', \'RECOVERY\', ?, ?, ?)',
       params: [receipt.frozenEpoch, seedAt, receipt.freezeDigest],
     };
     let results;
@@ -783,14 +790,14 @@ export function createGlobalTakeoverAdapter({ source, target, now = () => new Da
       fail('takeover_seed_denied', { step: 3, detail: 'seed insert did not land exactly one row' });
     }
     const transition = {
-      sql: 'UPDATE platform_writer_authority_global SET authority = \'D1\', phase = \'D1_ACTIVE\', epoch = ?, changed_at = ? WHERE singleton = 1 AND authority = \'BWH\' AND phase = \'FROZEN\' AND epoch = ?',
+      sql: 'UPDATE platform_writer_authority_global SET authority = \'D1\', phase = \'D1_ACTIVE\', epoch = ?, changed_at = ? WHERE singleton = 1 AND authority = \'D1\' AND phase = \'RECOVERY\' AND epoch = ?',
       params: [toEpoch, now().toISOString(), receipt.frozenEpoch],
     };
     try {
       results = await targetBatch([transition]);
     } catch (e) {
       if (typeof e?.message === 'string' && e.message.includes('writer_authority_global_transition_denied')) {
-        fail('takeover_transition_denied', { step: 4, detail: 'trigger refused the FROZEN -> D1_ACTIVE transition' });
+        fail('takeover_transition_denied', { step: 4, detail: 'trigger refused the RECOVERY -> D1_ACTIVE transition' });
       }
       throw e;
     }
@@ -806,7 +813,7 @@ export function createGlobalTakeoverAdapter({ source, target, now = () => new Da
     return Object.freeze({
       transitionId: receipt.transitionId,
       approver: receipt.approver,
-      from: Object.freeze({ authority: 'BWH', phase: 'FROZEN', epoch: receipt.frozenEpoch }),
+      from: Object.freeze({ authority: 'D1', phase: 'RECOVERY', epoch: receipt.frozenEpoch }),
       to: Object.freeze({ authority: 'D1', phase: 'D1_ACTIVE', epoch: toEpoch }),
       receiptRef: receipt.freezeDigest,
       freezeReceiptRef: receipt.freezeReceiptRef,
