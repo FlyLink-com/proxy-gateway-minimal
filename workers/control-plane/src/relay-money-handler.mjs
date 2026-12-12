@@ -113,6 +113,16 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
       const cacheControl = upstream.headers.get("cache-control");
       if (cacheControl) responseHeaders["cache-control"] = cacheControl;
     }
+    if (route.kind === "giftcard_write"
+        || route.workerPath === "/v1/me/giftcard/redeem") {
+      // Export is CSV with a filename; redeem rate-limit carries
+      // retry-after. Those three headers are part of the giftcard
+      // contracts; nothing else passes back.
+      for (const name of ["content-type", "content-disposition", "retry-after"]) {
+        const value = upstream.headers.get(name);
+        if (value) responseHeaders[name] = value;
+      }
+    }
     if (route.kind === "referral_touch") {
       const location = upstream.headers.get("location");
       const setCookie = upstream.headers.get("set-cookie");

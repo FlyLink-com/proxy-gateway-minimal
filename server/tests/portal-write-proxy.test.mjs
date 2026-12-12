@@ -284,3 +284,202 @@ test("support_write flag is independent of the money flag in both directions", a
   await supportOnly(supportReq(), supportRes2);
   assert.equal(supportRes2.status, 200);
 });
+
+// Giftcard BFF (batch 2/3/4 follow-up): user redeem user_write +
+// Admin giftcard_write. Bearer values built by concatenation.
+const GIFT_REF = `gft_${"b".repeat(32)}`;
+const GIFT_CODE = "C".repeat(32);
+const giftReq = (over = {}) => ({
+  url: "/api/write/v1/me/giftcard/redeem",
+  method: "POST",
+  headers: {
+    authorization: ["Bearer", "test-user-1"].join(" "),
+    "idempotency-key": "giftcard-key-0000000001",
+    cookie: "session=must-not-forward",
+  },
+  body: { code: GIFT_CODE, channel: "web" },
+  ...over,
+});
+const giftAdminReq = (over = {}) => ({
+  url: "/api/write/v1/admin/giftcards",
+  method: "POST",
+  headers: {
+    authorization: ADMIN_BEARER,
+    cookie: "session=must-not-forward",
+    origin: "https://admin.example.test",
+  },
+  body: {
+    kind: "coins", audience: "all", title: "synthetic batch",
+    totalCodes: 2, amountUnits: 100, claimWindowDays: 30,
+  },
+  ...over,
+});
+
+test("giftcard redeem forwards bearer + idempotency, strips cookie, passes retry-after", async () => {
+  const seen = [];
+  const handler = createPortalWriteProxyHandler({
+    env,
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init });
+      return Response.json(
+        { error: { code: "giftcard_rate_limited", message: "slow down" } },
+        { status: 429, headers: { "retry-after": "17" } });
+    },
+  });
+  const res = mockRes();
+  await handler(giftReq(), res);
+  assert.equal(res.status, 429);
+  assert.equal(res.headers["retry-after"], "17");
+  assert.match(seen[0].url, /\/api\/write\/v1\/me\/giftcard\/redeem$/);
+  assert.equal(seen[0].init.headers.authorization, ["Bearer", "test-user-1"].join(" "));
+  assert.equal(seen[0].init.headers["idempotency-key"], "giftcard-key-0000000001");
+  assert.equal(seen[0].init.headers["x-flylink-ingress-key"], "test-write-ingress-key");
+  assert.equal(seen[0].init.headers.cookie, undefined);
+  assert.deepEqual(JSON.parse(seen[0].init.body), { code: GIFT_CODE, channel: "web" });
+  assert.equal(isPortalWriteProxyPath("/api/write/v1/me/giftcard/redeem"), true);
+  // Code-only body (channel optional on the Worker) also forwards.
+  const res2 = mockRes();
+  await handler(giftReq({ body: { code: GIFT_CODE } }), res2);
+  assert.equal(res2.status, 429);
+  assert.deepEqual(JSON.parse(seen.at(-1).init.body), { code: GIFT_CODE });
+});
+
+test("giftcard redeem rejects non-whitelist, wrong method, unauthenticated, bad shape", async () => {
+  let calls = 0;
+  const handler = createPortalWriteProxyHandler({
+    env,
+    fetchImpl: async () => { calls += 1; return Response.json({ ok: true }); },
+  });
+  const cases = [
+    [giftReq({ url: "/api/write/v1/me/giftcard/redeem/extra" }), 404],
+    [giftReq({ url: "/api/write/v1/me/giftcard" }), 404],
+    [giftReq({ method: "GET" }), 405],
+    [giftReq({ headers: { "idempotency-key": "giftcard-key-0000000001" } }), 401],
+    [giftReq({ headers: { authorization: ["Bearer", "test-user-1"].join(" ") } }), 400],
+    [giftReq({ body: { code: "short", channel: "web" } }), 400],
+    [giftReq({ body: { code: GIFT_CODE, channel: "tv" } }), 400],
+    [giftReq({ body: { code: GIFT_CODE, channel: "web", extra: 1 } }), 400],
+    [giftReq({ body: { channel: "web" } }), 400],
+  ];
+  for (const [request, expected] of cases) {
+    const res = mockRes();
+    await handler(request, res);
+    assert.equal(res.status, expected, JSON.stringify(request));
+  }
+  assert.equal(calls, 0);
+});
+
+test("giftcard_write create/publish/revoke/export forward bearer only, strip cookie/origin", async () => {
+  const seen = [];
+  const handler = createPortalWriteProxyHandler({
+    env,
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init });
+      if (url.endsWith("/export.csv")) {
+        return new Response("redemption_ref,account_ref,status,created_at,credited_at\r\n", {
+          status: 200,
+          headers: {
+            "content-type": "text/csv; charset=utf-8",
+            "content-disposition": `attachment; filename="giftcard-${GIFT_REF}-redemptions.csv"`,
+          },
+        });
+      }
+      return Response.json({ ok: true }, { status: 201 });
+    },
+  });
+  let res = mockRes();
+  await handler(giftAdminReq(), res);
+  assert.equal(res.status, 201);
+  assert.match(seen.at(-1).url, /\/api\/write\/v1\/admin\/giftcards$/);
+  assert.equal(seen.at(-1).init.headers.authorization, ADMIN_BEARER);
+  assert.equal(seen.at(-1).init.headers.cookie, undefined);
+  assert.equal(seen.at(-1).init.headers.origin, undefined);
+  assert.equal(seen.at(-1).init.headers["idempotency-key"], undefined);
+  assert.deepEqual(JSON.parse(seen.at(-1).init.body), giftAdminReq().body);
+
+  // Subscription create + caller idempotency key forwards when valid.
+  res = mockRes();
+  await handler(giftAdminReq({
+    headers: {
+      authorization: ADMIN_BEARER,
+      "idempotency-key": "giftcard-admin-key-00001",
+      cookie: "session=must-not-forward",
+    },
+    body: {
+      kind: "subscription", title: "synthetic sub", totalCodes: 1,
+      plan: "offerv_plan_30d_50gb_monthly_v1", nodeId: "node_sg",
+    },
+  }), res);
+  assert.equal(res.status, 201);
+  assert.equal(seen.at(-1).init.headers["idempotency-key"], "giftcard-admin-key-00001");
+  assert.equal(seen.at(-1).init.headers.cookie, undefined);
+
+  res = mockRes();
+  await handler(giftAdminReq({
+    url: `/api/write/v1/admin/giftcards/${GIFT_REF}/publish`, body: {},
+  }), res);
+  assert.equal(res.status, 201);
+  assert.deepEqual(JSON.parse(seen.at(-1).init.body), {});
+
+  res = mockRes();
+  await handler(giftAdminReq({
+    url: `/api/write/v1/admin/giftcards/${GIFT_REF}/revoke`,
+    body: { reason: "synthetic revoke" },
+  }), res);
+  assert.equal(res.status, 201);
+  assert.deepEqual(JSON.parse(seen.at(-1).init.body), { reason: "synthetic revoke" });
+
+  res = mockRes();
+  await handler(giftAdminReq({
+    url: `/api/write/v1/admin/giftcards/${GIFT_REF}/export.csv`,
+    method: "GET", body: undefined,
+  }), res);
+  assert.equal(res.status, 200);
+  assert.match(res.headers["content-type"], /text\/csv/);
+  assert.match(res.headers["content-disposition"], /redemptions\.csv/);
+  assert.equal(seen.at(-1).init.method, "GET");
+  assert.equal(seen.at(-1).init.body, undefined);
+  assert.equal(seen.at(-1).init.headers.cookie, undefined);
+  assert.equal(isPortalWriteProxyPath("/api/write/v1/admin/giftcards"), true);
+  assert.equal(isPortalWriteProxyPath(`/api/write/v1/admin/giftcards/${GIFT_REF}/publish`), true);
+  assert.equal(isPortalWriteProxyPath(`/api/write/v1/admin/giftcards/${GIFT_REF}/export.csv`), true);
+});
+
+test("giftcard_write rejects non-whitelist, wrong method, unauthenticated, bad shape", async () => {
+  let calls = 0;
+  const handler = createPortalWriteProxyHandler({
+    env,
+    fetchImpl: async () => { calls += 1; return Response.json({ ok: true }); },
+  });
+  const cases = [
+    [giftAdminReq({ url: "/api/write/v1/admin/giftcards/not-a-ref/publish", body: {} }), 404],
+    [giftAdminReq({ url: `/api/write/v1/admin/giftcards/${GIFT_REF}/delete`, body: {} }), 404],
+    [giftAdminReq({ url: `/api/write/v1/admin/giftcards/${GIFT_REF}`, method: "GET", body: undefined }), 404],
+    [giftAdminReq({ method: "GET", body: undefined }), 405],
+    [giftAdminReq({ url: `/api/write/v1/admin/giftcards/${GIFT_REF}/export.csv`, method: "POST", body: {} }), 405],
+    [giftAdminReq({ headers: {} }), 401],
+    [giftAdminReq({ headers: { authorization: ADMIN_BEARER, "idempotency-key": "bad" } }), 400],
+    [giftAdminReq({ body: { kind: "coins", title: "x", totalCodes: 0, amountUnits: 1 } }), 400],
+    [giftAdminReq({ body: { kind: "coins", title: "x", totalCodes: 1 } }), 400],
+    [giftAdminReq({ body: { kind: "coins", title: "x", totalCodes: 1, amountUnits: 1, plan: "p" } }), 400],
+    [giftAdminReq({ body: { kind: "subscription", title: "x", totalCodes: 1, plan: "p" } }), 400],
+    [giftAdminReq({ body: { ...giftAdminReq().body, extra: 1 } }), 400],
+    [giftAdminReq({ url: `/api/write/v1/admin/giftcards/${GIFT_REF}/publish`, body: { x: 1 } }), 400],
+    [giftAdminReq({ url: `/api/write/v1/admin/giftcards/${GIFT_REF}/revoke`, body: {} }), 400],
+  ];
+  for (const [request, expected] of cases) {
+    const res = mockRes();
+    await handler(request, res);
+    assert.equal(res.status, expected, JSON.stringify(request));
+  }
+  assert.equal(calls, 0);
+  // Money flag off: giftcard_write is fail-closed like admin_write.
+  const off = createPortalWriteProxyHandler({
+    env: { PORTAL_WRITE_RELAY_INGRESS_KEY: "k" },
+    fetchImpl: async () => { calls += 1; return Response.json({ ok: true }); },
+  });
+  const res = mockRes();
+  await off(giftAdminReq(), res);
+  assert.equal(res.status, 503);
+  assert.equal(calls, 0);
+});
