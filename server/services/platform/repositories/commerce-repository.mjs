@@ -7,16 +7,17 @@
 // contract suite runs against either backend.
 //
 // Differences from the D1 implementation, all by design:
-// - Writes are fenced with assertWritable (the BWH single-writer fence)
-//   as their first statement, and multi-statement writes run in one
-//   db.transaction.
+// - Writes run in guardedTransaction: the assertWritable fence (the
+//   BWH single-writer fence) is the first statement inside the same
+//   BEGIN IMMEDIATE transaction as the business mutation, so a freeze
+//   cannot land between the fence check and the write.
 // - The digest/token columns are create_idempotency_key, event_dedupe_key
 //   and lease_token here; create_idempotency_key_digest,
 //   event_dedupe_key_digest and lease_token_hash on D1 (runbook
 //   Appendix E). The row shapes still expose the D1 names as keys.
 
 import { createHash } from "node:crypto";
-import { assertWritable } from "../single-writer-authority.mjs";
+import { guardedTransaction } from "../single-writer-authority.mjs";
 
 const CLOCK = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 const ref = (prefix) => prefix + "_" + crypto.randomUUID().replaceAll("-", "");
@@ -161,8 +162,7 @@ export class CommerceRepository {
     const receiptRef = ref("payreceipt");
     const attemptRef = "attempt_create:" + sha256Hex(JSON.stringify(paymentOrderRef)).slice(0, 48);
     const providerRequestRef = "provider_create:" + sha256Hex(JSON.stringify(paymentOrderRef)).slice(0, 48);
-    assertWritable(this.db);
-    this.db.transaction(() => {
+    guardedTransaction(this.db, undefined, () => {
       this.db
         .prepare(
           `INSERT INTO platform_payment_receipts(receipt_ref,payment_order_ref,
@@ -190,7 +190,7 @@ export class CommerceRepository {
           WHERE payment_order_ref=? AND status='created'`,
         )
         .run(receiptRef, paymentOrderRef, acceptedAt, paymentOrderRef);
-    }).immediate();
+    });
     return { receiptRef };
   }
 
@@ -200,16 +200,17 @@ export class CommerceRepository {
       || typeof leaseTokenHash !== "string" || leaseTokenHash.length === 0) {
       throw new TypeError("releaseCommandLease requires commandRef, leaseGeneration and leaseTokenHash");
     }
-    assertWritable(this.db);
-    this.db
-      .prepare(
-        `UPDATE platform_coin_commerce_fulfillment_commands
-          SET status='pending',lease_token=NULL,lease_until=NULL,
-            safe_failure_code=NULL,updated_at=${CLOCK}
-        WHERE command_ref=? AND status='processing' AND lease_generation=?
-          AND lease_token=?`,
-      )
-      .run(commandRef, leaseGeneration, leaseTokenHash);
+    guardedTransaction(this.db, undefined, () => {
+      this.db
+        .prepare(
+          `UPDATE platform_coin_commerce_fulfillment_commands
+            SET status='pending',lease_token=NULL,lease_until=NULL,
+              safe_failure_code=NULL,updated_at=${CLOCK}
+          WHERE command_ref=? AND status='processing' AND lease_generation=?
+            AND lease_token=?`,
+        )
+        .run(commandRef, leaseGeneration, leaseTokenHash);
+    });
   }
 
   failCommand({ commandRef, orderRef, leaseGeneration, leaseTokenHash, safeCode }) {
@@ -220,10 +221,9 @@ export class CommerceRepository {
       || typeof safeCode !== "string" || safeCode.length === 0) {
       throw new TypeError("failCommand requires commandRef, orderRef, leaseGeneration, leaseTokenHash and safeCode");
     }
-    assertWritable(this.db);
-    const at = this.db.prepare(`SELECT ${CLOCK} AS utc`).get().utc;
     const eventRef = digestRef("event", commandRef + "\0failed\0" + leaseGeneration);
-    this.db.transaction(() => {
+    guardedTransaction(this.db, undefined, () => {
+      const at = this.db.prepare(`SELECT ${CLOCK} AS utc`).get().utc;
       this.db
         .prepare(
           `UPDATE platform_coin_commerce_fulfillment_commands
@@ -243,6 +243,6 @@ export class CommerceRepository {
               AND NOT EXISTS(SELECT 1 FROM platform_coin_commerce_order_events WHERE event_ref=?)`,
         )
         .run(eventRef, orderRef, safeCode, at, commandRef, safeCode, at, eventRef);
-    }).immediate();
+    });
   }
 }

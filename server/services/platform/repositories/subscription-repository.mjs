@@ -7,13 +7,14 @@
 // one contract suite runs against either backend.
 //
 // Differences from the D1 implementation, all by design:
-// - Writes are fenced with assertWritable (the BWH single-writer fence)
-//   as their first statement, and multi-statement writes run in one
-//   db.transaction.
+// - Writes run in guardedTransaction: the assertWritable fence (the
+//   BWH single-writer fence) is the first statement inside the same
+//   BEGIN IMMEDIATE transaction as the business mutation, so a freeze
+//   cannot land between the fence check and the write.
 // - No column renames: the subscription tables have identical columns
 //   on both backends.
 
-import { assertWritable } from "../single-writer-authority.mjs";
+import { guardedTransaction } from "../single-writer-authority.mjs";
 
 const CLOCK = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
@@ -82,20 +83,21 @@ export class SubscriptionRepository {
     if (!Array.isArray(guardArgs)) {
       throw new TypeError("createEntitlementIfAbsent requires guardArgs to be an array");
     }
-    assertWritable(this.db);
-    const result = this.db
-      .prepare(
-        `INSERT INTO platform_entitlements(id,account_id,plan,status,valid_from,valid_until,
-            max_artifacts,max_devices,traffic_limit_bytes,created_at,updated_at)
-          SELECT ?,?,?,'active',?,?,1,1,?,?,?
-          WHERE (${guardSql})
-            AND NOT EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)`,
-      )
-      .run(
-        entitlementRef, accountId, plan, validFrom, validUntil,
-        trafficLimitBytes, at, at, ...guardArgs, entitlementRef,
-      );
-    return { created: Number(result.changes ?? 0) === 1 };
+    return guardedTransaction(this.db, undefined, () => {
+      const result = this.db
+        .prepare(
+          `INSERT INTO platform_entitlements(id,account_id,plan,status,valid_from,valid_until,
+              max_artifacts,max_devices,traffic_limit_bytes,created_at,updated_at)
+            SELECT ?,?,?,'active',?,?,1,1,?,?,?
+            WHERE (${guardSql})
+              AND NOT EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)`,
+        )
+        .run(
+          entitlementRef, accountId, plan, validFrom, validUntil,
+          trafficLimitBytes, at, at, ...guardArgs, entitlementRef,
+        );
+      return { created: Number(result.changes ?? 0) === 1 };
+    });
   }
 
   findLatestActiveEntitlementEnd({ accountId, excludeId, now }) {
@@ -159,43 +161,44 @@ export class SubscriptionRepository {
     if (!Array.isArray(guardArgs)) {
       throw new TypeError("rebindAccessRequestEntitlement requires guardArgs to be an array");
     }
-    assertWritable(this.db);
-    const result = this.db
-      .prepare(
-        `UPDATE platform_portal_access_requests
-          SET entitlement_ref=?,
-              valid_until=CASE WHEN valid_until<? THEN ? ELSE valid_until END,
-              expires_at=CASE WHEN expires_at<? THEN ? ELSE expires_at END,
-              updated_at=?
-          WHERE id=? AND entitlement_ref=? AND (${guardSql})`,
-      )
-      .run(
-        newRef, validUntil, validUntil, validUntil, validUntil,
-        now, requestId, oldRef, ...guardArgs,
-      );
-    return Number(result.changes ?? 0);
+    return guardedTransaction(this.db, undefined, () => {
+      const result = this.db
+        .prepare(
+          `UPDATE platform_portal_access_requests
+            SET entitlement_ref=?,
+                valid_until=CASE WHEN valid_until<? THEN ? ELSE valid_until END,
+                expires_at=CASE WHEN expires_at<? THEN ? ELSE expires_at END,
+                updated_at=?
+            WHERE id=? AND entitlement_ref=? AND (${guardSql})`,
+        )
+        .run(
+          newRef, validUntil, validUntil, validUntil, validUntil,
+          now, requestId, oldRef, ...guardArgs,
+        );
+      return Number(result.changes ?? 0);
+    });
   }
 
   rebindIssuanceEntitlement({ accountId, oldRef, newRef, now }) {
     for (const [value, name] of [
       [accountId, "accountId"], [oldRef, "oldRef"], [newRef, "newRef"], [now, "now"],
     ]) requireString(value, name);
-    assertWritable(this.db);
-    const result = this.db
-      .prepare(
-        `UPDATE platform_issuance_requests SET entitlement_id=?,updated_at=?
-          WHERE account_id=? AND entitlement_id=? AND status='issued'`,
-      )
-      .run(newRef, now, accountId, oldRef);
-    return Number(result.changes ?? 0);
+    return guardedTransaction(this.db, undefined, () => {
+      const result = this.db
+        .prepare(
+          `UPDATE platform_issuance_requests SET entitlement_id=?,updated_at=?
+            WHERE account_id=? AND entitlement_id=? AND status='issued'`,
+        )
+        .run(newRef, now, accountId, oldRef);
+      return Number(result.changes ?? 0);
+    });
   }
 
   extendTenantAndAccessRequestExpiry({ accountId, validUntil, now }) {
     for (const [value, name] of [
       [accountId, "accountId"], [validUntil, "validUntil"], [now, "now"],
     ]) requireString(value, name);
-    assertWritable(this.db);
-    this.db.transaction(() => {
+    guardedTransaction(this.db, undefined, () => {
       this.db
         .prepare(
           `UPDATE subscription_tenants SET expires_at=?,updated_at=?
@@ -214,6 +217,6 @@ export class SubscriptionRepository {
             WHERE portal_user_ref=? AND status IN ('delivered','issued')`,
         )
         .run(validUntil, validUntil, validUntil, validUntil, now, accountId);
-    }).immediate();
+    });
   }
 }
