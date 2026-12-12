@@ -55,6 +55,12 @@ const migrationPaths = [
   // applied. Staging application itself still needs B-02/B-03
   // verification + approval and is NOT done by this change.
   fileURLToPath(new URL("../migrations-staging-explicit-only/0015_support_requests_slice.sql", import.meta.url)),
+  // 0023 Support ticket upgrade fields (title/platform/urgency/
+  // contact_email): same explicit-only directory and policy as 0015;
+  // applied here so handler tests run against the upgraded schema.
+  // Pre-0023 compatibility is covered by a dedicated test that builds
+  // its own database without this file.
+  fileURLToPath(new URL("../migrations-staging-explicit-only/0023_support_ticket_fields_slice.sql", import.meta.url)),
   // Worker fencing batch 1 (2026-12-12): global authority domain, parallel
   // to the Agent domain in 0005/0006. No authority seed row in this batch.
   fileURLToPath(new URL("../migrations/0020_writer_authority_global_slice.sql", import.meta.url)),

@@ -87,6 +87,7 @@ test("migration applies and creates the slice schema verbatim", async (t) => {
     "index:platform_support_tickets_account_created_idx",
     "index:platform_support_tickets_assigned_idx",
     "index:platform_support_tickets_status_created_idx",
+    "index:platform_support_tickets_urgency_created_idx",
     "index:platform_third_party_nodes_country_idx",
     "index:platform_third_party_nodes_source_active_idx",
     "index:platform_third_party_source_tiers_plan_idx",

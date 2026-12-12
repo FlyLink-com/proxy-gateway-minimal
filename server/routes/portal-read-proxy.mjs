@@ -62,13 +62,14 @@ function forwardableQuery(url) {
   const keys = [...url.searchParams.keys()];
   if (keys.length === 0) return "";
   // Support Center Admin reads: allowlisted filters for the ticket list
-  // (status/assignee/category/limit/cursor) and pagination-only for
+  // (status/assignee/category/urgency/platform/q/limit/cursor) and
+  // pagination-only for
   // detail/events (limit/cursor). Anything else is rejected here
   // instead of being forwarded.
   if (url.pathname === "/api/read/v1/admin/support/tickets"
       || url.pathname.startsWith("/api/read/v1/admin/support/tickets/")) {
     const allowed = url.pathname === "/api/read/v1/admin/support/tickets"
-      ? ["status", "assignee", "category", "limit", "cursor"]
+      ? ["status", "assignee", "category", "urgency", "platform", "q", "limit", "cursor"]
       : ["limit", "cursor"];
     for (const key of keys) {
       if (!allowed.includes(key) || url.searchParams.getAll(key).length !== 1) return null;
@@ -79,12 +80,19 @@ function forwardableQuery(url) {
     if (assignee !== null && (assignee.length < 1 || assignee.length > 128)) return null;
     const category = url.searchParams.get("category");
     if (category !== null && !["subscription", "client_import", "account_security", "other"].includes(category)) return null;
+    const urgency = url.searchParams.get("urgency");
+    if (urgency !== null && !["general", "urgent", "critical"].includes(urgency)) return null;
+    const platform = url.searchParams.get("platform");
+    if (platform !== null && !["windows", "macos", "android", "ios", "other"].includes(platform)) return null;
+    const q = url.searchParams.get("q");
+    if (q !== null && (q.trim().length < 1 || [...q.trim()].length > 100
+        || /[\u0000-\u001f\u007f]/.test(q))) return null;
     const cursor = url.searchParams.get("cursor");
     if (cursor !== null && !/^[A-Za-z0-9_-]{1,512}$/.test(cursor)) return null;
     const out = new URLSearchParams();
-    for (const key of ["status", "assignee", "category", "limit", "cursor"]) {
+    for (const key of ["status", "assignee", "category", "urgency", "platform", "q", "limit", "cursor"]) {
       const value = url.searchParams.get(key);
-      if (value !== null) out.set(key, value);
+      if (value !== null) out.set(key, key === "q" ? value.trim() : value);
     }
     const rebuilt = out.toString();
     return rebuilt === "" ? "" : `?${rebuilt}`;
