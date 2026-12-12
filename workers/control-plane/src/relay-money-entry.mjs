@@ -58,7 +58,8 @@
 // the Cognito Admin Bearer and re-checks the six support.*
 // capabilities itself. Support reads are the ONLY routes that may
 // carry a query string: allowlisted keys only (list: status,
-// assignee, category, limit, cursor; detail/events: limit, cursor),
+// assignee, category, urgency, platform, q, limit, cursor;
+// detail/events: limit, cursor),
 // validated here and rebuilt in canonical order onto workerPath.
 // The relay handler passes workerPath verbatim to new URL(), so the
 // rebuilt query reaches the Worker unchanged.
@@ -72,6 +73,8 @@ const SUPPORT_READ_EVENTS_PATH =
   /^\/api\/read\/v1\/admin\/support\/tickets\/([A-Za-z0-9._:-]{1,128})\/events$/;
 const SUPPORT_STATUSES = new Set(["OPEN", "IN_PROGRESS", "WAITING_USER", "RESOLVED", "CLOSED"]);
 const SUPPORT_CATEGORIES = new Set(["subscription", "client_import", "account_security", "other"]);
+const SUPPORT_PLATFORMS = new Set(["windows", "macos", "android", "ios", "other"]);
+const SUPPORT_URGENCIES = new Set(["general", "urgent", "critical"]);
 
 // Validate a support_read query string and rebuild it in canonical
 // order; returns the rebuilt "?..." string, "" for no query, or null
@@ -81,7 +84,7 @@ function supportReadQuery(pathname, search) {
   const params = new URLSearchParams(search);
   const keys = [...params.keys()];
   const allowed = SUPPORT_READ_LIST_PATH.test(pathname)
-    ? ["status", "assignee", "category", "limit", "cursor"]
+    ? ["status", "assignee", "category", "urgency", "platform", "q", "limit", "cursor"]
     : ["limit", "cursor"];
   if (keys.length === 0) return null;
   for (const key of keys) {
@@ -97,6 +100,16 @@ function supportReadQuery(pathname, search) {
   const category = params.get("category");
   if (category !== null && !SUPPORT_CATEGORIES.has(category)) return null;
   if (category !== null) out.set("category", category);
+  const urgency = params.get("urgency");
+  if (urgency !== null && !SUPPORT_URGENCIES.has(urgency)) return null;
+  if (urgency !== null) out.set("urgency", urgency);
+  const platform = params.get("platform");
+  if (platform !== null && !SUPPORT_PLATFORMS.has(platform)) return null;
+  if (platform !== null) out.set("platform", platform);
+  const q = params.get("q");
+  if (q !== null && (q.trim().length < 1 || [...q.trim()].length > 100
+      || /[\u0000-\u001f\u007f]/.test(q))) return null;
+  if (q !== null) out.set("q", q.trim());
   const limit = params.get("limit");
   if (limit !== null && !/^[1-9][0-9]{0,2}$/.test(limit)) return null;
   if (limit !== null && Number(limit) > 100) return null;

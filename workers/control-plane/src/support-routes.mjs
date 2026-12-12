@@ -12,7 +12,9 @@
 // forward to /v1/admin/..., and 02 §5's /api/admin/... prefix text is to
 // be corrected at review; the two prefixes are one implementation, not
 // two parallel ones):
-//   GET   .../tickets                           list
+//   GET   .../tickets                           list (filters: status,
+//                                               category, assignee, urgency,
+//                                               platform; q = id/title search)
 //   GET   .../tickets/:id                       detail (incl. internal notes
 //                                               only with internal_notes.read)
 //   PATCH .../tickets/:id/assignment            assign / unassign
@@ -75,9 +77,12 @@ import {
   SupportTicketRepository,
   SupportValidationError,
   SupportConflictError,
+  SupportSchemaNotReadyError,
   SUPPORT_STATUSES,
   SUPPORT_CATEGORIES,
   SUPPORT_CLIENT_TARGETS,
+  SUPPORT_PLATFORMS,
+  SUPPORT_URGENCIES,
   SUPPORT_CLOSE_REASONS,
   isLegalTransition,
   RATE_LIMIT_SCOPE_CREATE,
@@ -92,6 +97,11 @@ import {
   SUPPORT_SAFETY,
   makeSupportId,
   validateMessageText,
+  validateTicketTitle,
+  validateTicketPlatform,
+  validateTicketUrgency,
+  validateContactEmail,
+  hasNonDefaultUpgradeFields,
   fingerprintFor,
   summarizeTicket,
   projectTicketRow,
@@ -215,6 +225,13 @@ function mapSupportError(error) {
   if (error instanceof SupportConflictError) {
     return jsonError(409, error.code, error.message);
   }
+  if (error instanceof SupportSchemaNotReadyError) {
+    return jsonError(
+      503,
+      error.code,
+      "support ticket fields are not available yet; please retry later",
+    );
+  }
   if (error instanceof SupportWriteGateError) {
     return jsonError(503, error.code, "support writes are not enabled in this environment");
   }
@@ -285,9 +302,13 @@ export async function handleCreateSupportRequest(request, env, options) {
   if (bodyResult.error) return bodyResult.error;
   const parsed = bodyResult.parsed;
   if (
-    !exactKeys(parsed, ["category", "message", "clientTarget", "subscriptionRequestRef"], ["category", "message"])
+    !exactKeys(
+      parsed,
+      ["category", "message", "clientTarget", "subscriptionRequestRef", "title", "platform", "urgency", "contactEmail"],
+      ["category", "message"],
+    )
   ) {
-    return jsonError(400, "validation_error", "request body keys must be exactly: category, message, clientTarget?, subscriptionRequestRef?");
+    return jsonError(400, "validation_error", "request body keys must be exactly: category, message, clientTarget?, subscriptionRequestRef?, title?, platform?, urgency?, contactEmail?");
   }
   if (!SUPPORT_CATEGORIES.includes(parsed.category)) {
     return jsonError(400, "validation_error", "category is invalid");
@@ -304,8 +325,15 @@ export async function handleCreateSupportRequest(request, env, options) {
     return jsonError(400, "validation_error", "subscriptionRequestRef must be 1-128 characters");
   }
   let messageText;
+  let upgrade;
   try {
     messageText = validateMessageText(parsed.message);
+    upgrade = {
+      title: validateTicketTitle(parsed.title),
+      platform: validateTicketPlatform(parsed.platform),
+      urgency: validateTicketUrgency(parsed.urgency),
+      contactEmail: validateContactEmail(parsed.contactEmail),
+    };
   } catch (error) {
     return mapSupportError(error);
   }
@@ -335,12 +363,16 @@ export async function handleCreateSupportRequest(request, env, options) {
     return mapSupportError(error);
   }
   const scope = `POST:/v1/me/support-requests#acct:${auth.account.id}`;
+  // Upgrade fields join the fingerprint only when non-default, so a
+  // pre-upgrade idempotency record (fingerprinted without them) still
+  // replays for an unchanged old-client retry after this deploy.
   const fingerprint = await fingerprintFor(scope, {
     accountId: auth.account.id,
     category: parsed.category,
     message: messageText,
     clientTarget,
     subscriptionRequestRef,
+    ...(hasNonDefaultUpgradeFields(upgrade) ? upgrade : {}),
   });
   let existing;
   try {
@@ -359,6 +391,10 @@ export async function handleCreateSupportRequest(request, env, options) {
       category: parsed.category,
       clientTarget,
       subscriptionRequestRef,
+      title: upgrade.title,
+      platform: upgrade.platform,
+      urgency: upgrade.urgency,
+      contactEmail: upgrade.contactEmail,
       status: "OPEN",
       messageProvided: true,
       messageLength: [...messageText].length,
@@ -376,6 +412,10 @@ export async function handleCreateSupportRequest(request, env, options) {
         category: parsed.category,
         clientTarget,
         subscriptionRequestRef,
+        title: upgrade.title,
+        platform: upgrade.platform,
+        urgency: upgrade.urgency,
+        contactEmail: upgrade.contactEmail,
         createdAtMs: nowMs,
       },
       message: { id: messageId, authorRef: auth.actor.subject, bodyText: messageText, createdAtMs: nowMs },
@@ -704,7 +744,7 @@ export async function handleListAdminSupportTickets(request, env, options) {
   const forbidden = requireCapability(auth.capabilities, SUPPORT_TICKETS_READ);
   if (forbidden) return forbidden;
   const url = new URL(request.url);
-  const unknown = checkUnknownQuery(url, ["status", "assignee", "category", "limit", "cursor"]);
+  const unknown = checkUnknownQuery(url, ["status", "assignee", "category", "urgency", "platform", "q", "limit", "cursor"]);
   if (unknown) return jsonError(400, "validation_error", `unknown query parameter: ${unknown}`);
   const status = parseStatusQuery(url.searchParams.get("status"));
   if (status === undefined) return jsonError(400, "validation_error", "status is invalid");
@@ -716,6 +756,21 @@ export async function handleListAdminSupportTickets(request, env, options) {
   if (assignee !== null && (assignee.length < 1 || assignee.length > 128)) {
     return jsonError(400, "validation_error", "assignee is invalid");
   }
+  const urgency = url.searchParams.get("urgency");
+  if (urgency !== null && !SUPPORT_URGENCIES.includes(urgency)) {
+    return jsonError(400, "validation_error", "urgency is invalid");
+  }
+  const platform = url.searchParams.get("platform");
+  if (platform !== null && !SUPPORT_PLATFORMS.includes(platform)) {
+    return jsonError(400, "validation_error", "platform is invalid");
+  }
+  // Search by ticket id / title substring (case-insensitive for ASCII
+  // via SQLite LIKE). 1-100 chars, no control characters.
+  const qRaw = url.searchParams.get("q");
+  const q = qRaw === null ? null : qRaw.trim();
+  if (q !== null && (q.length < 1 || [...q].length > 100 || /[\u0000-\u001f\u007f]/.test(q))) {
+    return jsonError(400, "validation_error", "q is invalid");
+  }
   const limit = parseLimit(url.searchParams.get("limit"));
   if (limit === null) return jsonError(400, "validation_error", "limit is invalid");
   const repo = new SupportTicketRepository(env.CONTROL_DB);
@@ -726,6 +781,9 @@ export async function handleListAdminSupportTickets(request, env, options) {
       status,
       assignee,
       category,
+      urgency,
+      platform,
+      q,
       cursor: url.searchParams.get("cursor"),
       limit,
     });
@@ -791,6 +849,10 @@ export async function handleGetAdminSupportTicket(request, env, options, ticketI
     category: ticket.category,
     clientTarget: ticket.clientTarget,
     subscriptionRequestRef: ticket.subscriptionRequestRef,
+    title: ticket.title ?? null,
+    platform: ticket.platform ?? null,
+    urgency: ticket.urgency ?? "general",
+    contactEmail: ticket.contactEmail ?? null,
     status: ticket.status,
     assignee: ticket.assignedTo ?? null,
     version: ticket.version,

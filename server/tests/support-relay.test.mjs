@@ -243,6 +243,17 @@ test("read proxy support paths: query allowlist enforced at the BFF", async () =
   await handler({ url: "/api/read/v1/admin/support/tickets?status=OPEN&limit=20", method: "GET", headers }, res);
   assert.equal(res.status, 200);
   assert.match(seen.url, /\/api\/read\/v1\/admin\/support\/tickets\?status=OPEN&limit=20$/);
+  // Upgrade filters/search (0023) forward in canonical order.
+  res = mockRes();
+  await handler({ url: "/api/read/v1/admin/support/tickets?urgency=critical&platform=android&q=abc&category=other", method: "GET", headers }, res);
+  assert.equal(res.status, 200);
+  assert.match(seen.url, /\/api\/read\/v1\/admin\/support\/tickets\?category=other&urgency=critical&platform=android&q=abc$/);
+  res = mockRes();
+  await handler({ url: "/api/read/v1/admin/support/tickets?urgency=high", method: "GET", headers }, res);
+  assert.equal(res.status, 404);
+  res = mockRes();
+  await handler({ url: "/api/read/v1/admin/support/tickets?platform=linux", method: "GET", headers }, res);
+  assert.equal(res.status, 404);
   res = mockRes();
   await handler({ url: "/api/read/v1/admin/support/tickets?foo=bar", method: "GET", headers }, res);
   assert.equal(res.status, 404);

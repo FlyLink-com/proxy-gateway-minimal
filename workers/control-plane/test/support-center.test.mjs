@@ -1111,3 +1111,282 @@ test("P1-B gate: synthetic_only requires the isolation marker row (fail closed w
   const ok = await resolveSupportWriteGate(stubEnv({ mode: "synthetic_only" }));
   assert.deepEqual(ok, { mode: "synthetic", epoch: 3 });
 });
+
+// --- Support Center upgrade (0023): title/platform/urgency/contactEmail ---
+
+// Upgrade tests create in a later rate-limit window (+600s) so they do
+// not consume the shared per-account create budget of earlier tests.
+async function createUpgradeTicket(jwt, { category = "subscription", message = "升级字段测试的创建消息内容。", key = nextKey(), ...rest } = {}) {
+  return call(
+    handleCreateSupportRequest,
+    req("/v1/me/support-requests", { method: "POST", jwt, key, body: { category, message, ...rest } }),
+    opts(NOW_MS + 600000, NOW_S + 600),
+  );
+}
+
+test("upgrade fields: create stores + returns them on user/admin list and detail", async () => {
+  const created = await createUpgradeTicket(USER_JWT(), {
+    category: "client_import",
+    title: "  Windows 客户端导入订阅失败  ",
+    platform: "windows",
+    urgency: "urgent",
+    contactEmail: "  user.contact@example.com ",
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  assert.equal(created.json.request.title, "Windows 客户端导入订阅失败");
+  assert.equal(created.json.request.platform, "windows");
+  assert.equal(created.json.request.urgency, "urgent");
+  assert.equal(created.json.request.contactEmail, "user.contact@example.com");
+  const ticketId = created.json.request.id;
+  const row = await db
+    .prepare("SELECT title, platform, urgency, contact_email FROM platform_support_tickets WHERE id = ?")
+    .bind(ticketId)
+    .first();
+  assert.deepEqual(row, {
+    title: "Windows 客户端导入订阅失败",
+    platform: "windows",
+    urgency: "urgent",
+    contact_email: "user.contact@example.com",
+  });
+
+  const mine = await call(handleListMySupportRequests, req("/v1/me/support-requests?limit=100", { jwt: USER_JWT() }));
+  const mineItem = mine.json.items.find((item) => item.id === ticketId);
+  assert.equal(mineItem.title, "Windows 客户端导入订阅失败");
+  assert.equal(mineItem.platform, "windows");
+  assert.equal(mineItem.urgency, "urgent");
+  assert.equal(mineItem.contactEmail, "user.contact@example.com");
+
+  const detail = await userDetail(ticketId, USER_JWT());
+  assert.equal(detail.json.request.title, "Windows 客户端导入订阅失败");
+  assert.equal(detail.json.request.urgency, "urgent");
+
+  const adminList = await call(
+    handleListAdminSupportTickets,
+    req("/v1/admin/support/tickets?limit=100", { jwt: AGENT_JWT() }),
+  );
+  const adminItem = adminList.json.items.find((item) => item.id === ticketId);
+  assert.equal(adminItem.title, "Windows 客户端导入订阅失败");
+  assert.equal(adminItem.contactEmail, "user.contact@example.com");
+
+  const admin = await adminDetail(ticketId, AGENT_JWT());
+  assert.equal(admin.json.ticket.title, "Windows 客户端导入订阅失败");
+  assert.equal(admin.json.ticket.platform, "windows");
+  assert.equal(admin.json.ticket.urgency, "urgent");
+  assert.equal(admin.json.ticket.contactEmail, "user.contact@example.com");
+});
+
+test("upgrade fields: omitted/null keep old-client shape; old tickets read defaults", async () => {
+  const created = await createUpgradeTicket(USER2_JWT(), { title: null, platform: null, urgency: null, contactEmail: null });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  assert.equal(created.json.request.title, null);
+  assert.equal(created.json.request.platform, null);
+  assert.equal(created.json.request.urgency, "general");
+  assert.equal(created.json.request.contactEmail, null);
+  const detail = await adminDetail(created.json.request.id, AGENT_JWT());
+  assert.equal(detail.json.ticket.title, null);
+  assert.equal(detail.json.ticket.urgency, "general");
+});
+
+test("upgrade fields: validation rejects short/long title, bad platform/urgency/email", async () => {
+  const cases = [
+    { title: "太短了" },
+    { title: "x".repeat(101) },
+    { title: 123456 },
+    { platform: "linux" },
+    { urgency: "high" },
+    { contactEmail: "not-an-email" },
+    { contactEmail: "a@b" },
+    { contactEmail: "" },
+    { contactEmail: `${"a".repeat(250)}@example.com` },
+  ];
+  for (const extra of cases) {
+    const res = await createUpgradeTicket(USER2_JWT(), extra);
+    assert.equal(res.status, 400, `${JSON.stringify(extra)} -> ${JSON.stringify(res.json)}`);
+    assert.equal(res.json.error.code, "validation_error");
+  }
+  // Boundary values pass: 6-char and 100-char titles, critical urgency.
+  const min = await createUpgradeTicket(USER2_JWT(), { title: "123456", urgency: "critical", platform: "ios" });
+  assert.equal(min.status, 201, JSON.stringify(min.json));
+  const max = await createUpgradeTicket(USER2_JWT(), { title: "y".repeat(100) });
+  assert.equal(max.status, 201, JSON.stringify(max.json));
+});
+
+test("upgrade fields: idempotency fingerprint covers new fields", async () => {
+  const key = nextKey();
+  const body = {
+    category: "other",
+    message: "幂等指纹覆盖新字段的创建消息。",
+    title: "幂等标题测试工单",
+    urgency: "urgent",
+  };
+  const first = await createUpgradeTicket(USER2_JWT(), { key, ...body });
+  assert.equal(first.status, 201);
+  const replay = await createUpgradeTicket(USER2_JWT(), { key, ...body });
+  assert.equal(replay.status, 200);
+  assert.equal(replay.json.request.id, first.json.request.id);
+  const different = await createUpgradeTicket(USER2_JWT(), { key, ...body, urgency: "critical" });
+  assert.equal(different.status, 409);
+  assert.equal(different.json.error.code, "idempotency_key_reused");
+});
+
+test("admin list: category/status/urgency/platform filters and q id/title search", async () => {
+  const a = await createUpgradeTicket(USER2_JWT(), {
+    category: "account_security",
+    title: "安卓登录一直转圈圈",
+    platform: "android",
+    urgency: "critical",
+  });
+  assert.equal(a.status, 201, JSON.stringify(a.json));
+  const list = async (query) =>
+    call(handleListAdminSupportTickets, req(`/v1/admin/support/tickets?${query}`, { jwt: AGENT_JWT() }));
+
+  const byUrgency = await list("urgency=critical&limit=100");
+  assert.equal(byUrgency.status, 200);
+  assert.ok(byUrgency.json.items.some((item) => item.id === a.json.request.id));
+  assert.ok(byUrgency.json.items.every((item) => item.urgency === "critical"));
+
+  const byPlatform = await list("platform=android&limit=100");
+  assert.ok(byPlatform.json.items.some((item) => item.id === a.json.request.id));
+  assert.ok(byPlatform.json.items.every((item) => item.platform === "android"));
+
+  const byCategoryStatus = await list("category=account_security&status=OPEN&limit=100");
+  assert.ok(byCategoryStatus.json.items.some((item) => item.id === a.json.request.id));
+
+  const byTitle = await list(`q=${encodeURIComponent("转圈圈")}&limit=100`);
+  assert.deepEqual(byTitle.json.items.map((item) => item.id), [a.json.request.id]);
+
+  const byId = await list(`q=${encodeURIComponent(a.json.request.id.slice(0, 12))}&limit=100`);
+  assert.ok(byId.json.items.some((item) => item.id === a.json.request.id));
+
+  // LIKE wildcards in q are literal, not pattern magic.
+  const wildcard = await list(`q=${encodeURIComponent("%")}&limit=100`);
+  assert.equal(wildcard.json.items.length, 0);
+
+  for (const bad of ["urgency=high", "platform=linux", "q=", `q=${"x".repeat(101)}`]) {
+    const res = await list(bad);
+    assert.equal(res.status, 400, bad);
+  }
+
+  // Relay allowlist mirrors the new query keys.
+  assert.deepEqual(
+    resolveRelayMoneyRoute(
+      "/api/read/v1/admin/support/tickets?urgency=critical&platform=android&q=abc&category=other&status=OPEN",
+    ),
+    {
+      workerPath:
+        "/v1/admin/support/tickets?status=OPEN&category=other&urgency=critical&platform=android&q=abc",
+      kind: "support_read",
+      method: "GET",
+    },
+  );
+  assert.equal(resolveRelayMoneyRoute("/api/read/v1/admin/support/tickets?urgency=high"), null);
+  assert.equal(resolveRelayMoneyRoute("/api/read/v1/admin/support/tickets?platform=linux"), null);
+});
+
+test("pre-0023 schema: new code reads/writes old shape, non-default fields fail closed 503", async (t) => {
+  // Fresh database with 0023 columns dropped again = the production
+  // shape before the migration is applied. New Worker code must not
+  // error on the missing columns.
+  const worker = await createWorker({ seed: false });
+  t.after(() => worker.mf.dispose());
+  const oldDb = worker.db;
+  await oldDb.prepare("DROP INDEX platform_support_tickets_urgency_created_idx").run();
+  for (const column of ["title", "platform", "urgency", "contact_email"]) {
+    await oldDb.prepare(`ALTER TABLE platform_support_tickets DROP COLUMN ${column}`).run();
+  }
+  const oldEnv = { ...env, CONTROL_DB: oldDb };
+  await oldDb
+    .prepare(
+      "INSERT INTO platform_accounts (id, owner_ref, status, created_at, updated_at, metadata_json) " +
+        "VALUES ('acct-supt-old-1', 'owner-old', 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '{}')",
+    )
+    .run();
+  await oldDb
+    .prepare(
+      "INSERT INTO platform_identity_bindings " +
+        "(id, account_id, issuer_ref, subject_ref, status, created_at_ms, updated_at_ms, revoked_at_ms) " +
+        "VALUES ('bind-old-1', 'acct-supt-old-1', 'cognito-portal', ?, 'active', ?, ?, NULL)",
+    )
+    .bind(USER_SUB, NOW_MS, NOW_MS)
+    .run();
+  await oldDb
+    .prepare(
+      "INSERT INTO platform_accounts (id, owner_ref, status, created_at, updated_at, metadata_json) " +
+        "VALUES ('acct-supt-old-agent', 'owner-old-agent', 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', ?)",
+    )
+    .bind(JSON.stringify({ support_role: "support_agent" }))
+    .run();
+  await oldDb
+    .prepare(
+      "INSERT INTO platform_identity_bindings " +
+        "(id, account_id, issuer_ref, subject_ref, status, created_at_ms, updated_at_ms, revoked_at_ms) " +
+        "VALUES ('bind-old-agent', 'acct-supt-old-agent', 'cognito-admin', ?, 'active', ?, ?, NULL)",
+    )
+    .bind(AGENT_SUB, NOW_MS, NOW_MS)
+    .run();
+  await oldDb.prepare("INSERT OR REPLACE INTO checkout_candidate_marker VALUES (1, 'synthetic_only')").run();
+
+  const create = async (body) => {
+    const res = await handleCreateSupportRequest(
+      req("/v1/me/support-requests", { method: "POST", jwt: USER_JWT(), key: nextKey(), body }),
+      oldEnv,
+      opts(),
+    );
+    return { status: res.status, json: await res.json() };
+  };
+
+  // Old-client create (no new fields) and default-only create succeed.
+  const plain = await create({ category: "other", message: "旧表结构下创建工单应该成功。" });
+  assert.equal(plain.status, 201, JSON.stringify(plain.json));
+  assert.equal(plain.json.request.title, null);
+  assert.equal(plain.json.request.urgency, "general");
+  const defaults = await create({
+    category: "other",
+    message: "旧表结构下默认新字段也应该成功。",
+    urgency: "general",
+  });
+  assert.equal(defaults.status, 201, JSON.stringify(defaults.json));
+
+  // Non-default new-field data fails closed, never silently dropped,
+  // and leaves no ticket behind.
+  const before = await oldDb.prepare("SELECT COUNT(*) AS n FROM platform_support_tickets").first();
+  const withTitle = await create({
+    category: "other",
+    message: "带标题的创建在旧表结构下应明确失败。",
+    title: "这个标题不能被静默丢弃",
+  });
+  assert.equal(withTitle.status, 503);
+  assert.equal(withTitle.json.error.code, "support_schema_not_ready");
+  const after = await oldDb.prepare("SELECT COUNT(*) AS n FROM platform_support_tickets").first();
+  assert.equal(after.n, before.n);
+
+  // Reads project defaults instead of erroring on missing columns.
+  const listRes = await handleListAdminSupportTickets(
+    req("/v1/admin/support/tickets?limit=100", { jwt: AGENT_JWT() }),
+    oldEnv,
+    opts(),
+  );
+  assert.equal(listRes.status, 200);
+  const listJson = await listRes.json();
+  assert.ok(listJson.items.length >= 2);
+  assert.ok(listJson.items.every((item) => item.title === null && item.urgency === "general"));
+
+  const urgentRes = await handleListAdminSupportTickets(
+    req("/v1/admin/support/tickets?urgency=urgent", { jwt: AGENT_JWT() }),
+    oldEnv,
+    opts(),
+  );
+  assert.equal(urgentRes.status, 200);
+  assert.equal((await urgentRes.json()).items.length, 0);
+
+  const detailRes = await handleGetAdminSupportTicket(
+    req(`/v1/admin/support/tickets/${plain.json.request.id}`, { jwt: AGENT_JWT() }),
+    oldEnv,
+    opts(),
+    plain.json.request.id,
+  );
+  assert.equal(detailRes.status, 200);
+  const detailJson = await detailRes.json();
+  assert.equal(detailJson.ticket.title, null);
+  assert.equal(detailJson.ticket.contactEmail, null);
+});

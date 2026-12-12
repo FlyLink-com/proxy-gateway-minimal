@@ -41,6 +41,19 @@ export const SUPPORT_CATEGORIES = Object.freeze([
 
 export const SUPPORT_CLIENT_TARGETS = Object.freeze(["clash", "karing"]);
 
+// Support Center upgrade fields (0023). Category enum above is unchanged;
+// platform / urgency are new, separate dimensions (not categories).
+export const SUPPORT_PLATFORMS = Object.freeze([
+  "windows",
+  "macos",
+  "android",
+  "ios",
+  "other",
+]);
+
+export const SUPPORT_URGENCIES = Object.freeze(["general", "urgent", "critical"]);
+export const SUPPORT_URGENCY_DEFAULT = "general";
+
 export const SUPPORT_CLOSE_REASONS = Object.freeze([
   "resolved",
   "duplicate",
@@ -130,14 +143,106 @@ export function validateMessageText(raw) {
   return folded;
 }
 
+// --- Upgrade-field validators (0023) ---
+// All four fields are optional on create so pre-upgrade clients keep
+// working unchanged: omitted or explicit null means "not provided".
+// title folds whitespace exactly like message text; 6-100 code points.
+// urgency defaults to "general" (also the DB default for old tickets).
+// contactEmail is trimmed, max 254 chars, and must look like an email
+// address; the frontend pre-fills the login email, the backend only
+// validates the shape (no verification mail in v1).
+const CONTACT_EMAIL_PATTERN =
+  /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
+
+export function validateTicketTitle(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") throw new SupportValidationError("title must be a string");
+  const folded = foldMessage(raw);
+  const length = [...folded].length;
+  if (length < 6 || length > 100) {
+    throw new SupportValidationError("title must be 6-100 characters after whitespace folding");
+  }
+  return folded;
+}
+
+export function validateTicketPlatform(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!SUPPORT_PLATFORMS.includes(raw)) {
+    throw new SupportValidationError(
+      "platform must be one of: windows, macos, android, ios, other",
+    );
+  }
+  return raw;
+}
+
+export function validateTicketUrgency(raw) {
+  if (raw === undefined || raw === null) return SUPPORT_URGENCY_DEFAULT;
+  if (!SUPPORT_URGENCIES.includes(raw)) {
+    throw new SupportValidationError("urgency must be one of: general, urgent, critical");
+  }
+  return raw;
+}
+
+export function validateContactEmail(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") throw new SupportValidationError("contactEmail must be a string");
+  const trimmed = raw.trim();
+  if (trimmed.length > 254 || !CONTACT_EMAIL_PATTERN.test(trimmed)) {
+    throw new SupportValidationError("contactEmail must be a valid email address up to 254 characters");
+  }
+  return trimmed;
+}
+
+// True when a create carries new-field data that an old (pre-0023)
+// schema cannot store; such a create must fail closed rather than
+// silently drop the data. Default-only values are storable anywhere.
+export function hasNonDefaultUpgradeFields({ title, platform, urgency, contactEmail }) {
+  return (
+    title !== null ||
+    platform !== null ||
+    contactEmail !== null ||
+    urgency !== SUPPORT_URGENCY_DEFAULT
+  );
+}
+
+export class SupportSchemaNotReadyError extends Error {
+  constructor() {
+    super("support ticket upgrade columns are not applied yet");
+    this.name = "SupportSchemaNotReadyError";
+    this.code = "support_schema_not_ready";
+  }
+}
+
 export function isoFromMs(ms) {
   return ms === null || ms === undefined ? null : new Date(ms).toISOString();
 }
 
-const TICKET_COLUMNS =
+const TICKET_BASE_COLUMNS =
   "id, account_id, category, client_target, subscription_request_ref, status, " +
   "assigned_to, version, last_message_at_ms, closed_at_ms, close_reason, " +
   "close_reason_detail, created_at_ms, updated_at_ms";
+
+// 0023 columns, projected as constants when the migration has not been
+// applied yet so new Worker code never errors on a missing column and
+// old tickets / pre-migration reads still return the full field shape
+// (title/platform/contactEmail null, urgency "general").
+const TICKET_UPGRADE_COLUMNS = "title, platform, urgency, contact_email";
+const TICKET_UPGRADE_COLUMNS_ABSENT =
+  "NULL AS title, NULL AS platform, 'general' AS urgency, NULL AS contact_email";
+
+function ticketColumns(hasUpgradeColumns) {
+  return (
+    TICKET_BASE_COLUMNS +
+    ", " +
+    (hasUpgradeColumns ? TICKET_UPGRADE_COLUMNS : TICKET_UPGRADE_COLUMNS_ABSENT)
+  );
+}
+
+// Schema probe cache, keyed by the D1 binding object. Only a positive
+// result is cached (columns are never dropped once applied); a
+// negative result is re-probed on every call so applying 0023 takes
+// effect immediately, without waiting for an isolate recycle.
+const upgradeSchemaCache = new WeakMap();
 
 export function projectTicketRow(row) {
   return {
@@ -153,6 +258,10 @@ export function projectTicketRow(row) {
     closedAtMs: row.closed_at_ms ?? null,
     closeReason: row.close_reason ?? null,
     closeReasonDetail: row.close_reason_detail ?? null,
+    title: row.title ?? null,
+    platform: row.platform ?? null,
+    urgency: row.urgency ?? SUPPORT_URGENCY_DEFAULT,
+    contactEmail: row.contact_email ?? null,
     createdAtMs: row.created_at_ms,
     updatedAtMs: row.updated_at_ms,
   };
@@ -176,6 +285,10 @@ export function summarizeTicket(ticket, { firstMessageLength, messageCount, forA
     id: ticket.id,
     category: ticket.category,
     clientTarget: ticket.clientTarget,
+    title: ticket.title ?? null,
+    platform: ticket.platform ?? null,
+    urgency: ticket.urgency ?? SUPPORT_URGENCY_DEFAULT,
+    contactEmail: ticket.contactEmail ?? null,
     status: ticket.status,
     messageProvided: true,
     messageLength: firstMessageLength,
@@ -233,9 +346,27 @@ export class SupportTicketRepository {
     return new WriterAuthorityRepository(this.db).gateStatement(epoch);
   }
 
+  // Whether migration 0023 has been applied to the bound database.
+  // All four columns must be present; a partial application is treated
+  // as not-ready (reads project constants, non-default writes fail
+  // closed) rather than guessing per column.
+  async hasUpgradeColumns() {
+    if (upgradeSchemaCache.get(this.db) === true) return true;
+    const { results } = await this.db
+      .prepare("PRAGMA table_info(platform_support_tickets)")
+      .all();
+    const names = new Set((results ?? []).map((row) => row.name));
+    const value = ["title", "platform", "urgency", "contact_email"].every((name) =>
+      names.has(name),
+    );
+    if (value) upgradeSchemaCache.set(this.db, true);
+    return value;
+  }
+
   async findTicketById(id) {
+    const columns = ticketColumns(await this.hasUpgradeColumns());
     const row = await this.db
-      .prepare(`SELECT ${TICKET_COLUMNS} FROM platform_support_tickets WHERE id = ?`)
+      .prepare(`SELECT ${columns} FROM platform_support_tickets WHERE id = ?`)
       .bind(id)
       .first();
     return row ? projectTicketRow(row) : null;
@@ -331,9 +462,10 @@ export class SupportTicketRepository {
       cursorMs = Date.parse(decoded.createdAt);
       cursorId = decoded.id;
     }
+    const columns = ticketColumns(await this.hasUpgradeColumns());
     const rows = await this.db
       .prepare(
-        `SELECT ${TICKET_COLUMNS} FROM platform_support_tickets ` +
+        `SELECT ${columns} FROM platform_support_tickets ` +
           "WHERE account_id = ?" +
           (status ? " AND status = ?" : "") +
           (cursorMs !== null
@@ -351,7 +483,7 @@ export class SupportTicketRepository {
     return paginate(rows.results ?? [], limit);
   }
 
-  async listAdminTickets({ status, assignee, category, cursor, limit }) {
+  async listAdminTickets({ status, assignee, category, urgency, platform, q, cursor, limit }) {
     let cursorMs = null;
     let cursorId = null;
     if (cursor) {
@@ -375,9 +507,40 @@ export class SupportTicketRepository {
       filters.push("assigned_to = ?");
       values.push(assignee);
     }
+    // 0023 filters/search. Before 0023 is applied the columns do not
+    // exist: urgency/platform filters then match only the projected
+    // defaults (urgency "general", platform null) and q searches the
+    // ticket id only, instead of erroring on a missing column.
+    const hasUpgrade = await this.hasUpgradeColumns();
+    if (urgency) {
+      if (hasUpgrade) {
+        filters.push("urgency = ?");
+        values.push(urgency);
+      } else if (urgency !== SUPPORT_URGENCY_DEFAULT) {
+        filters.push("1 = 0");
+      }
+    }
+    if (platform) {
+      if (hasUpgrade) {
+        filters.push("platform = ?");
+        values.push(platform);
+      } else {
+        filters.push("1 = 0");
+      }
+    }
+    if (q) {
+      const like = `%${q.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+      if (hasUpgrade) {
+        filters.push("(id LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')");
+        values.push(like, like);
+      } else {
+        filters.push("id LIKE ? ESCAPE '\\'");
+        values.push(like);
+      }
+    }
     const rows = await this.db
       .prepare(
-        `SELECT ${TICKET_COLUMNS} FROM platform_support_tickets ` +
+        `SELECT ${ticketColumns(hasUpgrade)} FROM platform_support_tickets ` +
           (filters.length > 0 ? `WHERE ${filters.join(" AND ")}` : "") +
           (cursorMs !== null
             ? `${filters.length > 0 ? " AND" : " WHERE"} ` +
@@ -482,26 +645,64 @@ export class SupportTicketRepository {
   // --- Atomic write batches (gate statement first) ---
 
   async createTicket({ epoch, ticket, message, event, outbox, idempotency }) {
+    const upgrade = {
+      title: ticket.title ?? null,
+      platform: ticket.platform ?? null,
+      urgency: ticket.urgency ?? SUPPORT_URGENCY_DEFAULT,
+      contactEmail: ticket.contactEmail ?? null,
+    };
+    const hasUpgrade = await this.hasUpgradeColumns();
+    if (!hasUpgrade && hasNonDefaultUpgradeFields(upgrade)) {
+      // Pre-0023 schema: never silently drop user-supplied data and
+      // never error on a missing column; fail closed with a typed
+      // error the route maps to 503 support_schema_not_ready.
+      throw new SupportSchemaNotReadyError();
+    }
+    const ticketInsert = hasUpgrade
+      ? this.db
+          .prepare(
+            "INSERT INTO platform_support_tickets " +
+              "(id, account_id, category, client_target, subscription_request_ref, status, " +
+              "assigned_to, version, last_message_at_ms, closed_at_ms, close_reason, " +
+              "close_reason_detail, created_at_ms, updated_at_ms, " +
+              "title, platform, urgency, contact_email) " +
+              "VALUES (?, ?, ?, ?, ?, 'OPEN', NULL, 1, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)",
+          )
+          .bind(
+            ticket.id,
+            ticket.accountId,
+            ticket.category,
+            ticket.clientTarget,
+            ticket.subscriptionRequestRef ?? null,
+            ticket.createdAtMs,
+            ticket.createdAtMs,
+            ticket.createdAtMs,
+            upgrade.title,
+            upgrade.platform,
+            upgrade.urgency,
+            upgrade.contactEmail,
+          )
+      : this.db
+          .prepare(
+            "INSERT INTO platform_support_tickets " +
+              "(id, account_id, category, client_target, subscription_request_ref, status, " +
+              "assigned_to, version, last_message_at_ms, closed_at_ms, close_reason, " +
+              "close_reason_detail, created_at_ms, updated_at_ms) " +
+              "VALUES (?, ?, ?, ?, ?, 'OPEN', NULL, 1, ?, NULL, NULL, NULL, ?, ?)",
+          )
+          .bind(
+            ticket.id,
+            ticket.accountId,
+            ticket.category,
+            ticket.clientTarget,
+            ticket.subscriptionRequestRef ?? null,
+            ticket.createdAtMs,
+            ticket.createdAtMs,
+            ticket.createdAtMs,
+          );
     const results = await this.db.batch([
       this.gate(epoch),
-      this.db
-        .prepare(
-          "INSERT INTO platform_support_tickets " +
-            "(id, account_id, category, client_target, subscription_request_ref, status, " +
-            "assigned_to, version, last_message_at_ms, closed_at_ms, close_reason, " +
-            "close_reason_detail, created_at_ms, updated_at_ms) " +
-            "VALUES (?, ?, ?, ?, ?, 'OPEN', NULL, 1, ?, NULL, NULL, NULL, ?, ?)",
-        )
-        .bind(
-          ticket.id,
-          ticket.accountId,
-          ticket.category,
-          ticket.clientTarget,
-          ticket.subscriptionRequestRef ?? null,
-          ticket.createdAtMs,
-          ticket.createdAtMs,
-          ticket.createdAtMs,
-        ),
+      ticketInsert,
       this.db
         .prepare(
           "INSERT INTO platform_support_messages " +
