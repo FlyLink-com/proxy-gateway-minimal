@@ -18,6 +18,7 @@
 import { verifyCognitoAccessToken } from "./cognito-verifier.mjs";
 import { AccountRepository } from "./repositories/account-repository.mjs";
 import { IdentityBindingRepository } from "./repositories/identity-binding-repository.mjs";
+import { resolveSupportCapabilitiesAndRole } from "./support-capabilities.mjs";
 
 const MFA_MAX_AGE_MS = 15 * 60 * 1000;
 
@@ -38,7 +39,11 @@ function adminConfigured(env) {
 
 // Returns { actor } on success or { response } fail-closed. The actor
 // carries the wallet.write scope minted by the active cognito-admin
-// binding (super-admin capability, mirroring the BWH admin model).
+// binding (super-admin capability, mirroring the BWH admin model) —
+// EXCEPT a support_agent (FL-SUPPORT-CENTER-002 B-04):客服 never
+// inherits wallet.write, so an account whose bound metadata role is
+// support_agent gets no wallet scope and requireAdminMoneySession
+// refuses it. Role read failure fails closed (503), never mints.
 export async function authenticateAdmin(request, env, options = {}) {
   if (!adminConfigured(env) || !env?.CONTROL_DB) {
     return { response: response(503, { error: { code: "admin_auth_unavailable" } }) };
@@ -70,6 +75,13 @@ export async function authenticateAdmin(request, env, options = {}) {
   if (!account || account.status !== "active") {
     return { response: response(403, { error: { code: "identity_not_bound" } }) };
   }
+  let supportRole;
+  try {
+    ({ role: supportRole } = await resolveSupportCapabilitiesAndRole(
+      env.CONTROL_DB, resolved.accountRef));
+  } catch {
+    return { response: response(503, { error: { code: "admin_auth_unavailable" } }) };
+  }
   return {
     actor: {
       surface: "admin",
@@ -78,7 +90,8 @@ export async function authenticateAdmin(request, env, options = {}) {
       clientId: verified.clientId,
       accountRef: resolved.accountRef,
       bindingId: resolved.bindingId,
-      scopes: ["wallet.write"],
+      scopes: supportRole === "support_agent" ? [] : ["wallet.write"],
+      supportRole,
       authTime: verified.authTime,
       issuedAt: verified.issuedAt,
       expiresAt: verified.expiresAt,
