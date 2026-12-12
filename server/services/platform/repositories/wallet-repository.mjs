@@ -7,8 +7,9 @@
 // contract suite runs against either backend.
 //
 // Differences from the D1 implementation, all by design:
-// - Writes are fenced with assertWritable (the BWH single-writer fence)
-//   as their first statement.
+// - This adapter executes no writes itself; the caller runs the built
+//   statements inside its own fenced transaction (guardedTransaction,
+//   fence first) or D1 batch.
 // - The idempotency column is idempotency_key here, idempotency_key_digest
 //   on D1 (runbook Appendix E). The row shape still exposes it as
 //   idempotencyKeyDigest.
