@@ -29,6 +29,20 @@
 // credentials never forwarded to the browser and never logged.
 // Anything else is 404 at the relay.
 //
+// Giftcard (batch 2/3/4 follow-up): user redeem is a user_write
+// (POST /api/write/v1/me/giftcard/redeem -> Worker
+// /v1/me/giftcard/redeem); the four Admin giftcard write/export
+// entries are an independent kind "giftcard_write" (never
+// "admin_write"): POST /api/write/v1/admin/giftcards[/:ref/publish|
+// revoke] and GET /api/write/v1/admin/giftcards/:ref/export.csv,
+// rewritten to Worker /v1/admin/giftcards*. Both forward only
+// Authorization (+ Idempotency-Key when present; the Admin client
+// sends none) — no session cookie, no Origin — because the Worker
+// verifies the Cognito Bearer, giftcard capability, fresh MFA and
+// the default-off giftcard write gate itself. No query string.
+// Admin reads (list/detail) ride the relay Admin handler instead
+// (/api/admin/giftcards[/:ref] -> /v1/admin/giftcards[/:ref]).
+//
 // Support Center (FL-SUPPORT-CENTER-002, B-05): independent kind
 // "support_write" (never "admin_write") for the three Admin write
 // entries, and kind "support_read" for the three Admin read entries.
@@ -139,6 +153,30 @@ export function resolveRelaySupportRoute(pathname, search = "") {
   return null;
 }
 
+const GIFTCARD_WRITE_PATH =
+  /^\/api\/write\/v1\/admin\/giftcards(?:\/(gft_[a-f0-9]{32})\/(publish|revoke|export\.csv))?$/;
+
+export function resolveRelayGiftcardRoute(pathname, search = "") {
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  if (search !== "") return null;
+  const match = GIFTCARD_WRITE_PATH.exec(pathname);
+  if (!match) return null;
+  if (match[2] === undefined) {
+    return Object.freeze({
+      workerPath: "/v1/admin/giftcards", kind: "giftcard_write", method: "POST",
+    });
+  }
+  return Object.freeze({
+    workerPath: `/v1/admin/giftcards/${match[1]}/${match[2]}`,
+    kind: "giftcard_write",
+    method: match[2] === "export.csv" ? "GET" : "POST",
+  });
+}
+
 export const RELAY_MONEY_ROUTES = Object.freeze({
   "/api/write/v1/me/checkout/quote": Object.freeze({
     workerPath: "/v1/me/checkout/quote", kind: "user_write", method: "POST",
@@ -169,6 +207,9 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
   }),
   "/api/write/v1/me/subscription/reset": Object.freeze({
     workerPath: "/v1/me/subscription/reset", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/giftcard/redeem": Object.freeze({
+    workerPath: "/v1/me/giftcard/redeem", kind: "user_write", method: "POST",
   }),
   "/api/write/v1/admin/user-commerce/settlement-rate": Object.freeze({
     workerPath: "/v1/admin/user-commerce/settlement-rate",
@@ -223,6 +264,8 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
   // so they are resolved before the no-query guard below.
   const support = resolveRelaySupportRoute(pathname, search);
   if (support) return support;
+  const giftcard = resolveRelayGiftcardRoute(pathname, search);
+  if (giftcard) return giftcard;
   if (search !== "") return null;
   if (Object.hasOwn(RELAY_MONEY_ROUTES, pathname)) {
     return RELAY_MONEY_ROUTES[pathname];
@@ -269,6 +312,19 @@ export function relayForwardHeaders(kind, headers = {}) {
     const origin = get("origin");
     if (typeof cookie === "string" && cookie) out.cookie = cookie;
     if (typeof origin === "string" && origin) out.origin = origin;
+    return out;
+  }
+  if (kind === "giftcard_write") {
+    // Giftcard Admin traffic: only the Cognito Admin Bearer
+    // (+ Idempotency-Key when the caller sent one). No session
+    // cookie, no Origin, no referral token — the Worker re-checks
+    // capability, fresh MFA and the write gate itself.
+    const authorization = get("authorization");
+    const idempotencyKey = get("idempotency-key");
+    if (typeof authorization === "string" && authorization) out.authorization = authorization;
+    if (typeof idempotencyKey === "string" && idempotencyKey) {
+      out["idempotency-key"] = idempotencyKey;
+    }
     return out;
   }
   if (kind === "support_write" || kind === "support_read") {

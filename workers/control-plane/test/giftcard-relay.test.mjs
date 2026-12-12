@@ -1,0 +1,170 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  relayForwardHeaders,
+  resolveRelayGiftcardRoute,
+  resolveRelayMoneyRoute,
+} from "../src/relay-money-entry.mjs";
+import { createRelayMoneyHandler } from "../src/relay-money-handler.mjs";
+
+// Giftcard relay contract (batch 2/3/4 follow-up): user redeem +
+// Admin giftcard_write entries on the money relay. Synthetic values
+// only; the Worker write gate stays default-off and is not touched.
+const REF = `gft_${"c".repeat(32)}`;
+const env = {
+  AGENT_FRONT_SECRET: "synthetic-ingress",
+  CF_ACCESS_CLIENT_ID: "synthetic-access-id",
+  CF_ACCESS_CLIENT_SECRET: "synthetic-access-secret",
+  WORKER_ORIGIN: "https://worker.example.invalid",
+};
+const BEARER = ["Bearer", "synthetic-token-1"].join(" ");
+
+test("relay giftcard routes resolve exact whitelist and rewrite to Worker paths", () => {
+  assert.deepEqual(resolveRelayMoneyRoute("/api/write/v1/me/giftcard/redeem"), {
+    workerPath: "/v1/me/giftcard/redeem", kind: "user_write", method: "POST",
+  });
+  assert.deepEqual(resolveRelayGiftcardRoute("/api/write/v1/admin/giftcards"), {
+    workerPath: "/v1/admin/giftcards", kind: "giftcard_write", method: "POST",
+  });
+  assert.deepEqual(
+    resolveRelayGiftcardRoute(`/api/write/v1/admin/giftcards/${REF}/publish`), {
+      workerPath: `/v1/admin/giftcards/${REF}/publish`,
+      kind: "giftcard_write", method: "POST",
+    });
+  assert.deepEqual(
+    resolveRelayGiftcardRoute(`/api/write/v1/admin/giftcards/${REF}/revoke`), {
+      workerPath: `/v1/admin/giftcards/${REF}/revoke`,
+      kind: "giftcard_write", method: "POST",
+    });
+  assert.deepEqual(
+    resolveRelayGiftcardRoute(`/api/write/v1/admin/giftcards/${REF}/export.csv`), {
+      workerPath: `/v1/admin/giftcards/${REF}/export.csv`,
+      kind: "giftcard_write", method: "GET",
+    });
+  // Non-whitelist shapes never resolve.
+  for (const path of [
+    "/api/write/v1/admin/giftcards/not-a-ref/publish",
+    `/api/write/v1/admin/giftcards/${REF}`,
+    `/api/write/v1/admin/giftcards/${REF}/delete`,
+    "/api/write/v1/me/giftcard",
+    "/api/write/v1/me/giftcard/redeem/extra",
+    "/api/admin/giftcards",
+  ]) {
+    assert.equal(resolveRelayMoneyRoute(path), null, path);
+  }
+  // No query string on giftcard entries.
+  assert.equal(
+    resolveRelayMoneyRoute("/api/write/v1/admin/giftcards", "?limit=1"), null);
+  assert.equal(
+    resolveRelayMoneyRoute("/api/write/v1/me/giftcard/redeem", "?x=1"), null);
+});
+
+test("relay giftcard forward headers strip cookie/origin, keep bearer + idempotency", () => {
+  const headers = relayForwardHeaders("giftcard_write", {
+    authorization: BEARER,
+    "idempotency-key": "giftcard-key-0000000001",
+    cookie: "session=must-not-forward",
+    origin: "https://admin.example.test",
+    "x-referral-token": "A".repeat(32),
+  });
+  assert.equal(headers.authorization, BEARER);
+  assert.equal(headers["idempotency-key"], "giftcard-key-0000000001");
+  assert.equal(headers.cookie, undefined);
+  assert.equal(headers.origin, undefined);
+  assert.equal(headers["x-referral-token"], undefined);
+  // Admin client sends no idempotency key: header stays absent.
+  const noKey = relayForwardHeaders("giftcard_write", { authorization: BEARER });
+  assert.equal(noKey["idempotency-key"], undefined);
+});
+
+test("relay handler forwards giftcard redeem/create/export with ingress, strips cookie", async () => {
+  const seen = [];
+  const handler = createRelayMoneyHandler({
+    env,
+    fetchImpl: async (url, init) => {
+      seen.push({ url: String(url), init });
+      if (String(url).endsWith("/export.csv")) {
+        return new Response("redemption_ref\r\n", {
+          status: 200,
+          headers: {
+            "content-type": "text/csv; charset=utf-8",
+            "content-disposition": `attachment; filename="giftcard-${REF}-redemptions.csv"`,
+          },
+        });
+      }
+      return Response.json({ ok: true }, { status: 201 });
+    },
+  });
+  const base = "https://relay.example.invalid";
+  const headers = {
+    "x-flylink-ingress-key": env.AGENT_FRONT_SECRET,
+    authorization: BEARER,
+    "idempotency-key": "giftcard-key-0000000001",
+    cookie: "session=must-not-forward",
+    "content-type": "application/json",
+  };
+  let res = await handler(new Request(`${base}/api/write/v1/me/giftcard/redeem`, {
+    method: "POST", headers, body: JSON.stringify({ code: "D".repeat(32), channel: "web" }),
+  }));
+  assert.equal(res.status, 201);
+  assert.equal(seen.at(-1).url, "https://worker.example.invalid/v1/me/giftcard/redeem");
+  assert.equal(seen.at(-1).init.headers.authorization, BEARER);
+  assert.equal(seen.at(-1).init.headers["idempotency-key"], "giftcard-key-0000000001");
+  assert.equal(seen.at(-1).init.headers.cookie, undefined);
+  assert.equal(seen.at(-1).init.headers["x-flylink-ingress-key"], undefined);
+  assert.equal(seen.at(-1).init.headers["cf-access-client-id"], env.CF_ACCESS_CLIENT_ID);
+
+  res = await handler(new Request(`${base}/api/write/v1/admin/giftcards`, {
+    method: "POST", headers, body: "{}",
+  }));
+  assert.equal(res.status, 201);
+  assert.equal(seen.at(-1).url, "https://worker.example.invalid/v1/admin/giftcards");
+  assert.equal(seen.at(-1).init.headers.cookie, undefined);
+
+  res = await handler(new Request(
+    `${base}/api/write/v1/admin/giftcards/${REF}/export.csv`,
+    { method: "GET", headers }));
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type"), /text\/csv/);
+  assert.match(res.headers.get("content-disposition"), /redemptions\.csv/);
+  assert.equal(seen.at(-1).url,
+    `https://worker.example.invalid/v1/admin/giftcards/${REF}/export.csv`);
+  assert.equal(seen.at(-1).init.body, undefined);
+});
+
+test("relay handler rejects giftcard non-whitelist, wrong method, missing ingress", async () => {
+  let calls = 0;
+  const handler = createRelayMoneyHandler({
+    env,
+    fetchImpl: async () => { calls += 1; return Response.json({ ok: true }); },
+  });
+  const base = "https://relay.example.invalid";
+  const good = {
+    "x-flylink-ingress-key": env.AGENT_FRONT_SECRET,
+    authorization: BEARER,
+    "content-type": "application/json",
+  };
+  const cases = [
+    [`${base}/api/write/v1/admin/giftcards/not-a-ref/publish`, { method: "POST", headers: good, body: "{}" }, 404],
+    [`${base}/api/write/v1/me/giftcard/redeem`, { method: "GET", headers: good }, 404],
+    [`${base}/api/write/v1/admin/giftcards/${REF}/export.csv`, { method: "POST", headers: good, body: "{}" }, 404],
+    [`${base}/api/write/v1/admin/giftcards?limit=1`, { method: "POST", headers: good, body: "{}" }, 404],
+    // No ingress key (browser-direct on the money surface): 401.
+    [`${base}/api/write/v1/me/giftcard/redeem`, {
+      method: "POST",
+      headers: { authorization: BEARER, "content-type": "application/json" },
+      body: "{}",
+    }, 401],
+    [`${base}/api/write/v1/admin/giftcards`, {
+      method: "POST",
+      headers: { authorization: BEARER, "content-type": "application/json" },
+      body: "{}",
+    }, 401],
+  ];
+  for (const [url, init, expected] of cases) {
+    const res = await handler(new Request(url, init));
+    assert.equal(res.status, expected, url);
+  }
+  assert.equal(calls, 0);
+});

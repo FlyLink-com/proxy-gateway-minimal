@@ -25,6 +25,20 @@
 // lifecycle steps and internal surfaces are not.
 // Upstream failure is 502, never a BWH retry.
 //
+// Giftcard (batch 2/3/4 follow-up): user redeem rides this proxy
+// as a user_write (POST /api/write/v1/me/giftcard/redeem, body
+// { code, channel? }); the four Admin giftcard write/export entries
+// ride it as an independent kind "giftcard_write" (never
+// "admin_write"): POST /api/write/v1/admin/giftcards[/:ref/publish|
+// revoke] and GET /api/write/v1/admin/giftcards/:ref/export.csv.
+// The BFF forwards only the Cognito Bearer (+ Idempotency-Key when
+// the caller sent a valid one; the Admin client sends none) and
+// strips cookies; the Worker re-checks giftcard capability, fresh
+// MFA and the default-off GIFT_CARD_WRITE_PRODUCTION_ENABLED gate.
+// Admin reads (list/detail) do not ride this proxy: the Admin
+// frontend calls relay /api/admin/giftcards[/:ref], which the relay
+// Admin handler rewrites to Worker /v1/admin/giftcards[/:ref].
+//
 // Support Center (FL-SUPPORT-CENTER-002, B-05): the three Admin
 // Support writes ride this proxy as an independent kind
 // "support_write" (never "admin_write", never the money-write
@@ -66,6 +80,10 @@ export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
   }),
   "/api/write/v1/me/subscription/reset": Object.freeze({
     kind: "user_write", method: "POST", field: "requestRef",
+  }),
+  "/api/write/v1/me/giftcard/redeem": Object.freeze({
+    kind: "user_write", method: "POST", fields: ["code"],
+    optionalFields: ["channel"],
   }),
   "/api/write/v1/admin/user-commerce/settlement-rate": Object.freeze({
     kind: "admin_write", method: "PUT", fields: ["ratePercent", "effectiveAt"],
@@ -109,6 +127,47 @@ export const PORTAL_SUPPORT_WRITE_TEMPLATES = Object.freeze([
   "/api/write/v1/admin/support/tickets/{ref}/assignment",
 ]);
 
+// Giftcard Admin writes/export (independent kind "giftcard_write").
+// `action` selects the per-endpoint body validator below. The ref
+// shape mirrors the Worker REF_PATTERN (gft_ + 32 hex).
+const GIFTCARD_WRITE_PATH =
+  /^\/api\/write\/v1\/admin\/giftcards(?:\/(gft_[a-f0-9]{32})\/(publish|revoke|export\.csv))?$/;
+
+export const PORTAL_GIFTCARD_WRITE_ROUTES = Object.freeze({
+  create: Object.freeze({
+    kind: "giftcard_write", method: "POST", action: "create",
+    fields: ["kind", "title", "totalCodes"],
+    optionalFields: ["audience", "note", "amountUnits", "plan",
+      "nodeId", "claimStartAt", "claimWindowDays"],
+  }),
+  publish: Object.freeze({
+    kind: "giftcard_write", method: "POST", action: "publish", fields: [],
+  }),
+  revoke: Object.freeze({
+    kind: "giftcard_write", method: "POST", action: "revoke",
+    fields: ["reason"],
+  }),
+  "export.csv": Object.freeze({
+    kind: "giftcard_write", method: "GET", action: "export", fields: [],
+  }),
+});
+
+// Registry template forms (contracts/portal-contract-registry.json
+// writePatterns; {ref} is the giftcard-ref placeholder).
+export const PORTAL_GIFTCARD_WRITE_TEMPLATES = Object.freeze([
+  "/api/write/v1/admin/giftcards",
+  "/api/write/v1/admin/giftcards/{ref}/publish",
+  "/api/write/v1/admin/giftcards/{ref}/revoke",
+  "/api/write/v1/admin/giftcards/{ref}/export.csv",
+]);
+
+export function resolveGiftcardWriteRoute(pathname) {
+  const match = GIFTCARD_WRITE_PATH.exec(pathname);
+  if (!match) return null;
+  if (match[2] === undefined) return PORTAL_GIFTCARD_WRITE_ROUTES.create;
+  return PORTAL_GIFTCARD_WRITE_ROUTES[match[2]];
+}
+
 export function resolveSupportWriteRoute(pathname) {
   const match = SUPPORT_WRITE_PATH.exec(pathname);
   if (!match) return null;
@@ -122,7 +181,8 @@ function resolveRoute(pathname) {
   if (REFERRAL_TOUCH_PATH.test(pathname) || PUBLIC_REFERRAL_PATH.test(pathname)) {
     return { kind: "referral_touch", method: "GET" };
   }
-  return resolveSupportWriteRoute(pathname);
+  return resolveSupportWriteRoute(pathname)
+    ?? resolveGiftcardWriteRoute(pathname);
 }
 
 export function isPortalWriteProxyPath(pathname) {
@@ -213,6 +273,49 @@ function validSupportBody(route, parsed) {
   return parsed.reasonDetail === undefined || parsed.reasonDetail === null;
 }
 
+// Giftcard body validator (BFF-side whitelist, mirroring the Worker
+// contract in workers/control-plane/src/giftcard-routes.mjs). The
+// Worker re-validates everything (caps, node, plan, gate,
+// capability, fresh MFA); this layer rejects stray keys and gross
+// shape errors at the BFF so they never reach the relay.
+function validGiftcardBody(route, parsed) {
+  const keys = Object.keys(parsed);
+  const required = route.fields;
+  const allowed = [...required, ...(route.optionalFields ?? [])];
+  if (!required.every((key) => keys.includes(key))
+      || !keys.every((key) => allowed.includes(key))) return false;
+  const text = (value, max) => typeof value === "string"
+    && value.length >= 1 && value.length <= max
+    && !/[\u0000-\u001f\u007f]/.test(value);
+  if (route.action === "publish") return keys.length === 0;
+  if (route.action === "revoke") return text(parsed.reason, 200);
+  if (route.action !== "create") return false;
+  if (!["coins", "subscription"].includes(parsed.kind)) return false;
+  if (!text(parsed.title, 120)) return false;
+  if (parsed.note !== undefined
+      && !(typeof parsed.note === "string" && parsed.note.length <= 500
+        && !/[\u0000-\u001f\u007f]/.test(parsed.note))) return false;
+  if (!Number.isSafeInteger(parsed.totalCodes)
+      || parsed.totalCodes < 1 || parsed.totalCodes > 1000) return false;
+  if (parsed.claimWindowDays !== undefined
+      && (!Number.isSafeInteger(parsed.claimWindowDays)
+        || parsed.claimWindowDays < 1 || parsed.claimWindowDays > 90)) return false;
+  if (parsed.claimStartAt !== undefined
+      && (typeof parsed.claimStartAt !== "string"
+        || !Number.isFinite(Date.parse(parsed.claimStartAt)))) return false;
+  if (parsed.kind === "coins") {
+    if (parsed.audience !== undefined
+        && !["registered", "unregistered", "all"].includes(parsed.audience)) return false;
+    if (parsed.plan !== undefined || parsed.nodeId !== undefined) return false;
+    return Number.isSafeInteger(parsed.amountUnits) && parsed.amountUnits > 0;
+  }
+  if (parsed.audience !== undefined && parsed.audience !== "registered") return false;
+  if (parsed.amountUnits !== undefined) return false;
+  return text(parsed.plan, 128)
+    && typeof parsed.nodeId === "string"
+    && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(parsed.nodeId);
+}
+
 export function createPortalWriteProxyHandler({
   env = process.env,
   fetchImpl = fetch,
@@ -249,7 +352,30 @@ export function createPortalWriteProxyHandler({
         if (typeof value === "string" && value) upstreamHeaders[name] = value;
       }
     } else {
-      if (route.kind === "support_write") {
+      if (route.kind === "giftcard_write") {
+        // Giftcard Admin write/export: Cognito Admin Bearer only
+        // (+ Idempotency-Key when the caller sent a valid one; the
+        // Admin client sends none). No Origin, no session cookie —
+        // the Worker verifies the Bearer, giftcard capability and
+        // fresh MFA itself.
+        const authorization = req.headers?.authorization || "";
+        if (!/^Bearer [A-Za-z0-9._-]+$/.test(authorization)) {
+          sendJson(res, 401, { error: "unauthorized" });
+          return;
+        }
+        upstreamHeaders.authorization = authorization;
+        const idempotencyKey = req.headers?.["idempotency-key"] || "";
+        if (idempotencyKey) {
+          if (!IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
+            sendJson(res, 400, { error: "invalid_idempotency_key" });
+            return;
+          }
+          upstreamHeaders["idempotency-key"] = idempotencyKey;
+        }
+        if (route.action === "export") {
+          upstreamHeaders.accept = "text/csv";
+        }
+      } else if (route.kind === "support_write") {
         // Support Admin write: Cognito Admin Bearer + Idempotency-Key
         // only. No Origin, no session cookie — the Worker verifies the
         // Bearer against the Admin pool and re-checks capabilities.
@@ -293,6 +419,10 @@ export function createPortalWriteProxyHandler({
           if (match) upstreamHeaders["x-referral-token"] = match[1];
         }
       }
+      if (route.kind === "giftcard_write" && route.method === "GET") {
+        // Audited export: no request body, nothing to validate.
+        upstreamBody = undefined;
+      } else {
       // app.mjs runs express.json() before mounting; direct unit
       // calls may still present a raw stream.
       let parsed = req.body;
@@ -311,10 +441,13 @@ export function createPortalWriteProxyHandler({
         sendJson(res, 400, { error: "invalid_body" });
         return;
       }
-      if (route.kind === "admin_write" || route.kind === "support_write") {
+      if (route.kind === "admin_write" || route.kind === "support_write"
+          || route.kind === "giftcard_write") {
         const valid = route.kind === "support_write"
           ? validSupportBody(route, parsed)
-          : validAdminBody(route, parsed);
+          : route.kind === "giftcard_write"
+            ? validGiftcardBody(route, parsed)
+            : validAdminBody(route, parsed);
         if (!valid) {
           sendJson(res, 400, { error: "invalid_body" });
           return;
@@ -324,15 +457,27 @@ export function createPortalWriteProxyHandler({
           if (parsed[key] !== undefined) upstreamBody[key] = parsed[key];
         }
       } else if (Array.isArray(route.fields)) {
-        const keys = Object.keys(parsed).sort();
-        if (keys.join(",") !== [...route.fields].sort().join(",")
-            || route.fields.some((field) => typeof parsed[field] !== "string"
-              || parsed[field].length < 1 || parsed[field].length > 128)) {
+        const keys = Object.keys(parsed);
+        const optional = route.optionalFields ?? [];
+        const allowed = [...route.fields, ...optional];
+        if (!route.fields.every((field) => keys.includes(field))
+            || !keys.every((key) => allowed.includes(key))
+            || allowed.some((field) => parsed[field] !== undefined
+              && (typeof parsed[field] !== "string"
+                || parsed[field].length < 1 || parsed[field].length > 128))
+            // Redeem shape mirrors the Worker: 32-char code, known
+            // channel when present. Generic failure upstream stays
+            // generic; a malformed shape never leaves the BFF.
+            || (route.optionalFields?.includes("channel")
+              && (!/^[A-Za-z0-9_-]{32}$/.test(parsed.code ?? "")
+                || (parsed.channel !== undefined
+                  && !["web", "mobile", "app"].includes(parsed.channel))))) {
           sendJson(res, 400, { error: "invalid_body" });
           return;
         }
         upstreamBody = Object.fromEntries(
-          route.fields.map((field) => [field, parsed[field]]));
+          allowed.filter((field) => parsed[field] !== undefined)
+            .map((field) => [field, parsed[field]]));
       } else if (route.field === null) {
         if (Object.keys(parsed).length !== 0) {
           sendJson(res, 400, { error: "invalid_body" });
@@ -349,7 +494,10 @@ export function createPortalWriteProxyHandler({
         }
         upstreamBody = { [route.field]: parsed[route.field] };
       }
-      upstreamHeaders["content-type"] = "application/json";
+      }
+      if (upstreamBody !== undefined) {
+        upstreamHeaders["content-type"] = "application/json";
+      }
     }
     const upstreamPath = PUBLIC_REFERRAL_PATH.test(url.pathname)
       ? `/api/write/v1/referral/touch/${url.pathname.slice(3)}`
@@ -377,10 +525,17 @@ export function createPortalWriteProxyHandler({
       return;
     }
     const body = await upstream.text();
-    res.writeHead(upstream.status, {
+    const responseHeaders = {
       "content-type": upstream.headers.get("content-type") || "application/json",
       "cache-control": "no-store",
-    });
+    };
+    // Export filename + redeem rate-limit hint are part of those
+    // contracts; no other upstream header passes back.
+    const disposition = upstream.headers.get("content-disposition");
+    if (disposition) responseHeaders["content-disposition"] = disposition;
+    const retryAfter = upstream.headers.get("retry-after");
+    if (retryAfter) responseHeaders["retry-after"] = retryAfter;
+    res.writeHead(upstream.status, responseHeaders);
     res.end(body);
   };
 }
