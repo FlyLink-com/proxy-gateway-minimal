@@ -517,15 +517,30 @@ export function adminPlatformRoutes(state, options = {}) {
     message: { error: "Too Many Requests" },
   });
   function supportRelay(req, res, proxy, originPrefix) {
+    // Forward the original Cognito Admin Bearer the gateway verified
+    // (req.adminCognitoAuthorization), never req.headers.authorization:
+    // by this point the gateway has replaced that header with the BWH
+    // console token, which the Worker cannot verify against the Admin
+    // pool / cognito-admin binding. A cookie-only session has no
+    // Cognito Bearer to forward, so it fails closed here instead of
+    // relaying a token the Worker must reject.
+    const cognitoAuthorization = req.adminCognitoAuthorization;
+    if (typeof cognitoAuthorization !== "string"
+        || !/^Bearer [A-Za-z0-9._-]+$/.test(cognitoAuthorization)) {
+      res.status(401).json({ error: "admin_cognito_bearer_required" });
+      return undefined;
+    }
     const targetPath = req.path.replace(
       /^\/api\/admin\/platform\/support\//,
       `${originPrefix}/admin/support/`,
     );
     const query = req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : "";
+    const headers = { ...(req.headers ?? {}), authorization: cognitoAuthorization };
+    delete headers.cookie;
     const proxyReq = {
       url: originPrefix.startsWith("/api/write") ? targetPath : `${targetPath}${query}`,
       method: req.method,
-      headers: req.headers ?? {},
+      headers,
       body: req.body ?? {},
     };
     return proxy(proxyReq, res);
