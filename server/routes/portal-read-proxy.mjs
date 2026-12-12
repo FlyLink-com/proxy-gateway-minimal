@@ -38,6 +38,9 @@ export const PORTAL_READ_PROXY_PATHS = Object.freeze([
   // /api/read/v1/admin/support/tickets*; the relay maps them to
   // Worker /v1/admin/support/tickets/* (relay-money-entry.mjs).
   "/api/read/v1/admin/support/tickets",
+  // Support Center user reads: my ticket list (status/category/q
+  // filters + limit/cursor); detail is the pattern below.
+  "/api/read/v1/me/support-requests",
 ]);
 
 // Same ref charset the Worker handlers validate (REF_RE there).
@@ -49,6 +52,7 @@ export const PORTAL_READ_PROXY_PATTERNS = Object.freeze([
   new RegExp(`^/api/read/v1/me/deferred/transitions/${REF_PATTERN}$`),
   new RegExp(`^/api/read/v1/admin/support/tickets/${REF_PATTERN}$`),
   new RegExp(`^/api/read/v1/admin/support/tickets/${REF_PATTERN}/events$`),
+  new RegExp(`^/api/read/v1/me/support-requests/${REF_PATTERN}$`),
 ]);
 
 export function isPortalReadProxyPath(pathname) {
@@ -61,16 +65,21 @@ export function isPortalReadProxyPath(pathname) {
 function forwardableQuery(url) {
   const keys = [...url.searchParams.keys()];
   if (keys.length === 0) return "";
-  // Support Center Admin reads: allowlisted filters for the ticket list
-  // (status/assignee/category/urgency/platform/q/limit/cursor) and
-  // pagination-only for
-  // detail/events (limit/cursor). Anything else is rejected here
-  // instead of being forwarded.
-  if (url.pathname === "/api/read/v1/admin/support/tickets"
-      || url.pathname.startsWith("/api/read/v1/admin/support/tickets/")) {
+  // Support Center reads: allowlisted filters for the Admin ticket
+  // list (status/assignee/category/urgency/platform/q/limit/cursor)
+  // and the user ticket list (status/category/q/limit/cursor), and
+  // pagination-only for detail/events (limit/cursor). Anything else
+  // is rejected here instead of being forwarded.
+  const isAdminSupport = url.pathname === "/api/read/v1/admin/support/tickets"
+    || url.pathname.startsWith("/api/read/v1/admin/support/tickets/");
+  const isUserSupport = url.pathname === "/api/read/v1/me/support-requests"
+    || url.pathname.startsWith("/api/read/v1/me/support-requests/");
+  if (isAdminSupport || isUserSupport) {
     const allowed = url.pathname === "/api/read/v1/admin/support/tickets"
       ? ["status", "assignee", "category", "urgency", "platform", "q", "limit", "cursor"]
-      : ["limit", "cursor"];
+      : url.pathname === "/api/read/v1/me/support-requests"
+        ? ["status", "category", "q", "limit", "cursor"]
+        : ["limit", "cursor"];
     for (const key of keys) {
       if (!allowed.includes(key) || url.searchParams.getAll(key).length !== 1) return null;
     }

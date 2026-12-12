@@ -62,7 +62,11 @@
 // detail/events: limit, cursor),
 // validated here and rebuilt in canonical order onto workerPath.
 // The relay handler passes workerPath verbatim to new URL(), so the
-// rebuilt query reaches the Worker unchanged.
+// rebuilt query reaches the Worker unchanged. User support reads ride
+// the same kind "support_read": /api/read/v1/me/support-requests[/:id]
+// (BFF entry) and /api/me/support-requests[/:id] (portal proxy entry)
+// both map to Worker /v1/me/support-requests[/:id]; the list allows
+// status/category/q/limit/cursor, the detail limit/cursor only.
 
 const SUPPORT_WRITE_PATH =
   /^\/api\/write\/v1\/admin\/support\/tickets\/([A-Za-z0-9._:-]{1,128})\/(messages|status|assignment)$/;
@@ -71,6 +75,10 @@ const SUPPORT_READ_TICKET_PATH =
   /^\/api\/read\/v1\/admin\/support\/tickets\/([A-Za-z0-9._:-]{1,128})$/;
 const SUPPORT_READ_EVENTS_PATH =
   /^\/api\/read\/v1\/admin\/support\/tickets\/([A-Za-z0-9._:-]{1,128})\/events$/;
+const SUPPORT_USER_READ_LIST_PATH =
+  /^\/(?:api\/read\/v1|api)\/me\/support-requests$/;
+const SUPPORT_USER_READ_TICKET_PATH =
+  /^\/(?:api\/read\/v1|api)\/me\/support-requests\/([A-Za-z0-9._:-]{1,128})$/;
 const SUPPORT_STATUSES = new Set(["OPEN", "IN_PROGRESS", "WAITING_USER", "RESOLVED", "CLOSED"]);
 const SUPPORT_CATEGORIES = new Set(["subscription", "client_import", "account_security", "other"]);
 const SUPPORT_PLATFORMS = new Set(["windows", "macos", "android", "ios", "other"]);
@@ -85,7 +93,9 @@ function supportReadQuery(pathname, search) {
   const keys = [...params.keys()];
   const allowed = SUPPORT_READ_LIST_PATH.test(pathname)
     ? ["status", "assignee", "category", "urgency", "platform", "q", "limit", "cursor"]
-    : ["limit", "cursor"];
+    : SUPPORT_USER_READ_LIST_PATH.test(pathname)
+      ? ["status", "category", "q", "limit", "cursor"]
+      : ["limit", "cursor"];
   if (keys.length === 0) return null;
   for (const key of keys) {
     if (!allowed.includes(key) || params.getAll(key).length !== 1) return null;
@@ -166,6 +176,25 @@ export function resolveRelaySupportRoute(pathname, search = "") {
     if (query === null) return null;
     return Object.freeze({
       workerPath: `/v1/admin/support/tickets/${events[1]}/events${query}`,
+      kind: "support_read",
+      method: "GET",
+    });
+  }
+  if (SUPPORT_USER_READ_LIST_PATH.test(pathname)) {
+    const query = supportReadQuery(pathname, search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/me/support-requests${query}`,
+      kind: "support_read",
+      method: "GET",
+    });
+  }
+  const userTicket = SUPPORT_USER_READ_TICKET_PATH.exec(pathname);
+  if (userTicket) {
+    const query = supportReadQuery(pathname, search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/me/support-requests/${userTicket[1]}${query}`,
       kind: "support_read",
       method: "GET",
     });

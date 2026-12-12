@@ -269,6 +269,28 @@ test("read proxy support paths: query allowlist enforced at the BFF", async () =
   assert.equal(res.status, 404, "detail/events accept pagination only, not filters");
   assert.equal(isPortalReadProxyPath("/api/read/v1/admin/support/tickets"), true);
   assert.equal(isPortalReadProxyPath("/api/read/v1/admin/support/tickets/supt_abc123/events"), true);
+  // User ticket list filters (status/category/q) forward in canonical
+  // order; Admin-only keys and bad values fail closed here.
+  res = mockRes();
+  await handler({ url: "/api/read/v1/me/support-requests?q=abc&category=other&status=OPEN&limit=20", method: "GET", headers }, res);
+  assert.equal(res.status, 200);
+  assert.match(seen.url, /\/api\/read\/v1\/me\/support-requests\?status=OPEN&category=other&q=abc&limit=20$/);
+  res = mockRes();
+  await handler({ url: "/api/read/v1/me/support-requests/supt_abc123?limit=5", method: "GET", headers }, res);
+  assert.equal(res.status, 200);
+  assert.match(seen.url, /\/api\/read\/v1\/me\/support-requests\/supt_abc123\?limit=5$/);
+  for (const bad of [
+    "/api/read/v1/me/support-requests?urgency=urgent",
+    "/api/read/v1/me/support-requests?category=bogus",
+    "/api/read/v1/me/support-requests?status=BOGUS",
+    "/api/read/v1/me/support-requests/supt_abc123?status=OPEN",
+  ]) {
+    res = mockRes();
+    await handler({ url: bad, method: "GET", headers }, res);
+    assert.equal(res.status, 404, bad);
+  }
+  assert.equal(isPortalReadProxyPath("/api/read/v1/me/support-requests"), true);
+  assert.equal(isPortalReadProxyPath("/api/read/v1/me/support-requests/supt_abc123"), true);
 });
 
 test("admin-authorization mints the six support capabilities by role; wallet.write never implies support", () => {
