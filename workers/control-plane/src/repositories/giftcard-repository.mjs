@@ -883,8 +883,8 @@ export class GiftcardRepository {
 
   async listRedemptionsByGiftcard(giftcardRef, { limit = 100, offset = 0 } = {}) {
     requireString(giftcardRef, "giftcardRef");
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
-      throw new TypeError("listRedemptionsByGiftcard limit must be 1..500");
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      throw new TypeError("listRedemptionsByGiftcard limit must be 1..1000");
     }
     if (!Number.isSafeInteger(offset) || offset < 0) {
       throw new TypeError("listRedemptionsByGiftcard offset must be non-negative");

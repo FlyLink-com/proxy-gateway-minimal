@@ -442,14 +442,18 @@ export async function handleListGiftcards(request, env, options) {
     return jsonError(400, "invalid_query", "limit/offset out of range");
   }
   const at = new Date(nowMsOf(options)).toISOString();
+  // Derived statuses (expired/exhausted) are computed at read time,
+  // so scan a bounded window and filter before paging.
+  const derived = status === "expired" || status === "exhausted";
   const rows = await new GiftcardRepository(env.CONTROL_DB).listGiftcards({
     kind, audience,
     status: ["draft", "active", "revoked"].includes(status) ? status : null,
-    limit, offset, now: at,
+    limit: derived ? 200 : limit, offset: derived ? 0 : offset, now: at,
   });
   const items = rows
     .map((row) => projectGiftcard(row, row.counts, at))
-    .filter((item) => status === null || item.status === status);
+    .filter((item) => status === null || item.status === status)
+    .slice(derived ? offset : 0, derived ? offset + limit : undefined);
   return jsonResponse(200, { items });
 }
 
@@ -506,7 +510,7 @@ export async function handleGetGiftcard(request, env, options, giftcardRef) {
   if (!giftcard) return jsonError(404, "giftcard_not_found", "giftcard not found");
   const at = new Date(nowMsOf(options)).toISOString();
   const counts = await repo.getGiftcardCounts(giftcardRef);
-  const redemptions = await repo.listRedemptionsByGiftcard(giftcardRef, { limit: 500 });
+  const redemptions = await repo.listRedemptionsByGiftcard(giftcardRef, { limit: 1000 });
   const items = [];
   for (const redemption of redemptions) {
     items.push({
@@ -561,7 +565,7 @@ export async function handleExportGiftcard(request, env, options, giftcardRef) {
   if (!recorded) {
     return jsonError(503, "giftcard_export_failed", "export audit was not recorded");
   }
-  const redemptions = await repo.listRedemptionsByGiftcard(giftcardRef, { limit: 500 });
+  const redemptions = await repo.listRedemptionsByGiftcard(giftcardRef, { limit: 1000 });
   const lines = ["redemption_ref,account_ref,status,created_at,credited_at"];
   for (const redemption of redemptions) {
     lines.push([
