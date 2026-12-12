@@ -43,6 +43,7 @@ import {
   relayForwardHeaders,
 } from "../src/relay-money-entry.mjs";
 import { resetCognitoJwksCacheForTests } from "../src/cognito-verifier.mjs";
+import { resolveSupportWriteGate } from "../src/support-write-gate.mjs";
 
 globalThis.crypto ??= webcrypto;
 
@@ -247,6 +248,9 @@ test.before(async () => {
     )
     .run();
   await seedBinding("acct-supt-susp-1", "cognito-portal", SUSP_SUB);
+  // synthetic_only write gate requires the isolation marker row
+  // (checkout_candidate_marker, same marker as the money gate).
+  await db.prepare("INSERT OR REPLACE INTO checkout_candidate_marker VALUES (1, 'synthetic_only')").run();
   await seedAccount("acct-supt-rl-1");
   await seedBinding("acct-supt-rl-1", "cognito-portal", RL_SUB);
 });
@@ -312,9 +316,11 @@ test("T-02 create: 201 summary + D1 rows; validation rejects owner keys, bad enu
   assert.equal(outbox.results[0].purpose, "ticket_created");
   assert.equal(outbox.results[0].status, "pending");
   const idem = await db.prepare(
-    "SELECT * FROM platform_write_idempotency_keys WHERE scope = 'POST:/v1/me/support-requests'",
+    "SELECT * FROM platform_write_idempotency_keys WHERE scope LIKE 'POST:/v1/me/support-requests%'",
   ).all();
   assert.equal(idem.results.length, 1);
+  // Idempotency scope is bound to the owning account (P1-A).
+  assert.ok(idem.results[0].scope.includes("acct-supt-user-1"));
 
   // Owner keys in the body are rejected (owner comes from the token only).
   const ownerKey = await call(
@@ -805,6 +811,20 @@ test("gate: synthetic_only writes; missing mode 503; production mode needs both 
     BUSINESS_WRITE_PRODUCTION_ENABLED: "true",
     SUPPORT_WRITE_PRODUCTION_ENABLED: "true",
   };
+  // Production mode with a synthetic marker row present is
+  // contamination: fail closed even with both switches on.
+  const prodMarker = await handleCreateSupportRequest(
+    req("/v1/me/support-requests", {
+      method: "POST", jwt: USER_JWT(), key: nextKey(),
+      body: { category: "subscription", message: "生产模式下存在合成标记行时必须被拒绝。" },
+    }),
+    prodOpen,
+    opts(),
+  );
+  assert.equal(prodMarker.status, 503);
+  assert.equal((await prodMarker.json()).error.code, "support_write_gate_mismatch");
+  // Clean production D1 (no marker row): both switches on -> writes.
+  await db.prepare("DELETE FROM checkout_candidate_marker").run();
   const prodOk = await handleCreateSupportRequest(
     req("/v1/me/support-requests", {
       method: "POST", jwt: USER_JWT(), key: nextKey(),
@@ -814,6 +834,8 @@ test("gate: synthetic_only writes; missing mode 503; production mode needs both 
     opts(),
   );
   assert.equal(prodOk.status, 201);
+  // Restore the synthetic marker for the remaining synthetic tests.
+  await db.prepare("INSERT OR REPLACE INTO checkout_candidate_marker VALUES (1, 'synthetic_only')").run();
 });
 
 test("T-16 restart persistence: a ticket written before a Miniflare restart is still readable after it", async (t) => {
@@ -852,6 +874,7 @@ test("T-16 restart persistence: a ticket written before a Miniflare restart is s
         "changed_at = '2026-11-20T00:00:01.000Z' WHERE singleton = 1",
     )
     .run();
+  await db1.prepare("INSERT OR REPLACE INTO checkout_candidate_marker VALUES (1, 'synthetic_only')").run();
   await seedAccountTo(db1, "acct-supt-user-1");
   await seedBindingTo(db1, "acct-supt-user-1", "cognito-portal", USER_SUB);
   const env1 = {
@@ -971,4 +994,120 @@ test("T-20 relay contract (Worker side): support_write/support_read resolution +
     relayForwardHeaders("support_read", { authorization: TEST_BEARER }),
     { "content-type": "application/json", authorization: TEST_BEARER },
   );
+});
+
+// --- P1 sweep 2026-12-12 (#1097): idempotency boundary + synthetic marker ---
+
+test("P1-A idempotency: same key across accounts/tickets/actors does not replay; same semantics still replays", async () => {
+  // Cross-account create: same key + identical body, different owner.
+  const createKey = nextKey();
+  const body = { category: "other", message: "跨账户幂等隔离测试的创建消息内容。" };
+  const c1 = await createTicket(USER_JWT(), { key: createKey, ...body });
+  assert.equal(c1.status, 201);
+  const c2 = await createTicket(USER2_JWT(), { key: createKey, ...body });
+  assert.equal(c2.status, 201, "second account must create its own ticket, not replay");
+  assert.notEqual(c2.json.request.id, c1.json.request.id);
+  const owner2 = await db.prepare("SELECT account_id FROM platform_support_tickets WHERE id = ?")
+    .bind(c2.json.request.id).first();
+  assert.equal(owner2.account_id, "acct-supt-user-2");
+  // Same account + same key + same body still replays the original.
+  const c1Replay = await createTicket(USER_JWT(), { key: createKey, ...body });
+  assert.equal(c1Replay.status, 200);
+  assert.equal(c1Replay.json["idempotency-replayed"], true);
+  assert.equal(c1Replay.json.request.id, c1.json.request.id);
+
+  // Cross-ticket user message: same key + identical message on two
+  // tickets of the same account must append to each ticket.
+  const tA = (await createTicket(USER_JWT())).json.request.id;
+  const tB = (await createTicket(USER_JWT())).json.request.id;
+  const msgKey = nextKey();
+  const msgBody = { message: "同一幂等键跨工单追加的补充消息。" };
+  const mA = await call(handleAppendMyMessage,
+    req(`/v1/me/support-requests/${tA}/messages`, { method: "POST", jwt: USER_JWT(), key: msgKey, body: msgBody }));
+  assert.equal(mA.status, 201);
+  const mB = await call(handleAppendMyMessage,
+    req(`/v1/me/support-requests/${tB}/messages`, { method: "POST", jwt: USER_JWT(), key: msgKey, body: msgBody }));
+  assert.equal(mB.status, 201, "second ticket must get its own append, not a replay of the first");
+  assert.equal(mB.json.request.id, tB);
+  assert.notEqual(mB.json.message.id, mA.json.message.id);
+  const countB = await db.prepare("SELECT COUNT(*) AS n FROM platform_support_messages WHERE ticket_id = ?")
+    .bind(tB).first();
+  assert.equal(countB.n, 2);
+  // Same ticket + same key + same message still replays.
+  const mAReplay = await call(handleAppendMyMessage,
+    req(`/v1/me/support-requests/${tA}/messages`, { method: "POST", jwt: USER_JWT(), key: msgKey, body: msgBody }));
+  assert.equal(mAReplay.status, 200);
+  assert.equal(mAReplay.json["idempotency-replayed"], true);
+  assert.equal(mAReplay.json.message.id, mA.json.message.id);
+
+  // Cross-ticket admin status: same key + identical body on two
+  // tickets must apply to each ticket.
+  const sA = (await createTicket(USER_JWT())).json.request.id;
+  const sB = (await createTicket(USER_JWT())).json.request.id;
+  const statusKey = nextKey();
+  const stA = await adminStatus(sA, "IN_PROGRESS", { jwt: AGENT_JWT(), version: 1, key: statusKey });
+  assert.equal(stA.status, 200);
+  const stB = await adminStatus(sB, "IN_PROGRESS", { jwt: AGENT_JWT(), version: 1, key: statusKey });
+  assert.equal(stB.status, 200);
+  assert.notEqual(stB.json["idempotency-replayed"], true, "second ticket status must not replay");
+  const rowB = await db.prepare("SELECT status FROM platform_support_tickets WHERE id = ?").bind(sB).first();
+  assert.equal(rowB.status, "IN_PROGRESS");
+
+  // Cross-actor admin reply: same key + identical body from a
+  // different agent account must append its own reply.
+  const rT = (await createTicket(USER_JWT())).json.request.id;
+  const replyKey = nextKey();
+  const r1 = await adminReply(rT, { jwt: AGENT_JWT(), message: "客服回复幂等隔离测试消息。", key: replyKey });
+  assert.equal(r1.status, 201);
+  const r2 = await adminReply(rT, { jwt: SUPER_JWT(), message: "客服回复幂等隔离测试消息。", key: replyKey });
+  assert.equal(r2.status, 201, "different actor must not replay the first actor's reply");
+  assert.notEqual(r2.json.message.id, r1.json.message.id);
+  // Same actor replay still holds.
+  const r1Replay = await adminReply(rT, { jwt: AGENT_JWT(), message: "客服回复幂等隔离测试消息。", key: replyKey });
+  assert.equal(r1Replay.status, 200);
+  assert.equal(r1Replay.json["idempotency-replayed"], true);
+  assert.equal(r1Replay.json.message.id, r1.json.message.id);
+});
+
+test("P1-B gate: synthetic_only requires the isolation marker row (fail closed without it)", async () => {
+  // Handler level: marker row deleted (misbound production D1 shape)
+  // -> synthetic_only write is refused even though epoch is writable.
+  await db.prepare("DELETE FROM checkout_candidate_marker").run();
+  try {
+    const blocked = await createTicket(USER_JWT(), { message: "无隔离标记时合成模式写入必须被拒绝。" });
+    assert.equal(blocked.status, 503);
+    assert.equal(blocked.json.error.code, "support_write_gate_mismatch");
+  } finally {
+    await db.prepare("INSERT OR REPLACE INTO checkout_candidate_marker VALUES (1, 'synthetic_only')").run();
+  }
+  const allowed = await createTicket(USER_JWT(), { message: "有正确隔离标记时合成模式写入放行。" });
+  assert.equal(allowed.status, 201);
+
+  // Gate level, parameterized marker states against a stub D1 whose
+  // authority row is D1/D1_ACTIVE epoch 3.
+  const stubEnv = (marker) => ({
+    BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+    CONTROL_DB: {
+      batch: async () => [],
+      prepare: (sql) => ({
+        bind() { return this; },
+        first: async () => {
+          if (sql.includes("checkout_candidate_marker")) {
+            if (marker === "missing-table") throw new Error("no such table: checkout_candidate_marker");
+            return marker;
+          }
+          return { authority: "D1", phase: "D1_ACTIVE", epoch: 3 };
+        },
+      }),
+    },
+  });
+  for (const marker of [null, { mode: "production" }, { mode: "off" }, "missing-table"]) {
+    await assert.rejects(
+      resolveSupportWriteGate(stubEnv(marker)),
+      (error) => error.code === "support_write_gate_mismatch",
+      `marker=${JSON.stringify(marker)} must fail closed`,
+    );
+  }
+  const ok = await resolveSupportWriteGate(stubEnv({ mode: "synthetic_only" }));
+  assert.deepEqual(ok, { mode: "synthetic", epoch: 3 });
 });

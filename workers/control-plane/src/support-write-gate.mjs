@@ -9,9 +9,13 @@
 // Modes (BUSINESS_WRITE_ISOLATION_MODE, shared with the money gate):
 // - "synthetic_only": isolated slice / local verification. The write epoch
 //   is server-injected from the D1 authority row (currentWritableEpoch);
-//   the production switch is not consulted because no production D1 is
-//   bound in this mode. This is the mode the local tests and the isolated
-//   deployment rehearsal run in.
+//   the production switch is not consulted. Because a misbound
+//   production D1 would otherwise be writable in this mode with the
+//   production switch off, the bound D1 must carry the isolation
+//   marker row (checkout_candidate_marker mode='synthetic_only', the
+//   same marker the money gate requires); a missing table, missing
+//   row, or any other mode fails closed. This is the mode the local
+//   tests and the isolated deployment rehearsal run in.
 // - "production": requires ALL of BUSINESS_WRITE_PRODUCTION_ENABLED="true"
 //   AND SUPPORT_WRITE_PRODUCTION_ENABLED="true" AND D1 authority
 //   D1_ACTIVE at the current epoch. When SUPPORT_WRITE_EXPECTED_EPOCH is
@@ -44,6 +48,17 @@ function fail(code) {
   throw new SupportWriteGateError(code);
 }
 
+async function readMarker(db) {
+  try {
+    const marker = await db
+      .prepare("SELECT mode FROM checkout_candidate_marker WHERE singleton = 1")
+      .first();
+    return { marker, markerTableMissing: false };
+  } catch {
+    return { marker: null, markerTableMissing: true };
+  }
+}
+
 export async function resolveSupportWriteGate(env) {
   const db = env?.CONTROL_DB;
   if (!db || typeof db.prepare !== "function" || typeof db.batch !== "function") {
@@ -52,6 +67,15 @@ export async function resolveSupportWriteGate(env) {
   const mode = env?.BUSINESS_WRITE_ISOLATION_MODE;
   if (mode === "synthetic_only") {
     const epoch = await new WriterAuthorityRepository(db).currentWritableEpoch();
+    // Isolation marker (same semantics as business-write-gate.mjs
+    // assertGateMarker synthetic branch): only a D1 explicitly marked
+    // synthetic_only may take synthetic writes. A production D1 has
+    // no marker row, so misbinding one fails closed here even with
+    // SUPPORT_WRITE_PRODUCTION_ENABLED off.
+    const { marker, markerTableMissing } = await readMarker(db);
+    if (markerTableMissing || marker?.mode !== "synthetic_only") {
+      fail("support_write_gate_mismatch");
+    }
     return { mode: "synthetic", epoch };
   }
   if (mode === "production") {
@@ -73,15 +97,7 @@ export async function resolveSupportWriteGate(env) {
       }
     }
     // Any marker row in a production-bound D1 is contamination.
-    let marker = null;
-    let markerTableMissing = false;
-    try {
-      marker = await db
-        .prepare("SELECT mode FROM checkout_candidate_marker WHERE singleton = 1")
-        .first();
-    } catch {
-      markerTableMissing = true;
-    }
+    const { marker, markerTableMissing } = await readMarker(db);
     if (!markerTableMissing && marker !== null && marker !== undefined) {
       fail("support_write_gate_mismatch");
     }
