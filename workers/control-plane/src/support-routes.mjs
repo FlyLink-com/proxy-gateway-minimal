@@ -40,7 +40,11 @@
 // the assignee (04 §3.2 suggestion, implemented).
 //
 // Idempotency (02 §1.5): reuses platform_write_idempotency_keys (0002);
-// scope strings are the literal interface paths with ":id" placeholders.
+// scope strings bind the concrete interface path (real ticket id, never
+// a ":id" placeholder) to the acting account, and fingerprints cover
+// the account, ticket id, and every semantic body field — so the same
+// key used by a different account, on a different ticket, or with
+// different semantics can never replay another request's result.
 // Replay returns 200 + "idempotency-replayed": true in the body (and the
 // same header), with the stored body verbatim; a reused key with a
 // different fingerprint returns 409 idempotency_key_reused. The Support
@@ -330,8 +334,9 @@ export async function handleCreateSupportRequest(request, env, options) {
   } catch (error) {
     return mapSupportError(error);
   }
-  const scope = "POST:/v1/me/support-requests";
+  const scope = `POST:/v1/me/support-requests#acct:${auth.account.id}`;
   const fingerprint = await fingerprintFor(scope, {
+    accountId: auth.account.id,
     category: parsed.category,
     message: messageText,
     clientTarget,
@@ -530,8 +535,12 @@ export async function handleAppendMyMessage(request, env, options, ticketId) {
   // limits (same reason as handleChangeAdminSupportStatus): a retry of
   // an already-applied append must replay its stored 200 even though
   // the ticket has since moved on.
-  const scope = "POST:/v1/me/support-requests/:id/messages";
-  const fingerprint = await fingerprintFor(scope, { message: messageText });
+  const scope = `POST:/v1/me/support-requests/${ticketId}/messages#acct:${auth.account.id}`;
+  const fingerprint = await fingerprintFor(scope, {
+    accountId: auth.account.id,
+    ticketId,
+    message: messageText,
+  });
   let existing;
   try {
     existing = await repo.findIdempotencyRecord(scope, keyResult.key);
@@ -849,9 +858,14 @@ export async function handleAssignAdminSupportTicket(request, env, options, tick
   // Idempotency replay comes before the rate limit: a retry of an
   // already-applied assignment replays its stored 200 without
   // consuming another rate-limit unit.
-  const scope = "PATCH:/api/admin/support/tickets/:id/assignment";
+  const scope = `PATCH:/api/admin/support/tickets/${ticketId}/assignment#actor:${auth.actor.accountRef}`;
   const assignee = parsed.assignee === null ? null : parsed.assignee.trim();
-  const fingerprint = await fingerprintFor(scope, { assignee, version: parsed.version });
+  const fingerprint = await fingerprintFor(scope, {
+    actorAccountRef: auth.actor.accountRef,
+    ticketId,
+    assignee,
+    version: parsed.version,
+  });
   let existing;
   try {
     existing = await repo.findIdempotencyRecord(scope, keyResult.key);
@@ -968,8 +982,14 @@ export async function handleAppendAdminMessage(request, env, options, ticketId) 
   // limit (same reason as handleChangeAdminSupportStatus): a retry of
   // an already-applied reply must replay its stored 201 even though
   // the ticket has since been closed.
-  const scope = "POST:/api/admin/support/tickets/:id/messages";
-  const fingerprint = await fingerprintFor(scope, { message: messageText, visibility, version });
+  const scope = `POST:/api/admin/support/tickets/${ticketId}/messages#actor:${auth.actor.accountRef}`;
+  const fingerprint = await fingerprintFor(scope, {
+    actorAccountRef: auth.actor.accountRef,
+    ticketId,
+    message: messageText,
+    visibility,
+    version,
+  });
   let existing;
   try {
     existing = await repo.findIdempotencyRecord(scope, keyResult.key);
@@ -1147,8 +1167,10 @@ export async function handleChangeAdminSupportStatus(request, env, options, tick
   // a retry of an already-applied write must replay its stored 200
   // even though the ticket has since moved on (same status / new
   // version), and must not consume another rate-limit unit.
-  const scope = "POST:/api/admin/support/tickets/:id/status";
+  const scope = `POST:/api/admin/support/tickets/${ticketId}/status#actor:${auth.actor.accountRef}`;
   const fingerprint = await fingerprintFor(scope, {
+    actorAccountRef: auth.actor.accountRef,
+    ticketId,
     status: parsed.status,
     version: parsed.version,
     reason: closeInput.reason,
