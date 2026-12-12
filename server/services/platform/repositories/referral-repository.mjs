@@ -7,16 +7,17 @@
 // contract suite runs against either backend.
 //
 // Differences from the D1 implementation, all by design:
-// - Writes are fenced with assertWritable (the BWH single-writer fence)
-//   as their first statement, and multi-statement writes run in one
-//   db.transaction.
+// - Writes run in guardedTransaction: the assertWritable fence (the
+//   BWH single-writer fence) is the first statement inside the same
+//   BEGIN IMMEDIATE transaction as the business mutation, so a freeze
+//   cannot land between the fence check and the write.
 // - No column renames: the referral tables have identical columns on
 //   both backends.
 // - buildAccrualStatements is a pure statement builder (see the D1
 //   file): it returns descriptors { sql, args }[] and never touches
 //   the database, so it is not fenced.
 
-import { assertWritable } from "../single-writer-authority.mjs";
+import { guardedTransaction } from "../single-writer-authority.mjs";
 
 function toProfile(row) {
   return { code: row.code, status: row.status };
@@ -110,18 +111,19 @@ export class ReferralRepository {
     requireString(accountId, "accountId");
     requireString(code, "code");
     requireString(now, "now");
-    assertWritable(this.db);
-    const result = this.db
-      .prepare(
-        `INSERT INTO platform_referral_profiles(account_id, code, status, created_at)
-          SELECT ?, ?, 'active', ?
-          WHERE EXISTS (SELECT 1 FROM platform_accounts
-                         WHERE id = ? AND status = 'active')
-            AND NOT EXISTS (SELECT 1 FROM platform_referral_profiles
-                             WHERE account_id = ?)`,
-      )
-      .run(accountId, code, now, accountId, accountId);
-    return Number(result.changes ?? 0);
+    return guardedTransaction(this.db, undefined, () => {
+      const result = this.db
+        .prepare(
+          `INSERT INTO platform_referral_profiles(account_id, code, status, created_at)
+            SELECT ?, ?, 'active', ?
+            WHERE EXISTS (SELECT 1 FROM platform_accounts
+                           WHERE id = ? AND status = 'active')
+              AND NOT EXISTS (SELECT 1 FROM platform_referral_profiles
+                               WHERE account_id = ?)`,
+        )
+        .run(accountId, code, now, accountId, accountId);
+      return Number(result.changes ?? 0);
+    });
   }
 
   recordTouch({ tokenDigest, code, observedAt, expiresAt }) {
@@ -129,18 +131,19 @@ export class ReferralRepository {
       [tokenDigest, "tokenDigest"], [code, "code"],
       [observedAt, "observedAt"], [expiresAt, "expiresAt"],
     ]) requireString(value, name);
-    assertWritable(this.db);
-    const result = this.db
-      .prepare(
-        `INSERT INTO platform_referral_touches
-            (token_digest, referrer_id, observed_at, expires_at)
-          SELECT ?, p.account_id, ?, ?
-            FROM platform_referral_profiles p
-            JOIN platform_accounts a ON a.id = p.account_id
-          WHERE p.code = ? AND p.status = 'active' AND a.status = 'active'`,
-      )
-      .run(tokenDigest, observedAt, expiresAt, code);
-    return Number(result.changes ?? 0);
+    return guardedTransaction(this.db, undefined, () => {
+      const result = this.db
+        .prepare(
+          `INSERT INTO platform_referral_touches
+              (token_digest, referrer_id, observed_at, expires_at)
+            SELECT ?, p.account_id, ?, ?
+              FROM platform_referral_profiles p
+              JOIN platform_accounts a ON a.id = p.account_id
+            WHERE p.code = ? AND p.status = 'active' AND a.status = 'active'`,
+        )
+        .run(tokenDigest, observedAt, expiresAt, code);
+      return Number(result.changes ?? 0);
+    });
   }
 
   findAccrualByAccount(accountId) {
@@ -263,8 +266,7 @@ export class ReferralRepository {
     if (!Array.isArray(guardArgs)) {
       throw new TypeError("recordPolicyMissingAccrual requires guardArgs to be an array");
     }
-    assertWritable(this.db);
-    this.db.transaction(() => {
+    guardedTransaction(this.db, undefined, () => {
       this.db
         .prepare(
           `INSERT INTO platform_referral_origins(account_id,lot_ref,payment_order_ref,
@@ -283,6 +285,6 @@ export class ReferralRepository {
             VALUES(?,0,NULL,?,0,0,0,'policy_missing',?)`,
         )
         .run(accountId, at, at);
-    }).immediate();
+    });
   }
 }

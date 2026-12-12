@@ -7,12 +7,14 @@
 // contract suite runs against either backend.
 //
 // Differences from the D1 implementation, all by design:
-// - Writes are fenced with assertWritable (the BWH single-writer fence)
-//   as their first statement.
+// - Writes run in guardedTransaction: the assertWritable fence (the
+//   BWH single-writer fence) is the first statement inside the same
+//   BEGIN IMMEDIATE transaction as the business mutation, so a freeze
+//   cannot land between the fence check and the write.
 // - No column renames: the metering tables have identical columns on
 //   both backends.
 
-import { assertWritable } from "../single-writer-authority.mjs";
+import { guardedTransaction } from "../single-writer-authority.mjs";
 
 const ROLLUP_PROJECTION =
   "edge_credential_ref, account_id, entitlement_id, request_id, " +
@@ -78,18 +80,19 @@ export class MeteringRepository {
       [newEntitlementId, "newEntitlementId"], [cycleStartedAt, "cycleStartedAt"],
       [now, "now"],
     ]) requireString(value, name);
-    assertWritable(this.db);
-    const result = this.db
-      .prepare(
-        `UPDATE platform_usage_rollups
-          SET entitlement_id=?,cycle_started_at=?,
-              cycle_baseline_upload_bytes=upload_bytes,
-              cycle_baseline_download_bytes=download_bytes,
-              cycle_baseline_total_bytes=total_bytes,updated_at=?
-          WHERE account_id=? AND entitlement_id=?`,
-      )
-      .run(newEntitlementId, cycleStartedAt, now, accountId, oldEntitlementId);
-    return Number(result.changes ?? 0);
+    return guardedTransaction(this.db, undefined, () => {
+      const result = this.db
+        .prepare(
+          `UPDATE platform_usage_rollups
+            SET entitlement_id=?,cycle_started_at=?,
+                cycle_baseline_upload_bytes=upload_bytes,
+                cycle_baseline_download_bytes=download_bytes,
+                cycle_baseline_total_bytes=total_bytes,updated_at=?
+            WHERE account_id=? AND entitlement_id=?`,
+        )
+        .run(newEntitlementId, cycleStartedAt, now, accountId, oldEntitlementId);
+      return Number(result.changes ?? 0);
+    });
   }
 
   findRollupByAccount(accountId) {
