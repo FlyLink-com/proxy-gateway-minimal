@@ -62,6 +62,10 @@ const migrationPaths = [
   // tables + audit + rate-limit tables). migrations/ only; deliberately
   // NOT in migrations-staging-explicit-only/.
   fileURLToPath(new URL("../migrations/0021_giftcard_slice.sql", import.meta.url)),
+  // Giftcard audience completion (2026-12-12): 0022 unlocks the
+  // subscription audience domain and adds the preview rate-limit
+  // scope. migrations/ only, same as 0021.
+  fileURLToPath(new URL("../migrations/0022_giftcard_audience_preview.sql", import.meta.url)),
 ];
 
 // Split a migration file into statements the same way applyMigration does.

@@ -114,6 +114,7 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
       if (cacheControl) responseHeaders["cache-control"] = cacheControl;
     }
     if (route.kind === "giftcard_write"
+        || route.kind === "giftcard_preview"
         || route.workerPath === "/v1/me/giftcard/redeem") {
       // Export is CSV with a filename; redeem rate-limit carries
       // retry-after. Those three headers are part of the giftcard

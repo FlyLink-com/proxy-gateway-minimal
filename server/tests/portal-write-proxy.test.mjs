@@ -483,3 +483,100 @@ test("giftcard_write rejects non-whitelist, wrong method, unauthenticated, bad s
   assert.equal(res.status, 503);
   assert.equal(calls, 0);
 });
+
+test("giftcard preview forwards unauthenticated, sets resolved client IP, strips browser headers", async () => {
+  const seen = [];
+  const handler = createPortalWriteProxyHandler({
+    env,
+    resolveClientIpFn: () => "203.0.113.7",
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init });
+      return Response.json(
+        { error: { code: "rate_limited", message: "rate limit exceeded" } },
+        { status: 429, headers: { "retry-after": "60" } });
+    },
+  });
+  const res = mockRes();
+  await handler({
+    url: "/api/write/v1/giftcard/preview",
+    method: "POST",
+    headers: {
+      authorization: ["Bearer", "browser-token"].join(" "),
+      cookie: "session=browser",
+      "idempotency-key": "browser-key-0000000001",
+      "x-flylink-client-ip": "198.51.100.9",
+    },
+    body: { code: GIFT_CODE },
+  }, res);
+  assert.equal(res.status, 429);
+  assert.equal(res.headers["retry-after"], "60");
+  assert.match(seen[0].url, /\/api\/write\/v1\/giftcard\/preview$/);
+  assert.equal(seen[0].init.headers.authorization, undefined);
+  assert.equal(seen[0].init.headers.cookie, undefined);
+  assert.equal(seen[0].init.headers["idempotency-key"], undefined);
+  // Resolved IP wins; the browser-supplied header is never copied.
+  assert.equal(seen[0].init.headers["x-flylink-client-ip"], "203.0.113.7");
+  assert.equal(seen[0].init.headers["x-flylink-ingress-key"], "test-write-ingress-key");
+  assert.deepEqual(JSON.parse(seen[0].init.body), { code: GIFT_CODE });
+  assert.equal(isPortalWriteProxyPath("/api/write/v1/giftcard/preview"), true);
+});
+
+test("giftcard preview generic bad shape, wrong method, flag off; subscription audience unified", async () => {
+  let calls = 0;
+  const handler = createPortalWriteProxyHandler({
+    env,
+    resolveClientIpFn: () => "203.0.113.8",
+    fetchImpl: async () => { calls += 1; return Response.json({ ok: true }, { status: 201 }); },
+  });
+  for (const body of [{ code: "short" }, { code: GIFT_CODE, extra: 1 }, {}]) {
+    const res = mockRes();
+    await handler({
+      url: "/api/write/v1/giftcard/preview", method: "POST", headers: {}, body,
+    }, res);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.deepEqual(JSON.parse(res.body), {
+      error: { code: "giftcard_code_invalid", message: "code is invalid or expired" },
+    });
+  }
+  const wrongMethod = mockRes();
+  await handler({
+    url: "/api/write/v1/giftcard/preview", method: "GET", headers: {}, body: undefined,
+  }, wrongMethod);
+  assert.equal(wrongMethod.status, 405);
+  assert.equal(calls, 0);
+
+  // Money flag off: preview absent/fail-closed like redeem.
+  const off = createPortalWriteProxyHandler({
+    env: { PORTAL_WRITE_RELAY_INGRESS_KEY: "k" },
+    fetchImpl: async () => { calls += 1; return Response.json({ ok: true }); },
+  });
+  const offRes = mockRes();
+  await off({
+    url: "/api/write/v1/giftcard/preview", method: "POST",
+    headers: {}, body: { code: GIFT_CODE },
+  }, offRes);
+  assert.equal(offRes.status, 503);
+  assert.equal(calls, 0);
+
+  // Subscription create with unregistered/all audience forwards;
+  // unknown audience rejects at the BFF for both kinds.
+  for (const audience of ["unregistered", "all", "registered"]) {
+    const res = mockRes();
+    await handler(giftAdminReq({
+      body: {
+        kind: "subscription", audience, title: "synthetic sub", totalCodes: 1,
+        plan: "offerv_plan_30d_50gb_monthly_v1", nodeId: "node_sg",
+      },
+    }), res);
+    assert.equal(res.status, 201, audience);
+  }
+  for (const body of [
+    { kind: "subscription", audience: "vip", title: "x", totalCodes: 1,
+      plan: "offerv_plan_30d_50gb_monthly_v1", nodeId: "node_sg" },
+    { kind: "coins", audience: "vip", title: "x", totalCodes: 1, amountUnits: 1 },
+  ]) {
+    const res = mockRes();
+    await handler(giftAdminReq({ body }), res);
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+});

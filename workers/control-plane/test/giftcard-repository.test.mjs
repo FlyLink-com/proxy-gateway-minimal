@@ -151,8 +151,10 @@ test("table CHECKs reject illegal combinations and hard-cap breaches", async (t)
       monthlyTrafficGb: 50, durationDays: 30, activation: "queued",
     }),
   }));
-  // Subscription audience must be registered.
-  await assert.rejects(insertBatch({
+  // Subscription audience domain is unified with coins (0022):
+  // 'all'/'unregistered' land, an unknown audience still rejects.
+  await insertBatch({
+    giftcard_ref: "gft_check_sub_all",
     kind: "subscription",
     audience: "all",
     node_id: "node-synth-1",
@@ -160,6 +162,20 @@ test("table CHECKs reject illegal combinations and hard-cap breaches", async (t)
       plan: "offerv_plan_30d_50gb_monthly_v1",
       monthlyTrafficGb: 50, durationDays: 30, activation: "queued",
     }),
+  });
+  await insertBatch({
+    giftcard_ref: "gft_check_sub_unreg",
+    kind: "subscription",
+    audience: "unregistered",
+    node_id: "node-synth-1",
+    spec_json: JSON.stringify({
+      plan: "offerv_plan_30d_50gb_monthly_v1",
+      monthlyTrafficGb: 50, durationDays: 30, activation: "queued",
+    }),
+  });
+  await assert.rejects(insertBatch({
+    giftcard_ref: "gft_check_bad_audience",
+    audience: "vip",
   }));
   // Coins batch must not carry a node.
   await assert.rejects(insertBatch({ node_id: "node-synth-1" }));
@@ -933,4 +949,178 @@ test("failRedemption replay does not duplicate the audit event", async (t) => {
   const failEvents = (await repo.listEventsByGiftcard(giftcardRef))
     .filter((event) => event.eventType === "fulfillment_failed");
   assert.equal(failEvents.length, 1);
+});
+
+test("0022 rebuild preserves rows/children/triggers and adds preview scope", async (t) => {
+  const { mf, db } = await createWorker({ seed: false });
+  t.after(() => mf.dispose());
+  const repo = new GiftcardRepository(db);
+  const giftcardRef = await makeCoinsBatch(repo);
+  await issueCodes(repo, giftcardRef, ["SYNTHCODE-0022-0001"]);
+  await repo.publishGiftcard({
+    giftcardRef, actorRef: "admin-synth-1", at: T0, ...GUARD,
+  });
+  // Live child rows in every FK table before the rebuild.
+  await seedAccount(db, "acct-0022-1", "2026-12-01T00:00:00.000Z");
+  const intent = await repo.createClaimIntent({
+    codeDigest: digestOf("SYNTHCODE-0022-0001"),
+    accountId: "acct-0022-1",
+    claimChannel: "web",
+    at: IN_WINDOW,
+    expiresAt: CLAIM_END,
+    ...GUARD,
+  });
+  assert.equal(intent.created, true);
+  await repo.checkRateLimit({
+    scope: "giftcard_redeem:ip", subjectRef: "synth-ip",
+    windowStartMs: 1765497600000, limit: 30, atMs: 1765497601000, ...GUARD,
+  });
+  // Re-running 0022 rebuilds both tables again; rows, the child code
+  // row (FK by name) and prior rate-limit rows must survive.
+  const sql = await readFile(
+    new URL("../migrations/0022_giftcard_audience_preview.sql", import.meta.url),
+    "utf8",
+  );
+  const statements = splitMigrationStatements(sql);
+  await db.batch(statements.map((statement) => db.prepare(statement)));
+  const batch = await repo.findGiftcardByRef(giftcardRef);
+  assert.equal(batch.status, "active");
+  const counts = await repo.getGiftcardCounts(giftcardRef);
+  assert.equal(counts.issuedCodes, 1);
+  assert.equal(counts.claimedCodes, 1);
+  const redemption = await repo.findRedemptionByRef(intent.redemptionRef);
+  assert.equal(redemption.accountId, "acct-0022-1");
+  assert.equal(redemption.status, "pending");
+  const events = await repo.listEventsByGiftcard(giftcardRef, { limit: 100 });
+  assert.ok(events.some((event) => event.eventType === "claim_intent_created"));
+  const limits = await db.prepare(
+    "SELECT scope, count FROM platform_giftcard_rate_limits").all();
+  assert.deepEqual(limits.results, [{ scope: "giftcard_redeem:ip", count: 1 }]);
+  // Preview scope is now legal; unknown scopes still reject.
+  const previewLimit = await repo.checkRateLimit({
+    scope: "giftcard_preview:ip", subjectRef: "synth-ip",
+    windowStartMs: 1765497600000, limit: 10, atMs: 1765497601000, ...GUARD,
+  });
+  assert.deepEqual(previewLimit, { allowed: true, count: 1 });
+  // Immutable + delete guards were recreated on the rebuilt table.
+  await assert.rejects(db.prepare(
+    "UPDATE platform_giftcards SET audience='registered' WHERE giftcard_ref=?",
+  ).bind(giftcardRef).run());
+  await assert.rejects(db.prepare(
+    "DELETE FROM platform_giftcards WHERE giftcard_ref=?",
+  ).bind(giftcardRef).run());
+  const fk = await db.prepare("PRAGMA foreign_key_check").all();
+  assert.deepEqual(fk.results, []);
+});
+
+test("subscription audience C3 claim CAS matches coins, boundary is unregistered", async (t) => {
+  const { mf, db } = await createWorker({ seed: false });
+  t.after(() => mf.dispose());
+  const repo = new GiftcardRepository(db);
+  await seedAccount(db, "acct-sub-old", "2026-12-01T00:00:00.000Z");
+  await seedAccount(db, "acct-sub-boundary", CLAIM_START);
+  await seedAccount(db, "acct-sub-new", "2026-12-14T00:00:00.000Z");
+  const makeSub = async (audience, plaintexts) => {
+    const { giftcardRef } = await repo.createGiftcard({
+      kind: "subscription",
+      audience,
+      title: `synthetic sub ${audience}`,
+      nodeId: "node-synth-1",
+      spec: {
+        plan: "offerv_plan_30d_50gb_monthly_v1",
+        monthlyTrafficGb: 50, durationDays: 30, activation: "queued",
+      },
+      totalCodes: plaintexts.length,
+      claimStartAt: CLAIM_START,
+      claimEndAt: CLAIM_END,
+      createdByRef: "admin-synth-1",
+      at: T0,
+      ...GUARD,
+    });
+    await issueCodes(repo, giftcardRef, plaintexts);
+    await repo.publishGiftcard({
+      giftcardRef, actorRef: "admin-synth-1", at: T0, ...GUARD,
+    });
+    return giftcardRef;
+  };
+  const claim = (plaintext, accountId) => repo.createClaimIntent({
+    codeDigest: digestOf(plaintext),
+    accountId,
+    claimChannel: "web",
+    at: IN_WINDOW,
+    expiresAt: CLAIM_END,
+    ...GUARD,
+  });
+
+  await makeSub("unregistered", ["SYNTHCODE-sub-unreg-1", "SYNTHCODE-sub-unreg-2"]);
+  assert.equal((await claim("SYNTHCODE-sub-unreg-1", "acct-sub-old")).created, false);
+  // created_at == claim_start_at is unregistered (new), not registered.
+  assert.equal((await claim("SYNTHCODE-sub-unreg-1", "acct-sub-boundary")).created, true);
+  assert.equal((await claim("SYNTHCODE-sub-unreg-2", "acct-sub-new")).created, true);
+
+  await makeSub("registered", ["SYNTHCODE-sub-reg-1", "SYNTHCODE-sub-reg-2"]);
+  assert.equal((await claim("SYNTHCODE-sub-reg-1", "acct-sub-boundary")).created, false);
+  assert.equal((await claim("SYNTHCODE-sub-reg-1", "acct-sub-old")).created, true);
+
+  await makeSub("all", ["SYNTHCODE-sub-all-1"]);
+  assert.equal((await claim("SYNTHCODE-sub-all-1", "acct-sub-new")).created, true);
+
+  // Unknown audience rejects before any write, both kinds.
+  await assert.rejects(makeSub("vip", ["SYNTHCODE-sub-vip-1"]), /audience/);
+  await assert.rejects(makeCoinsBatch(repo, { audience: "vip" }), /audience/);
+});
+
+test("preview lookup returns face only for a currently claimable code", async (t) => {
+  const { mf, db } = await createWorker({ seed: false });
+  t.after(() => mf.dispose());
+  const repo = new GiftcardRepository(db);
+  const giftcardRef = await makeCoinsBatch(repo, { audience: "unregistered" });
+  await issueCodes(repo, giftcardRef, ["SYNTHCODE-preview-01", "SYNTHCODE-preview-02"]);
+  // Draft batch does not preview.
+  assert.equal(
+    await repo.findPreviewByDigest(digestOf("SYNTHCODE-preview-01"), IN_WINDOW),
+    null);
+  await repo.publishGiftcard({
+    giftcardRef, actorRef: "admin-synth-1", at: T0, ...GUARD,
+  });
+  // Before the window opens does not preview.
+  assert.equal(
+    await repo.findPreviewByDigest(digestOf("SYNTHCODE-preview-01"), T0), null);
+  const preview = await repo.findPreviewByDigest(
+    digestOf("SYNTHCODE-preview-01"), IN_WINDOW);
+  assert.deepEqual(preview, {
+    kind: "coins",
+    audience: "unregistered",
+    title: "synthetic coins batch",
+    spec: { coinType: "bonus_coins", amountUnits: 10, expiryDays: 7 },
+    claimEndAt: CLAIM_END,
+  });
+  // Unknown digest and claimed code are the same null.
+  assert.equal(
+    await repo.findPreviewByDigest(digestOf("SYNTHCODE-unknown-99"), IN_WINDOW),
+    null);
+  await seedAccount(db, "acct-preview-1", "2026-12-14T00:00:00.000Z");
+  const claimed = await repo.createClaimIntent({
+    codeDigest: digestOf("SYNTHCODE-preview-01"),
+    accountId: "acct-preview-1",
+    claimChannel: "web",
+    at: IN_WINDOW,
+    expiresAt: CLAIM_END,
+    ...GUARD,
+  });
+  assert.equal(claimed.created, true);
+  assert.equal(
+    await repo.findPreviewByDigest(digestOf("SYNTHCODE-preview-01"), IN_WINDOW),
+    null);
+  // Sibling code still previews; revoked batch does not.
+  assert.notEqual(
+    await repo.findPreviewByDigest(digestOf("SYNTHCODE-preview-02"), IN_WINDOW),
+    null);
+  await repo.revokeGiftcard({
+    giftcardRef, actorRef: "admin-synth-1", reason: "synthetic",
+    at: IN_WINDOW, ...GUARD,
+  });
+  assert.equal(
+    await repo.findPreviewByDigest(digestOf("SYNTHCODE-preview-02"), IN_WINDOW),
+    null);
 });
