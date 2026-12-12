@@ -269,7 +269,7 @@ test("usage samples prune at 90 days by default; rollup/cursor survive", async (
   assert.throws(() => parseUsageSampleRetentionDays("abc"),
     (e) => e.code === "invalid_usage_retention_days");
 
-  const pruned = await pruneUsageSamplesIsolated({ db, epoch: 3, now });
+  const pruned = await pruneUsageSamplesIsolated({ db, epoch: 21, now });
   assert.equal(pruned.retentionDays, 90);
   assert.equal(pruned.deleted, 1);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 2);
@@ -277,7 +277,7 @@ test("usage samples prune at 90 days by default; rollup/cursor survive", async (
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_counter_cursors"), 1);
 
   const pruned30 = await pruneUsageSamplesIsolated(
-    { db, epoch: 3, retentionDays: "30", now });
+    { db, epoch: 21, retentionDays: "30", now });
   assert.equal(pruned30.deleted, 1);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 1);
 });
@@ -350,7 +350,7 @@ test("production metering gate: flag default closed, rollup-derived scope, quota
      VALUES('usage_prod_old','source1','chan1','cred1','acct','ent1','req1',?,?,?,1,2,3,'digest-prod-old',?)`,
   ).bind(old, old, old, old).run();
   const pruned = await pruneUsageSamplesIsolated(
-    { db, epoch: 3, gateMode: "production" });
+    { db, epoch: 21, gateMode: "production" });
   assert.equal(pruned.deleted, 1);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_rollups"), 1);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_counter_cursors"), 1);

@@ -17,13 +17,22 @@ globalThis.crypto ??= webcrypto;
 const MERCHANT = "synthetic-merchant-1";
 const SECRET = "synthetic-xsd-secret-0001";
 
-function fakeDb({ authority = "D1", phase = "D1_ACTIVE", epoch = 3, marker = null } = {}) {
+function fakeDb({ global = { authority: "D1", phase: "D1_ACTIVE", epoch: 21 },
+  agent = { authority: "D1", phase: "D1_ACTIVE", epoch: 3 }, marker = null } = {}) {
   return {
     prepare(sql) {
       return {
         bind() { return this; },
         async first() {
-          if (sql.includes("platform_writer_authority")) return { authority, phase, epoch };
+          // The money gate reads the GLOBAL row now (batch 4): the
+          // fake answers the global table with epoch 21 and keeps
+          // the old Agent row at 3, so every assertion below proves
+          // the gate takes the global value, not the Agent one.
+          if (sql.includes("platform_writer_authority_global")) {
+            if (global === "missing-table") throw new Error("no such table");
+            return global;
+          }
+          if (sql.includes("platform_writer_authority")) return agent;
           if (sql.includes("checkout_candidate_marker")) {
             if (marker === "missing-table") throw new Error("no such table");
             return marker ? { mode: marker } : null;
@@ -44,12 +53,15 @@ const prodEnv = (db, over = {}) => ({
 });
 
 test("production gate: full configuration resolves production epoch", async () => {
+  // Global row D1/D1_ACTIVE/21 is injected; the old Agent row (3)
+  // is never read.
   const gate = await resolveMoneyWriteGate(prodEnv(fakeDb()), { allowProduction: true });
-  assert.deepEqual(gate, { mode: "production", epoch: 3 });
+  assert.deepEqual(gate, { mode: "production", epoch: 21 });
   // No marker table at all (real D1 shape) is also production-clean.
   const gate2 = await resolveMoneyWriteGate(
     prodEnv(fakeDb({ marker: "missing-table" })), { allowProduction: true });
   assert.equal(gate2.mode, "production");
+  assert.equal(gate2.epoch, 21);
 });
 
 test("production gate: half-open / mis-open fails closed", async () => {
@@ -60,12 +72,15 @@ test("production gate: half-open / mis-open fails closed", async () => {
     prodEnv(fakeDb(), { MONEY_PAYMENT_PROVIDER: undefined }),
     prodEnv(fakeDb(), { BUSINESS_WRITE_ISOLATION_MODE: "Production" }),
     prodEnv(fakeDb(), { BUSINESS_WRITE_ISOLATION_MODE: undefined }),
-    prodEnv(fakeDb({ authority: "BWH", phase: "BWH_ACTIVE" })),
-    prodEnv(fakeDb({ phase: "FROZEN" })),
+    prodEnv(fakeDb({ global: { authority: "BWH", phase: "BWH_ACTIVE", epoch: 21 } })),
+    prodEnv(fakeDb({ global: { authority: "D1", phase: "FROZEN", epoch: 21 } })),
+    prodEnv(fakeDb({ global: { authority: "D1", phase: "RECOVERY", epoch: 22 } })),
     prodEnv(fakeDb({ marker: "synthetic_only" })),
     prodEnv(fakeDb({ marker: "unknown_mode" })),
-    prodEnv(fakeDb(), { BUSINESS_WRITE_EXPECTED_EPOCH: "4" }),
-    prodEnv(fakeDb(), { BUSINESS_WRITE_EXPECTED_EPOCH: "x" }),
+    // Empty global table (takeover not done): no default epoch, refuse.
+    prodEnv(fakeDb({ global: null })),
+    // Global table missing entirely (migration 0020 not applied): refuse.
+    prodEnv(fakeDb({ global: "missing-table" })),
   ];
   for (const env of cases) {
     await assert.rejects(
@@ -76,10 +91,14 @@ test("production gate: half-open / mis-open fails closed", async () => {
   await assert.rejects(
     resolveMoneyWriteGate(prodEnv(fakeDb()), { allowProduction: false }),
     (error) => error.code === "business_write_not_enabled");
-  // Matching epoch pin passes.
-  const gate = await resolveMoneyWriteGate(
-    prodEnv(fakeDb(), { BUSINESS_WRITE_EXPECTED_EPOCH: "3" }), { allowProduction: true });
-  assert.equal(gate.epoch, 3);
+  // D6: the env epoch pin no longer exists. A stale, wrong, or
+  // non-numeric BUSINESS_WRITE_EXPECTED_EPOCH is ignored outright;
+  // the row value (21) is injected whatever the env says.
+  for (const pin of ["3", "4", "21", "999", "x", ""]) {
+    const gate = await resolveMoneyWriteGate(
+      prodEnv(fakeDb(), { BUSINESS_WRITE_EXPECTED_EPOCH: pin }), { allowProduction: true });
+    assert.equal(gate.epoch, 21);
+  }
 });
 
 test("synthetic gate still requires the synthetic marker", async () => {

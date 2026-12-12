@@ -20,6 +20,13 @@
 //   POST /v1/me/checkout/confirm  Cognito + binding, isolated money
 //                                 write (synthetic_only gate; see
 //                                 business-write-routes.mjs)
+//   POST/GET /v1/me/support-requests[/:id][/messages]
+//                                 Support Center user surface (support-routes.mjs)
+//   GET/PATCH/POST /v1/admin/support/tickets/*
+//                                 Support Center admin surface (+ /api/admin
+//                                 alias); writes behind SUPPORT_WRITE_
+//                                 PRODUCTION_ENABLED (default off) + epoch fence
+//                                 + Cognito binding capability check
 //
 // Read routes require `Authorization: Bearer <token>` with the
 // CONTROL_PLANE_READ_TOKEN secret/var; the write route requires the
@@ -68,6 +75,11 @@ import { handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptio
 import { handleGenerateSubscriptionLink, handleMySubscriptionRequests, handleResetSubscriptionLink, handleRevealSubscriptionLink, handleCredentialMaterialSync } from "./portal-subscription-routes.mjs";
 import { handleRegistrationProvision } from "./registration-routes.mjs";
 import { handleAdminBackend } from "./admin-backend-routes.mjs";
+import {
+  WRITER_AUTHORITY_GLOBAL_TRANSITION_PATH,
+  handleAdminWriterAuthorityGlobalTransition,
+} from "./admin-writer-authority-routes.mjs";
+import { handleSupportRequest, isSupportPath } from "./support-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -327,6 +339,26 @@ export default {
       if (pathname === "/v1/auth/admin/identity") return await getAdminSession(request, env);
       if (pathname === "/v1/auth/admin/session") return await getAdminSession(request, env);
       if (pathname === "/v1/auth/admin/logout") return await logoutAdminSession(request, env);
+      // Support Center (FL-SUPPORT-CENTER-002): user routes
+      // /v1/me/support-requests* and admin routes
+      // /v1/admin/support/tickets/* (+ /api/admin/support/tickets/* alias).
+      // Dispatched BEFORE the generic /api/admin* branch so Support keeps
+      // the unified {error:{code,message}} format instead of the admin
+      // backend's bareError envelope (see support-routes.mjs header).
+      // The v1 attachments endpoint is deliberately NOT routed here:
+      // it falls through to the default 404 not_found below.
+      if (isSupportPath(pathname)) {
+        const handled = await handleSupportRequest(request, env);
+        if (handled) return handled;
+      }
+      // Worker fencing (batch 3): the global authority transition
+      // route. Admin face only, behind fresh-MFA Admin auth + the
+      // default-off WRITER_AUTHORITY_WRITE_ENABLED gate inside the
+      // handler. Dispatched before the generic /api/admin/* branch,
+      // which is GET-only reads and would otherwise 405 this POST.
+      if (pathname === WRITER_AUTHORITY_GLOBAL_TRANSITION_PATH) {
+        return await handleAdminWriterAuthorityGlobalTransition(request, env);
+      }
       // Admin backend surface the Admin frontend calls (/api/admin/*,
       // /api/admin-auth/*), served from D1 behind authenticateAdmin.
       // Writes stay behind the business write gate + per-domain switch

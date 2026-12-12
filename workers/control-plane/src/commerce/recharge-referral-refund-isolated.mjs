@@ -23,9 +23,12 @@
 // not a payment provider integration.
 
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
-import { WriterAuthorityRepository, WriterAuthorityError } from "../writer-authority.mjs";
+import { createEpochFencedD1Global } from "../epoch-fenced-d1.mjs";
+import { WriterAuthorityGlobalRepository, WriterAuthorityGlobalError } from "../writer-authority-global.mjs";
 import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
+import { CommerceRepository } from "../repositories/commerce-repository.mjs";
+import { WalletRepository } from "../repositories/wallet-repository.mjs";
+import { ReferralRepository } from "../repositories/referral-repository.mjs";
 
 const digest = (kind, value) => createHmac("sha256", "isolated fixtures only: not a migration key")
   .update(kind + "\0" + value).digest("hex");
@@ -94,7 +97,7 @@ const attemptRefFor = (orderRef) =>
 async function assertIsolated(db, epoch, gateMode = "synthetic") {
   try { await assertGateMarker(db, gateMode); }
   catch (error) { reject(error?.code ?? "checkout_isolation_required"); }
-  await new WriterAuthorityRepository(db).assertWritable(epoch);
+  await new WriterAuthorityGlobalRepository(db).assertWritableGlobal(epoch);
 }
 
 function identityGuard(identity, accountId) {
@@ -112,67 +115,24 @@ function identityGuard(identity, accountId) {
 const markerGuard = (gateMode) => markerGuardSql(gateMode);
 
 async function walletOf(db, accountId) {
-  const wallet = await db.prepare(
-    "SELECT * FROM platform_coin_wallets WHERE account_id=?").bind(accountId).first();
+  const wallet = await new WalletRepository(db).findWalletByAccount(accountId);
   if (!wallet || wallet.status !== "active") reject("wallet_unavailable");
-  return wallet;
-}
-
-// Credit a new lot in one epoch-fenced batch: operation receipt +
-// credit origin + lot + ledger + wallet version. Caller supplies
-// extra statements appended to the same batch and a guard clause
-// that must hold for the receipt insert (NULL request_digest aborts
-// the whole batch via NOT NULL, mirroring confirm).
-function creditStatements(f, {
-  wallet, coinType, amountUnits, availability, sourceType, sourceRef,
-  policyRef = null, policyVersion = null, actorScope, operationType,
-  idempotencyDigest, requestDigest, actorType, actorRef, guardSql, guardArgs, at, gateMode = "synthetic",
-}) {
-  const s = (sql, ...args) => f.prepare(sql).bind(...args);
-  const operationRef = ref("walletop");
-  const lotRef = ref("lot");
-  const originRef = ref("origin");
-  const pending = availability === "pending" ? amountUnits : 0;
-  const available = availability === "pending" ? 0 : amountUnits;
+  // Callers below and buildCreditStatements take the raw row shape
+  // (wallet_ref / version); the repository returns camelCase.
   return {
-    operationRef, lotRef,
-    statements: [
-      s(`INSERT INTO platform_coin_operation_receipts(operation_ref,wallet_ref,actor_scope,
-        operation_type,idempotency_key_digest,request_digest,status,created_at)
-        SELECT ?,?,?,?,?,CASE WHEN ${markerGuard(gateMode)} AND (${guardSql})
-        AND EXISTS(SELECT 1 FROM platform_coin_wallets
-          WHERE wallet_ref=? AND status='active' AND version=?)
-        THEN ? ELSE NULL END,'started',?`,
-        operationRef, wallet.wallet_ref, actorScope, operationType, idempotencyDigest,
-        ...guardArgs, wallet.wallet_ref, wallet.version, requestDigest, at),
-      s(`INSERT INTO platform_coin_credit_origins(credit_origin_ref,wallet_ref,coin_type,
-        source_type,source_ref,source_digest,operation_ref,lot_ref,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?)`,
-        originRef, wallet.wallet_ref, coinType, sourceType, sourceRef,
-        digest("credit_origin", sourceRef), operationRef, lotRef, at),
-      s(`INSERT INTO platform_coin_lots(lot_ref,wallet_ref,coin_type,credit_origin_ref,
-        issued_units,pending_units,available_units,held_units,consumed_units,
-        reversed_units,expired_units,source_type,source_ref,policy_ref,policy_version,
-        expires_at,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,0,0,0,0,?,?,?,?,NULL,?,?)`,
-        lotRef, wallet.wallet_ref, coinType, originRef, amountUnits, pending, available,
-        sourceType, sourceRef, policyRef, policyVersion, at, at),
-      s(`INSERT INTO platform_coin_ledger_entries(entry_ref,operation_ref,wallet_ref,lot_ref,
-        operation,amount_units,hold_ref,order_ref,source_type,source_ref,actor_type,actor_ref,
-        previous_wallet_version,resulting_wallet_version,resulting_wallet_status,occurred_at)
-        VALUES(?,?,?,?, 'credit',?,NULL,NULL,?,?,?,?,?,?,'active',?)`,
-        ref("ledger"), operationRef, wallet.wallet_ref, lotRef, amountUnits,
-        sourceType, sourceRef, actorType, actorRef, wallet.version, wallet.version + 1, at),
-      s("UPDATE platform_coin_wallets SET version=?,updated_at=? WHERE wallet_ref=?",
-        wallet.version + 1, at, wallet.wallet_ref),
-      s(`UPDATE platform_coin_operation_receipts SET status='succeeded',
-        previous_wallet_version=?,resulting_wallet_version=?,
-        resulting_wallet_status='active',result_ref=?,safe_result_code='credited',
-        completed_at=? WHERE operation_ref=?`,
-        wallet.version, wallet.version + 1, lotRef, at, operationRef),
-    ],
+    wallet_ref: wallet.walletRef,
+    account_id: wallet.accountId,
+    status: wallet.status,
+    version: wallet.version,
+    created_at: wallet.createdAt,
+    updated_at: wallet.updatedAt,
   };
 }
+
+// Wallet credits now come from WalletRepository.buildCreditStatements
+// (same six statements; the caller supplies the complete guard,
+// isolation marker included, and maps the descriptors through its
+// local s() helper into the epoch-fenced batch).
 
 function orderProjection(row, nextAction = null) {
   // BWH coordinator publicOrder: an unpaid order past expires_at
@@ -212,39 +172,25 @@ async function obtainEntryAndMarkReady({
   if (!entry || typeof entry.url !== "string" || !entry.url.startsWith("https://")) {
     reject("recharge_order_not_created");
   }
-  const f = createEpochFencedD1(db, epoch);
-  const s = (sql, ...args) => f.prepare(sql).bind(...args);
-  const receiptRef = ref("payreceipt");
-  const attemptRef = "attempt_create:" + sha256(JSON.stringify(paymentOrderRef)).slice(0, 48);
-  const providerRequestRef = "provider_create:" + sha256(JSON.stringify(paymentOrderRef)).slice(0, 48);
+  const f = createEpochFencedD1Global(db, epoch);
   const acceptedAt = new Date().toISOString();
   // next_action trio stays NULL: the entry URL is transient (never
   // stored), and the receipts CHECK requires type/url/expires to be
   // all-null or all-set. Writing type='redirect' with no URL made
   // every production create batch abort on the CHECK, leaving the
   // order 'created' even though XSD had created its order
-  // (2026-12-09 recharge outage, third layer).
-  await f.batch([
-    s(`INSERT INTO platform_payment_receipts(receipt_ref,payment_order_ref,
-      attempt_ref,provider_request_ref,receipt_type,canonical_state,
-      charge_certainty,provider_order_ref,provider_capture_ref,
-      provider_event_ref,event_dedupe_key_digest,merchant_scope_digest,
-      payload_digest,next_action_type,next_action_expires_at,
-      verification_result,amount_minor,currency,currency_exponent,
-      expected_paid_coin_units,accepted_at)
-      SELECT ?,?,?,?,'create','entry_ready','possibly_charged',?,
-      NULL,NULL,NULL,NULL,NULL,NULL,NULL,'not_applicable',?,?,2,?,?
-      WHERE ${markerGuard(gateMode)}
-        AND EXISTS(SELECT 1 FROM platform_payment_orders
-          WHERE payment_order_ref=? AND status='created')`,
-      receiptRef, paymentOrderRef, attemptRef, providerRequestRef,
-      paymentOrderRef, Number(row.amount_minor), row.currency,
-      Number(row.expected_paid_coin_units), acceptedAt, paymentOrderRef),
-    s(`UPDATE platform_payment_orders SET status='entry_ready',
-      latest_receipt_ref=?,provider_order_ref=?,updated_at=?
-      WHERE payment_order_ref=? AND status='created'`,
-      receiptRef, paymentOrderRef, acceptedAt, paymentOrderRef),
-  ]);
+  // (2026-12-09 recharge outage, third layer). The receipt INSERT is
+  // guarded, the order UPDATE unguarded by design; the caller
+  // re-reads the order below and fails closed unless entry_ready.
+  await new CommerceRepository(f).markOrderEntryReady({
+    paymentOrderRef,
+    amountMinor: Number(row.amount_minor),
+    currency: row.currency,
+    expectedPaidCoinUnits: Number(row.expected_paid_coin_units),
+    acceptedAt,
+    guardSql: markerGuard(gateMode),
+    guardArgs: [],
+  });
   const readyRow = await db.prepare(
     "SELECT * FROM platform_payment_orders WHERE payment_order_ref=?")
     .bind(paymentOrderRef).first();
@@ -317,7 +263,7 @@ export async function createRechargeOrderIsolated({
   const at = new Date().toISOString();
   const expiresAt = new Date(Date.now() + 900_000).toISOString();
   const paymentOrderRef = ref("payorder");
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -344,7 +290,7 @@ export async function createRechargeOrderIsolated({
         expiresAt, at, at),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       `SELECT * FROM platform_payment_orders WHERE account_id=?
          AND create_idempotency_key_digest IN (SELECT value FROM json_each(?))`)
@@ -469,21 +415,22 @@ export async function acceptRechargeCallbackIsolated({
   const wallet = await walletOf(db, order.account_id);
   const at = new Date().toISOString();
   const settlementRef = "payment_settlement_" + digest("settlement", dedupeRaw).slice(0, 32);
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
-  const credit = creditStatements(f, {
+  const credit = new WalletRepository(db).buildCreditStatements({
     wallet, coinType: "paid_coins", amountUnits: order.expected_paid_coin_units,
     availability: "available", sourceType: "verified_payment_capture",
-    sourceRef: settlementRef, actorScope: verifiedBy === "xsd" ? "payment:xsd" : "payment:synthetic",
+    sourceRef: settlementRef, sourceDigest: digest("credit_origin", settlementRef),
+    actorScope: verifiedBy === "xsd" ? "payment:xsd" : "payment:synthetic",
     operationType: "credit_coins",
     idempotencyDigest: digest("credit_coins", settlementRef),
     requestDigest: digest("credit_request", settlementRef),
-    actorType: "commerce_system", actorRef: verifiedBy === "xsd" ? "xsd_callback" : "synthetic_callback", gateMode,
-    guardSql: `EXISTS(SELECT 1 FROM platform_payment_orders
+    actorType: "commerce_system", actorRef: verifiedBy === "xsd" ? "xsd_callback" : "synthetic_callback",
+    guardSql: `${markerGuard(gateMode)} AND (EXISTS(SELECT 1 FROM platform_payment_orders
       WHERE payment_order_ref=? AND status IN ('created','entry_ready','pending','payment_verified')
         AND amount_minor=? AND currency=? AND expected_paid_coin_units=?)
       AND NOT EXISTS(SELECT 1 FROM platform_payment_receipts
-        WHERE event_dedupe_key_digest IN (SELECT value FROM json_each(?)))`,
+        WHERE event_dedupe_key_digest IN (SELECT value FROM json_each(?))))`,
     guardArgs: [paymentOrderRef, amountMinor, currency,
       order.expected_paid_coin_units, keys.readJson],
     at,
@@ -491,7 +438,7 @@ export async function acceptRechargeCallbackIsolated({
   const receiptRef = ref("payreceipt");
   try {
     await f.batch([
-      ...credit.statements,
+      ...credit.statements.map(({ sql, args }) => s(sql, ...args)),
       s(`INSERT INTO platform_payment_receipts(receipt_ref,payment_order_ref,
         attempt_ref,provider_request_ref,receipt_type,canonical_state,
         charge_certainty,provider_order_ref,provider_capture_ref,
@@ -524,7 +471,7 @@ export async function acceptRechargeCallbackIsolated({
         fact.providerOrderRef, at, paymentOrderRef),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       `SELECT * FROM platform_payment_receipts
          WHERE event_dedupe_key_digest IN (SELECT value FROM json_each(?))`)
@@ -548,83 +495,77 @@ export async function acceptRechargeCallbackIsolated({
 // returns the existing accrual state.
 export async function accrueReferralIsolated({ db, epoch, accountId, gateMode = "synthetic" }) {
   await assertIsolated(db, epoch, gateMode);
-  const existing = await db.prepare(
-    "SELECT * FROM platform_referral_accruals WHERE account_id=?")
-    .bind(accountId).first();
-  if (existing) return { status: existing.status, rewardUnits: existing.reward_units, replayed: true };
-  const binding = await db.prepare(
-    "SELECT * FROM platform_referral_bindings WHERE account_id=? AND referrer_id IS NOT NULL")
-    .bind(accountId).first();
+  const referral = new ReferralRepository(db);
+  const existing = await referral.findAccrualByAccount(accountId);
+  if (existing) return { status: existing.status, rewardUnits: existing.rewardUnits, replayed: true };
+  const binding = await referral.findBindingByAccount(accountId);
   if (!binding) return { status: "excluded", rewardUnits: 0, replayed: false };
-  const first = await db.prepare(
-    `SELECT o.*, l.lot_ref AS paid_lot_ref FROM platform_payment_orders o
-     JOIN platform_coin_lots l ON l.lot_ref = o.wallet_lot_ref
-     WHERE o.account_id=? AND o.status='credited'
-     ORDER BY o.created_at ASC, o.payment_order_ref ASC LIMIT 1`)
-    .bind(accountId).first();
+  const first = await referral.findFirstCreditedOrder(accountId);
   if (!first) return { status: "awaiting_payment_close", rewardUnits: 0, replayed: false };
-  const policy = await db.prepare(
-    `SELECT * FROM platform_referral_policies WHERE effective_at<=?
-     ORDER BY effective_at DESC LIMIT 1`).bind(first.updated_at).first();
+  const policy = await referral.findPolicyEffectiveAt(first.updatedAt);
   const at = new Date().toISOString();
   const sourceRef = "referral_origin_" + digest("referral_origin", accountId).slice(0, 32);
   if (!policy) {
-    const f = createEpochFencedD1(db, epoch);
-    const s = (sql, ...args) => f.prepare(sql).bind(...args);
-    await f.batch([
-      s(`INSERT INTO platform_referral_origins(account_id,lot_ref,payment_order_ref,
-        referrer_id,paid_units,credited_at,policy_json,created_at)
-        SELECT ?,?,?,?,?,?,NULL,? WHERE ${markerGuard(gateMode)}
-        AND NOT EXISTS(SELECT 1 FROM platform_referral_accruals WHERE account_id=?)`,
-        accountId, first.paid_lot_ref, first.payment_order_ref, binding.referrer_id,
-        first.expected_paid_coin_units, first.updated_at, at, accountId),
-      s(`INSERT INTO platform_referral_accruals(account_id,reward_units,reward_lot_ref,
-        confirmation_at,risk_approved,refunded_paid_units,reversed_units,status,updated_at)
-        VALUES(?,0,NULL,?,0,0,0,'policy_missing',?)`, accountId, at, at),
-    ]);
+    const f = createEpochFencedD1Global(db, epoch);
+    await new ReferralRepository(f).recordPolicyMissingAccrual({
+      accountId,
+      paidLotRef: first.paidLotRef,
+      paymentOrderRef: first.paymentOrderRef,
+      referrerId: binding.referrerId,
+      paidUnits: first.expectedPaidCoinUnits,
+      creditedAt: first.updatedAt,
+      at,
+      guardSql: markerGuard(gateMode),
+      guardArgs: [],
+    });
     return { status: "policy_missing", rewardUnits: 0, replayed: false };
   }
-  const parsed = JSON.parse(policy.policy_json);
+  const parsed = JSON.parse(policy.policyJson);
   const rewardUnits = Number(
-    (BigInt(first.expected_paid_coin_units) * BigInt(parsed.rateBps)) / 10000n);
+    (BigInt(first.expectedPaidCoinUnits) * BigInt(parsed.rateBps)) / 10000n);
   if (rewardUnits <= 0) return { status: "excluded", rewardUnits: 0, replayed: false };
-  const referrerWallet = await walletOf(db, binding.referrer_id);
+  const referrerWallet = await walletOf(db, binding.referrerId);
   const confirmationAt = new Date(
-    Date.parse(first.updated_at) + (parsed.confirmationDays ?? 0) * 86_400_000).toISOString();
-  const f = createEpochFencedD1(db, epoch);
+    Date.parse(first.updatedAt) + (parsed.confirmationDays ?? 0) * 86_400_000).toISOString();
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
-  const credit = creditStatements(f, {
+  const credit = new WalletRepository(db).buildCreditStatements({
     wallet: referrerWallet, coinType: "reward_coins", amountUnits: rewardUnits,
     availability: "pending", sourceType: "portal_first_recharge_reward",
-    sourceRef, policyRef: policy.policy_ref, policyVersion: policy.version,
+    sourceRef, sourceDigest: digest("credit_origin", sourceRef),
+    policyRef: policy.policyRef, policyVersion: policy.version,
     actorScope: "portal_referral", operationType: "credit_coins",
     idempotencyDigest: digest("referral_credit", sourceRef),
     requestDigest: digest("referral_credit_request", sourceRef),
     actorType: "commerce_system", actorRef: "portal_referral",
-    guardSql: `NOT EXISTS(SELECT 1 FROM platform_referral_accruals WHERE account_id=?)
+    guardSql: `${markerGuard(gateMode)} AND (NOT EXISTS(SELECT 1 FROM platform_referral_accruals WHERE account_id=?)
       AND EXISTS(SELECT 1 FROM platform_referral_bindings
-        WHERE account_id=? AND referrer_id=?)`,
-    guardArgs: [accountId, accountId, binding.referrer_id],
-    at, gateMode,
+        WHERE account_id=? AND referrer_id=?))`,
+    guardArgs: [accountId, accountId, binding.referrerId],
+    at,
+  });
+  const accrual = new ReferralRepository(db).buildAccrualStatements({
+    accountId,
+    paidLotRef: first.paidLotRef,
+    paymentOrderRef: first.paymentOrderRef,
+    referrerId: binding.referrerId,
+    paidUnits: first.expectedPaidCoinUnits,
+    creditedAt: first.updatedAt,
+    policyJson: policy.policyJson,
+    rewardUnits,
+    rewardLotRef: credit.lotRef,
+    confirmationAt,
+    at,
+    sourceRef,
+    eventDigest: digest("referral_event", sourceRef),
   });
   try {
     await f.batch([
-      ...credit.statements,
-      s(`INSERT INTO platform_referral_origins(account_id,lot_ref,payment_order_ref,
-        referrer_id,paid_units,credited_at,policy_json,created_at)
-        VALUES(?,?,?,?,?,?,?,?)`,
-        accountId, first.paid_lot_ref, first.payment_order_ref, binding.referrer_id,
-        first.expected_paid_coin_units, first.updated_at, policy.policy_json, at),
-      s(`INSERT INTO platform_referral_accruals(account_id,reward_units,reward_lot_ref,
-        confirmation_at,risk_approved,refunded_paid_units,reversed_units,status,updated_at)
-        VALUES(?,?,?,?,0,0,0,'pending',?)`,
-        accountId, rewardUnits, credit.lotRef, confirmationAt, at),
-      s(`INSERT INTO platform_referral_events(event_ref,account_id,kind,digest,occurred_at)
-        VALUES(?,?,'first_recharge',?,?)`,
-        sourceRef, accountId, digest("referral_event", sourceRef), at),
+      ...credit.statements.map(({ sql, args }) => s(sql, ...args)),
+      ...accrual.statements.map(({ sql, args }) => s(sql, ...args)),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       "SELECT * FROM platform_referral_accruals WHERE account_id=?")
       .bind(accountId).first();
@@ -657,7 +598,7 @@ export async function settleReferralIsolated({ db, epoch, accountId, gateMode = 
   if (!lot || lot.pending_units < release) reject("referral_settle_reconciliation_required");
   const at = new Date().toISOString();
   const operationRef = ref("walletop");
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -698,7 +639,7 @@ export async function settleReferralIsolated({ db, epoch, accountId, gateMode = 
         accountId, digest("referral_event", "confirm:" + accountId), at),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       "SELECT status FROM platform_referral_accruals WHERE account_id=?")
       .bind(accountId).first();
@@ -745,7 +686,7 @@ export async function reverseReferralForRefundIsolated({
   const operationRef = ref("walletop");
   const newReversed = accrual.reversed_units + difference;
   const newStatus = newReversed >= accrual.reward_units ? "reversed" : accrual.status;
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   const ledger = (operation, amount) => amount > 0 ? [s(
     `INSERT INTO platform_coin_ledger_entries(entry_ref,operation_ref,wallet_ref,lot_ref,
@@ -789,7 +730,7 @@ export async function reverseReferralForRefundIsolated({
         observationRef, accountId, digest("referral_event", observationRef), at),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       "SELECT * FROM platform_referral_accruals WHERE account_id=?")
       .bind(accountId).first();
@@ -839,7 +780,7 @@ export async function publishReferralPolicyIsolated({
     rateBps,
   };
   const json = JSON.stringify(next);
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -852,7 +793,7 @@ export async function publishReferralPolicyIsolated({
         next.policyRef, next.version),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     reject("referral_policy_conflict");
   }
   return { policyRef: next.policyRef, version: next.version, effectiveAt, rateBps };
@@ -910,7 +851,7 @@ export async function clawbackReferralRewardIsolated({
   const wallet = await walletOf(db, accountId);
   const at = new Date().toISOString();
   const operationRef = ref("walletop");
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -952,7 +893,7 @@ export async function clawbackReferralRewardIsolated({
         clawbackRef, accountId, eventDigest, at),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       `SELECT digest FROM platform_referral_events
         WHERE event_ref=? AND kind='admin_reward_clawback'`)
@@ -1062,7 +1003,7 @@ export async function refundCapturedOrderIsolated({
   const at = new Date().toISOString();
   const refundRef = ref("refund");
   const operationRef = ref("walletop");
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -1109,7 +1050,7 @@ export async function refundCapturedOrderIsolated({
          WHERE id=? AND status='active'`, at, entitlement.id)] : []),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       `SELECT * FROM platform_coin_commerce_refunds
         WHERE idempotency_key_digest IN (SELECT value FROM json_each(?))`)

@@ -114,6 +114,8 @@ const AUTHORITY_BY_PHASE = Object.freeze({
 const FORBIDDEN_WRITE_TABLES = Object.freeze([
   'platform_writer_authority',
   'platform_writer_gate',
+  'platform_writer_authority_global',
+  'platform_writer_gate_global',
   'c1_target_event',
   'c1_target_return',
 ]);
@@ -586,6 +588,238 @@ export function createD1DataDeltaAdapter({session, pinned, now = () => new Date(
     initCheckpoint,
     verifyTarget,
     readFinalProjection,
+  });
+}
+
+// Global takeover mode (Worker fencing design 2026-12-11, §3.3 path 1 /
+// §3.5; batch 3). This is a SEPARATE adapter from the Agent-domain
+// createD1DataDeltaAdapter above: `verifyTarget` is the Agent round's
+// safety cornerstone and is NOT touched here -- the takeover never calls
+// it, because its "brand-new target" preconditions (FROZEN/0/1/0) cannot
+// hold for a global row that already lived in BWH at epoch 19.
+//
+// The takeover carries the BWH global row 19 -> 20 -> 21 under one
+// coordinator receipt:
+//   freeze (server-side, T1): BWH D1_ACTIVE/19 -> FROZEN/20, receipt_ref
+//     set to the freeze receipt ref;
+//   seed: INSERT the FROZEN/20 row into the new global table with
+//     receipt_ref = freezeDigest (the 0020 insert-guard exactly-once
+//     exception: table empty + non-empty receipt_ref, first row only);
+//   activate: standard FROZEN -> D1_ACTIVE transition to 21, through the
+//     0020 transition trigger, then re-read to prove it landed.
+//
+// `source` is a transport bound to the BWH SQLite (query only); `target`
+// is a transport bound to the target D1 (query + atomic batch). Tests
+// inject the better-sqlite3 shim with the same shape as the delta
+// adapter tests. Nothing here writes BWH, and nothing here touches the
+// Agent domain tables. The takeover performs no transition on a live
+// database by itself in production: runTakeover is only invoked by the
+// takeover run under its own receipt and approval (batch 5).
+//
+// Receipt shape (all fields required; nothing is derived from another
+// field):
+//   transitionId: coordinator receipt id (REF pattern)
+//   approver: the coordinator operator ref
+//   freezeReceiptRef: the freeze receipt ref recorded on the source BWH
+//     row (T1 transitionWriterAuthority receiptRef) -- "the freeze
+//     receipt is in place" means the source row carries exactly this ref.
+//   freezeDigest: hex64 digest of the freeze receipt, from the durable
+//     coordinator log; the seed row's receipt_ref is set to exactly this
+//     value, so the digest is pinned on the target row and the Admin
+//     transition route can cross-check it at activation.
+//   snapshotDigest: hex64 digest of the BWH global-row snapshot.
+//   frozenEpoch: the frozen source epoch (20 in the real takeover:
+//     19 -> 20 -> 21); initialEpoch must be frozenEpoch - 1.
+//
+// Preconditions (verifyTakeoverPreconditions, read-only):
+//   1. source BWH global row is BWH/FROZEN/frozenEpoch, receipt_ref
+//      non-empty and equal to freezeReceiptRef;
+//   2. target global table exists, holds NO row (exactly-once: a second
+//      run refuses with takeover_already_seeded), and its gate row is at
+//      the initial accepted_epoch 0 (a fresh 0020 target);
+//   3. the seed receiptRef equals the freeze digest (checked by re-read
+//      after the seed insert: the row must carry freezeDigest).
+// After the seed, runTakeover immediately runs the standard
+// FROZEN -> D1_ACTIVE transition (trigger-enforced) and re-reads the row
+// to verify D1/D1_ACTIVE/(frozenEpoch+1) with receipt_ref still equal to
+// the freeze digest. A failure at any step stops the run; a seed that
+// landed but whose activation is refused leaves the FROZEN seed row in
+// place for the operator to inspect -- it is never silently re-seeded
+// (the exactly-once guard refuses a second seed).
+
+// Source/target SELECT texts, exported so regression tests can pin them
+// the same way C1_DELTA_TARGET_S1_SQL pins the delta read.
+export const GLOBAL_TAKEOVER_SOURCE_SQL =
+  'SELECT authority, phase, epoch, receipt_ref FROM platform_writer_authority WHERE id = 1';
+export const GLOBAL_TAKEOVER_TARGET_SQL =
+  'SELECT authority, phase, epoch, receipt_ref FROM platform_writer_authority_global WHERE singleton = 1';
+
+export function createGlobalTakeoverAdapter({ source, target, now = () => new Date() } = {}) {
+  const sourceQuery = source?.query;
+  const targetQuery = target?.query;
+  const targetBatch = target?.batch;
+  if (typeof sourceQuery !== 'function' || typeof targetQuery !== 'function' ||
+      typeof targetBatch !== 'function') fail('delta_transport_required');
+  if (typeof now !== 'function') fail('delta_context_invalid');
+
+  const REF = /^[A-Za-z0-9._:-]{1,128}$/;
+  const APPROVER = /^[^\u0000-\u001f\u007f]{1,128}$/;
+
+  function validateReceipt(receipt) {
+    const { transitionId, approver, freezeReceiptRef, freezeDigest,
+      snapshotDigest, frozenEpoch, initialEpoch } = receipt ?? {};
+    if (typeof transitionId !== 'string' || !REF.test(transitionId) ||
+        typeof approver !== 'string' || !APPROVER.test(approver) ||
+        typeof freezeReceiptRef !== 'string' || freezeReceiptRef.length === 0 ||
+        freezeReceiptRef.length > 128 ||
+        typeof freezeDigest !== 'string' || !HEX64.test(freezeDigest) ||
+        typeof snapshotDigest !== 'string' || !HEX64.test(snapshotDigest) ||
+        !Number.isSafeInteger(frozenEpoch) || frozenEpoch < 1 ||
+        !Number.isSafeInteger(initialEpoch) || initialEpoch < 1 ||
+        frozenEpoch !== initialEpoch + 1) {
+      fail('takeover_receipt_invalid', { detail: 'takeover receipt missing or malformed' });
+    }
+    return { transitionId, approver, freezeReceiptRef, freezeDigest,
+      snapshotDigest, frozenEpoch, initialEpoch };
+  }
+
+  async function readSourceRow() {
+    let rows;
+    try {
+      rows = await sourceQuery(GLOBAL_TAKEOVER_SOURCE_SQL, []);
+    } catch {
+      fail('takeover_source_unavailable', { detail: 'BWH global authority row could not be read' });
+    }
+    if (!Array.isArray(rows) || rows.length !== 1) {
+      fail('takeover_source_unavailable', { detail: 'BWH global authority row count is not 1' });
+    }
+    const row = rows[0];
+    if (typeof row !== 'object' || row === null ||
+        !Object.hasOwn(AUTHORITY_BY_PHASE, row.phase) ||
+        row.authority !== AUTHORITY_BY_PHASE[row.phase] ||
+        !Number.isSafeInteger(row.epoch) || row.epoch < 1 ||
+        typeof row.receipt_ref !== 'string') {
+      fail('takeover_source_unavailable', { detail: 'BWH global authority row is malformed' });
+    }
+    return { authority: row.authority, phase: row.phase, epoch: row.epoch, receiptRef: row.receipt_ref };
+  }
+
+  async function readTargetState() {
+    let countRows;
+    try {
+      countRows = await targetQuery('SELECT COUNT(*) AS n FROM platform_writer_authority_global', []);
+    } catch (e) {
+      if (/no such table/i.test(e?.message ?? '')) {
+        fail('takeover_target_unavailable', { detail: 'global authority table is absent; migration 0020 not applied' });
+      }
+      throw e;
+    }
+    if (!Array.isArray(countRows) || countRows.length !== 1 ||
+        !Number.isSafeInteger(countRows[0].n)) {
+      fail('takeover_target_unavailable', { detail: 'target global row count could not be read' });
+    }
+    let gateRows;
+    try {
+      gateRows = await targetQuery(
+        'SELECT accepted_epoch FROM platform_writer_gate_global WHERE singleton = 1', []);
+    } catch (e) {
+      if (/no such table/i.test(e?.message ?? '')) {
+        fail('takeover_target_unavailable', { detail: 'global gate table is absent; migration 0020 not applied' });
+      }
+      throw e;
+    }
+    if (!Array.isArray(gateRows) || gateRows.length !== 1 ||
+        !Number.isSafeInteger(gateRows[0].accepted_epoch)) {
+      fail('takeover_target_not_fresh', { detail: 'target global gate row is missing or malformed' });
+    }
+    return { count: countRows[0].n, gateAcceptedEpoch: gateRows[0].accepted_epoch };
+  }
+
+  // Steps 1-2, read-only: source frozen at the receipt epoch with the
+  // freeze receipt in place; target fresh and exactly-once empty.
+  async function verifyTakeoverPreconditions(receiptInput) {
+    const receipt = validateReceipt(receiptInput);
+    const source = await readSourceRow();
+    if (source.authority !== 'BWH' || source.phase !== 'FROZEN' ||
+        source.epoch !== receipt.frozenEpoch) {
+      fail('takeover_source_not_frozen', { step: 1, detail: 'source BWH global row is not FROZEN at the receipt epoch' });
+    }
+    if (!source.receiptRef || source.receiptRef !== receipt.freezeReceiptRef) {
+      fail('takeover_freeze_receipt_mismatch', { step: 1, detail: 'freeze receipt is not in place on the source row' });
+    }
+    const target = await readTargetState();
+    if (target.count !== 0) {
+      fail('takeover_already_seeded', { step: 2, detail: 'target global table already holds a seed row; takeover is exactly-once' });
+    }
+    if (target.gateAcceptedEpoch !== 0) {
+      fail('takeover_target_not_fresh', { step: 2, detail: 'target global gate is not at its initial 0' });
+    }
+    return { receipt, source, target };
+  }
+
+  // Full takeover run: preconditions, seed (step 3, 0020 insert-guard
+  // exception), then the standard FROZEN -> D1_ACTIVE transition (step 4,
+  // trigger-enforced) with a re-read proving the activated row and its
+  // receiptRef. Returns the transition evidence; throws (and writes
+  // nothing further) on any failed step.
+  async function runTakeover(receiptInput) {
+    const { receipt } = await verifyTakeoverPreconditions(receiptInput);
+    const toEpoch = receipt.frozenEpoch + 1;
+    const seedAt = now().toISOString();
+    const seed = {
+      sql: 'INSERT INTO platform_writer_authority_global (singleton, authority, phase, epoch, changed_at, receipt_ref) VALUES (1, \'BWH\', \'FROZEN\', ?, ?, ?)',
+      params: [receipt.frozenEpoch, seedAt, receipt.freezeDigest],
+    };
+    let results;
+    try {
+      results = await targetBatch([seed]);
+    } catch (e) {
+      if (typeof e?.message === 'string' && e.message.includes('writer_authority_global_insert_denied')) {
+        fail('takeover_seed_denied', { step: 3, detail: '0020 insert guard refused the seed row' });
+      }
+      throw e;
+    }
+    if (!Array.isArray(results) || results.length !== 1 || results[0].changes !== 1) {
+      fail('takeover_seed_denied', { step: 3, detail: 'seed insert did not land exactly one row' });
+    }
+    const transition = {
+      sql: 'UPDATE platform_writer_authority_global SET authority = \'D1\', phase = \'D1_ACTIVE\', epoch = ?, changed_at = ? WHERE singleton = 1 AND authority = \'BWH\' AND phase = \'FROZEN\' AND epoch = ?',
+      params: [toEpoch, now().toISOString(), receipt.frozenEpoch],
+    };
+    try {
+      results = await targetBatch([transition]);
+    } catch (e) {
+      if (typeof e?.message === 'string' && e.message.includes('writer_authority_global_transition_denied')) {
+        fail('takeover_transition_denied', { step: 4, detail: 'trigger refused the FROZEN -> D1_ACTIVE transition' });
+      }
+      throw e;
+    }
+    if (!Array.isArray(results) || results.length !== 1 || results[0].changes !== 1) {
+      fail('takeover_transition_denied', { step: 4, detail: 'transition did not move exactly one row' });
+    }
+    const rows = await targetQuery(GLOBAL_TAKEOVER_TARGET_SQL, []);
+    if (!Array.isArray(rows) || rows.length !== 1 ||
+        rows[0].authority !== 'D1' || rows[0].phase !== 'D1_ACTIVE' ||
+        rows[0].epoch !== toEpoch || rows[0].receipt_ref !== receipt.freezeDigest) {
+      fail('takeover_verification_failed', { step: 4, detail: 'activated target row does not read back as D1/D1_ACTIVE with the freeze digest receipt' });
+    }
+    return Object.freeze({
+      transitionId: receipt.transitionId,
+      approver: receipt.approver,
+      from: Object.freeze({ authority: 'BWH', phase: 'FROZEN', epoch: receipt.frozenEpoch }),
+      to: Object.freeze({ authority: 'D1', phase: 'D1_ACTIVE', epoch: toEpoch }),
+      receiptRef: receipt.freezeDigest,
+      freezeReceiptRef: receipt.freezeReceiptRef,
+      snapshotDigest: receipt.snapshotDigest,
+      verifiedAt: now().toISOString(),
+    });
+  }
+
+  return Object.freeze({
+    kind: 'global-takeover-adapter',
+    now,
+    verifyTakeoverPreconditions,
+    runTakeover,
   });
 }
 

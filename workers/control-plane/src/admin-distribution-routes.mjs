@@ -26,7 +26,7 @@ import {
 } from "./admin-backend-shared.mjs";
 import { parseAdminYamlImport } from "./admin-yaml-import.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
-import { createEpochFencedD1 } from "./epoch-fenced-d1.mjs";
+import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import { classifyAuthorityBatchFailure } from "./writer-authority.mjs";
 import { sha256Hex } from "./digests.mjs";
 import { createPortalTotpSecretProtector } from
@@ -105,7 +105,7 @@ async function writeGate(env) {
   } catch (error) {
     return { response: bareError(503, error?.code ?? "business_write_not_enabled") };
   }
-  return { gate, fenced: createEpochFencedD1(env.CONTROL_DB, gate.epoch) };
+  return { gate, fenced: createEpochFencedD1Global(env.CONTROL_DB, gate.epoch) };
 }
 
 async function runBatch(fenced, statements, unavailableCode) {

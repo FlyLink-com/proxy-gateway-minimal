@@ -22,6 +22,32 @@ const SUPER_ADMIN_WRITE_CAPABILITIES = Object.freeze([
   "wallet.write"
 ]);
 
+// Support Center capabilities (FL-SUPPORT-CENTER-002, ruling §三.4 /
+// B-04): the ruling's six-item form. This is the BWH-side mint only;
+// the Worker is the sole authorization source and re-checks every
+// capability against the Cognito binding, so a BWH grant never
+// authorizes a Worker call by itself. `support.tickets.assign` and the
+// two internal-notes capabilities are NOT in the support_agent base
+// set: BWH mints by role only (no per-operator grants), so those two
+// grants exist only as explicit Worker-side metadata grants
+// (support_capabilities) or via super_admin. No Support capability
+// ever implies wallet.write, and wallet.write never implies any
+// Support capability.
+const SUPPORT_CAPABILITIES = Object.freeze([
+  "support.tickets.read",
+  "support.tickets.reply",
+  "support.tickets.status.write",
+  "support.tickets.assign",
+  "support.internal_notes.read",
+  "support.internal_notes.write"
+]);
+
+const SUPPORT_AGENT_CAPABILITIES = Object.freeze([
+  "support.tickets.read",
+  "support.tickets.reply",
+  "support.tickets.status.write"
+]);
+
 export function createAdminPrincipal(input = {}) {
   const context = input && typeof input === "object" ? input : {};
   const session = context.session;
@@ -30,7 +56,7 @@ export function createAdminPrincipal(input = {}) {
   if (
     !session ||
     session.status !== "active" ||
-    !["admin", "super_admin"].includes(role)
+    !["admin", "super_admin", "support_agent"].includes(role)
   ) {
     return null;
   }
@@ -50,8 +76,10 @@ export function createAdminPrincipal(input = {}) {
     role,
     capabilities:
       role === "super_admin"
-        ? [...SUPER_ADMIN_READ_CAPABILITIES, ...SUPER_ADMIN_WRITE_CAPABILITIES]
-        : [...ADMIN_READ_CAPABILITIES],
+        ? [...SUPER_ADMIN_READ_CAPABILITIES, ...SUPER_ADMIN_WRITE_CAPABILITIES, ...SUPPORT_CAPABILITIES]
+        : role === "support_agent"
+          ? [...SUPPORT_AGENT_CAPABILITIES]
+          : [...ADMIN_READ_CAPABILITIES, "support.tickets.read"],
     authenticatedAt,
     expiresAt,
     authStrength: "session"

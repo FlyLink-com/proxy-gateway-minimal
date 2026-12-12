@@ -23,7 +23,7 @@
 import { createHash } from "node:crypto";
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
-import { createEpochFencedD1 } from "./epoch-fenced-d1.mjs";
+import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import { isWriteAuthorized } from "./auth.mjs";
 import { createPortalTotpSecretProtector } from
   "../../../shared/domain/security/portal-totp-verifier.mjs";
@@ -181,7 +181,7 @@ async function mintOrReveal(env, gate, row, atIso) {
   const secret = randomArtifactSecret();
   const artifactId = `art_${sha256Hex(secret).slice(0, 32)}`;
   const url = `${publicBaseUrl(env)}/sub/a/${secret}`;
-  const fenced = createEpochFencedD1(env.CONTROL_DB, gate.epoch);
+  const fenced = createEpochFencedD1Global(env.CONTROL_DB, gate.epoch);
   await fenced.batch([
     // Rotate the legacy tenant token in the same batch: the old
     // /sub/clash.yaml?token= link must die when a new link is issued,
@@ -445,7 +445,7 @@ async function retroRotateMaterials(env, channels, cutoffIso, atIso) {
   }
   const candidates = [...byRef.values()];
   if (candidates.length > 1000) return null;
-  const fenced = createEpochFencedD1(env.CONTROL_DB, gate.epoch);
+  const fenced = createEpochFencedD1Global(env.CONTROL_DB, gate.epoch);
   const statements = [];
   const byChannel = {};
   const tenants = new Set();
@@ -571,7 +571,7 @@ export async function handleResetSubscriptionLink(request, env, options) {
       });
     }
     const url = `${publicBaseUrl(env)}/sub/a/${secret}`;
-    const fenced = createEpochFencedD1(env.CONTROL_DB, gate.epoch);
+    const fenced = createEpochFencedD1Global(env.CONTROL_DB, gate.epoch);
     const rotation = await credentialRotationStatements(
       env, fenced, row, secret, atIso);
     if (rotation === null) return jsonError(503, "subscription_unavailable");

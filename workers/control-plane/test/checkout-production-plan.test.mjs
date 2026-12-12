@@ -65,7 +65,6 @@ test("production plan checkout: quote/confirm/cancel/capture without fixture tab
     BUSINESS_WRITE_ISOLATION_MODE: "production",
     BUSINESS_WRITE_PRODUCTION_ENABLED: "true",
     MONEY_PAYMENT_PROVIDER: "xsd",
-    BUSINESS_WRITE_EXPECTED_EPOCH: "3",
     CHECKOUT_WRITE_PRODUCTION_ENABLED: "true" };
 
   // Domain switch off = fail closed, zero writes.
@@ -100,11 +99,11 @@ test("production plan checkout: quote/confirm/cancel/capture without fixture tab
 
   // Past cancel window: claim + capture creates pending command only.
   await new Promise((r) => setTimeout(r, 3200)); // cancel window is 3s
-  const claimed = await claimDueCapturesIsolated({ db, epoch: 3, gateMode: "production" });
+  const claimed = await claimDueCapturesIsolated({ db, epoch: 21, gateMode: "production" });
   assert.deepEqual(claimed, [order3.orderRef]);
-  const captured = await captureClaimedIsolated({ db, epoch: 3, orderRef: order3.orderRef, gateMode: "production" });
+  const captured = await captureClaimedIsolated({ db, epoch: 21, orderRef: order3.orderRef, gateMode: "production" });
   assert.equal(captured.replayed, false);
-  const replay = await captureClaimedIsolated({ db, epoch: 3, orderRef: order3.orderRef, gateMode: "production" });
+  const replay = await captureClaimedIsolated({ db, epoch: 21, orderRef: order3.orderRef, gateMode: "production" });
   assert.equal(replay.replayed, true);
   const cmd = await db.prepare(
     "SELECT status FROM platform_coin_commerce_fulfillment_commands WHERE order_ref=?")

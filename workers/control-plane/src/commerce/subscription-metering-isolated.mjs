@@ -39,8 +39,8 @@
 // caller-supplied ids matching it exactly.
 
 import { createHash } from "node:crypto";
-import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
-import { WriterAuthorityRepository, WriterAuthorityError } from "../writer-authority.mjs";
+import { createEpochFencedD1Global } from "../epoch-fenced-d1.mjs";
+import { WriterAuthorityGlobalRepository, WriterAuthorityGlobalError } from "../writer-authority-global.mjs";
 import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import {
   cycleUsageFromRollup, rollupCycleBaselineForWrite,
@@ -71,7 +71,7 @@ const markerGuard = (gateMode) => markerGuardSql(gateMode);
 async function assertIsolated(db, epoch, gateMode = "synthetic") {
   try { await assertGateMarker(db, gateMode); }
   catch { reject("checkout_isolation_required"); }
-  await new WriterAuthorityRepository(db).assertWritable(epoch);
+  await new WriterAuthorityGlobalRepository(db).assertWritableGlobal(epoch);
 }
 
 // Distribution command: entitlement -> issuance + link + desired
@@ -141,7 +141,7 @@ export async function distributeSubscriptionIsolated({
     distributionDigest: payloadDigest, channelRef, edgeCredentialRef,
     linkId, desiredStateRef, generation, quotaBytes,
   });
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -194,7 +194,7 @@ export async function distributeSubscriptionIsolated({
         notificationId, nodeRef, channelRef, desiredStateRef, generation, at, at),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       "SELECT metadata_json FROM platform_issuance_requests WHERE id=?")
       .bind(requestId).first().catch(() => null);
@@ -247,7 +247,7 @@ export async function claimDistributionLeaseIsolated({
   }
   const at = now.toISOString();
   const expiresAt = new Date(now.getTime() + leaseMs).toISOString();
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -270,7 +270,7 @@ export async function claimDistributionLeaseIsolated({
         nodeRef, channelRef, at, at, expiresAt),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       "SELECT * FROM platform_edge_agent_leases WHERE lease_ref=?").bind(leaseRef)
       .first().catch(() => null);
@@ -328,7 +328,7 @@ export async function recordDistributionReceiptIsolated({
   if (!(await notificationOf())) reject("desired_state_not_found");
   const at = new Date().toISOString();
   const effectiveApplied = status === "applied" && flags.every((v) => v === 1);
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -356,7 +356,7 @@ export async function recordDistributionReceiptIsolated({
          WHERE lease_ref=? AND status='active'`, leaseRef)] : []),
     ]);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     const replay = await db.prepare(
       "SELECT id FROM platform_edge_apply_receipts WHERE id=?").bind(receiptId)
       .first().catch(() => null);
@@ -479,7 +479,7 @@ export async function recordCumulativeUsageIsolated({
     `SELECT * FROM platform_usage_counter_cursors
      WHERE source_ref=? AND channel_ref=? AND edge_credential_ref=?`)
     .bind(sourceRef, channelRef, edgeCredentialRef).first().catch(() => null);
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   const cursorUpsert = (epochValue) => s(
     `INSERT INTO platform_usage_counter_cursors(source_ref,channel_ref,
@@ -560,7 +560,7 @@ export async function recordCumulativeUsageIsolated({
     ]);
     return finish("calculated", true, cursor.epoch, sampleId);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     if (error?.code) throw error;
     reject("metering_not_recorded");
   }
@@ -622,7 +622,7 @@ export async function recordDeltaUsageIsolated({
     return finish("no_delta", false);
   }
   const at = new Date().toISOString();
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     const baseline = await cycleBaselineFor(db, entitlementId, edgeCredentialRef, observedAt);
@@ -645,7 +645,7 @@ export async function recordDeltaUsageIsolated({
     ]);
     return finish("calculated", true, sampleId);
   } catch (error) {
-    if (error instanceof WriterAuthorityError) throw error;
+    if (error instanceof WriterAuthorityGlobalError) throw error;
     if (error?.code) throw error;
     const replay = await db.prepare(
       "SELECT id FROM platform_usage_samples WHERE sample_digest=?")
@@ -680,7 +680,7 @@ export async function pruneUsageSamplesIsolated({
   const at = now instanceof Date ? now : new Date(now);
   if (!Number.isFinite(at.getTime())) reject("invalid_observed_at");
   const cutoff = new Date(at.getTime() - days * 86_400_000).toISOString();
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const results = await f.batch([f.prepare(
     `DELETE FROM platform_usage_samples
      WHERE observed_at < ? AND ${markerGuard(gateMode)}`).bind(cutoff)]);

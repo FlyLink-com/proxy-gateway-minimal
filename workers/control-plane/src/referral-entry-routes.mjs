@@ -23,9 +23,10 @@
 
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
-import { createEpochFencedD1 } from "./epoch-fenced-d1.mjs";
+import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import { sha256Hex } from "./digests.mjs";
 import { currentReferralPolicy as currentPolicy } from "./referral-policy.mjs";
+import { ReferralRepository } from "./repositories/referral-repository.mjs";
 
 const REFERRAL_CODE = /^[A-Za-z0-9_-]{32}$/;
 const REFERRAL_COOKIE = "__Host-PortalReferral";
@@ -104,31 +105,21 @@ export async function handleCreateReferralLink(request, env, options) {
   }
   const accountId = auth.account.id;
   const at = new Date().toISOString();
+  const referral = new ReferralRepository(env.CONTROL_DB);
   try {
-    const existing = await env.CONTROL_DB.prepare(
-      "SELECT code, status FROM platform_referral_profiles WHERE account_id = ?",
-    ).bind(accountId).first();
+    const existing = await referral.findProfileByAccount(accountId);
     if (existing?.status === "disabled") {
       return referralError(403, "referral_account_ineligible");
     }
     const policy = await currentPolicy(env.CONTROL_DB, at);
     if (!policy) return referralError(503, "referral_policy_unavailable");
     if (!existing) {
-      const fenced = createEpochFencedD1(env.CONTROL_DB, gate.epoch);
-      await fenced.batch([
-        fenced.prepare(
-          `INSERT INTO platform_referral_profiles(account_id, code, status, created_at)
-           SELECT ?, ?, 'active', ?
-            WHERE EXISTS (SELECT 1 FROM platform_accounts
-                           WHERE id = ? AND status = 'active')
-              AND NOT EXISTS (SELECT 1 FROM platform_referral_profiles
-                               WHERE account_id = ?)`,
-        ).bind(accountId, randomCode(), at, accountId, accountId),
-      ]);
+      const fenced = createEpochFencedD1Global(env.CONTROL_DB, gate.epoch);
+      await new ReferralRepository(fenced).createProfileIfAbsent({
+        accountId, code: randomCode(), now: at,
+      });
     }
-    const row = await env.CONTROL_DB.prepare(
-      "SELECT code, status FROM platform_referral_profiles WHERE account_id = ?",
-    ).bind(accountId).first();
+    const row = await referral.findProfileByAccount(accountId);
     if (row?.status !== "active" || !REFERRAL_CODE.test(row.code ?? "")) {
       return referralError(503, "referral_unavailable");
     }
@@ -165,18 +156,14 @@ export async function handleReferralTouch(request, env, code) {
     const token = randomCode();
     const expiresAt = new Date(
       at.getTime() + policy.attributionDays * 86_400_000).toISOString();
-    const fenced = createEpochFencedD1(env.CONTROL_DB, gate.epoch);
-    const [result] = await fenced.batch([
-      fenced.prepare(
-        `INSERT INTO platform_referral_touches
-           (token_digest, referrer_id, observed_at, expires_at)
-         SELECT ?, p.account_id, ?, ?
-           FROM platform_referral_profiles p
-           JOIN platform_accounts a ON a.id = p.account_id
-          WHERE p.code = ? AND p.status = 'active' AND a.status = 'active'`,
-      ).bind(await sha256Hex(token), atIso, expiresAt, code),
-    ]);
-    if ((result?.meta?.changes ?? 0) !== 1) return redirect(null);
+    const fenced = createEpochFencedD1Global(env.CONTROL_DB, gate.epoch);
+    const touched = await new ReferralRepository(fenced).recordTouch({
+      tokenDigest: await sha256Hex(token),
+      code,
+      observedAt: atIso,
+      expiresAt,
+    });
+    if (touched !== 1) return redirect(null);
     return redirect(
       `${REFERRAL_COOKIE}=${token}; Path=/; HttpOnly; Secure; `
       + `SameSite=Lax; Max-Age=${policy.attributionDays * 86400}`);

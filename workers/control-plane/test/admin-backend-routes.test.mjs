@@ -22,6 +22,9 @@ const MIGRATIONS = [
   "0011_admin_cognito_binding_per_surface.sql",
   "0013_usage_rollup_cycle_baseline.sql",
   "0014_admin_supply_desired.sql",
+  // Worker fencing batch 1: global authority domain. The admin money
+  // gate (batch 4) reads the global row, so this DB needs the table.
+  "0020_writer_authority_global_slice.sql",
 ];
 
 // Tables the production D1 carries from the data load but that have no
@@ -103,6 +106,15 @@ const SEED = [
   // Writer authority: BWH_ACTIVE epoch1 -> FROZEN epoch2 -> D1_ACTIVE epoch3.
   `UPDATE platform_writer_authority SET phase='FROZEN', epoch=2, changed_at='2026-12-10T00:00:00.000Z' WHERE singleton=1`,
   `UPDATE platform_writer_authority SET authority='D1', phase='D1_ACTIVE', epoch=3, changed_at='2026-12-10T00:00:00.000Z' WHERE singleton=1`,
+  // Worker fencing batch 4: the money gate reads the GLOBAL row now,
+  // so seed it in the post-takeover shape (FROZEN/20 receipted seed
+  // -> D1_ACTIVE/21), same as the checkout fixture. The Agent row
+  // above stays D1_ACTIVE/3.
+  `INSERT INTO platform_writer_authority_global
+     (singleton, authority, phase, epoch, changed_at, receipt_ref)
+   VALUES (1, 'BWH', 'FROZEN', 20, '2026-12-10T00:00:00.000Z', 'synth-takeover-freeze-20')`,
+  `UPDATE platform_writer_authority_global SET authority='D1', phase='D1_ACTIVE', epoch=21,
+     changed_at='2026-12-10T00:00:01.000Z' WHERE singleton=1`,
 ];
 
 async function setup() {

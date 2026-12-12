@@ -150,24 +150,24 @@ test("quote -> confirm -> cancel releases the hold exactly once", async (t) => {
   const again = await handleCancelCheckout(cancelReq(order.orderRef, "cancel-key-00002"), env, options);
   assert.equal(again.status, 409);
   assert.equal((await state()).held, 0);
-  assert.deepEqual(await claimDueCapturesIsolated({ db, epoch: 3 }), []);
+  assert.deepEqual(await claimDueCapturesIsolated({ db, epoch: 21 }), []);
 });
 
 test("quote -> confirm -> claim -> capture creates one pending fulfillment command", async (t) => {
   const { env, db, state } = await setup(t);
   const { order } = await quoteAndConfirm(env);
   // Not due yet: cancel window still open.
-  assert.deepEqual(await claimDueCapturesIsolated({ db, epoch: 3 }), []);
+  assert.deepEqual(await claimDueCapturesIsolated({ db, epoch: 21 }), []);
   await assert.rejects(
-    captureClaimedIsolated({ db, epoch: 3, orderRef: order.orderRef }),
+    captureClaimedIsolated({ db, epoch: 21, orderRef: order.orderRef }),
     /capture_not_claimed_or_expired/);
 
   // Cancel window is 3s and order rows are immutable; wait it out.
   await new Promise((resolve) => setTimeout(resolve, 3200));
-  assert.deepEqual(await claimDueCapturesIsolated({ db, epoch: 3 }), [order.orderRef]);
-  assert.deepEqual(await claimDueCapturesIsolated({ db, epoch: 3 }), []);
+  assert.deepEqual(await claimDueCapturesIsolated({ db, epoch: 21 }), [order.orderRef]);
+  assert.deepEqual(await claimDueCapturesIsolated({ db, epoch: 21 }), []);
 
-  const captured = await captureClaimedIsolated({ db, epoch: 3, orderRef: order.orderRef });
+  const captured = await captureClaimedIsolated({ db, epoch: 21, orderRef: order.orderRef });
   assert.equal(captured.replayed, false);
   const command = await db.prepare(
     "SELECT status,payload_json FROM platform_coin_commerce_fulfillment_commands WHERE order_ref=?")
@@ -180,7 +180,7 @@ test("quote -> confirm -> claim -> capture creates one pending fulfillment comma
   assert.equal(consumed.held, 0);
   assert.equal((await state()).orders, 1);
 
-  const replay = await captureClaimedIsolated({ db, epoch: 3, orderRef: order.orderRef });
+  const replay = await captureClaimedIsolated({ db, epoch: 21, orderRef: order.orderRef });
   assert.equal(replay.replayed, true);
   assert.equal(replay.commandRef, captured.commandRef);
   const commands = await db.prepare(
@@ -207,7 +207,7 @@ test("insufficient balance issues an unavailable quote; confirm rejects it", asy
 test("expired Worker-issued quote cannot confirm", async (t) => {
   const { env, db, state } = await setup(t);
   const quote = await issueQuoteIsolated({
-    db, epoch: 3, accountId: "acct", offerRef: "offer2",
+    db, epoch: 21, accountId: "acct", offerRef: "offer2",
     idempotencyKey: "quote-key-expiring", actor: { type: "portal_user", accountId: "acct" },
     quoteTtlMs: 1,
   });
@@ -233,7 +233,7 @@ test("isolation gate off: quote route fails closed with zero writes", async (t) 
 test("discount parameter parity: 1000bp on base 61 issues 55 (never from body)", async (t) => {
   const { db } = await setup(t);
   const quote = await issueQuoteIsolated({
-    db, epoch: 3, accountId: "acct", offerRef: "offer1",
+    db, epoch: 21, accountId: "acct", offerRef: "offer1",
     idempotencyKey: "quote-key-discount", actor: { type: "portal_user", accountId: "acct" },
     discountBasisPoints: 1000,
   });

@@ -1,0 +1,883 @@
+// Support Center repository: all D1 access for the Support slice
+// (0015: platform_support_tickets / messages / events / attachments /
+// outbox / rate_limits) plus the shared platform_write_idempotency_keys
+// table (0002) reused for Support idempotency — no separate
+// support_idempotency table exists by design.
+//
+// Writes are atomic D1 batches: the epoch-fenced gate statement is always
+// first (WriterAuthorityRepository.gateStatement), then the ticket/message/
+// event/outbox/idempotency statements in the same batch. A batch that
+// fails anywhere rolls back everywhere (verified by the challenge-repo
+// precedent and covered by T-11).
+//
+// Two documented deviations from the Phase 1 design docs, decided here
+// because the pinned 0015 DDL is the source of truth:
+// - Event action for creation is 'created' (DDL enum), not 'submitted'
+//   (02 §2.1 / §5.6 examples). The DDL CHECK rejects 'submitted'.
+// - A user message writes NO outbox row: the pinned outbox purpose enum
+//   has no user_replied purpose (only ticket_created / agent_replied /
+//   status_changed / ticket_resolved / ticket_closed), and v1 accepts
+//   in-site polling (B-06). Admin queue visibility for user replies comes
+//   from the ticket list (lastMessageAt), not from outbox.
+
+import { WriterAuthorityRepository } from "../writer-authority.mjs";
+import { decodeCursor, encodeCursor } from "../cursor.mjs";
+import { sha256Hex } from "../digests.mjs";
+
+export const SUPPORT_STATUSES = Object.freeze([
+  "OPEN",
+  "IN_PROGRESS",
+  "WAITING_USER",
+  "RESOLVED",
+  "CLOSED",
+]);
+
+export const SUPPORT_CATEGORIES = Object.freeze([
+  "subscription",
+  "client_import",
+  "account_security",
+  "other",
+]);
+
+export const SUPPORT_CLIENT_TARGETS = Object.freeze(["clash", "karing"]);
+
+export const SUPPORT_CLOSE_REASONS = Object.freeze([
+  "resolved",
+  "duplicate",
+  "invalid",
+  "out_of_scope",
+  "user_requested",
+  "other",
+]);
+
+// Legal state edges (04 §3.1, F-01–F-19 minus deleted F-17 auto-close).
+// v1 has no auto-close; RESOLVED -> CLOSED is admin manual close only.
+export const SUPPORT_TRANSITIONS = Object.freeze({
+  OPEN: ["IN_PROGRESS", "RESOLVED", "CLOSED"],
+  IN_PROGRESS: ["WAITING_USER", "RESOLVED", "CLOSED", "OPEN"],
+  WAITING_USER: ["IN_PROGRESS", "RESOLVED", "CLOSED"],
+  RESOLVED: ["IN_PROGRESS", "WAITING_USER", "CLOSED"],
+  CLOSED: ["IN_PROGRESS"],
+});
+
+export function isLegalTransition(fromStatus, toStatus) {
+  return (SUPPORT_TRANSITIONS[fromStatus] ?? []).includes(toStatus);
+}
+
+export const RATE_LIMIT_WINDOW_MS = 60000;
+export const RATE_LIMIT_SCOPE_CREATE = "support_request:create";
+export const RATE_LIMIT_SCOPE_MESSAGE = "support_message:create";
+export const RATE_LIMIT_SCOPE_ADMIN_WRITE = "support_admin_write";
+// Design reference values (06 §9 / 02 §9; D-05 not yet ruled by Yi —
+// treat as to-be-pinned): 10/60s per IP + 30/60s per account for user
+// create/message; 30/min for admin writes.
+export const RATE_LIMIT_USER_CREATE_PER_IP = 10;
+export const RATE_LIMIT_USER_CREATE_PER_ACCOUNT = 30;
+export const RATE_LIMIT_USER_MESSAGE_PER_IP = 10;
+export const RATE_LIMIT_USER_MESSAGE_PER_ACCOUNT = 30;
+export const RATE_LIMIT_ADMIN_WRITE_PER_ACCOUNT = 30;
+
+export const REOPEN_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+export class SupportValidationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "SupportValidationError";
+    this.code = "validation_error";
+  }
+}
+
+export class SupportConflictError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "SupportConflictError";
+    this.code = code;
+  }
+}
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+}
+
+export async function fingerprintFor(scope, fields) {
+  return sha256Hex(`${scope}\n${canonicalJson(fields)}`);
+}
+
+// supt_<ms base36>_<6 random base36> (02 §1.6); crypto random, never a
+// process counter. Same shape for supm_/supe_/supo_ ids.
+export function makeSupportId(prefix, nowMs) {
+  const bytes = new Uint8Array(4);
+  crypto.getRandomValues(bytes);
+  const rand = ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
+  const suffix = rand.toString(36).padStart(6, "0").slice(-6);
+  return `${prefix}_${Number(nowMs).toString(36)}_${suffix}`;
+}
+
+export function foldMessage(text) {
+  return String(text).replace(/\s+/g, " ").trim();
+}
+
+export function validateMessageText(raw) {
+  if (typeof raw !== "string") throw new SupportValidationError("message must be a string");
+  const folded = foldMessage(raw);
+  const length = [...folded].length;
+  if (length < 6 || length > 1200) {
+    throw new SupportValidationError("message must be 6-1200 characters after whitespace folding");
+  }
+  return folded;
+}
+
+export function isoFromMs(ms) {
+  return ms === null || ms === undefined ? null : new Date(ms).toISOString();
+}
+
+const TICKET_COLUMNS =
+  "id, account_id, category, client_target, subscription_request_ref, status, " +
+  "assigned_to, version, last_message_at_ms, closed_at_ms, close_reason, " +
+  "close_reason_detail, created_at_ms, updated_at_ms";
+
+export function projectTicketRow(row) {
+  return {
+    id: row.id,
+    accountId: row.account_id,
+    category: row.category,
+    clientTarget: row.client_target,
+    subscriptionRequestRef: row.subscription_request_ref ?? null,
+    status: row.status,
+    assignedTo: row.assigned_to ?? null,
+    version: row.version,
+    lastMessageAtMs: row.last_message_at_ms ?? null,
+    closedAtMs: row.closed_at_ms ?? null,
+    closeReason: row.close_reason ?? null,
+    closeReasonDetail: row.close_reason_detail ?? null,
+    createdAtMs: row.created_at_ms,
+    updatedAtMs: row.updated_at_ms,
+  };
+}
+
+export const SUPPORT_SAFETY = Object.freeze({
+  noRawMessageReturned: true,
+  noSubscriptionUrl: true,
+  noRawCustomerData: true,
+  noPaymentActivation: true,
+  noRuntimeMutation: true,
+  noProductionMutation: true,
+});
+
+// Summary projection shared by user + admin lists (02 §1.8): never returns
+// message original text. messageLength is the FIRST user-visible message's
+// character count; messageCount counts only messages the caller may see
+// (internal notes excluded for callers without internal_notes.read).
+export function summarizeTicket(ticket, { firstMessageLength, messageCount, forAdmin, accountRef }) {
+  const summary = {
+    id: ticket.id,
+    category: ticket.category,
+    clientTarget: ticket.clientTarget,
+    status: ticket.status,
+    messageProvided: true,
+    messageLength: firstMessageLength,
+    submittedAt: isoFromMs(ticket.createdAtMs),
+    updatedAt: isoFromMs(ticket.updatedAtMs),
+    lastMessageAt: isoFromMs(ticket.lastMessageAtMs),
+    safety: { noRawMessageReturned: true },
+  };
+  if (forAdmin) {
+    summary.accountRef = accountRef;
+    summary.assignee = ticket.assignedTo ?? null;
+    summary.messageCount = messageCount;
+  } else {
+    summary.assigned = ticket.assignedTo !== null;
+  }
+  return summary;
+}
+
+export function projectMessageRow(row) {
+  return {
+    id: row.id,
+    authorRole: row.author_type,
+    // The user surface never exposes a visibility field (02 §6); only
+    // internal notes carry one, so readers can tell them apart.
+    visibility: row.visibility === "internal" ? "internal" : undefined,
+    body: row.body_text,
+    createdAt: isoFromMs(row.created_at_ms),
+  };
+}
+
+export function projectEventRow(row) {
+  let metadata = {};
+  try {
+    metadata = JSON.parse(row.metadata_json ?? "{}");
+  } catch {
+    metadata = {};
+  }
+  return {
+    id: row.id,
+    action: row.event_type,
+    actorRole: row.actor_type,
+    fromStatus: row.from_status ?? null,
+    toStatus: row.to_status ?? null,
+    createdAt: isoFromMs(row.created_at_ms),
+    metadata,
+  };
+}
+
+export class SupportTicketRepository {
+  constructor(db) {
+    this.db = db;
+  }
+
+  gate(epoch) {
+    return new WriterAuthorityRepository(this.db).gateStatement(epoch);
+  }
+
+  async findTicketById(id) {
+    const row = await this.db
+      .prepare(`SELECT ${TICKET_COLUMNS} FROM platform_support_tickets WHERE id = ?`)
+      .bind(id)
+      .first();
+    return row ? projectTicketRow(row) : null;
+  }
+
+  async findIdempotencyRecord(scope, key) {
+    return this.db
+      .prepare(
+        "SELECT scope, idempotency_key, request_fingerprint, response_status, " +
+          "response_body_json FROM platform_write_idempotency_keys " +
+          "WHERE scope = ? AND idempotency_key = ?",
+      )
+      .bind(scope, key)
+      .first();
+  }
+
+  // gated: when true the insert becomes INSERT ... SELECT ... WHERE
+  // changes() = 1 — the established agent-repository idiom for "only
+  // when the preceding guarded UPDATE matched a row". A stale-version
+  // write (UPDATE matched 0 rows) then leaves no idempotency row
+  // behind: a batch that later throws version_conflict must not have
+  // already persisted side effects. (A plain EXISTS on version would
+  // be wrong: the current version can coincidentally equal supplied+1
+  // after a failed UPDATE.)
+  idempotencyInsert(scope, key, fingerprint, responseStatus, responseBodyJson, createdAt, gated = false) {
+    if (!gated) {
+      return this.db
+        .prepare(
+          "INSERT INTO platform_write_idempotency_keys " +
+            "(scope, idempotency_key, request_fingerprint, response_status, response_body_json, created_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(scope, key, fingerprint, responseStatus, responseBodyJson, createdAt);
+    }
+    return this.db
+      .prepare(
+        "INSERT INTO platform_write_idempotency_keys " +
+          "(scope, idempotency_key, request_fingerprint, response_status, response_body_json, created_at) " +
+          "SELECT ?, ?, ?, ?, ?, ? WHERE changes() = 1",
+      )
+      .bind(scope, key, fingerprint, responseStatus, responseBodyJson, createdAt);
+  }
+
+  async firstUserVisibleMessageLength(ticketId) {
+    const row = await this.db
+      .prepare(
+        "SELECT body_text FROM platform_support_messages " +
+          "WHERE ticket_id = ? AND visibility = 'user_visible' ORDER BY seq ASC LIMIT 1",
+      )
+      .bind(ticketId)
+      .first();
+    return row ? [...row.body_text].length : 0;
+  }
+
+  async countMessages(ticketId, visibility) {
+    const row = await this.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM platform_support_messages WHERE ticket_id = ?" +
+          (visibility ? " AND visibility = ?" : ""),
+      )
+      .bind(ticketId, ...(visibility ? [visibility] : []))
+      .first();
+    return row ? Number(row.n) : 0;
+  }
+
+  async countUserReopens(ticketId) {
+    const row = await this.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM platform_support_events " +
+          "WHERE ticket_id = ? AND event_type = 'reopened' AND actor_type = 'user'",
+      )
+      .bind(ticketId)
+      .first();
+    return row ? Number(row.n) : 0;
+  }
+
+  async lastUserReopenAtMs(ticketId) {
+    const row = await this.db
+      .prepare(
+        "SELECT MAX(created_at_ms) AS t FROM platform_support_events " +
+          "WHERE ticket_id = ? AND event_type = 'reopened' AND actor_type = 'user'",
+      )
+      .bind(ticketId)
+      .first();
+    return row && row.t !== null ? Number(row.t) : null;
+  }
+
+  async listUserTickets({ accountId, status, cursor, limit }) {
+    let cursorMs = null;
+    let cursorId = null;
+    if (cursor) {
+      const decoded = decodeCursor(cursor);
+      cursorMs = Date.parse(decoded.createdAt);
+      cursorId = decoded.id;
+    }
+    const rows = await this.db
+      .prepare(
+        `SELECT ${TICKET_COLUMNS} FROM platform_support_tickets ` +
+          "WHERE account_id = ?" +
+          (status ? " AND status = ?" : "") +
+          (cursorMs !== null
+            ? " AND (created_at_ms < ? OR (created_at_ms = ? AND id < ?))"
+            : "") +
+          " ORDER BY created_at_ms DESC, id DESC LIMIT ?",
+      )
+      .bind(
+        accountId,
+        ...(status ? [status] : []),
+        ...(cursorMs !== null ? [cursorMs, cursorMs, cursorId] : []),
+        limit + 1,
+      )
+      .all();
+    return paginate(rows.results ?? [], limit);
+  }
+
+  async listAdminTickets({ status, assignee, category, cursor, limit }) {
+    let cursorMs = null;
+    let cursorId = null;
+    if (cursor) {
+      const decoded = decodeCursor(cursor);
+      cursorMs = Date.parse(decoded.createdAt);
+      cursorId = decoded.id;
+    }
+    const filters = [];
+    const values = [];
+    if (status) {
+      filters.push("status = ?");
+      values.push(status);
+    }
+    if (category) {
+      filters.push("category = ?");
+      values.push(category);
+    }
+    if (assignee === "unassigned") {
+      filters.push("assigned_to IS NULL");
+    } else if (assignee) {
+      filters.push("assigned_to = ?");
+      values.push(assignee);
+    }
+    const rows = await this.db
+      .prepare(
+        `SELECT ${TICKET_COLUMNS} FROM platform_support_tickets ` +
+          (filters.length > 0 ? `WHERE ${filters.join(" AND ")}` : "") +
+          (cursorMs !== null
+            ? `${filters.length > 0 ? " AND" : " WHERE"} ` +
+              "(created_at_ms < ? OR (created_at_ms = ? AND id < ?))"
+            : "") +
+          " ORDER BY created_at_ms DESC, id DESC LIMIT ?",
+      )
+      .bind(...values, ...(cursorMs !== null ? [cursorMs, cursorMs, cursorId] : []), limit + 1)
+      .all();
+    return paginate(rows.results ?? [], limit);
+  }
+
+  async listMessages({ ticketId, visibility, cursor, limit }) {
+    let cursorMs = null;
+    let cursorId = null;
+    if (cursor) {
+      const decoded = decodeCursor(cursor);
+      cursorMs = Date.parse(decoded.createdAt);
+      cursorId = decoded.id;
+    }
+    const rows = await this.db
+      .prepare(
+        "SELECT id, ticket_id, seq, author_type, author_ref, visibility, body_text, created_at_ms " +
+          "FROM platform_support_messages WHERE ticket_id = ?" +
+          (visibility ? " AND visibility = ?" : "") +
+          (cursorMs !== null
+            ? " AND (created_at_ms > ? OR (created_at_ms = ? AND id > ?))"
+            : "") +
+          " ORDER BY created_at_ms ASC, id ASC LIMIT ?",
+      )
+      .bind(
+        ticketId,
+        ...(visibility ? [visibility] : []),
+        ...(cursorMs !== null ? [cursorMs, cursorMs, cursorId] : []),
+        limit + 1,
+      )
+      .all();
+    return paginate(rows.results ?? [], limit);
+  }
+
+  async listEvents({ ticketId, cursor, limit }) {
+    let cursorMs = null;
+    let cursorId = null;
+    if (cursor) {
+      const decoded = decodeCursor(cursor);
+      cursorMs = Date.parse(decoded.createdAt);
+      cursorId = decoded.id;
+    }
+    const rows = await this.db
+      .prepare(
+        "SELECT id, ticket_id, event_type, actor_type, actor_ref, from_status, to_status, " +
+          "metadata_json, created_at_ms FROM platform_support_events WHERE ticket_id = ?" +
+          (cursorMs !== null
+            ? " AND (created_at_ms > ? OR (created_at_ms = ? AND id > ?))"
+            : "") +
+          " ORDER BY created_at_ms ASC, id ASC LIMIT ?",
+      )
+      .bind(
+        ticketId,
+        ...(cursorMs !== null ? [cursorMs, cursorMs, cursorId] : []),
+        limit + 1,
+      )
+      .all();
+    return paginate(rows.results ?? [], limit);
+  }
+
+  // Rate limit: one 60s window per (scope, subject_ref). Best-effort
+  // counter (a SELECT + UPSERT outside the guarded write batch; a write
+  // that later fails validation does not reach this point, but a write
+  // that fails AFTER the check still consumes one unit — documented).
+  async checkRateLimit({ scope, subjectRef, nowMs, limit }) {
+    const windowStartMs = Math.floor(nowMs / RATE_LIMIT_WINDOW_MS) * RATE_LIMIT_WINDOW_MS;
+    const row = await this.db
+      .prepare(
+        "SELECT count FROM platform_support_rate_limits " +
+          "WHERE scope = ? AND subject_ref = ? AND window_start_ms = ?",
+      )
+      .bind(scope, subjectRef, windowStartMs)
+      .first();
+    const count = row ? Number(row.count) : 0;
+    if (count >= limit) {
+      return {
+        limited: true,
+        retryAfterSeconds: Math.max(
+          1,
+          Math.ceil((windowStartMs + RATE_LIMIT_WINDOW_MS - nowMs) / 1000),
+        ),
+      };
+    }
+    await this.db
+      .prepare(
+        "INSERT INTO platform_support_rate_limits " +
+          "(scope, subject_ref, window_start_ms, count, updated_at_ms) VALUES (?, ?, ?, 1, ?) " +
+          "ON CONFLICT(scope, subject_ref, window_start_ms) DO UPDATE SET " +
+          "count = platform_support_rate_limits.count + 1, updated_at_ms = excluded.updated_at_ms",
+      )
+      .bind(scope, subjectRef, windowStartMs, nowMs)
+      .run();
+    return { limited: false, retryAfterSeconds: 0 };
+  }
+
+  // --- Atomic write batches (gate statement first) ---
+
+  async createTicket({ epoch, ticket, message, event, outbox, idempotency }) {
+    const results = await this.db.batch([
+      this.gate(epoch),
+      this.db
+        .prepare(
+          "INSERT INTO platform_support_tickets " +
+            "(id, account_id, category, client_target, subscription_request_ref, status, " +
+            "assigned_to, version, last_message_at_ms, closed_at_ms, close_reason, " +
+            "close_reason_detail, created_at_ms, updated_at_ms) " +
+            "VALUES (?, ?, ?, ?, ?, 'OPEN', NULL, 1, ?, NULL, NULL, NULL, ?, ?)",
+        )
+        .bind(
+          ticket.id,
+          ticket.accountId,
+          ticket.category,
+          ticket.clientTarget,
+          ticket.subscriptionRequestRef ?? null,
+          ticket.createdAtMs,
+          ticket.createdAtMs,
+          ticket.createdAtMs,
+        ),
+      this.db
+        .prepare(
+          "INSERT INTO platform_support_messages " +
+            "(id, ticket_id, seq, author_type, author_ref, visibility, body_text, created_at_ms) " +
+            "VALUES (?, ?, 1, 'user', ?, 'user_visible', ?, ?)",
+        )
+        .bind(message.id, ticket.id, message.authorRef, message.bodyText, message.createdAtMs),
+      this.db
+        .prepare(
+          "INSERT INTO platform_support_events " +
+            "(id, ticket_id, event_type, actor_type, actor_ref, from_status, to_status, " +
+            "metadata_json, created_at_ms) VALUES (?, ?, 'created', 'user', ?, NULL, 'OPEN', ?, ?)",
+        )
+        .bind(event.id, ticket.id, event.actorRef, JSON.stringify(event.metadata), event.createdAtMs),
+      this.db
+        .prepare(
+          "INSERT INTO platform_support_outbox " +
+            "(id, ticket_id, message_id, dedup_key, event_type, recipient_kind, " +
+            "recipient_account_id, recipient_email_masked, purpose, payload_json, status, " +
+            "attempt_count, next_attempt_at_ms, last_error_code, sent_at_ms, created_at_ms, updated_at_ms) " +
+            "VALUES (?, ?, ?, ?, 'created', 'support_agent', ?, NULL, 'ticket_created', ?, " +
+            "'pending', 0, NULL, NULL, NULL, ?, ?)",
+        )
+        .bind(
+          outbox.id,
+          ticket.id,
+          message.id,
+          outbox.dedupKey,
+          ticket.accountId,
+          JSON.stringify(outbox.payload),
+          outbox.createdAtMs,
+          outbox.createdAtMs,
+        ),
+      this.idempotencyInsert(
+        idempotency.scope,
+        idempotency.key,
+        idempotency.fingerprint,
+        idempotency.responseStatus,
+        idempotency.responseBodyJson,
+        isoFromMs(ticket.createdAtMs),
+      ),
+    ]);
+    assertBatchOk(results, "createTicket");
+    return this.findTicketById(ticket.id);
+  }
+
+  // User appends a message. Status auto-recovery (WAITING_USER / RESOLVED
+  // -> IN_PROGRESS, F-09/F-13) and user reopen (CLOSED -> IN_PROGRESS,
+  // F-14) happen inside the same batch; seq is computed in-SQL so two
+  // concurrent appends cannot silently share a seq (UNIQUE backstop).
+  async appendUserMessage({ epoch, ticketId, message, events, idempotency, newStatus, reopened, nowMs }) {
+    const closeClear = reopened
+      ? ", closed_at_ms = NULL, close_reason = NULL, close_reason_detail = NULL"
+      : "";
+    const statusSet = newStatus ? ", status = ?" : "";
+    const statements = [
+      this.gate(epoch),
+      this.db
+        .prepare(
+          "UPDATE platform_support_tickets SET version = version + 1, " +
+            "last_message_at_ms = ?, updated_at_ms = ?" +
+            statusSet +
+            closeClear +
+            " WHERE id = ?",
+        )
+        .bind(nowMs, nowMs, ...(newStatus ? [newStatus] : []), ticketId),
+      this.db
+        .prepare(
+          "INSERT INTO platform_support_messages " +
+            "(id, ticket_id, seq, author_type, author_ref, visibility, body_text, created_at_ms) " +
+            "VALUES (?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM platform_support_messages " +
+            "WHERE ticket_id = ?), 'user', ?, 'user_visible', ?, ?)",
+        )
+        .bind(message.id, ticketId, ticketId, message.authorRef, message.bodyText, message.createdAtMs),
+    ];
+    for (const event of events) {
+      statements.push(
+        this.db
+          .prepare(
+            "INSERT INTO platform_support_events " +
+              "(id, ticket_id, event_type, actor_type, actor_ref, from_status, to_status, " +
+              "metadata_json, created_at_ms) VALUES (?, ?, ?, 'user', ?, ?, ?, ?, ?)",
+          )
+          .bind(
+            event.id,
+            ticketId,
+            event.type,
+            event.actorRef,
+            event.fromStatus ?? null,
+            event.toStatus ?? null,
+            JSON.stringify(event.metadata ?? {}),
+            event.createdAtMs,
+          ),
+      );
+    }
+    statements.push(
+      this.idempotencyInsert(
+        idempotency.scope,
+        idempotency.key,
+        idempotency.fingerprint,
+        idempotency.responseStatus,
+        idempotency.responseBodyJson,
+        isoFromMs(nowMs),
+      ),
+    );
+    const results = await this.db.batch(statements);
+    assertBatchOk(results, "appendUserMessage");
+    return this.findTicketById(ticketId);
+  }
+
+  // Admin appends a message (reply or internal note). Reply never changes
+  // status (ruling §三.1). version is optional: when supplied it is an
+  // optimistic-lock predicate (WHERE version = ?); when absent the update
+  // still bumps version by 1.
+  async appendAdminMessage({ epoch, ticketId, message, event, outbox, idempotency, version, nowMs }) {
+    // Dependent rows are gated on changes() = 1, as in assignTicket
+    // (the chain propagates: a 0 from the guarded UPDATE stops every
+    // later insert). With no supplied version the UPDATE has no
+    // predicate and always matches, so the rows are written as before.
+    const statements = [
+      this.gate(epoch),
+      this.db
+        .prepare(
+          "UPDATE platform_support_tickets SET version = version + 1, " +
+            "last_message_at_ms = ?, updated_at_ms = ? WHERE id = ?" +
+            (version !== null && version !== undefined ? " AND version = ?" : ""),
+        )
+        .bind(nowMs, nowMs, ticketId, ...(version !== null && version !== undefined ? [version] : [])),
+      this.db
+        .prepare(
+          "INSERT INTO platform_support_messages " +
+            "(id, ticket_id, seq, author_type, author_ref, visibility, body_text, created_at_ms) " +
+            "SELECT ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM platform_support_messages " +
+            "WHERE ticket_id = ?), ?, ?, ?, ?, ? WHERE changes() = 1",
+        )
+        .bind(
+          message.id,
+          ticketId,
+          ticketId,
+          message.authorType,
+          message.authorRef,
+          message.visibility,
+          message.bodyText,
+          message.createdAtMs,
+        ),
+      this.db
+        .prepare(
+          "INSERT INTO platform_support_events " +
+            "(id, ticket_id, event_type, actor_type, actor_ref, from_status, to_status, " +
+            "metadata_json, created_at_ms) " +
+            "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1",
+        )
+        .bind(
+          event.id,
+          ticketId,
+          event.type,
+          event.actorType,
+          event.actorRef,
+          event.fromStatus ?? null,
+          event.toStatus ?? null,
+          JSON.stringify(event.metadata ?? {}),
+          event.createdAtMs,
+        ),
+    ];
+    if (outbox) {
+      statements.push(
+        this.db
+          .prepare(
+            "INSERT INTO platform_support_outbox " +
+              "(id, ticket_id, message_id, dedup_key, event_type, recipient_kind, " +
+              "recipient_account_id, recipient_email_masked, purpose, payload_json, status, " +
+              "attempt_count, next_attempt_at_ms, last_error_code, sent_at_ms, created_at_ms, updated_at_ms) " +
+              "SELECT ?, ?, ?, ?, 'replied', 'user', ?, NULL, 'agent_replied', ?, " +
+              "'pending', 0, NULL, NULL, NULL, ?, ? WHERE changes() = 1",
+          )
+          .bind(
+            outbox.id,
+            ticketId,
+            message.id,
+            outbox.dedupKey,
+            outbox.recipientAccountId,
+            JSON.stringify(outbox.payload),
+            outbox.createdAtMs,
+            outbox.createdAtMs,
+          ),
+      );
+    }
+    statements.push(
+      this.idempotencyInsert(
+        idempotency.scope,
+        idempotency.key,
+        idempotency.fingerprint,
+        idempotency.responseStatus,
+        idempotency.responseBodyJson,
+        isoFromMs(nowMs),
+        true,
+      ),
+    );
+    const results = await this.db.batch(statements);
+    // The ticket UPDATE is statement index 1; 0 affected rows means the
+    // supplied version was stale.
+    if (version !== null && version !== undefined) {
+      const updated = results?.[1]?.meta?.changes;
+      if (updated !== 1) {
+        throw new SupportConflictError("version_conflict", "ticket version does not match");
+      }
+    }
+    assertBatchOk(results, "appendAdminMessage");
+    return this.findTicketById(ticketId);
+  }
+
+  async assignTicket({ epoch, ticketId, assignee, version, event, idempotency, nowMs }) {
+    // The event + idempotency rows are gated on changes() = 1 (see
+    // idempotencyInsert): when the guarded UPDATE matched 0 rows both
+    // inserts write nothing, and the version_conflict below throws with
+    // no side effects left behind.
+    const results = await this.db.batch([
+      this.gate(epoch),
+      this.db
+        .prepare(
+          "UPDATE platform_support_tickets SET assigned_to = ?, version = version + 1, " +
+            "updated_at_ms = ? WHERE id = ? AND version = ?",
+        )
+        .bind(assignee, nowMs, ticketId, version),
+      this.db
+        .prepare(
+          "INSERT INTO platform_support_events " +
+            "(id, ticket_id, event_type, actor_type, actor_ref, from_status, to_status, " +
+            "metadata_json, created_at_ms) " +
+            "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1",
+        )
+        .bind(
+          event.id,
+          ticketId,
+          assignee === null ? "unassigned" : "assigned",
+          event.actorType,
+          event.actorRef,
+          event.fromStatus ?? null,
+          event.toStatus ?? null,
+          JSON.stringify(event.metadata ?? {}),
+          event.createdAtMs,
+        ),
+      this.idempotencyInsert(
+        idempotency.scope,
+        idempotency.key,
+        idempotency.fingerprint,
+        idempotency.responseStatus,
+        idempotency.responseBodyJson,
+        isoFromMs(nowMs),
+        true,
+      ),
+    ]);
+    const updated = results?.[1]?.meta?.changes;
+    if (updated !== 1) {
+      throw new SupportConflictError("version_conflict", "ticket version does not match");
+    }
+    assertBatchOk(results, "assignTicket");
+    return this.findTicketById(ticketId);
+  }
+
+  async changeStatus({ epoch, ticketId, toStatus, version, reason, reasonDetail, events, outboxes, idempotency, nowMs }) {
+    const isClose = toStatus === "CLOSED";
+    const isReopen = events.some((event) => event.type === "reopened");
+    let setClause =
+      "status = ?, version = version + 1, updated_at_ms = ?";
+    const binds = [toStatus, nowMs];
+    if (isClose) {
+      setClause += ", closed_at_ms = ?, close_reason = ?, close_reason_detail = ?";
+      binds.push(nowMs, reason, reasonDetail ?? null);
+    } else if (isReopen) {
+      setClause += ", closed_at_ms = NULL, close_reason = NULL, close_reason_detail = NULL";
+    }
+    // F-08 (04 §3.2 suggestion, implemented): moving back to OPEN clears
+    // the assignee — the ticket returns to the unassigned pool.
+    if (toStatus === "OPEN") {
+      setClause += ", assigned_to = NULL";
+    }
+    // Dependent rows are gated on changes() = 1, as in assignTicket:
+    // a stale-version write leaves no event, outbox or idempotency
+    // rows behind. Each gated insert reads the previous statement's
+    // changes(), so the gate propagates down the chain (a 0 anywhere
+    // stops every later insert).
+    const statements = [
+      this.gate(epoch),
+      this.db
+        .prepare(
+          `UPDATE platform_support_tickets SET ${setClause} WHERE id = ? AND version = ?`,
+        )
+        .bind(...binds, ticketId, version),
+    ];
+    for (const event of events) {
+      statements.push(
+        this.db
+          .prepare(
+            "INSERT INTO platform_support_events " +
+              "(id, ticket_id, event_type, actor_type, actor_ref, from_status, to_status, " +
+              "metadata_json, created_at_ms) " +
+              "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1",
+          )
+          .bind(
+            event.id,
+            ticketId,
+            event.type,
+            event.actorType,
+            event.actorRef,
+            event.fromStatus ?? null,
+            event.toStatus ?? null,
+            JSON.stringify(event.metadata ?? {}),
+            event.createdAtMs,
+          ),
+      );
+    }
+    for (const outbox of outboxes) {
+      statements.push(
+        this.db
+          .prepare(
+            "INSERT INTO platform_support_outbox " +
+              "(id, ticket_id, message_id, dedup_key, event_type, recipient_kind, " +
+              "recipient_account_id, recipient_email_masked, purpose, payload_json, status, " +
+              "attempt_count, next_attempt_at_ms, last_error_code, sent_at_ms, created_at_ms, updated_at_ms) " +
+              "SELECT ?, ?, NULL, ?, ?, 'user', ?, NULL, ?, ?, " +
+              "'pending', 0, NULL, NULL, NULL, ?, ? WHERE changes() = 1",
+          )
+          .bind(
+            outbox.id,
+            ticketId,
+            outbox.dedupKey,
+            outbox.eventType,
+            outbox.recipientAccountId,
+            outbox.purpose,
+            JSON.stringify(outbox.payload),
+            outbox.createdAtMs,
+            outbox.createdAtMs,
+          ),
+      );
+    }
+    statements.push(
+      this.idempotencyInsert(
+        idempotency.scope,
+        idempotency.key,
+        idempotency.fingerprint,
+        idempotency.responseStatus,
+        idempotency.responseBodyJson,
+        isoFromMs(nowMs),
+        true,
+      ),
+    );
+    const results = await this.db.batch(statements);
+    const updated = results?.[1]?.meta?.changes;
+    if (updated !== 1) {
+      throw new SupportConflictError("version_conflict", "ticket version does not match");
+    }
+    assertBatchOk(results, "changeStatus");
+    return this.findTicketById(ticketId);
+  }
+}
+
+function paginate(rows, limit) {
+  const hasNext = rows.length > limit;
+  const page = hasNext ? rows.slice(0, limit) : rows;
+  let nextCursor = null;
+  if (hasNext && page.length > 0) {
+    const last = page[page.length - 1];
+    nextCursor = encodeCursor({
+      createdAt: new Date(last.created_at_ms).toISOString(),
+      id: last.id,
+    });
+  }
+  return { items: page, nextCursor, hasNext };
+}
+
+function assertBatchOk(results, label) {
+  if (!Array.isArray(results)) return;
+  for (const result of results) {
+    if (result && result.success === false) {
+      throw new Error(`support batch failed (${label}): ${result.error ?? "unknown"}`);
+    }
+  }
+}

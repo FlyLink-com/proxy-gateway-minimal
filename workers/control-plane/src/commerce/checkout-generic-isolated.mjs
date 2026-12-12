@@ -24,8 +24,8 @@
 // key is not a production scheme.
 
 import { createHmac } from "node:crypto";
-import { createEpochFencedD1 } from "../epoch-fenced-d1.mjs";
-import { WriterAuthorityRepository, WriterAuthorityError } from "../writer-authority.mjs";
+import { createEpochFencedD1Global } from "../epoch-fenced-d1.mjs";
+import { WriterAuthorityGlobalRepository, WriterAuthorityGlobalError } from "../writer-authority-global.mjs";
 import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import { readCheckoutLotPlan } from "./checkout-lot-parity.mjs";
 import {
@@ -48,7 +48,7 @@ function reject(code) { throw Object.assign(new Error(code), { code }); }
 async function assertIsolated(db, epoch, gateMode = "synthetic") {
   try { await assertGateMarker(db, gateMode); }
   catch (error) { reject(error?.code ?? "checkout_isolation_required"); }
-  await new WriterAuthorityRepository(db).assertWritable(epoch);
+  await new WriterAuthorityGlobalRepository(db).assertWritableGlobal(epoch);
 }
 
 function identityGuard(identity, accountId) {
@@ -225,7 +225,7 @@ export async function issueQuoteIsolated({
   const quoteRef = ref("quote");
   const expiresAt = new Date(Date.parse(at) + quoteTtlMs).toISOString();
   const commerceOp = ref("commerceop");
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     await f.batch([
@@ -269,7 +269,7 @@ export async function issueQuoteIsolated({
         WHERE operation_ref=?`, quoteRef, at, commerceOp),
     ]);
   } catch (e) {
-    if (e instanceof WriterAuthorityError) throw e;
+    if (e instanceof WriterAuthorityGlobalError) throw e;
     const completed = await readback();
     if (completed) return completed;
     reject("quote_not_issued");
@@ -388,7 +388,7 @@ export async function cancelOrderIsolated({
       nextHeld: held - units, op: due ? "held_to_expired" : "held_to_available",
     };
   });
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   const walletOp = ref("walletop");
   const commerceOp = ref("commerceop");
@@ -439,7 +439,7 @@ export async function cancelOrderIsolated({
         WHERE operation_ref=?`, orderRef, at, commerceOp),
     ]);
   } catch (e) {
-    if (e instanceof WriterAuthorityError) throw e;
+    if (e instanceof WriterAuthorityGlobalError) throw e;
     const completed = await readback();
     if (completed) return completed;
     reject("cancel_not_confirmed");
@@ -458,7 +458,7 @@ export async function claimDueCapturesIsolated({ db, epoch, limit = 8, gateMode 
       AND o.payment_status='held' AND h.status='active' AND w.status='active'
       AND o.cancel_until<=${clock} AND h.expires_at>${clock}`)}
     ORDER BY o.cancel_until,o.order_ref LIMIT ?`).bind(limit).all();
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   const claimed = [];
   for (const { order_ref: orderRef } of results) {
@@ -478,7 +478,7 @@ export async function claimDueCapturesIsolated({ db, epoch, limit = 8, gateMode 
           orderRef, event, orderRef),
       ]);
     } catch (e) {
-      if (e instanceof WriterAuthorityError) throw e;
+      if (e instanceof WriterAuthorityGlobalError) throw e;
       if (!await db.prepare("SELECT 1 FROM platform_coin_commerce_order_events WHERE event_ref=? AND order_ref=?")
         .bind(event, orderRef).first()) throw e;
     }
@@ -542,7 +542,7 @@ export async function captureClaimedIsolated({ db, epoch, orderRef, receiptCodec
     if (held < units || !Number.isSafeInteger(consumed + units)) reject("order_allocations_invalid");
     return { lot, units, sourceType, sourceRef, nextHeld: held - units, nextConsumed: consumed + units };
   });
-  const f = createEpochFencedD1(db, epoch);
+  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   const walletOp = ref("walletop");
   try {
@@ -585,7 +585,7 @@ export async function captureClaimedIsolated({ db, epoch, orderRef, receiptCodec
         VALUES(?,?,'payment_captured','commerce_system','coin_commerce_capture',?)`, ref("event"), orderRef, at),
     ]);
   } catch (e) {
-    if (e instanceof WriterAuthorityError) throw e;
+    if (e instanceof WriterAuthorityGlobalError) throw e;
     const completed = await readback();
     if (completed) return completed;
     reject("capture_not_confirmed");

@@ -33,6 +33,11 @@ export const PORTAL_READ_PROXY_PATHS = Object.freeze([
   "/api/read/v1/me/usage",
   "/api/read/v1/me/subscription/requests",
   "/api/read/v1/recharge/offers",
+  // Support Center Admin reads (FL-SUPPORT-CENTER-002): the BWH
+  // /api/admin/platform/support/* entry forwards here as
+  // /api/read/v1/admin/support/tickets*; the relay maps them to
+  // Worker /v1/admin/support/tickets/* (relay-money-entry.mjs).
+  "/api/read/v1/admin/support/tickets",
 ]);
 
 // Same ref charset the Worker handlers validate (REF_RE there).
@@ -42,6 +47,8 @@ export const PORTAL_READ_PROXY_PATTERNS = Object.freeze([
   new RegExp(`^/api/read/v1/me/commerce/orders/${REF_PATTERN}$`),
   new RegExp(`^/api/read/v1/me/recharge/orders/${REF_PATTERN}$`),
   new RegExp(`^/api/read/v1/me/deferred/transitions/${REF_PATTERN}$`),
+  new RegExp(`^/api/read/v1/admin/support/tickets/${REF_PATTERN}$`),
+  new RegExp(`^/api/read/v1/admin/support/tickets/${REF_PATTERN}/events$`),
 ]);
 
 export function isPortalReadProxyPath(pathname) {
@@ -54,6 +61,34 @@ export function isPortalReadProxyPath(pathname) {
 function forwardableQuery(url) {
   const keys = [...url.searchParams.keys()];
   if (keys.length === 0) return "";
+  // Support Center Admin reads: allowlisted filters for the ticket list
+  // (status/assignee/category/limit/cursor) and pagination-only for
+  // detail/events (limit/cursor). Anything else is rejected here
+  // instead of being forwarded.
+  if (url.pathname === "/api/read/v1/admin/support/tickets"
+      || url.pathname.startsWith("/api/read/v1/admin/support/tickets/")) {
+    const allowed = url.pathname === "/api/read/v1/admin/support/tickets"
+      ? ["status", "assignee", "category", "limit", "cursor"]
+      : ["limit", "cursor"];
+    for (const key of keys) {
+      if (!allowed.includes(key) || url.searchParams.getAll(key).length !== 1) return null;
+    }
+    const status = url.searchParams.get("status");
+    if (status !== null && !["OPEN", "IN_PROGRESS", "WAITING_USER", "RESOLVED", "CLOSED"].includes(status)) return null;
+    const assignee = url.searchParams.get("assignee");
+    if (assignee !== null && (assignee.length < 1 || assignee.length > 128)) return null;
+    const category = url.searchParams.get("category");
+    if (category !== null && !["subscription", "client_import", "account_security", "other"].includes(category)) return null;
+    const cursor = url.searchParams.get("cursor");
+    if (cursor !== null && !/^[A-Za-z0-9_-]{1,512}$/.test(cursor)) return null;
+    const out = new URLSearchParams();
+    for (const key of ["status", "assignee", "category", "limit", "cursor"]) {
+      const value = url.searchParams.get(key);
+      if (value !== null) out.set(key, value);
+    }
+    const rebuilt = out.toString();
+    return rebuilt === "" ? "" : `?${rebuilt}`;
+  }
   const raw = url.searchParams.get("limit");
   if (raw === null || !/^[1-9]\d{0,2}$/.test(raw) || Number(raw) > 100) return null;
   if (keys.length === 1 && keys[0] === "limit") return `?limit=${raw}`;

@@ -608,9 +608,13 @@ export function createApp(state, options = {}) {
   // Money-batch BFF write proxy: mounted only when explicitly
   // enabled with its relay ingress key. Unconfigured = routes
   // absent and flag-on writes fail closed in the client; there is
-  // no BWH fallback and no dual write.
+  // no BWH fallback and no dual write. The Support Center write
+  // relay rides the same proxy behind its own flag
+  // PORTAL_SUPPORT_WRITE_ENABLED (independent of the money flag):
+  // the proxy handler gates each kind on its own flag.
   const portalWriteProxyEnv = options.portalWriteProxyEnv ?? process.env;
-  if (portalWriteProxyEnv.PORTAL_MONEY_WRITE_ENABLED === "true"
+  if ((portalWriteProxyEnv.PORTAL_MONEY_WRITE_ENABLED === "true"
+      || portalWriteProxyEnv.PORTAL_SUPPORT_WRITE_ENABLED === "true")
       && portalWriteProxyEnv.PORTAL_WRITE_RELAY_INGRESS_KEY) {
     const portalWriteProxy = createPortalWriteProxyHandler({
       env: portalWriteProxyEnv,
