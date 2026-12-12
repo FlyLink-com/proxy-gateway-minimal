@@ -529,11 +529,22 @@ export class GiftcardRepository {
           FROM platform_giftcards g
           WHERE (? IS NULL OR g.kind = ?)
             AND (? IS NULL OR g.audience = ?)
-            AND (? IS NULL OR g.status = ?)
+            AND (
+              ? IS NULL
+              OR (g.status = ? AND ? NOT IN ('expired','exhausted'))
+              OR (? = 'expired' AND g.status='active' AND g.claim_end_at<=?)
+              OR (? = 'exhausted' AND g.status='active' AND g.claim_end_at>?
+                  AND EXISTS (SELECT 1 FROM platform_giftcard_codes c2
+                               WHERE c2.giftcard_ref=g.giftcard_ref)
+                  AND NOT EXISTS (SELECT 1 FROM platform_giftcard_codes c3
+                                   WHERE c3.giftcard_ref=g.giftcard_ref
+                                     AND c3.status='unclaimed'))
+            )
           ORDER BY g.created_at DESC, g.giftcard_ref DESC
           LIMIT ? OFFSET ?`,
       )
-      .bind(kind, kind, audience, audience, status, status, limit, offset)
+      .bind(kind, kind, audience, audience,
+        status, status, status, status, now, status, now, limit, offset)
       .all();
     return results.map((row) => {
       const giftcard = toGiftcard(row);

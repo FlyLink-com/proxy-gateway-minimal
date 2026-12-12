@@ -442,18 +442,14 @@ export async function handleListGiftcards(request, env, options) {
     return jsonError(400, "invalid_query", "limit/offset out of range");
   }
   const at = new Date(nowMsOf(options)).toISOString();
-  // Derived statuses (expired/exhausted) are computed at read time,
-  // so scan a bounded window and filter before paging.
-  const derived = status === "expired" || status === "exhausted";
+  // Derived statuses (expired/exhausted) are resolved in SQL over the
+  // full candidate set inside listGiftcards, so paging stays exact.
   const rows = await new GiftcardRepository(env.CONTROL_DB).listGiftcards({
-    kind, audience,
-    status: ["draft", "active", "revoked"].includes(status) ? status : null,
-    limit: derived ? 200 : limit, offset: derived ? 0 : offset, now: at,
+    kind, audience, status, limit, offset, now: at,
   });
   const items = rows
     .map((row) => projectGiftcard(row, row.counts, at))
-    .filter((item) => status === null || item.status === status)
-    .slice(derived ? offset : 0, derived ? offset + limit : undefined);
+    .filter((item) => status === null || item.status === status);
   return jsonResponse(200, { items });
 }
 
@@ -488,7 +484,7 @@ async function redemptionUsage(db, giftcard, redemption) {
   let usageUnavailable = false;
   try {
     usage = await db.prepare(
-      `SELECT COALESCE(SUM(total_bytes),0) AS total_bytes,
+      `SELECT COALESCE(SUM(MAX(0,total_bytes-cycle_baseline_total_bytes)),0) AS total_bytes,
               MAX(last_observed_at) AS last_observed_at
          FROM platform_usage_rollups WHERE entitlement_id=?`,
     ).bind(redemption.entitlementRef).first();

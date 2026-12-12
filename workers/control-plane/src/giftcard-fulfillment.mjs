@@ -496,6 +496,7 @@ export async function activateGiftcardLinks({ db, gate, nowMs, limit = 16 }) {
        FROM platform_issuance_requests r
        JOIN platform_entitlements e ON e.id = r.entitlement_id
       WHERE r.purpose='giftcard_subscription_grant' AND r.status='issued'
+        AND NOT EXISTS (SELECT 1 FROM platform_issued_subscription_links l WHERE l.request_id=r.id)
         AND e.status='active' AND e.valid_from<=? AND e.valid_until>?
       ORDER BY e.valid_from ASC, r.id ASC LIMIT ?`,
   ).bind(at, at, limit).all().catch(() => ({ results: [] }));
