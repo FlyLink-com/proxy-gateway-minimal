@@ -328,6 +328,11 @@ test("claim CAS: intent + code flip atomically, one live intent per account per 
     giftcardRef, actorRef: "admin-synth-1", at: T0, ...GUARD,
   });
   assert.equal(again.published, false);
+  // Replaying publish with the same timestamp does not duplicate the
+  // audit event.
+  const publishEvents = (await repo.listEventsByGiftcard(giftcardRef))
+    .filter((event) => event.eventType === "published");
+  assert.equal(publishEvents.length, 1);
 
   result = await repo.createClaimIntent({
     codeDigest: digestOf(plaintexts[0]),

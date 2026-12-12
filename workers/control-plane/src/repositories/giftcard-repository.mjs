@@ -340,9 +340,11 @@ export class GiftcardRepository {
               event_type,actor_type,actor_ref,detail_json,created_at)
             SELECT ?,?,NULL,'published','admin',?,'{}',?
             WHERE EXISTS(SELECT 1 FROM platform_giftcards
-              WHERE giftcard_ref=? AND status='active' AND published_at=?)`,
+              WHERE giftcard_ref=? AND status='active' AND published_at=?)
+              AND NOT EXISTS(SELECT 1 FROM platform_giftcard_events
+                WHERE giftcard_ref=? AND event_type='published')`,
         )
-        .bind(ref("gfev"), giftcardRef, actorRef, at, giftcardRef, at),
+        .bind(ref("gfev"), giftcardRef, actorRef, at, giftcardRef, at, giftcardRef),
     ]);
     return { published: Number(results?.[0]?.meta?.changes ?? 0) === 1 };
   }
@@ -379,11 +381,13 @@ export class GiftcardRepository {
               event_type,actor_type,actor_ref,detail_json,created_at)
             SELECT ?,?,NULL,'revoked','admin',?,?,?
             WHERE EXISTS(SELECT 1 FROM platform_giftcards
-              WHERE giftcard_ref=? AND status='revoked' AND revoked_at=?)`,
+              WHERE giftcard_ref=? AND status='revoked' AND revoked_at=?)
+              AND NOT EXISTS(SELECT 1 FROM platform_giftcard_events
+                WHERE giftcard_ref=? AND event_type='revoked')`,
         )
         .bind(
           ref("gfev"), giftcardRef, actorRef,
-          JSON.stringify({ reason }), at, giftcardRef, at,
+          JSON.stringify({ reason }), at, giftcardRef, at, giftcardRef,
         ),
     ]);
     return { revoked: Number(results?.[0]?.meta?.changes ?? 0) === 1 };
@@ -451,11 +455,14 @@ export class GiftcardRepository {
           `INSERT INTO platform_giftcard_events(event_ref,giftcard_ref,redemption_ref,
               event_type,actor_type,actor_ref,detail_json,created_at)
             SELECT ?,?,NULL,'codes_issued','admin',?,?,?
-            WHERE (${guardSql})`,
+            WHERE (${guardSql})
+              AND EXISTS(SELECT 1 FROM platform_giftcards
+                WHERE giftcard_ref=? AND status IN ('draft','active'))`,
         )
         .bind(
           ref("gfev"), giftcardRef, actorRef,
           JSON.stringify({ requestedCodes: codes.length }), at, ...guardArgs,
+          giftcardRef,
         ),
     );
     const results = await this.db.batch(statements);
@@ -701,11 +708,14 @@ export class GiftcardRepository {
             SELECT ?, giftcard_ref, redemption_ref,
               'fulfillment_credited', 'system', 'giftcard_fulfillment', ?, ?
             FROM platform_giftcard_redemptions
-            WHERE redemption_ref=? AND status='credited' AND credited_at=?`,
+            WHERE redemption_ref=? AND status='credited' AND credited_at=?
+              AND NOT EXISTS(SELECT 1 FROM platform_giftcard_events
+                WHERE redemption_ref=? AND event_type='fulfillment_credited')`,
         )
         .bind(
           ref("gfev"),
           JSON.stringify({ entitlementRef, lotRef }), at, redemptionRef, at,
+          redemptionRef,
         ),
     ]);
     return { credited: Number(results?.[0]?.meta?.changes ?? 0) === 1 };
