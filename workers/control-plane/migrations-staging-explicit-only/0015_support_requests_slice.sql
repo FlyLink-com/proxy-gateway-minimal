@@ -1,8 +1,9 @@
--- 0015_support_requests_slice.sql (DRAFT — FL-SUPPORT-CENTER-002, 2026-12-11)
+-- 0015_support_requests_slice.sql (FL-SUPPORT-CENTER-002, B-03 路径 A)
 -- Support Center slice: tickets / messages / events / attachments / outbox / rate limits.
--- 草稿状态：已提交为 PR #1097（Draft，未合并）、未应用到任何环境（本地 / Staging / 生产均未应用）。
--- 位置：独立检出 ~/workspace/pgm-lanes/worker-cognito-verifier/support-center-phase1/repo
---   下 workers/control-plane/migrations-staging-explicit-only/（路径 A 显式目录草稿）。
+-- 状态：已随 PR #1097 合并入主干（a86c77eb），未应用到任何环境
+--   （本地 / Staging / 生产均未应用；Staging 应用是独立写入，须另行批准）。
+-- 位置：workers/control-plane/migrations-staging-explicit-only/（显式清单唯一迁移，
+--   清单与 SHA 见同目录 README.md）。
 --   不得把本文件直接复制进 workers/control-plane/migrations/；Staging 应用须先完成
 --   B-02、B-03 核验和批准（裁决 support-center-002-ruling-2026-12-11.md §四）。
 -- 附件表只建结构，v1 无行（R2 未建，上传 1b 期）。
