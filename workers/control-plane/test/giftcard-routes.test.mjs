@@ -15,6 +15,7 @@ import {
   handleGetGiftcard,
   handleExportGiftcard,
   handleRedeemGiftcard,
+  handlePreviewGiftcard,
   handleGiftcardRequest,
 } from "../src/giftcard-routes.mjs";
 import { runGiftcardTickIsolated } from "../src/giftcard-fulfillment.mjs";
@@ -658,4 +659,184 @@ test("dispatch mounting: unknown giftcard subpath 404s through the router", asyn
   const res = await handleGiftcardRequest(
     req("/v1/admin/giftcards/gft_nope/unknown", { jwt: SUPER() }), env, opts());
   assert.equal(res.status, 404);
+});
+
+test("subscription audience unified: explicit unregistered/all, invalid rejects, C3 redeem", async () => {
+  const claimStartAt = new Date(NOW_MS + 15 * 60_000).toISOString();
+  const subBody = (overrides = {}) => ({
+    kind: "subscription", title: "synthetic sub audience", totalCodes: 2,
+    plan: "offerv_plan_30d_50gb_monthly_v1", nodeId: "node-gc-1",
+    claimStartAt, ...overrides,
+  });
+  for (const audience of ["unregistered", "all"]) {
+    const created = await call(handleCreateGiftcard,
+      req("/v1/admin/giftcards", {
+        method: "POST", jwt: SUPER(), body: subBody({ audience, totalCodes: 1 }),
+      }), env);
+    assert.equal(created.status, 201, JSON.stringify(created.json));
+    assert.equal(created.json.giftcard.audience, audience);
+  }
+  for (const body of [
+    subBody({ audience: "vip" }),
+    coinsBody({ audience: "vip" }),
+  ]) {
+    const rejected = await call(handleCreateGiftcard,
+      req("/v1/admin/giftcards", { method: "POST", jwt: SUPER(), body }), env);
+    assert.equal(rejected.status, 400, JSON.stringify(rejected.json));
+  }
+  // Unregistered subscription: old account generic-fails, new claims.
+  const created = await call(handleCreateGiftcard,
+    req("/v1/admin/giftcards", {
+      method: "POST", jwt: SUPER(), body: subBody({ audience: "unregistered" }),
+    }), env);
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const ref = created.json.giftcard.giftcardRef;
+  const published = await call(handlePublishGiftcard,
+    req(`/v1/admin/giftcards/${ref}/publish`, { method: "POST", jwt: SUPER(), body: {} }),
+    env, opts(), ref);
+  assert.equal(published.status, 200);
+  const redeemAt = opts(NOW_MS + 2 * 3600_000);
+  const oldTry = await call(handleRedeemGiftcard,
+    req("/v1/me/giftcard/redeem", {
+      method: "POST", jwt: portalToken(SUBS.userOld, NOW_S + 7200),
+      body: { code: created.json.codes[0] },
+    }), env, redeemAt);
+  assert.equal(oldTry.status, 400);
+  assert.equal(oldTry.json.error.code, "giftcard_code_invalid");
+  const newTry = await call(handleRedeemGiftcard,
+    req("/v1/me/giftcard/redeem", {
+      method: "POST", jwt: portalToken(SUBS.userNew, NOW_S + 7200),
+      body: { code: created.json.codes[0] },
+    }), env, redeemAt);
+  assert.equal(newTry.status, 200, JSON.stringify(newTry.json));
+  assert.equal(newTry.json.redemption.kind, "subscription");
+});
+
+test("preview: unauthenticated face value, generic failures, gate closed, IP limit", async () => {
+  const created = await call(handleCreateGiftcard,
+    req("/v1/admin/giftcards", {
+      method: "POST", jwt: SUPER(),
+      body: coinsBody({ audience: "unregistered", totalCodes: 2, amountUnits: 25 }),
+    }), env);
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const ref = created.json.giftcard.giftcardRef;
+  const [code, sibling] = created.json.codes;
+  const preview = (body, ip, options = opts(), previewEnv = env) =>
+    call(handlePreviewGiftcard,
+      req("/v1/giftcard/preview", { method: "POST", body, ip }),
+      previewEnv, options);
+
+  // Draft batch: generic failure, no face leaked.
+  let res = await preview({ code }, "203.0.113.1");
+  assert.equal(res.status, 400);
+  assert.deepEqual(res.json, {
+    error: { code: "giftcard_code_invalid", message: "code is invalid or expired" },
+  });
+
+  await call(handlePublishGiftcard,
+    req(`/v1/admin/giftcards/${ref}/publish`, { method: "POST", jwt: SUPER(), body: {} }),
+    env, opts(), ref);
+
+  // No JWT at all: face only, no refs/node/totals/remaining.
+  res = await preview({ code }, "203.0.113.2");
+  assert.equal(res.status, 200, JSON.stringify(res.json));
+  assert.deepEqual(Object.keys(res.json.preview).sort(), [
+    "amountUnits", "audience", "claimEndAt", "expiryDays", "kind", "title",
+  ]);
+  assert.equal(res.json.preview.kind, "coins");
+  assert.equal(res.json.preview.audience, "unregistered");
+  assert.equal(res.json.preview.amountUnits, 25);
+  assert.equal(res.json.preview.expiryDays, 7);
+
+  // Subscription face.
+  const sub = await call(handleCreateGiftcard,
+    req("/v1/admin/giftcards", {
+      method: "POST", jwt: SUPER(),
+      body: {
+        kind: "subscription", audience: "all", title: "synthetic sub preview",
+        totalCodes: 1, plan: "offerv_plan_30d_100gb_monthly_v1", nodeId: "node-gc-1",
+      },
+    }), env);
+  assert.equal(sub.status, 201, JSON.stringify(sub.json));
+  await call(handlePublishGiftcard,
+    req(`/v1/admin/giftcards/${sub.json.giftcard.giftcardRef}/publish`,
+      { method: "POST", jwt: SUPER(), body: {} }),
+    env, opts(), sub.json.giftcard.giftcardRef);
+  res = await preview({ code: sub.json.codes[0] }, "203.0.113.3");
+  assert.equal(res.status, 200, JSON.stringify(res.json));
+  assert.deepEqual(Object.keys(res.json.preview).sort(), [
+    "audience", "claimEndAt", "durationDays", "kind",
+    "monthlyTrafficGb", "plan", "title",
+  ]);
+  assert.equal(res.json.preview.monthlyTrafficGb, 100);
+  assert.equal(res.json.preview.durationDays, 30);
+
+  // Unknown / malformed / extra-field: identical generic body.
+  for (const [index, body] of [
+    { code: "Z".repeat(32) },
+    { code: "short" },
+    { code, channel: "web" },
+    {},
+  ].entries()) {
+    res = await preview(body, `203.0.113.${10 + index}`);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.equal(res.json.error.code, "giftcard_code_invalid");
+  }
+
+  // Claimed code stops previewing; sibling still does.
+  const redeemed = await call(handleRedeemGiftcard,
+    req("/v1/me/giftcard/redeem", {
+      method: "POST", jwt: portalToken(SUBS.userNew),
+      body: { code },
+    }), env);
+  assert.equal(redeemed.status, 200, JSON.stringify(redeemed.json));
+  res = await preview({ code }, "203.0.113.20");
+  assert.equal(res.status, 400);
+  res = await preview({ code: sibling }, "203.0.113.21");
+  assert.equal(res.status, 200);
+
+  // Gate closed in production: 503 before any lookup.
+  const prodEnv = {
+    ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true",
+    MONEY_PAYMENT_PROVIDER: "xsd",
+    GIFT_CARD_WRITE_PRODUCTION_ENABLED: undefined,
+  };
+  res = await preview({ code: sibling }, "203.0.113.22", opts(), prodEnv);
+  assert.equal(res.status, 503);
+
+  // Per-IP fixed window: 10 allowed, 11th is 429 with retry-after.
+  // Malformed attempts count too (limiter runs before validation).
+  for (let i = 0; i < 10; i += 1) {
+    res = await preview({ code: "short" }, "203.0.113.99");
+    assert.equal(res.status, 400, `attempt ${i + 1}`);
+  }
+  res = await preview({ code: sibling }, "203.0.113.99");
+  assert.equal(res.status, 429);
+  assert.equal(res.json.error.code, "rate_limited");
+  assert.equal(res.headers.get("retry-after"), "60");
+  // A different IP is unaffected; forwarded client IP keys the same.
+  res = await preview({ code: sibling }, "203.0.113.100");
+  assert.equal(res.status, 200);
+  const forwarded = await call(handlePreviewGiftcard, new Request(
+    "https://worker.test/v1/giftcard/preview", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-flylink-client-ip": "203.0.113.99",
+      },
+      body: JSON.stringify({ code: sibling }),
+    }), env);
+  assert.equal(forwarded.status, 429);
+
+  // Dispatch mounting + method guard.
+  const dispatched = await call(handleGiftcardRequest,
+    req("/v1/giftcard/preview", {
+      method: "POST", body: { code: sibling }, ip: "203.0.113.101",
+    }), env);
+  assert.equal(dispatched.status, 200);
+  const wrongMethod = await call(handlePreviewGiftcard,
+    req("/v1/giftcard/preview", { method: "GET" }), env);
+  assert.equal(wrongMethod.status, 405);
 });

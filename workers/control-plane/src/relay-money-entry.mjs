@@ -42,6 +42,13 @@
 // the default-off giftcard write gate itself. No query string.
 // Admin reads (list/detail) ride the relay Admin handler instead
 // (/api/admin/giftcards[/:ref] -> /v1/admin/giftcards[/:ref]).
+// Face-value preview is kind "giftcard_preview"
+// (POST /api/write/v1/giftcard/preview -> Worker
+// /v1/giftcard/preview): unauthenticated at the browser, but the
+// relay still requires the BFF ingress key, forwards only
+// content-type + the BFF-set x-flylink-client-ip (for the Worker
+// per-IP limiter), and the Worker applies its default-off
+// giftcard gate + generic-failure surface itself.
 //
 // Support Center (FL-SUPPORT-CENTER-002, B-05): independent kind
 // "support_write" (never "admin_write") for the three Admin write
@@ -211,6 +218,9 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
   "/api/write/v1/me/giftcard/redeem": Object.freeze({
     workerPath: "/v1/me/giftcard/redeem", kind: "user_write", method: "POST",
   }),
+  "/api/write/v1/giftcard/preview": Object.freeze({
+    workerPath: "/v1/giftcard/preview", kind: "giftcard_preview", method: "POST",
+  }),
   "/api/write/v1/admin/user-commerce/settlement-rate": Object.freeze({
     workerPath: "/v1/admin/user-commerce/settlement-rate",
     kind: "admin_write", method: "PUT",
@@ -312,6 +322,14 @@ export function relayForwardHeaders(kind, headers = {}) {
     const origin = get("origin");
     if (typeof cookie === "string" && cookie) out.cookie = cookie;
     if (typeof origin === "string" && origin) out.origin = origin;
+    return out;
+  }
+  if (kind === "giftcard_preview") {
+    const clientIp = get("x-flylink-client-ip");
+    if (typeof clientIp === "string" && clientIp.length > 0
+        && clientIp.length <= 45 && !/\s/.test(clientIp)) {
+      out["x-flylink-client-ip"] = clientIp;
+    }
     return out;
   }
   if (kind === "giftcard_write") {

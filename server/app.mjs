@@ -619,6 +619,7 @@ export function createApp(state, options = {}) {
     const portalWriteProxy = createPortalWriteProxyHandler({
       env: portalWriteProxyEnv,
       fetchImpl: options.portalWriteProxyFetch,
+      resolveClientIpFn: clientIpResolver,
     });
     app.use((req, res, next) => {
       if (isPortalWriteProxyPath(req.path)) {

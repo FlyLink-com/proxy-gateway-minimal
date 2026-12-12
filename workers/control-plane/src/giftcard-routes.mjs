@@ -16,6 +16,8 @@
 //                                            fresh MFA + audited
 // User surface:
 //   POST /v1/me/giftcard/redeem              claim + inline fulfill
+//   POST /v1/giftcard/preview                unauthenticated
+//                                            face-value preview
 //
 // Authorization (D8): writes require requireAdminMoneySession
 // (Cognito Admin + wallet.write + auth_time within 15 minutes)
@@ -35,6 +37,22 @@
 // response only, and never stored, logged, or returned again.
 // Redeem failures are one generic code (giftcard_code_invalid):
 // existence, claimed state, audience and limit are not revealed.
+//
+// Preview evaluation (2026-12-12): the claim page needs the card
+// face before login/registration, so preview is unauthenticated
+// but code-possession is the credential -- codes are 24 random
+// bytes (32 base64url chars), so enumeration is infeasible and
+// the endpoint is not a usable oracle for codes the caller does
+// not hold. Defences in depth: same default-off write gate as
+// redeem (preview opens only with the domain, and its rate-limit
+// counter is a guarded write), per-IP fixed-window limit counted
+// before body validation/lookup, generic failure identical to
+// redeem for malformed/unknown/claimed/revoked/expired/not-yet-
+// open codes, and a face-only projection (kind/audience/title/
+// face value/claim end; no refs, node, totals or remaining).
+// Audience is on the face because the page must route the holder
+// to register (unregistered) vs log in (registered); it reveals
+// nothing to anyone not already holding a live code.
 
 import { authenticateAdmin, requireAdminMoneySession } from "./admin-auth.mjs";
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
@@ -74,6 +92,7 @@ const RATE_LIMITS = Object.freeze({
   adminWritePerMinute: 60,
   redeemPerAccountPerMinute: 10,
   redeemPerIpPerMinute: 30,
+  previewPerIpPerMinute: 10,
 });
 
 function jsonResponse(status, body, extraHeaders = {}) {
@@ -216,12 +235,17 @@ function projectGiftcard(giftcard, counts, nowIso) {
 }
 
 // POST /v1/admin/giftcards
-// coins:        { kind:"coins", audience, title, note?, totalCodes,
+// coins:        { kind:"coins", audience?, title, note?, totalCodes,
 //                 amountUnits, claimStartAt?, claimWindowDays? }
-// subscription: { kind:"subscription", title, note?, totalCodes,
-//                 plan, nodeId, claimStartAt?, claimWindowDays? }
-// Audience for subscription is fixed registered (D-design); nodeId
-// is the Admin's explicit pick (C2, UI preselects autoIssuance).
+// subscription: { kind:"subscription", audience?, title, note?,
+//                 totalCodes, plan, nodeId, claimStartAt?,
+//                 claimWindowDays? }
+// Audience domain is unified for both kinds (migration 0022):
+// registered/unregistered/all by account created_at vs
+// claim_start_at (C3). Omitted audience keeps the pre-0022
+// per-kind default (coins all, subscription registered) so old
+// clients do not silently widen. nodeId is the Admin's explicit
+// pick (C2, UI preselects autoIssuance).
 export async function handleCreateGiftcard(request, env, options) {
   if (request.method !== "POST") return jsonError(405, "method_not_allowed", "method not allowed");
   const auth = await adminWriteAuth(request, env, options);
@@ -268,13 +292,16 @@ export async function handleCreateGiftcard(request, env, options) {
   }
   const claimEndAt = new Date(Date.parse(claimStartAt) + claimWindowDays * DAY_MS).toISOString();
 
-  let audience;
+  const audience = parsed.audience
+    ?? (kind === "coins" ? "all" : "registered");
+  if (!["registered", "unregistered", "all"].includes(audience)) {
+    return jsonError(400, "invalid_body",
+      "audience must be registered/unregistered/all");
+  }
   let nodeId = null;
   let spec;
   if (kind === "coins") {
-    audience = parsed.audience ?? "all";
-    if (!["registered", "unregistered", "all"].includes(audience)
-        || parsed.plan !== undefined || parsed.nodeId !== undefined
+    if (parsed.plan !== undefined || parsed.nodeId !== undefined
         || !Number.isSafeInteger(parsed.amountUnits) || parsed.amountUnits <= 0
         || parsed.amountUnits * totalCodes > GIFTCARD_LIMITS.maxCoinsTotalPerBatch) {
       return jsonError(400, "invalid_body",
@@ -286,10 +313,6 @@ export async function handleCreateGiftcard(request, env, options) {
       expiryDays: GIFTCARD_LIMITS.coinsExpiryDays,
     };
   } else {
-    audience = "registered";
-    if (parsed.audience !== undefined && parsed.audience !== "registered") {
-      return jsonError(400, "invalid_body", "subscription audience is fixed at registered");
-    }
     const plan = GIFTCARD_SUBSCRIPTION_PLANS[parsed.plan];
     if (!plan || parsed.amountUnits !== undefined
         || typeof parsed.nodeId !== "string" || !NODE_PATTERN.test(parsed.nodeId)
@@ -713,14 +736,76 @@ async function redeemResult(env, gate, redemptionRef, nowMs, replayed) {
   return jsonResponse(status, body, replayed ? { "idempotency-replayed": "true" } : {});
 }
 
+// POST /v1/giftcard/preview { code }
+// Unauthenticated face-value preview for the claim page; see the
+// evaluation note at the top of this file. The client IP arrives
+// as x-flylink-client-ip, set by the BFF from its trusted-proxy
+// resolution and forwarded by the relay only on this route kind
+// (ingress-key checked); cf-connecting-ip is the direct-Worker
+// fallback. The raw IP is hashed before it reaches D1. When no
+// IP is available the limiter keys on a shared bucket rather
+// than skipping, so the endpoint never runs unlimited.
+export async function handlePreviewGiftcard(request, env, options) {
+  if (request.method !== "POST") return jsonError(405, "method_not_allowed", "method not allowed");
+  const gated = await resolveGate(env);
+  if (gated.response) return gated.response;
+  const nowMs = nowMsOf(options);
+  const forwardedIp = request.headers.get("x-flylink-client-ip") ?? "";
+  const directIp = request.headers.get("cf-connecting-ip") ?? "";
+  const ip = [forwardedIp, directIp].find(
+    (value) => typeof value === "string" && value.length > 0
+      && value.length <= 45 && !/\s/.test(value)) ?? "";
+  const limited = await rateLimitOr429(env.CONTROL_DB, gated.gate, {
+    scope: "giftcard_preview:ip",
+    subjectRef: ip ? (await sha256Hex(ip)).slice(0, 32) : "no-ip",
+    limit: RATE_LIMITS.previewPerIpPerMinute,
+    nowMs,
+  });
+  if (limited) return limited;
+  const parsed = await readJsonBody(request);
+  if (!parsed || !exactKeys(parsed, ["code"], ["code"])
+      || typeof parsed.code !== "string") {
+    return genericRedeemError();
+  }
+  const code = parsed.code.trim();
+  if (!CODE_PATTERN.test(code)) return genericRedeemError();
+  const at = new Date(nowMs).toISOString();
+  const preview = await new GiftcardRepository(env.CONTROL_DB)
+    .findPreviewByDigest(await sha256Hex(code), at);
+  if (!preview) return genericRedeemError();
+  const face = preview.kind === "coins"
+    ? {
+      amountUnits: preview.spec.amountUnits,
+      expiryDays: preview.spec.expiryDays,
+    }
+    : {
+      plan: preview.spec.plan,
+      monthlyTrafficGb: preview.spec.monthlyTrafficGb,
+      durationDays: preview.spec.durationDays,
+    };
+  return jsonResponse(200, {
+    preview: {
+      kind: preview.kind,
+      audience: preview.audience,
+      title: preview.title,
+      claimEndAt: preview.claimEndAt,
+      ...face,
+    },
+  });
+}
+
 export function isGiftcardPath(pathname) {
-  return pathname === "/v1/me/giftcard/redeem"
+  return pathname === "/v1/giftcard/preview"
+    || pathname === "/v1/me/giftcard/redeem"
     || pathname === "/v1/admin/giftcards"
     || pathname.startsWith("/v1/admin/giftcards/");
 }
 
 export async function handleGiftcardRequest(request, env, options) {
   const { pathname } = new URL(request.url);
+  if (pathname === "/v1/giftcard/preview") {
+    return handlePreviewGiftcard(request, env, options);
+  }
   if (pathname === "/v1/me/giftcard/redeem") {
     return handleRedeemGiftcard(request, env, options);
   }

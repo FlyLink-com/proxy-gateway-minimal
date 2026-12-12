@@ -168,3 +168,66 @@ test("relay handler rejects giftcard non-whitelist, wrong method, missing ingres
   }
   assert.equal(calls, 0);
 });
+
+test("relay giftcard preview: ingress required, only client IP forwards, retry-after passes", async () => {
+  assert.deepEqual(resolveRelayMoneyRoute("/api/write/v1/giftcard/preview"), {
+    workerPath: "/v1/giftcard/preview", kind: "giftcard_preview", method: "POST",
+  });
+  assert.equal(
+    resolveRelayMoneyRoute("/api/write/v1/giftcard/preview", "?x=1"), null);
+  const headers = relayForwardHeaders("giftcard_preview", {
+    authorization: BEARER,
+    cookie: "session=browser",
+    "idempotency-key": "giftcard-key-0000000001",
+    "x-flylink-client-ip": "203.0.113.7",
+  });
+  assert.equal(headers.authorization, undefined);
+  assert.equal(headers.cookie, undefined);
+  assert.equal(headers["idempotency-key"], undefined);
+  assert.equal(headers["x-flylink-client-ip"], "203.0.113.7");
+  // Malformed client IP never forwards.
+  assert.equal(relayForwardHeaders("giftcard_preview", {
+    "x-flylink-client-ip": "not an ip",
+  })["x-flylink-client-ip"], undefined);
+
+  const seen = [];
+  const handler = createRelayMoneyHandler({
+    env,
+    fetchImpl: async (url, init) => {
+      seen.push({ url: String(url), init });
+      return Response.json(
+        { error: { code: "rate_limited", message: "rate limit exceeded" } },
+        { status: 429, headers: { "retry-after": "60" } });
+    },
+  });
+  const base = "https://relay.example.invalid";
+  const res = await handler(new Request(`${base}/api/write/v1/giftcard/preview`, {
+    method: "POST",
+    headers: {
+      "x-flylink-ingress-key": env.AGENT_FRONT_SECRET,
+      authorization: BEARER,
+      cookie: "session=browser",
+      "x-flylink-client-ip": "203.0.113.7",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ code: "D".repeat(32) }),
+  }));
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get("retry-after"), "60");
+  assert.equal(seen[0].url, "https://worker.example.invalid/v1/giftcard/preview");
+  assert.equal(seen[0].init.headers.authorization, undefined);
+  assert.equal(seen[0].init.headers.cookie, undefined);
+  assert.equal(seen[0].init.headers["x-flylink-client-ip"], "203.0.113.7");
+  assert.equal(seen[0].init.headers["x-flylink-ingress-key"], undefined);
+
+  // Browser-direct (no BFF ingress key) and wrong method reject.
+  for (const [init, expected] of [
+    [{ method: "POST", headers: { "content-type": "application/json" }, body: "{}" }, 401],
+    [{ method: "GET", headers: { "x-flylink-ingress-key": env.AGENT_FRONT_SECRET } }, 404],
+  ]) {
+    const rejected = await handler(
+      new Request(`${base}/api/write/v1/giftcard/preview`, init));
+    assert.equal(rejected.status, expected);
+  }
+  assert.equal(seen.length, 1);
+});

@@ -18,10 +18,11 @@
 // - C2 node_id is explicit on the batch (Admin picks at creation,
 //   UI preselects the autoIssuance node); required for subscription
 //   batches, forbidden for coins batches.
-// - C3 coins audience compares account created_at with the batch
-//   claim_start_at: 'registered' = created before the window opens,
-//   'unregistered' = created at/after it opens, 'all' = either.
-//   Subscription batches are registered-only with no time compare.
+// - C3 audience (both kinds since migration 0022) compares account
+//   created_at with the batch claim_start_at: 'registered' =
+//   created before the window opens, 'unregistered' = created
+//   at/after it opens, 'all' = either. Admin UI labels map
+//   new=unregistered, old=registered, all=all.
 // - C4 plaintext codes never reach this layer: callers pass only the
 //   SHA-256 digest and a short prefix; insertCodes rejects any object
 //   carrying a plaintext-looking field.
@@ -267,17 +268,14 @@ export class GiftcardRepository {
         `totalCodes must be an integer between 1 and ${GIFTCARD_LIMITS.maxCodesPerBatch}`,
       );
     }
+    if (!["registered", "unregistered", "all"].includes(audience)) {
+      throw new TypeError("giftcard audience must be registered/unregistered/all");
+    }
     if (kind === "subscription") {
       requireString(nodeId, "nodeId");
-      if (audience !== "registered") {
-        throw new TypeError("subscription giftcard audience is fixed at 'registered'");
-      }
     } else if (kind === "coins") {
       if (nodeId !== null) {
         throw new TypeError("coins giftcard nodeId must be null");
-      }
-      if (!["registered", "unregistered", "all"].includes(audience)) {
-        throw new TypeError("coins giftcard audience must be registered/unregistered/all");
       }
     }
     if (!(claimEndAt > claimStartAt)) {
@@ -574,6 +572,38 @@ export class GiftcardRepository {
     return row ? toCode(row) : null;
   }
 
+  // Face-value preview lookup for the unauthenticated claim page.
+  // Only a code that could be claimed right now previews (batch
+  // active, claim window contains `at`, code unclaimed); every
+  // other state returns null so the route answers one generic
+  // error and reveals neither existence nor claimed/audience state
+  // for ineligible codes. Projection is the card face only: no
+  // refs, node, totals, remaining counts or claimant data.
+  async findPreviewByDigest(codeDigest, at) {
+    requireString(codeDigest, "codeDigest");
+    requireString(at, "at");
+    const row = await this.db
+      .prepare(
+        `SELECT g.kind, g.audience, g.title, g.spec_json, g.claim_end_at
+           FROM platform_giftcard_codes c
+           JOIN platform_giftcards g ON g.giftcard_ref = c.giftcard_ref
+          WHERE c.code_digest = ?
+            AND c.status = 'unclaimed'
+            AND g.status = 'active'
+            AND g.claim_start_at <= ? AND ? < g.claim_end_at`,
+      )
+      .bind(codeDigest, at, at)
+      .first();
+    if (!row) return null;
+    return {
+      kind: row.kind,
+      audience: row.audience,
+      title: row.title,
+      spec: JSON.parse(row.spec_json),
+      claimEndAt: row.claim_end_at,
+    };
+  }
+
   // Claim CAS: write the durable pending intent and flip the code to
   // claimed in one atomic batch. Every eligibility rule is re-checked
   // inside the INSERT ... SELECT (stored batch status active, claim
@@ -619,8 +649,7 @@ export class GiftcardRepository {
               AND g.claim_start_at <= ? AND ? < g.claim_end_at
               AND a.status = 'active'
               AND (
-                g.kind = 'subscription'
-                OR g.audience = 'all'
+                g.audience = 'all'
                 OR (g.audience = 'registered' AND a.created_at < g.claim_start_at)
                 OR (g.audience = 'unregistered' AND a.created_at >= g.claim_start_at)
               )

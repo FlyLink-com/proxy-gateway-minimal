@@ -38,6 +38,15 @@
 // Admin reads (list/detail) do not ride this proxy: the Admin
 // frontend calls relay /api/admin/giftcards[/:ref], which the relay
 // Admin handler rewrites to Worker /v1/admin/giftcards[/:ref].
+// Face-value preview (POST /api/write/v1/giftcard/preview, body
+// { code }) is the one unauthenticated entry: kind
+// "giftcard_preview", no Bearer/idempotency/cookie forwarded, the
+// BFF-resolved client IP rides as x-flylink-client-ip (set here
+// from trusted-proxy resolution, never copied from a browser
+// header) so the Worker's per-IP preview limiter keys on the
+// real client. It shares the money flag + ingress key with
+// redeem, so it stays absent while the domain is closed; the
+// Worker additionally applies its default-off giftcard gate.
 //
 // Support Center (FL-SUPPORT-CENTER-002, B-05): the three Admin
 // Support writes ride this proxy as an independent kind
@@ -84,6 +93,9 @@ export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
   "/api/write/v1/me/giftcard/redeem": Object.freeze({
     kind: "user_write", method: "POST", fields: ["code"],
     optionalFields: ["channel"],
+  }),
+  "/api/write/v1/giftcard/preview": Object.freeze({
+    kind: "giftcard_preview", method: "POST", fields: ["code"],
   }),
   "/api/write/v1/admin/user-commerce/settlement-rate": Object.freeze({
     kind: "admin_write", method: "PUT", fields: ["ratePercent", "effectiveAt"],
@@ -303,13 +315,13 @@ function validGiftcardBody(route, parsed) {
   if (parsed.claimStartAt !== undefined
       && (typeof parsed.claimStartAt !== "string"
         || !Number.isFinite(Date.parse(parsed.claimStartAt)))) return false;
+  // Audience domain unified for both kinds (migration 0022).
+  if (parsed.audience !== undefined
+      && !["registered", "unregistered", "all"].includes(parsed.audience)) return false;
   if (parsed.kind === "coins") {
-    if (parsed.audience !== undefined
-        && !["registered", "unregistered", "all"].includes(parsed.audience)) return false;
     if (parsed.plan !== undefined || parsed.nodeId !== undefined) return false;
     return Number.isSafeInteger(parsed.amountUnits) && parsed.amountUnits > 0;
   }
-  if (parsed.audience !== undefined && parsed.audience !== "registered") return false;
   if (parsed.amountUnits !== undefined) return false;
   return text(parsed.plan, 128)
     && typeof parsed.nodeId === "string"
@@ -319,6 +331,7 @@ function validGiftcardBody(route, parsed) {
 export function createPortalWriteProxyHandler({
   env = process.env,
   fetchImpl = fetch,
+  resolveClientIpFn = null,
 } = {}) {
   return async function portalWriteProxyHandler(req, res) {
     const url = new URL(req.url || "/", "http://127.0.0.1");
@@ -391,6 +404,17 @@ export function createPortalWriteProxyHandler({
         }
         upstreamHeaders.authorization = authorization;
         upstreamHeaders["idempotency-key"] = idempotencyKey;
+      } else if (route.kind === "giftcard_preview") {
+        // Unauthenticated preview: forward no Bearer, cookie or
+        // idempotency key. Only the BFF-resolved client IP rides
+        // along (for the Worker per-IP limiter); a browser-sent
+        // x-flylink-client-ip is never copied.
+        const clientIp = typeof resolveClientIpFn === "function"
+          ? resolveClientIpFn(req) : "";
+        if (typeof clientIp === "string" && clientIp.length > 0
+            && clientIp.length <= 45 && !/\s/.test(clientIp)) {
+          upstreamHeaders["x-flylink-client-ip"] = clientIp;
+        }
       } else if (route.kind === "admin_write") {
         const authorization = req.headers?.authorization || "";
         if (!/^Bearer [A-Za-z0-9._-]+$/.test(authorization)) {
@@ -456,6 +480,18 @@ export function createPortalWriteProxyHandler({
         for (const key of [...route.fields, ...(route.optionalFields ?? [])]) {
           if (parsed[key] !== undefined) upstreamBody[key] = parsed[key];
         }
+      } else if (route.kind === "giftcard_preview") {
+        // Same generic surface as the Worker: malformed shape is
+        // indistinguishable from an unknown/ineligible code.
+        if (Object.keys(parsed).length !== 1
+            || typeof parsed.code !== "string"
+            || !/^[A-Za-z0-9_-]{32}$/.test(parsed.code.trim())) {
+          sendJson(res, 400, {
+            error: { code: "giftcard_code_invalid", message: "code is invalid or expired" },
+          });
+          return;
+        }
+        upstreamBody = { code: parsed.code.trim() };
       } else if (Array.isArray(route.fields)) {
         const keys = Object.keys(parsed);
         const optional = route.optionalFields ?? [];

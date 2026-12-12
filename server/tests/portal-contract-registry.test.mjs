@@ -42,9 +42,11 @@ test("registry writes match the write proxy routes and visibility", () => {
     const route = PORTAL_WRITE_PROXY_ROUTES[write.path];
     assert.equal(route.method, write.method, write.path);
     assert.equal(
-      route.kind, write.visibility === "admin" ? "admin_write" : "user_write",
+      route.kind,
+      write.visibility === "admin" ? "admin_write"
+        : write.visibility === "public" ? "giftcard_preview" : "user_write",
       write.path);
-    if (write.visibility === "user") {
+    if (write.visibility === "user" || write.visibility === "public") {
       assert.equal(write.path.includes("/admin/"), false, write.path);
     }
   }
@@ -98,4 +100,11 @@ test("registry writePatterns match the giftcard_write routes (independent kind, 
   assert.deepEqual(redeem, {
     path: "/api/write/v1/me/giftcard/redeem", method: "POST", visibility: "user",
   });
+  // Face-value preview is the one public (unauthenticated) write.
+  const preview = registry.writes.find((w) => w.path === "/api/write/v1/giftcard/preview");
+  assert.deepEqual(preview, {
+    path: "/api/write/v1/giftcard/preview", method: "POST", visibility: "public",
+  });
+  assert.equal(
+    registry.writes.filter((w) => w.visibility === "public").length, 1);
 });
