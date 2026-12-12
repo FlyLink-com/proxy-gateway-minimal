@@ -454,7 +454,7 @@ export class SupportTicketRepository {
     return row && row.t !== null ? Number(row.t) : null;
   }
 
-  async listUserTickets({ accountId, status, cursor, limit }) {
+  async listUserTickets({ accountId, status, category, q, cursor, limit }) {
     let cursorMs = null;
     let cursorId = null;
     if (cursor) {
@@ -462,20 +462,42 @@ export class SupportTicketRepository {
       cursorMs = Date.parse(decoded.createdAt);
       cursorId = decoded.id;
     }
-    const columns = ticketColumns(await this.hasUpgradeColumns());
+    // Own tickets only (account_id predicate always present); optional
+    // status/category filters and q = id/title substring search. Before
+    // 0023 the title column does not exist, so q searches the id only
+    // (same pre-0023 degradation as the Admin list).
+    const hasUpgrade = await this.hasUpgradeColumns();
+    const filters = ["account_id = ?"];
+    const values = [accountId];
+    if (status) {
+      filters.push("status = ?");
+      values.push(status);
+    }
+    if (category) {
+      filters.push("category = ?");
+      values.push(category);
+    }
+    if (q) {
+      const like = `%${q.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+      if (hasUpgrade) {
+        filters.push("(id LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')");
+        values.push(like, like);
+      } else {
+        filters.push("id LIKE ? ESCAPE '\\'");
+        values.push(like);
+      }
+    }
     const rows = await this.db
       .prepare(
-        `SELECT ${columns} FROM platform_support_tickets ` +
-          "WHERE account_id = ?" +
-          (status ? " AND status = ?" : "") +
+        `SELECT ${ticketColumns(hasUpgrade)} FROM platform_support_tickets ` +
+          `WHERE ${filters.join(" AND ")}` +
           (cursorMs !== null
             ? " AND (created_at_ms < ? OR (created_at_ms = ? AND id < ?))"
             : "") +
           " ORDER BY created_at_ms DESC, id DESC LIMIT ?",
       )
       .bind(
-        accountId,
-        ...(status ? [status] : []),
+        ...values,
         ...(cursorMs !== null ? [cursorMs, cursorMs, cursorId] : []),
         limit + 1,
       )

@@ -127,8 +127,8 @@ test("app without ingress key does not mount BFF (auth gate answers)", async () 
   }
 });
 
-test("whitelist mirrors the full Worker read surface (17 fixed + 6 ref routes)", async () => {
-  assert.equal(PORTAL_READ_PROXY_PATHS.length, 17);
+test("whitelist mirrors the full Worker read surface (18 fixed + 7 ref routes)", async () => {
+  assert.equal(PORTAL_READ_PROXY_PATHS.length, 18);
   for (const path of [
     "/api/read/v1/me/wallet/ledger",
     "/api/read/v1/catalog/offers",
@@ -151,6 +151,9 @@ test("whitelist mirrors the full Worker read surface (17 fixed + 6 ref routes)",
     "/api/read/v1/admin/support/tickets",
     "/api/read/v1/admin/support/tickets/supt_abc123",
     "/api/read/v1/admin/support/tickets/supt_abc123/events",
+    // Support Center user reads (list filters status/category/q).
+    "/api/read/v1/me/support-requests",
+    "/api/read/v1/me/support-requests/supt_abc123",
   ]) {
     assert.equal(isPortalReadProxyPath(path), true, path);
   }

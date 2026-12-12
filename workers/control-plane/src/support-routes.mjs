@@ -2,7 +2,9 @@
 //
 // User surface (Worker /v1/me/support-requests/*):
 //   POST /v1/me/support-requests                 create (201 / replay 200)
-//   GET  /v1/me/support-requests                 my list (keyset, DESC)
+//   GET  /v1/me/support-requests                 my list (keyset, DESC;
+//                                               filters: status, category;
+//                                               q = id/title search)
 //   GET  /v1/me/support-requests/:id             my detail + timeline
 //   POST /v1/me/support-requests/:id/messages    append (201 / replay 200)
 //   POST /v1/me/support-requests/:id/attachments v1 NOT opened -> index 404
@@ -456,10 +458,21 @@ export async function handleListMySupportRequests(request, env, options) {
   const auth = await authenticatePortalAccount(request, env, options);
   if (auth.response) return auth.response;
   const url = new URL(request.url);
-  const unknown = checkUnknownQuery(url, ["status", "limit", "cursor"]);
+  const unknown = checkUnknownQuery(url, ["status", "category", "q", "limit", "cursor"]);
   if (unknown) return jsonError(400, "validation_error", `unknown query parameter: ${unknown}`);
   const status = parseStatusQuery(url.searchParams.get("status"));
   if (status === undefined) return jsonError(400, "validation_error", "status is invalid");
+  const category = url.searchParams.get("category");
+  if (category !== null && !SUPPORT_CATEGORIES.includes(category)) {
+    return jsonError(400, "validation_error", "category is invalid");
+  }
+  // Search own tickets by id / title substring (same q contract as the
+  // Admin list). 1-100 chars after trim, no control characters.
+  const qRaw = url.searchParams.get("q");
+  const q = qRaw === null ? null : qRaw.trim();
+  if (q !== null && (q.length < 1 || [...q].length > 100 || /[\u0000-\u001f\u007f]/.test(q))) {
+    return jsonError(400, "validation_error", "q is invalid");
+  }
   const limit = parseLimit(url.searchParams.get("limit"));
   if (limit === null) return jsonError(400, "validation_error", "limit is invalid");
   const repo = new SupportTicketRepository(env.CONTROL_DB);
@@ -468,6 +481,8 @@ export async function handleListMySupportRequests(request, env, options) {
     page = await repo.listUserTickets({
       accountId: auth.account.id,
       status,
+      category,
+      q,
       cursor: url.searchParams.get("cursor"),
       limit,
     });

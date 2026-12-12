@@ -1283,6 +1283,69 @@ test("admin list: category/status/urgency/platform filters and q id/title search
   assert.equal(resolveRelayMoneyRoute("/api/read/v1/admin/support/tickets?platform=linux"), null);
 });
 
+test("user list filters: status/category/q hit own tickets only; bad values 400", async () => {
+  const mine = await createUpgradeTicket(USER_JWT(), {
+    category: "account_security",
+    title: "用户列表筛选唯一标题甲",
+    message: "用户列表筛选测试的创建消息内容。",
+  });
+  assert.equal(mine.status, 201, JSON.stringify(mine.json));
+  const other = await createUpgradeTicket(USER2_JWT(), {
+    category: "account_security",
+    title: "用户列表筛选唯一标题甲",
+    message: "其他用户的同标题工单不应被搜到。",
+  });
+  assert.equal(other.status, 201, JSON.stringify(other.json));
+
+  const list = async (query, jwt = USER_JWT()) =>
+    call(handleListMySupportRequests, req(`/v1/me/support-requests?${query}`, { jwt }));
+
+  const byAll = await list(
+    `status=OPEN&category=account_security&q=${encodeURIComponent("唯一标题甲")}&limit=100`,
+  );
+  assert.equal(byAll.status, 200, JSON.stringify(byAll.json));
+  assert.deepEqual(byAll.json.items.map((item) => item.id), [mine.json.request.id]);
+
+  const byCategory = await list("category=account_security&limit=100");
+  assert.ok(byCategory.json.items.some((item) => item.id === mine.json.request.id));
+  assert.ok(byCategory.json.items.every((item) => item.category === "account_security"));
+
+  const byId = await list(`q=${encodeURIComponent(mine.json.request.id.slice(0, 12))}&limit=100`);
+  assert.ok(byId.json.items.some((item) => item.id === mine.json.request.id));
+
+  const wildcard = await list(`q=${encodeURIComponent("%")}&limit=100`);
+  assert.equal(wildcard.json.items.length, 0);
+
+  for (const bad of ["category=bogus", "status=BOGUS", "q=", `q=${"x".repeat(101)}`, "urgency=urgent"]) {
+    const res = await list(bad);
+    assert.equal(res.status, 400, bad);
+  }
+
+  // Relay allowlist mirrors the user list/detail query keys on both
+  // entry prefixes; Admin-only keys stay rejected on the user list.
+  assert.deepEqual(
+    resolveRelayMoneyRoute(
+      "/api/read/v1/me/support-requests?q=abc&category=other&status=OPEN&limit=20",
+    ),
+    {
+      workerPath: "/v1/me/support-requests?status=OPEN&category=other&q=abc&limit=20",
+      kind: "support_read",
+      method: "GET",
+    },
+  );
+  assert.deepEqual(
+    resolveRelayMoneyRoute("/api/me/support-requests/supt_abc123?limit=5"),
+    {
+      workerPath: "/v1/me/support-requests/supt_abc123?limit=5",
+      kind: "support_read",
+      method: "GET",
+    },
+  );
+  assert.equal(resolveRelayMoneyRoute("/api/read/v1/me/support-requests?urgency=urgent"), null);
+  assert.equal(resolveRelayMoneyRoute("/api/me/support-requests?category=bogus"), null);
+  assert.equal(resolveRelayMoneyRoute("/api/me/support-requests/supt_abc123?status=OPEN"), null);
+});
+
 test("pre-0023 schema: new code reads/writes old shape, non-default fields fail closed 503", async (t) => {
   // Fresh database with 0023 columns dropped again = the production
   // shape before the migration is applied. New Worker code must not

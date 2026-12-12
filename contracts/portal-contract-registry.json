@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": "2026-12-12-w003",
+  "contractVersion": "2026-12-12-w004",
   "authority": "FlyLink-com/proxy-gateway-minimal (this file)",
   "note": "Single contract registry for Portal BFF surfaces. Server routes are authoritative; Web/Mobile proxy allowlists and client mappings must be subsets of the user-visible entries here. Admin entries must never appear in a user-end allowlist. Shape changes bump contractVersion.",
   "reads": [
@@ -20,7 +20,8 @@
     "/api/read/v1/me/usage",
     "/api/read/v1/me/subscription/requests",
     "/api/read/v1/recharge/offers",
-    "/api/read/v1/admin/support/tickets"
+    "/api/read/v1/admin/support/tickets",
+    "/api/read/v1/me/support-requests"
   ],
   "readPatterns": [
     "/api/read/v1/catalog/offers/{ref}",
@@ -28,7 +29,8 @@
     "/api/read/v1/me/recharge/orders/{ref}",
     "/api/read/v1/me/deferred/transitions/{ref}",
     "/api/read/v1/admin/support/tickets/{ref}",
-    "/api/read/v1/admin/support/tickets/{ref}/events"
+    "/api/read/v1/admin/support/tickets/{ref}/events",
+    "/api/read/v1/me/support-requests/{ref}"
   ],
   "writes": [
     { "path": "/api/write/v1/me/checkout/quote", "method": "POST", "visibility": "user" },
