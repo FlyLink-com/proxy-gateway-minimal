@@ -6,7 +6,7 @@
 //   GET /api/admin/platform/accounts | entitlements
 //   GET /api/admin/platform/subscription-usage-monitor
 //   GET /api/admin/platform/traffic-collector-status
-//   GET /api/admin/platform/user-monitor/growth | accounts
+//   GET /api/admin/platform/user-monitor/growth | accounts | registrations
 //   GET /api/admin/platform/user-monitor/accounts/:id/coins | traffic
 //   GET /api/admin/platform/user-monitor/usage-ledger-summary
 //   GET /api/admin/user-commerce/orders | ledger | share-users | settlement
@@ -25,6 +25,9 @@ import {
   parseLimit, queryObject, requireAdmin, safeAdd, safeCount,
 } from "./admin-backend-shared.mjs";
 import { handleAdminDistribution } from "./admin-distribution-routes.mjs";
+import {
+  EMAIL_DISPLAY_FALLBACK, maskEmail,
+} from "../../../server/services/platform/email-masking.mjs";
 
 const DAY_MS = 86400000;
 const REF = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -457,6 +460,134 @@ async function userMonitorGrowth(db, url, options) {
   const { from, to } = parseRange(query);
   const body = await growthBody(db, from, to);
   return jsonResponse(200, envelope(options, body));
+}
+
+// Registration detail drill-down (Group R): share = self-service
+// registrations with a referral attribution binding
+// (platform_referral_bindings.referrer_id NOT NULL), organic = the
+// rest of the same population growth counts as registeredCount
+// (metadata registrationSource = 'self_service_portal'), so
+// share + organic = registeredCount for any window. Emails leave
+// only masked (server email-masking口径: first two local chars +
+// ***@domain); a missing/invalid account email is null (the client
+// counts those as 未记录), a missing referrer email is the literal
+// 未记录邮箱 link label. When the bindings table is absent the
+// split cannot be known: fail closed with attribution
+// "unavailable" and an empty set, never a fabricated split.
+const REGISTRATION_KINDS = new Set(["share", "organic"]);
+const MISSING_LINK_LABEL = "未记录邮箱";
+const MAX_REGISTRATION_ACCOUNTS = 80;
+const MAX_REGISTRATION_LINKS = 40;
+
+function maskedEmailOrNull(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const masked = maskEmail(value);
+  return masked === EMAIL_DISPLAY_FALLBACK ? null : masked;
+}
+
+function registrationEmail(metadata) {
+  return maskedEmailOrNull(metadata.loginRef)
+    ?? maskedEmailOrNull(metadata.displayRef);
+}
+
+async function userMonitorRegistrations(db, url, options) {
+  const query = queryObject(url, new Set(["from", "to", "kind", "day"]));
+  const { from, to } = parseRange(query);
+  const kind = query.kind;
+  if (!REGISTRATION_KINDS.has(kind)) fail(400, "invalid_query");
+  let effFrom = from;
+  let effTo = to;
+  if (query.day !== undefined) {
+    const day = parseIsoQuery(query.day);
+    if (!day.endsWith("T00:00:00.000Z") || !utcDayList(from, to).includes(day)) {
+      fail(400, "invalid_query");
+    }
+    const dayEnd = new Date(Date.parse(day) + DAY_MS).toISOString();
+    effFrom = from > day ? from : day;
+    effTo = to < dayEnd ? to : dayEnd;
+  }
+  const attributionSql = kind === "share"
+    ? "b.referrer_id IS NOT NULL"
+    : "b.referrer_id IS NULL";
+  // The referrer join is LEFT and on the accounts primary key, so it
+  // never multiplies population rows; total/accounts/links share it.
+  const populationSql = `
+      FROM platform_accounts a
+      LEFT JOIN platform_referral_bindings b ON b.account_id = a.id
+      LEFT JOIN platform_accounts r ON r.id = b.referrer_id
+     WHERE a.created_at >= ? AND a.created_at < ?
+       AND json_valid(a.metadata_json)
+       AND json_extract(a.metadata_json, '$.registrationSource')
+             = 'self_service_portal'
+       AND ${attributionSql}`;
+  let totalRow;
+  let accountRows;
+  let linkRows = [];
+  try {
+    totalRow = await first(db, `SELECT COUNT(*) AS total ${populationSql}`,
+      effFrom, effTo);
+    accountRows = await all(db, `
+      SELECT a.id, a.created_at, a.metadata_json,
+             r.metadata_json AS referrer_metadata_json
+        ${populationSql}
+       ORDER BY a.created_at DESC, a.id DESC
+       LIMIT ${MAX_REGISTRATION_ACCOUNTS + 1}`, effFrom, effTo);
+    if (kind === "share") {
+      linkRows = await all(db, `
+        SELECT b.referrer_id, r.metadata_json AS referrer_metadata_json,
+               COUNT(*) AS count
+          ${populationSql}
+         GROUP BY b.referrer_id`, effFrom, effTo);
+    }
+  } catch (error) {
+    if (error instanceof AdminRouteError) throw error;
+    if (/no such table: platform_referral_bindings/.test(String(error?.message ?? error))) {
+      return jsonResponse(200, envelope(options, {
+        kind, from: effFrom, to: effTo, attribution: "unavailable",
+        total: 0, truncated: false, links: [], accounts: [],
+      }));
+    }
+    throw error;
+  }
+  const total = safeCount(totalRow?.total ?? 0);
+  const accountsTruncated = accountRows.length > MAX_REGISTRATION_ACCOUNTS;
+  const accounts = accountRows.slice(0, MAX_REGISTRATION_ACCOUNTS).map((row) => {
+    const createdAt = canonicalIsoOrFail(row.created_at);
+    if (createdAt < effFrom || createdAt >= effTo) fail(503, "source_unavailable");
+    let linkLabel = null;
+    if (kind === "share") {
+      const referrer = metadataOf({ metadata_json: row.referrer_metadata_json });
+      linkLabel = registrationEmail(referrer) ?? MISSING_LINK_LABEL;
+    }
+    return {
+      email: registrationEmail(metadataOf(row)),
+      createdAt,
+      linkLabel,
+    };
+  });
+  // Aggregate per-referrer counts by masked label: distinct referrers
+  // can mask to the same label, and the client requires the link
+  // counts to sum to total when not truncated.
+  const byLabel = new Map();
+  for (const row of linkRows) {
+    const referrer = metadataOf({ metadata_json: row.referrer_metadata_json });
+    const label = registrationEmail(referrer) ?? MISSING_LINK_LABEL;
+    byLabel.set(label, safeAdd(byLabel.get(label) ?? 0, safeCount(row.count)));
+  }
+  const allLinks = [...byLabel.entries()]
+    .map(([label, count]) => ({ label, count }))
+    .sort((x, y) => y.count - x.count || (x.label < y.label ? -1 : 1));
+  const links = allLinks.slice(0, MAX_REGISTRATION_LINKS);
+  return jsonResponse(200, envelope(options, {
+    kind,
+    from: effFrom,
+    to: effTo,
+    attribution: "ready",
+    total,
+    truncated: accountsTruncated || allLinks.length > links.length,
+    links,
+    accounts,
+  }));
 }
 
 async function userMonitorAccounts(db, url, options) {
@@ -1094,6 +1225,7 @@ const READ_ROUTES = new Map([
   ["/api/admin/platform/traffic-collector-status", () => collectorStatus()],
   ["/api/admin/platform/user-monitor/growth", userMonitorGrowth],
   ["/api/admin/platform/user-monitor/accounts", userMonitorAccounts],
+  ["/api/admin/platform/user-monitor/registrations", userMonitorRegistrations],
   ["/api/admin/platform/user-monitor/usage-ledger-summary", usageLedgerSummary],
   ["/api/admin/user-commerce/orders", (db, url) => commerceOrders(db, url)],
   ["/api/admin/user-commerce/ledger", (db, url) => commerceLedger(db, url)],
