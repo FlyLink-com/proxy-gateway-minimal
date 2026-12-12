@@ -25,7 +25,7 @@ function token(claims = {}) {
 const fetcher = async () => new Response(JSON.stringify({ keys: [jwk] }), {
   headers: { "content-type": "application/json" },
 });
-function fakeDb({ bound = true, accountStatus = "active" } = {}) {
+function fakeDb({ bound = true, accountStatus = "active", metadataJson = null } = {}) {
   return {
     prepare(sql) {
       return {
@@ -42,7 +42,7 @@ function fakeDb({ bound = true, accountStatus = "active" } = {}) {
         },
         async first() {
           if (sql.includes("platform_accounts")) {
-            return { id: "acct-admin-1", status: accountStatus, created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" };
+            return { id: "acct-admin-1", status: accountStatus, metadata_json: metadataJson, created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" };
           }
           return null;
         },
@@ -101,4 +101,18 @@ test("money session requires fresh auth_time; stale authentication is forbidden"
 test("logout is stateless and configuration-gated", async () => {
   assert.equal((await logoutAdminSession(request(null, "POST"), env())).status, 200);
   assert.equal((await logoutAdminSession(request(null, "POST"), {})).status, 503);
+});
+
+test("support_agent never inherits wallet.write: no scope minted, money session refused", async () => {
+  resetCognitoJwksCacheForTests();
+  const agentEnv = env({ CONTROL_DB: fakeDb({
+    metadataJson: JSON.stringify({ support_role: "support_agent" }),
+  }) });
+  const res = await getAdminSession(request(token()), agentEnv, { fetcher });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(body.actor.scopes, []);
+  const money = await requireAdminMoneySession(request(token(), "POST"), agentEnv, { fetcher });
+  assert.equal(money.response.status, 403);
+  assert.equal((await money.response.json()).error.code, "admin_money_forbidden");
 });
