@@ -67,8 +67,12 @@ as remotely ready by this baseline. Do not create DO namespaces implicitly.
 The fixture migrations in `migrations/` are **not** the E4 production
 business schema and must not be applied remotely as part of this lane. The
 staging Wrangler config intentionally points its migration directory to
-`migrations-staging-explicit-only`, which is not supplied by this PR, to avoid
-accidental use of the local-only fixtures.
+`migrations-staging-explicit-only` to avoid accidental use of the local-only
+fixtures. That directory now exists (PR #1097, FL-SUPPORT-CENTER-002 B-03
+path A) and contains only the explicit-list migration
+`0015_support_requests_slice.sql` plus its README manifest; it has not been
+applied to Staging. Applying it is a Staging write and requires the B-02/B-03
+verification and approval first — config/manifest readiness is not approval.
 
 Future PRs: single-writer/epoch fail-closed gate; isolated D1 source schema
 alignment; delta runner; shadow-read instrumentation; and final separate
