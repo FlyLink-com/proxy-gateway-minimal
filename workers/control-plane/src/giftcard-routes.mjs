@@ -38,6 +38,7 @@
 
 import { authenticateAdmin, requireAdminMoneySession } from "./admin-auth.mjs";
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
+import { cycleUsageFromRollup } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { randomBase64Url, sha256Hex } from "./digests.mjs";
 import {
@@ -453,7 +454,7 @@ export async function handleListGiftcards(request, env, options) {
   return jsonResponse(200, { items });
 }
 
-async function redemptionUsage(db, giftcard, redemption) {
+async function redemptionUsage(db, giftcard, redemption, atIso) {
   if (giftcard.kind === "coins") {
     if (!redemption.lotRef) return null;
     const lot = await db.prepare(
@@ -480,14 +481,28 @@ async function redemptionUsage(db, giftcard, redemption) {
   ).bind(redemption.entitlementRef).first().catch(() => null);
   if (!entitlement) return null;
   // Unknown usage must not read as zero usage.
-  let usage = null;
+  let usedBytes = 0;
+  let lastObservedAt = null;
   let usageUnavailable = false;
   try {
-    usage = await db.prepare(
-      `SELECT COALESCE(SUM(MAX(0,total_bytes-cycle_baseline_total_bytes)),0) AS total_bytes,
-              MAX(last_observed_at) AS last_observed_at
+    const { results } = await db.prepare(
+      `SELECT upload_bytes, download_bytes, total_bytes, last_observed_at,
+              cycle_started_at, cycle_baseline_upload_bytes,
+              cycle_baseline_download_bytes, cycle_baseline_total_bytes
          FROM platform_usage_rollups WHERE entitlement_id=?`,
-    ).bind(redemption.entitlementRef).first();
+    ).bind(redemption.entitlementRef).all();
+    // Current-cycle usage only: stale-cycle rollups read as zero,
+    // inherited baselines are subtracted (cycleUsageFromRollup).
+    for (const row of results) {
+      usedBytes += cycleUsageFromRollup(row, {
+        plan: entitlement.plan,
+        validFrom: entitlement.valid_from,
+        validUntil: entitlement.valid_until,
+      }, atIso).totalBytes;
+      if (!lastObservedAt || row.last_observed_at > lastObservedAt) {
+        lastObservedAt = row.last_observed_at;
+      }
+    }
   } catch {
     usageUnavailable = true;
   }
@@ -498,9 +513,9 @@ async function redemptionUsage(db, giftcard, redemption) {
     validFrom: entitlement.valid_from,
     validUntil: entitlement.valid_until,
     trafficLimitBytes: entitlement.traffic_limit_bytes,
-    usedBytes: usageUnavailable ? null : Number(usage?.total_bytes ?? 0),
+    usedBytes: usageUnavailable ? null : usedBytes,
     usageUnavailable,
-    usageLastObservedAt: usage?.last_observed_at ?? null,
+    usageLastObservedAt: lastObservedAt,
   };
 }
 
@@ -524,7 +539,7 @@ export async function handleGetGiftcard(request, env, options, giftcardRef) {
       createdAt: redemption.createdAt,
       creditedAt: redemption.creditedAt,
       lastError: redemption.lastError,
-      usage: await redemptionUsage(env.CONTROL_DB, giftcard, redemption),
+      usage: await redemptionUsage(env.CONTROL_DB, giftcard, redemption, at),
     });
   }
   const events = await repo.listEventsByGiftcard(giftcardRef, { limit: 100 });
@@ -689,7 +704,7 @@ async function redeemResult(env, gate, redemptionRef, nowMs, replayed) {
     },
   };
   if (redemption.status === "credited" && giftcard) {
-    body.redemption.usage = await redemptionUsage(env.CONTROL_DB, giftcard, redemption);
+    body.redemption.usage = await redemptionUsage(env.CONTROL_DB, giftcard, redemption, new Date(nowMs).toISOString());
     if (giftcard.kind === "coins") {
       body.redemption.amountUnits = giftcard.spec.amountUnits;
     }
