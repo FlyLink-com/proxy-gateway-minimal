@@ -8,8 +8,12 @@
 // Bearer 值用拼接构造 (不在源码里写字面量)。
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createSign, generateKeyPairSync } from "node:crypto";
 import express from "express";
+import { rateLimit } from "express-rate-limit";
 import { adminPlatformRoutes } from "../routes/admin-platform.mjs";
+import { createAdminSessionGatewayMiddleware } from "../routes/admin-auth.mjs";
+import { resetAdminCognitoJwksCacheForTests } from "../services/platform/admin-cognito-verifier.mjs";
 import {
   createPortalReadProxyHandler,
   isPortalReadProxyPath,
@@ -47,6 +51,14 @@ async function buildApp(t, { testPrincipal, env = RELAY_ENV, upstream = null } =
   app.use(express.json());
   app.use((req, _res, next) => {
     if (testPrincipal !== undefined) req.adminPrincipal = testPrincipal;
+    // Simulate the session gateway's contract: it preserves the
+    // verified Cognito Bearer on req.adminCognitoAuthorization and
+    // replaces the Authorization header with the console token. The
+    // real gateway is covered by the integration test below.
+    if (req.headers.authorization) {
+      req.adminCognitoAuthorization = req.headers.authorization;
+      req.headers.authorization = ["Bearer", "test-console-token"].join(" ");
+    }
     next();
   });
   app.use(adminPlatformRoutes({ platform: {} }, {
@@ -283,4 +295,105 @@ test("admin-authorization mints the six support capabilities by role; wallet.wri
     },
     role: "viewer",
   }), null);
+});
+
+// B-05 regression: through the real session gateway, the support relay
+// must forward the original Cognito Admin Bearer (the Worker verifies
+// it against the Admin pool + cognito-admin binding), never the BWH
+// console token the gateway substitutes into the Authorization header.
+const GW_ISSUER = "https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_AdminPool";
+const GW_SUB = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+const gwKeyPair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const gwJwk = {
+  ...gwKeyPair.publicKey.export({ format: "jwk" }),
+  kid: "admin-key", kty: "RSA", use: "sig", alg: "RS256",
+};
+function gwToken() {
+  const nowS = Math.floor(Date.now() / 1000);
+  const b64 = (x) => Buffer.from(JSON.stringify(x)).toString("base64url");
+  const h = b64({ alg: "RS256", kid: "admin-key", typ: "JWT" });
+  const p = b64({
+    sub: GW_SUB, iss: GW_ISSUER, client_id: "adminclient123",
+    token_use: "access", auth_time: nowS - 60, iat: nowS - 60, exp: nowS + 900,
+  });
+  const sign = createSign("RSA-SHA256");
+  sign.update(`${h}.${p}`);
+  return `${h}.${p}.${sign.sign(gwKeyPair.privateKey).toString("base64url")}`;
+}
+
+async function buildGatewayApp(t, { adminAuth = null } = {}) {
+  const seen = [];
+  const app = express();
+  app.use(express.json());
+  // Rate-limit the test app like production mounts do (CodeQL
+  // js/missing-rate-limiting); the gateway performs authorization.
+  app.use(rateLimit({ windowMs: 60_000, limit: 100, standardHeaders: "draft-7", legacyHeaders: false }));
+  app.use("/api/admin", createAdminSessionGatewayMiddleware({
+    adminAuth,
+    consoleToken: "test-console-token",
+    adminCognitoEnv: {
+      COGNITO_ADMIN_ISSUER: GW_ISSUER,
+      COGNITO_ADMIN_CLIENT_IDS: "adminclient123",
+      COGNITO_ADMIN_SUBJECTS: GW_SUB,
+    },
+    adminCognitoFetch: async () => new Response(
+      JSON.stringify({ keys: [gwJwk] }),
+      { headers: { "content-type": "application/json" } },
+    ),
+  }));
+  app.use(adminPlatformRoutes({ platform: {} }, {
+    portalProxyEnv: RELAY_ENV,
+    portalProxyFetch: async (url, init) => {
+      seen.push({ url, init });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200, headers: { "content-type": "application/json" },
+      });
+    },
+  }));
+  const { server, baseUrl } = await listen(app);
+  t.after(() => server.close());
+  return { baseUrl, seen };
+}
+
+test("gateway integration: support relay forwards the Cognito Bearer, not the console token", async (t) => {
+  resetAdminCognitoJwksCacheForTests();
+  const { baseUrl, seen } = await buildGatewayApp(t);
+  const cognitoBearer = ["Bearer", gwToken()].join(" ");
+  const list = await get(baseUrl, "/api/admin/platform/support/tickets", { bearer: cognitoBearer });
+  assert.equal(list.status, 200);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].init.headers.authorization, cognitoBearer);
+  const reply = await fetch(`${baseUrl}/api/admin/platform/support/tickets/supt_abc123/messages`, {
+    method: "POST",
+    headers: {
+      authorization: cognitoBearer,
+      "content-type": "application/json",
+      "idempotency-key": "support-key-0000000002",
+    },
+    body: JSON.stringify({ message: "您好，已收到您的工单，正在处理中。" }),
+  });
+  assert.equal(reply.status, 200);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].init.headers.authorization, cognitoBearer);
+  assert.ok(!JSON.stringify(seen).includes("test-console-token"));
+});
+
+test("gateway integration: cookie-only session cannot relay support (no Cognito Bearer)", async (t) => {
+  resetAdminCognitoJwksCacheForTests();
+  const cookieSession = {
+    status: "active",
+    operatorRef: "op-cookie",
+    sessionRef: "sess-cookie",
+    issuedAt: "2026-12-11T00:00:00.000Z",
+    expiresAt: "2026-12-11T01:00:00.000Z",
+  };
+  const { baseUrl, seen } = await buildGatewayApp(t, {
+    adminAuth: { authenticateCookie: () => cookieSession },
+  });
+  const res = await fetch(`${baseUrl}/api/admin/platform/support/tickets`, {
+    headers: { cookie: "session=test-cookie" },
+  });
+  assert.equal(res.status, 401);
+  assert.deepEqual(await res.json(), { error: "admin_cognito_bearer_required" });
+  assert.equal(seen.length, 0, "console token is never relayed to the Worker");
 });

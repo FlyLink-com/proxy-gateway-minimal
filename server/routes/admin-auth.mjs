@@ -176,6 +176,14 @@ export function createAdminSessionGatewayMiddleware({
         session,
         role: cognitoSession ? "super_admin" : role,
       });
+      // Support Center relay (B-05): the Worker re-verifies the
+      // original Cognito Admin Bearer against the Admin pool and the
+      // cognito-admin binding, so the support relay must forward that
+      // token — never the console token substituted below. Keep the
+      // verified original on the request for that one consumer only;
+      // it is never logged or returned, and a cookie-only session
+      // leaves it unset so the relay fails closed.
+      if (cognitoSession) req.adminCognitoAuthorization = authorization;
       req.headers.authorization = `Bearer ${consoleToken}`;
     }
     next();
