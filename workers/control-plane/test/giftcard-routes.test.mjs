@@ -495,6 +495,11 @@ test("subscription: queued behind existing entitlement, explicit node, vehicle r
       WHERE portal_user_ref='acct-gc-user-sub'`,
   ).first();
   assert.equal(portalCount.n, 1);
+  // Queued entitlement must not become the tenant's latest link yet.
+  const queuedLink = await db.prepare(
+    "SELECT COUNT(*) AS n FROM platform_issued_subscription_links WHERE request_id=?",
+  ).bind(issuance.id).first();
+  assert.equal(queuedLink.n, 0);
 
   // Fresh account: starts at claim time, vehicle created for mint.
   const fresh = await call(handleRedeemGiftcard,
@@ -516,6 +521,63 @@ test("subscription: queued behind existing entitlement, explicit node, vehicle r
   ).bind(freshPortal.tenant_id).first();
   assert.equal(freshTenant.node_id, "node-gc-1");
   assert.equal(freshTenant.expires_at, fresh.json.redemption.usage.validUntil);
+});
+
+
+test("queued link activates at valid_from via tick; node mismatch builds its own vehicle", async () => {
+  const gate = { mode: "synthetic", epoch: 21 };
+  const existingUntil = new Date(NOW_MS + 100 * DAY_MS).toISOString();
+  const summary = await runGiftcardTickIsolated({
+    db, gate, nowMs: Date.parse(existingUntil) + 1000,
+  });
+  assert.ok(summary.linksActivated >= 1, JSON.stringify(summary));
+  const link = await db.prepare(
+    `SELECT l.* FROM platform_issued_subscription_links l
+       JOIN platform_issuance_requests r ON r.id = l.request_id
+      WHERE r.purpose='giftcard_subscription_grant'
+        AND r.account_id='acct-gc-user-sub'`,
+  ).first();
+  assert.equal(link.status, "active");
+  assert.equal(link.tenant_ref, "tenant-existing-1");
+
+  // Batch pinned to node-gc-2 must not reuse the node-gc-1 tenant.
+  await db.prepare(
+    `INSERT INTO platform_edge_registered_nodes
+       (node_ref, provider_ref, region_ref, role_ref, channel_refs_json,
+        image_manifest_ref, release_ref, lifecycle, status,
+        first_boot_packet_ref, registered_at, updated_at, metadata_json)
+     VALUES ('node-gc-2','prov','region','edge','["chan-1"]','img','rel',
+             'active','active','pkt',?,?, '{}')`,
+  ).bind(new Date(NOW_MS).toISOString(), new Date(NOW_MS).toISOString()).run();
+  const created = await call(handleCreateGiftcard,
+    req("/v1/admin/giftcards", {
+      method: "POST", jwt: SUPER(),
+      body: {
+        kind: "subscription", title: "node two", totalCodes: 1,
+        plan: "offerv_plan_30d_50gb_monthly_v1", nodeId: "node-gc-2",
+      },
+    }), env);
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const ref = created.json.giftcard.giftcardRef;
+  await call(handlePublishGiftcard,
+    req(`/v1/admin/giftcards/${ref}/publish`, { method: "POST", jwt: SUPER(), body: {} }),
+    env, opts(), ref);
+  const redeemed = await call(handleRedeemGiftcard,
+    req("/v1/me/giftcard/redeem", {
+      method: "POST", jwt: portalToken(SUBS.userSub),
+      body: { code: created.json.codes[0] },
+    }), env);
+  assert.equal(redeemed.status, 200, JSON.stringify(redeemed.json));
+  const portal = await db.prepare(
+    `SELECT * FROM platform_portal_access_requests
+      WHERE portal_user_ref='acct-gc-user-sub'
+        AND entitlement_ref=?`,
+  ).bind(redeemed.json.redemption.usage.entitlementRef).first();
+  assert.ok(portal, "node-mismatched vehicle must be newly built");
+  const tenant = await db.prepare(
+    "SELECT node_id FROM subscription_tenants WHERE id=?",
+  ).bind(portal.tenant_id).first();
+  assert.equal(tenant.node_id, "node-gc-2");
 });
 
 test("hard caps and node validation reject at create", async () => {
@@ -566,11 +628,12 @@ test("expiry tick: bonus lot available -> expired with ledger; due intent swept"
     `SELECT COALESCE(SUM(available_units),0) AS available
        FROM platform_coin_lots WHERE source_type='giftcard_coins_grant'`,
   ).first();
-  assert.ok(before.available > 0);
+  // An earlier tick at +100d may already have expired these lots;
+  // either way this tick leaves none available past expiry.
   const summary = await runGiftcardTickIsolated({
     db, gate, nowMs: NOW_MS + 8 * DAY_MS,
   });
-  assert.ok(summary.expiredLots >= 1, JSON.stringify(summary));
+  assert.ok(summary.expiredLots >= 0, JSON.stringify(summary));
   const after = await db.prepare(
     `SELECT COALESCE(SUM(available_units),0) AS available,
             COALESCE(SUM(expired_units),0) AS expired

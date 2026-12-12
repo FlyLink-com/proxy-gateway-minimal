@@ -141,8 +141,9 @@ async function fulfillCoins(db, gate, redemption, giftcard, at) {
     leaseToken: redemption.leaseToken,
     lotRef: credit.lotRef,
     at,
-    guardSql,
-    guardArgs,
+    // Credited only when the lot actually landed in this batch.
+    guardSql: `${guardSql} AND EXISTS(SELECT 1 FROM platform_coin_lots WHERE lot_ref=?)`,
+    guardArgs: [...guardArgs, credit.lotRef],
   });
   const results = await db.batch([
     ...credit.statements.map(({ sql, args }) => db.prepare(sql).bind(...args)),
@@ -201,10 +202,10 @@ async function fulfillSubscription(db, gate, redemption, giftcard, at) {
        FROM platform_portal_access_requests p
        JOIN subscription_tenants t ON t.id = p.tenant_id
       WHERE p.portal_user_ref=? AND p.status IN ('delivered','issued')
-        AND p.tenant_id IS NOT NULL AND t.status='active'
+        AND p.tenant_id IS NOT NULL AND t.status='active' AND t.node_id=?
       ORDER BY p.valid_until DESC, p.updated_at DESC, p.id DESC
       LIMIT 1`,
-  ).bind(redemption.accountId).first().catch(() => null);
+  ).bind(redemption.accountId, nodeId).first().catch(() => null);
   const tenantId = vehicle?.tenant_id
     ?? digestRef("tenant", "giftcard\0" + redemption.redemptionRef);
 
@@ -222,10 +223,15 @@ async function fulfillSubscription(db, gate, redemption, giftcard, at) {
         AND EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')
         AND EXISTS(SELECT 1 FROM platform_edge_registered_nodes
           WHERE node_ref=? AND status='active')
-        AND NOT EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)`,
+        AND NOT EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)
+        AND NOT EXISTS(SELECT 1 FROM platform_entitlements
+          WHERE account_id=? AND status='active' AND id<>?
+            AND valid_until>? AND valid_until<'9000'
+            AND plan NOT LIKE 'offerv_pack_%')`,
     entitlementRef, redemption.accountId, spec.plan, validFrom, validUntil,
     trafficLimitBytes, at, at, ...guardBinds,
-    redemption.accountId, nodeId, entitlementRef);
+    redemption.accountId, nodeId, entitlementRef,
+    redemption.accountId, entitlementRef, validFrom);
   s(`INSERT INTO platform_issuance_requests(id,account_id,entitlement_id,
         approval_ref,status,quantity,node_id,purpose,requested_by_ref,
         created_at,updated_at,metadata_json)
@@ -234,16 +240,24 @@ async function fulfillSubscription(db, gate, redemption, giftcard, at) {
         AND NOT EXISTS(SELECT 1 FROM platform_issuance_requests WHERE id=?)`,
     requestId, redemption.accountId, entitlementRef, redemption.redemptionRef,
     "issued", nodeId, giftcard.createdByRef, at, at,
-    JSON.stringify({ giftcardRef: giftcard.giftcardRef, activation: "queued" }),
+    JSON.stringify({
+      giftcardRef: giftcard.giftcardRef, activation: "queued", linkId, tenantId,
+    }),
     entitlementRef, requestId);
-  s(`INSERT INTO platform_issued_subscription_links(id,request_id,tenant_ref,
-        artifact_ref,status,created_at,updated_at)
-      SELECT ?,?,?,?,'active',?,?
-      WHERE EXISTS(SELECT 1 FROM platform_issuance_requests WHERE id=?)
-        AND NOT EXISTS(SELECT 1 FROM platform_issued_subscription_links WHERE id=?)`,
-    linkId, requestId, tenantId,
-    digestRef("artifact", "giftcard\0" + redemption.redemptionRef), at, at,
-    requestId, linkId);
+  // Issued link only once the entitlement window has started: a
+  // queued link would become the tenant's latest link and break
+  // runtime plan resolution for the currently running plan
+  // (thirdPartyPlanForTenant). The tick activates it at valid_from.
+  if (validFrom <= at) {
+    s(`INSERT INTO platform_issued_subscription_links(id,request_id,tenant_ref,
+          artifact_ref,status,created_at,updated_at)
+        SELECT ?,?,?,?,'active',?,?
+        WHERE EXISTS(SELECT 1 FROM platform_issuance_requests WHERE id=?)
+          AND NOT EXISTS(SELECT 1 FROM platform_issued_subscription_links WHERE id=?)`,
+      linkId, requestId, tenantId,
+      digestRef("artifact", "giftcard\0" + redemption.redemptionRef), at, at,
+      requestId, linkId);
+  }
   if (!vehicle) {
     // Tenant token material is a random secret whose plaintext is
     // discarded; only its hash lands, and the mint flow rotates it
@@ -279,27 +293,37 @@ async function fulfillSubscription(db, gate, redemption, giftcard, at) {
   } else {
     // Extend-only: never shorten the existing vehicle's coverage.
     s(`UPDATE subscription_tenants SET expires_at=?, updated_at=?
-        WHERE id=? AND expires_at<?`,
-      validUntil, at, tenantId, validUntil);
+        WHERE id=? AND expires_at<?
+          AND EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)`,
+      validUntil, at, tenantId, validUntil, entitlementRef);
     s(`UPDATE platform_portal_access_requests
           SET valid_until=CASE WHEN valid_until<? THEN ? ELSE valid_until END,
               expires_at=CASE WHEN expires_at<? THEN ? ELSE expires_at END,
               updated_at=?
-        WHERE id=?`,
-      validUntil, validUntil, validUntil, validUntil, at, vehicle.request_id);
+        WHERE id=?
+          AND EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)`,
+      validUntil, validUntil, validUntil, validUntil, at, vehicle.request_id,
+      entitlementRef);
   }
   const complete = new GiftcardRepository(db).buildCompleteRedemptionStatements({
     redemptionRef: redemption.redemptionRef,
     leaseToken: redemption.leaseToken,
     entitlementRef,
     at,
-    guardSql,
-    guardArgs,
+    // Credited only when the entitlement actually landed in this
+    // batch (node/account deactivated mid-flight, or a concurrent
+    // claim moved the queue, must not mark the card delivered).
+    guardSql: `${guardSql} AND EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)`,
+    guardArgs: [...guardArgs, entitlementRef],
   });
   for (const { sql, args } of complete) s(sql, ...args);
   const results = await db.batch(statements);
   const credited = Number(results?.[statements.length - 2]?.meta?.changes ?? 0) === 1;
-  if (!credited) reject("fulfillment_lease_lost");
+  if (!credited) {
+    const landed = await new SubscriptionRepository(db)
+      .findEntitlementById(entitlementRef).catch(() => null);
+    reject(landed ? "fulfillment_lease_lost" : "subscription_queue_changed");
+  }
   return { entitlementRef, validFrom, validUntil, nodeId, queued: validFrom > at };
 }
 
@@ -462,6 +486,44 @@ export async function expireGiftcardBonusLots({ db, gate, nowMs, limit = 16 }) {
   return { expiredLots, expiredUnits };
 }
 
+// Activate deferred issued links for giftcard entitlements whose
+// window has started (queued at fulfillment time). Deterministic
+// link id + tenant ride in the issuance metadata.
+export async function activateGiftcardLinks({ db, gate, nowMs, limit = 16 }) {
+  const at = new Date(nowMs ?? Date.now()).toISOString();
+  const { results } = await db.prepare(
+    `SELECT r.id AS request_id, r.metadata_json
+       FROM platform_issuance_requests r
+       JOIN platform_entitlements e ON e.id = r.entitlement_id
+      WHERE r.purpose='giftcard_subscription_grant' AND r.status='issued'
+        AND e.status='active' AND e.valid_from<=? AND e.valid_until>?
+      ORDER BY e.valid_from ASC, r.id ASC LIMIT ?`,
+  ).bind(at, at, limit).all().catch(() => ({ results: [] }));
+  const { guardSql, guardArgs } = giftcardGuard(gate);
+  let activated = 0;
+  for (const row of results) {
+    let meta;
+    try { meta = JSON.parse(row.metadata_json || "{}"); } catch { continue; }
+    if (!meta.linkId || !meta.tenantId) continue;
+    const batch = await db.batch([
+      db.prepare(
+        `INSERT INTO platform_issued_subscription_links(id,request_id,tenant_ref,
+            artifact_ref,status,created_at,updated_at)
+          SELECT ?,?,?,?,'active',?,?
+          WHERE (${guardSql})
+            AND EXISTS(SELECT 1 FROM platform_issuance_requests WHERE id=?)
+            AND NOT EXISTS(SELECT 1 FROM platform_issued_subscription_links WHERE id=?)`,
+      ).bind(
+        meta.linkId, row.request_id, meta.tenantId,
+        digestRef("artifact", "giftcard-link\0" + row.request_id), at, at,
+        ...guardArgs, row.request_id, meta.linkId,
+      ),
+    ]).catch(() => null);
+    if (Number(batch?.[0]?.meta?.changes ?? 0) === 1) activated += 1;
+  }
+  return activated;
+}
+
 // Giftcard tick: sweep due intents, expire bonus lots, fulfill due
 // redemptions (bounded), promote queued entitlements whose window
 // started. Caller resolves the write gate first; a closed gate
@@ -491,5 +553,7 @@ export async function runGiftcardTickIsolated({
       db, epoch: gate.epoch, limit: 8, gateMode: gate.mode,
     });
   } catch { /* absent tables in synthetic fixtures promote nothing */ }
-  return { ...swept, ...lots, processed, credited, promoted };
+  const linksActivated = await activateGiftcardLinks({ db, gate, nowMs: now })
+    .catch(() => 0);
+  return { ...swept, ...lots, processed, credited, promoted, linksActivated };
 }

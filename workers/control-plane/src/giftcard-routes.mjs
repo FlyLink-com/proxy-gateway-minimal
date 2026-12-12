@@ -483,11 +483,18 @@ async function redemptionUsage(db, giftcard, redemption) {
        FROM platform_entitlements WHERE id=?`,
   ).bind(redemption.entitlementRef).first().catch(() => null);
   if (!entitlement) return null;
-  const usage = await db.prepare(
-    `SELECT COALESCE(SUM(total_bytes),0) AS total_bytes,
-            MAX(last_observed_at) AS last_observed_at
-       FROM platform_usage_rollups WHERE entitlement_id=?`,
-  ).bind(redemption.entitlementRef).first().catch(() => null);
+  // Unknown usage must not read as zero usage.
+  let usage = null;
+  let usageUnavailable = false;
+  try {
+    usage = await db.prepare(
+      `SELECT COALESCE(SUM(total_bytes),0) AS total_bytes,
+              MAX(last_observed_at) AS last_observed_at
+         FROM platform_usage_rollups WHERE entitlement_id=?`,
+    ).bind(redemption.entitlementRef).first();
+  } catch {
+    usageUnavailable = true;
+  }
   return {
     entitlementRef: entitlement.id,
     plan: entitlement.plan,
@@ -495,7 +502,8 @@ async function redemptionUsage(db, giftcard, redemption) {
     validFrom: entitlement.valid_from,
     validUntil: entitlement.valid_until,
     trafficLimitBytes: entitlement.traffic_limit_bytes,
-    usedBytes: Number(usage?.total_bytes ?? 0),
+    usedBytes: usageUnavailable ? null : Number(usage?.total_bytes ?? 0),
+    usageUnavailable,
     usageLastObservedAt: usage?.last_observed_at ?? null,
   };
 }
