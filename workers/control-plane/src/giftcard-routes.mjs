@@ -1,0 +1,716 @@
+// Admin giftcard routes + user redeem route (batch 2).
+//
+// Admin surface (/v1/admin/giftcards/*):
+//   POST /v1/admin/giftcards                 create draft batch +
+//                                            issue codes; plaintext
+//                                            codes returned ONCE
+//                                            (JSON + CSV), digests
+//                                            only in D1 (C4)
+//   POST /v1/admin/giftcards/:ref/publish    draft -> active
+//   POST /v1/admin/giftcards/:ref/revoke     revoke batch + unclaimed
+//   GET  /v1/admin/giftcards                 list (giftcard.read)
+//   GET  /v1/admin/giftcards/:ref            detail + redemptions +
+//                                            per-lot / entitlement
+//                                            usage (C5)
+//   GET  /v1/admin/giftcards/:ref/export.csv redemption export,
+//                                            fresh MFA + audited
+// User surface:
+//   POST /v1/me/giftcard/redeem              claim + inline fulfill
+//
+// Authorization (D8): writes require requireAdminMoneySession
+// (Cognito Admin + wallet.write + auth_time within 15 minutes)
+// AND giftcard.write; reads require authenticateAdmin AND
+// giftcard.read. Plain admins hold neither (giftcard-capabilities).
+//
+// Write gate: every write (Admin writes AND redeem, precheck §4)
+// resolves the money write gate with the giftcard domain switch
+// GIFT_CARD_WRITE_PRODUCTION_ENABLED. Production requires it to be
+// exactly "true" (plus the money gate's other conditions); unset
+// or anything else fails closed with 503 and zero writes. Reads
+// (list/detail) do not consult the gate so status stays visible
+// while the domain is closed; export writes an audit event and
+// therefore does require the gate.
+//
+// Plaintext codes are generated here, returned in the create
+// response only, and never stored, logged, or returned again.
+// Redeem failures are one generic code (giftcard_code_invalid):
+// existence, claimed state, audience and limit are not revealed.
+
+import { authenticateAdmin, requireAdminMoneySession } from "./admin-auth.mjs";
+import { authenticatePortalAccount } from "./business-read-routes.mjs";
+import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
+import { randomBase64Url, sha256Hex } from "./digests.mjs";
+import {
+  GIFTCARD_READ,
+  GIFTCARD_WRITE,
+  hasGiftcardCapability,
+  resolveGiftcardCapabilities,
+} from "./giftcard-capabilities.mjs";
+import {
+  GIFTCARD_WRITE_PRODUCTION_FLAG,
+  claimAndProcessGiftcardRedemption,
+  giftcardGuard,
+} from "./giftcard-fulfillment.mjs";
+import {
+  GiftcardRepository,
+  GIFTCARD_LIMITS,
+  GIFTCARD_SUBSCRIPTION_PLANS,
+  deriveGiftcardStatus,
+} from "./repositories/giftcard-repository.mjs";
+import { maskAccountRef } from "./support-capabilities.mjs";
+
+const MAX_BODY_BYTES = 8192;
+const REF_PATTERN = /^gft_[a-f0-9]{32}$/;
+const CODE_PATTERN = /^[A-Za-z0-9_-]{32}$/;
+const NODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const TITLE_PATTERN = /^[^\u0000-\u001f\u007f]{1,120}$/;
+const NOTE_PATTERN = /^[^\u0000-\u001f\u007f]{0,500}$/;
+const REASON_PATTERN = /^[^\u0000-\u001f\u007f]{1,200}$/;
+const CHANNELS = new Set(["web", "mobile", "app"]);
+const DAY_MS = 86_400_000;
+
+const RATE_LIMITS = Object.freeze({
+  adminWritePerMinute: 60,
+  redeemPerAccountPerMinute: 10,
+  redeemPerIpPerMinute: 30,
+});
+
+function jsonResponse(status, body, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...extraHeaders,
+    },
+  });
+}
+function jsonError(status, code, message) {
+  return jsonResponse(status, { error: { code, message } });
+}
+function nowMsOf(options) {
+  return Number.isSafeInteger(options?.nowMs) ? options.nowMs : Date.now();
+}
+
+async function readJsonBody(request) {
+  const raw = await request.text();
+  if (new TextEncoder().encode(raw).length > MAX_BODY_BYTES) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function exactKeys(parsed, allowed, required) {
+  const keys = Object.keys(parsed);
+  return keys.every((key) => allowed.includes(key))
+    && required.every((key) => key in parsed);
+}
+
+async function resolveGate(env) {
+  try {
+    return {
+      gate: await resolveMoneyWriteGate(env, {
+        allowProduction: true,
+        productionFlag: GIFTCARD_WRITE_PRODUCTION_FLAG,
+      }),
+    };
+  } catch (error) {
+    return {
+      response: jsonError(
+        503,
+        typeof error?.code === "string" ? error.code : "business_write_not_enabled",
+        "giftcard writes are not enabled in this environment",
+      ),
+    };
+  }
+}
+
+// Admin write authorization: gate first (fail-closed zero-write),
+// then fresh-MFA money session, then giftcard.write capability.
+async function adminWriteAuth(request, env, options) {
+  const gated = await resolveGate(env);
+  if (gated.response) return gated;
+  const session = options?.sessionValidator
+    ? await options.sessionValidator(request, env)
+    : await requireAdminMoneySession(request, env, options);
+  if (session.response) return { response: session.response };
+  let capabilities;
+  try {
+    capabilities = await resolveGiftcardCapabilities(env.CONTROL_DB, session.actor.accountRef);
+  } catch {
+    return { response: jsonError(503, "source_unavailable", "capability source is unavailable") };
+  }
+  if (!hasGiftcardCapability(capabilities, GIFTCARD_WRITE)) {
+    return { response: jsonError(403, "giftcard_forbidden", "giftcard.write capability is required") };
+  }
+  return { gate: gated.gate, actor: session.actor };
+}
+
+async function adminReadAuth(request, env, options, { fresh = false } = {}) {
+  const session = options?.sessionValidator
+    ? await options.sessionValidator(request, env)
+    : fresh
+      ? await requireAdminMoneySession(request, env, options)
+      : await authenticateAdmin(request, env, options);
+  if (session.response) return { response: session.response };
+  let capabilities;
+  try {
+    capabilities = await resolveGiftcardCapabilities(env.CONTROL_DB, session.actor.accountRef);
+  } catch {
+    return { response: jsonError(503, "source_unavailable", "capability source is unavailable") };
+  }
+  if (!hasGiftcardCapability(capabilities, GIFTCARD_READ)) {
+    return { response: jsonError(403, "giftcard_forbidden", "giftcard.read capability is required") };
+  }
+  return { actor: session.actor };
+}
+
+async function rateLimitOr429(db, gate, { scope, subjectRef, limit, nowMs }) {
+  const { guardSql, guardArgs } = giftcardGuard(gate);
+  const result = await new GiftcardRepository(db).checkRateLimit({
+    scope,
+    subjectRef,
+    windowStartMs: Math.floor(nowMs / 60_000) * 60_000,
+    limit,
+    atMs: nowMs,
+    guardSql,
+    guardArgs,
+  });
+  if (!result.allowed) {
+    return jsonResponse(
+      429,
+      { error: { code: "rate_limited", message: "rate limit exceeded" } },
+      { "retry-after": "60" },
+    );
+  }
+  return null;
+}
+
+function projectGiftcard(giftcard, counts, nowIso) {
+  return {
+    giftcardRef: giftcard.giftcardRef,
+    kind: giftcard.kind,
+    audience: giftcard.audience,
+    title: giftcard.title,
+    note: giftcard.note,
+    nodeId: giftcard.nodeId,
+    spec: giftcard.spec,
+    totalCodes: giftcard.totalCodes,
+    maxClaimsPerAccount: giftcard.maxClaimsPerAccount,
+    claimStartAt: giftcard.claimStartAt,
+    claimEndAt: giftcard.claimEndAt,
+    status: counts ? deriveGiftcardStatus(giftcard, counts, nowIso) : giftcard.status,
+    storedStatus: giftcard.status,
+    counts: counts ?? null,
+    createdByRef: giftcard.createdByRef,
+    createdAt: giftcard.createdAt,
+    publishedByRef: giftcard.publishedByRef,
+    publishedAt: giftcard.publishedAt,
+    revokedByRef: giftcard.revokedByRef,
+    revokedAt: giftcard.revokedAt,
+    revokeReason: giftcard.revokeReason,
+  };
+}
+
+// POST /v1/admin/giftcards
+// coins:        { kind:"coins", audience, title, note?, totalCodes,
+//                 amountUnits, claimStartAt?, claimWindowDays? }
+// subscription: { kind:"subscription", title, note?, totalCodes,
+//                 plan, nodeId, claimStartAt?, claimWindowDays? }
+// Audience for subscription is fixed registered (D-design); nodeId
+// is the Admin's explicit pick (C2, UI preselects autoIssuance).
+export async function handleCreateGiftcard(request, env, options) {
+  if (request.method !== "POST") return jsonError(405, "method_not_allowed", "method not allowed");
+  const auth = await adminWriteAuth(request, env, options);
+  if (auth.response) return auth.response;
+  const nowMs = nowMsOf(options);
+  const limited = await rateLimitOr429(env.CONTROL_DB, auth.gate, {
+    scope: "giftcard_admin_write",
+    subjectRef: auth.actor.accountRef,
+    limit: RATE_LIMITS.adminWritePerMinute,
+    nowMs,
+  });
+  if (limited) return limited;
+  const parsed = await readJsonBody(request);
+  const allowed = ["kind", "audience", "title", "note", "totalCodes",
+    "amountUnits", "plan", "nodeId", "claimStartAt", "claimWindowDays"];
+  if (!parsed || !exactKeys(parsed, allowed, ["kind", "title", "totalCodes"])) {
+    return jsonError(400, "invalid_body", "giftcard create body is invalid");
+  }
+  const { kind, title, totalCodes } = parsed;
+  const note = parsed.note ?? "";
+  if (!["coins", "subscription"].includes(kind)
+      || typeof title !== "string" || !TITLE_PATTERN.test(title)
+      || typeof note !== "string" || !NOTE_PATTERN.test(note)
+      || !Number.isSafeInteger(totalCodes)
+      || totalCodes < 1 || totalCodes > GIFTCARD_LIMITS.maxCodesPerBatch) {
+    return jsonError(400, "invalid_body", "kind/title/note/totalCodes out of range");
+  }
+  const claimWindowDays = parsed.claimWindowDays ?? 30;
+  if (!Number.isSafeInteger(claimWindowDays)
+      || claimWindowDays < 1 || claimWindowDays > GIFTCARD_LIMITS.claimWindowMaxDays) {
+    return jsonError(400, "invalid_body", "claimWindowDays must be 1..90");
+  }
+  const at = new Date(nowMs).toISOString();
+  let claimStartAt = at;
+  if (parsed.claimStartAt !== undefined) {
+    if (typeof parsed.claimStartAt !== "string"
+        || !Number.isFinite(Date.parse(parsed.claimStartAt))) {
+      return jsonError(400, "invalid_body", "claimStartAt must be an ISO timestamp");
+    }
+    claimStartAt = new Date(Date.parse(parsed.claimStartAt)).toISOString();
+    if (Date.parse(claimStartAt) < nowMs - 5 * 60_000) {
+      return jsonError(400, "invalid_body", "claimStartAt must not be in the past");
+    }
+  }
+  const claimEndAt = new Date(Date.parse(claimStartAt) + claimWindowDays * DAY_MS).toISOString();
+
+  let audience;
+  let nodeId = null;
+  let spec;
+  if (kind === "coins") {
+    audience = parsed.audience ?? "all";
+    if (!["registered", "unregistered", "all"].includes(audience)
+        || parsed.plan !== undefined || parsed.nodeId !== undefined
+        || !Number.isSafeInteger(parsed.amountUnits) || parsed.amountUnits <= 0
+        || parsed.amountUnits * totalCodes > GIFTCARD_LIMITS.maxCoinsTotalPerBatch) {
+      return jsonError(400, "invalid_body",
+        "coins batch requires audience, amountUnits within the batch cap, and no plan/nodeId");
+    }
+    spec = {
+      coinType: "bonus_coins",
+      amountUnits: parsed.amountUnits,
+      expiryDays: GIFTCARD_LIMITS.coinsExpiryDays,
+    };
+  } else {
+    audience = "registered";
+    if (parsed.audience !== undefined && parsed.audience !== "registered") {
+      return jsonError(400, "invalid_body", "subscription audience is fixed at registered");
+    }
+    const plan = GIFTCARD_SUBSCRIPTION_PLANS[parsed.plan];
+    if (!plan || parsed.amountUnits !== undefined
+        || typeof parsed.nodeId !== "string" || !NODE_PATTERN.test(parsed.nodeId)
+        || plan.monthlyTrafficGb * totalCodes > GIFTCARD_LIMITS.maxTrafficGbTotalPerBatch) {
+      return jsonError(400, "invalid_body",
+        "subscription batch requires a mall plan, an explicit nodeId, and traffic within the batch cap");
+    }
+    nodeId = parsed.nodeId;
+    const node = await env.CONTROL_DB.prepare(
+      "SELECT node_ref FROM platform_edge_registered_nodes WHERE node_ref=? AND status='active'",
+    ).bind(nodeId).first().catch(() => null);
+    if (!node) {
+      return jsonError(400, "giftcard_node_unavailable",
+        "nodeId must name an active registered node");
+    }
+    spec = {
+      plan: parsed.plan,
+      monthlyTrafficGb: plan.monthlyTrafficGb,
+      durationDays: plan.durationDays,
+      activation: "queued",
+    };
+  }
+
+  const repo = new GiftcardRepository(env.CONTROL_DB);
+  const { guardSql, guardArgs } = giftcardGuard(auth.gate);
+  let giftcardRef;
+  try {
+    ({ giftcardRef } = await repo.createGiftcard({
+      kind, audience, title, note, nodeId, spec, totalCodes,
+      claimStartAt, claimEndAt,
+      createdByRef: auth.actor.accountRef, at, guardSql, guardArgs,
+    }));
+  } catch {
+    return jsonError(503, "giftcard_create_failed", "giftcard batch was not created");
+  }
+  // C4: plaintext exists only in this response. Digests + prefix
+  // are what reach D1; the plaintext is never stored or logged.
+  const plaintexts = Array.from({ length: totalCodes }, () => randomBase64Url(24));
+  const codes = [];
+  for (const plaintext of plaintexts) {
+    codes.push({
+      codeRef: "gfc_" + crypto.randomUUID().replaceAll("-", ""),
+      codeDigest: await sha256Hex(plaintext),
+      codePrefix: plaintext.slice(0, 6),
+    });
+  }
+  let inserted;
+  try {
+    ({ inserted } = await repo.insertCodes({
+      giftcardRef, codes, actorRef: auth.actor.accountRef, at, guardSql, guardArgs,
+    }));
+  } catch {
+    inserted = 0;
+  }
+  if (inserted !== totalCodes) {
+    // Digests that landed are unusable without their plaintext;
+    // the draft batch can be revoked and recreated. Never return
+    // a partial plaintext set as if it were complete.
+    return jsonError(503, "giftcard_codes_failed",
+      "codes were not fully issued; revoke the draft batch and recreate it");
+  }
+  const giftcard = await repo.findGiftcardByRef(giftcardRef);
+  const counts = await repo.getGiftcardCounts(giftcardRef);
+  return jsonResponse(201, {
+    giftcard: projectGiftcard(giftcard, counts, at),
+    codes: plaintexts,
+    codesCsv: "code\r\n" + plaintexts.join("\r\n") + "\r\n",
+    codesNotice: "plaintext codes are returned once and cannot be retrieved again",
+  });
+}
+
+export async function handlePublishGiftcard(request, env, options, giftcardRef) {
+  if (request.method !== "POST") return jsonError(405, "method_not_allowed", "method not allowed");
+  if (!REF_PATTERN.test(giftcardRef ?? "")) return jsonError(404, "giftcard_not_found", "giftcard not found");
+  const auth = await adminWriteAuth(request, env, options);
+  if (auth.response) return auth.response;
+  const limited = await rateLimitOr429(env.CONTROL_DB, auth.gate, {
+    scope: "giftcard_admin_write", subjectRef: auth.actor.accountRef,
+    limit: RATE_LIMITS.adminWritePerMinute, nowMs: nowMsOf(options),
+  });
+  if (limited) return limited;
+  const at = new Date(nowMsOf(options)).toISOString();
+  const repo = new GiftcardRepository(env.CONTROL_DB);
+  const { guardSql, guardArgs } = giftcardGuard(auth.gate);
+  const { published } = await repo.publishGiftcard({
+    giftcardRef, actorRef: auth.actor.accountRef, at, guardSql, guardArgs,
+  });
+  const giftcard = await repo.findGiftcardByRef(giftcardRef);
+  if (!giftcard) return jsonError(404, "giftcard_not_found", "giftcard not found");
+  if (!published && giftcard.status !== "active") {
+    return jsonError(409, "giftcard_not_publishable", "only a draft batch can be published");
+  }
+  const counts = await repo.getGiftcardCounts(giftcardRef);
+  return jsonResponse(200, { giftcard: projectGiftcard(giftcard, counts, at) });
+}
+
+export async function handleRevokeGiftcard(request, env, options, giftcardRef) {
+  if (request.method !== "POST") return jsonError(405, "method_not_allowed", "method not allowed");
+  if (!REF_PATTERN.test(giftcardRef ?? "")) return jsonError(404, "giftcard_not_found", "giftcard not found");
+  const auth = await adminWriteAuth(request, env, options);
+  if (auth.response) return auth.response;
+  const limited = await rateLimitOr429(env.CONTROL_DB, auth.gate, {
+    scope: "giftcard_admin_write", subjectRef: auth.actor.accountRef,
+    limit: RATE_LIMITS.adminWritePerMinute, nowMs: nowMsOf(options),
+  });
+  if (limited) return limited;
+  const parsed = await readJsonBody(request);
+  if (!parsed || !exactKeys(parsed, ["reason"], ["reason"])
+      || typeof parsed.reason !== "string" || !REASON_PATTERN.test(parsed.reason)) {
+    return jsonError(400, "invalid_body", "revoke requires a reason");
+  }
+  const at = new Date(nowMsOf(options)).toISOString();
+  const repo = new GiftcardRepository(env.CONTROL_DB);
+  const { guardSql, guardArgs } = giftcardGuard(auth.gate);
+  const { revoked } = await repo.revokeGiftcard({
+    giftcardRef, actorRef: auth.actor.accountRef, reason: parsed.reason,
+    at, guardSql, guardArgs,
+  });
+  const giftcard = await repo.findGiftcardByRef(giftcardRef);
+  if (!giftcard) return jsonError(404, "giftcard_not_found", "giftcard not found");
+  if (!revoked && giftcard.status !== "revoked") {
+    return jsonError(409, "giftcard_not_revocable", "batch cannot be revoked from its current state");
+  }
+  const counts = await repo.getGiftcardCounts(giftcardRef);
+  return jsonResponse(200, { giftcard: projectGiftcard(giftcard, counts, at) });
+}
+
+export async function handleListGiftcards(request, env, options) {
+  if (request.method !== "GET") return jsonError(405, "method_not_allowed", "method not allowed");
+  const auth = await adminReadAuth(request, env, options);
+  if (auth.response) return auth.response;
+  const url = new URL(request.url);
+  const allowed = new Set(["kind", "audience", "status", "limit", "offset"]);
+  for (const key of url.searchParams.keys()) {
+    if (!allowed.has(key)) return jsonError(400, "invalid_query", `unknown query parameter: ${key}`);
+  }
+  const kind = url.searchParams.get("kind");
+  const audience = url.searchParams.get("audience");
+  const status = url.searchParams.get("status");
+  if ((kind !== null && !["coins", "subscription"].includes(kind))
+      || (audience !== null && !["registered", "unregistered", "all"].includes(audience))
+      || (status !== null && !["draft", "active", "expired", "exhausted", "revoked"].includes(status))) {
+    return jsonError(400, "invalid_query", "kind/audience/status filter is invalid");
+  }
+  const limitRaw = url.searchParams.get("limit");
+  const offsetRaw = url.searchParams.get("offset");
+  const limit = limitRaw === null ? 50 : Number(limitRaw);
+  const offset = offsetRaw === null ? 0 : Number(offsetRaw);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200
+      || !Number.isSafeInteger(offset) || offset < 0) {
+    return jsonError(400, "invalid_query", "limit/offset out of range");
+  }
+  const at = new Date(nowMsOf(options)).toISOString();
+  const rows = await new GiftcardRepository(env.CONTROL_DB).listGiftcards({
+    kind, audience,
+    status: ["draft", "active", "revoked"].includes(status) ? status : null,
+    limit, offset, now: at,
+  });
+  const items = rows
+    .map((row) => projectGiftcard(row, row.counts, at))
+    .filter((item) => status === null || item.status === status);
+  return jsonResponse(200, { items });
+}
+
+async function redemptionUsage(db, giftcard, redemption) {
+  if (giftcard.kind === "coins") {
+    if (!redemption.lotRef) return null;
+    const lot = await db.prepare(
+      `SELECT lot_ref, issued_units, available_units, held_units,
+              consumed_units, expired_units, expires_at
+         FROM platform_coin_lots WHERE lot_ref=?`,
+    ).bind(redemption.lotRef).first().catch(() => null);
+    if (!lot) return null;
+    // C5: per-lot consumption detail from the existing lot columns.
+    return {
+      lotRef: lot.lot_ref,
+      issuedUnits: lot.issued_units,
+      availableUnits: lot.available_units,
+      heldUnits: lot.held_units,
+      consumedUnits: lot.consumed_units,
+      expiredUnits: lot.expired_units,
+      expiresAt: lot.expires_at,
+    };
+  }
+  if (!redemption.entitlementRef) return null;
+  const entitlement = await db.prepare(
+    `SELECT id, plan, status, valid_from, valid_until, traffic_limit_bytes
+       FROM platform_entitlements WHERE id=?`,
+  ).bind(redemption.entitlementRef).first().catch(() => null);
+  if (!entitlement) return null;
+  const usage = await db.prepare(
+    `SELECT COALESCE(SUM(total_bytes),0) AS total_bytes,
+            MAX(last_observed_at) AS last_observed_at
+       FROM platform_usage_rollups WHERE entitlement_id=?`,
+  ).bind(redemption.entitlementRef).first().catch(() => null);
+  return {
+    entitlementRef: entitlement.id,
+    plan: entitlement.plan,
+    status: entitlement.status,
+    validFrom: entitlement.valid_from,
+    validUntil: entitlement.valid_until,
+    trafficLimitBytes: entitlement.traffic_limit_bytes,
+    usedBytes: Number(usage?.total_bytes ?? 0),
+    usageLastObservedAt: usage?.last_observed_at ?? null,
+  };
+}
+
+export async function handleGetGiftcard(request, env, options, giftcardRef) {
+  if (request.method !== "GET") return jsonError(405, "method_not_allowed", "method not allowed");
+  if (!REF_PATTERN.test(giftcardRef ?? "")) return jsonError(404, "giftcard_not_found", "giftcard not found");
+  const auth = await adminReadAuth(request, env, options);
+  if (auth.response) return auth.response;
+  const repo = new GiftcardRepository(env.CONTROL_DB);
+  const giftcard = await repo.findGiftcardByRef(giftcardRef);
+  if (!giftcard) return jsonError(404, "giftcard_not_found", "giftcard not found");
+  const at = new Date(nowMsOf(options)).toISOString();
+  const counts = await repo.getGiftcardCounts(giftcardRef);
+  const redemptions = await repo.listRedemptionsByGiftcard(giftcardRef, { limit: 500 });
+  const items = [];
+  for (const redemption of redemptions) {
+    items.push({
+      redemptionRef: redemption.redemptionRef,
+      accountRef: maskAccountRef(redemption.accountId),
+      status: redemption.status,
+      createdAt: redemption.createdAt,
+      creditedAt: redemption.creditedAt,
+      lastError: redemption.lastError,
+      usage: await redemptionUsage(env.CONTROL_DB, giftcard, redemption),
+    });
+  }
+  const events = await repo.listEventsByGiftcard(giftcardRef, { limit: 100 });
+  return jsonResponse(200, {
+    giftcard: projectGiftcard(giftcard, counts, at),
+    redemptions: items,
+    events: events.map((event) => ({
+      eventType: event.eventType,
+      actorType: event.actorType,
+      actorRef: event.actorType === "account"
+        ? maskAccountRef(event.actorRef) : event.actorRef,
+      redemptionRef: event.redemptionRef,
+      createdAt: event.createdAt,
+    })),
+  });
+}
+
+// Redemption export: fresh MFA + giftcard.read + write gate (the
+// audit event is a guarded write) + audit event recorded.
+export async function handleExportGiftcard(request, env, options, giftcardRef) {
+  if (request.method !== "GET") return jsonError(405, "method_not_allowed", "method not allowed");
+  if (!REF_PATTERN.test(giftcardRef ?? "")) return jsonError(404, "giftcard_not_found", "giftcard not found");
+  const gated = await resolveGate(env);
+  if (gated.response) return gated.response;
+  const auth = await adminReadAuth(request, env, options, { fresh: true });
+  if (auth.response) return auth.response;
+  const repo = new GiftcardRepository(env.CONTROL_DB);
+  const giftcard = await repo.findGiftcardByRef(giftcardRef);
+  if (!giftcard) return jsonError(404, "giftcard_not_found", "giftcard not found");
+  const at = new Date(nowMsOf(options)).toISOString();
+  const { guardSql, guardArgs } = giftcardGuard(gated.gate);
+  const { recorded } = await repo.recordEvent({
+    giftcardRef,
+    eventType: "exported",
+    actorType: "admin",
+    actorRef: auth.actor.accountRef,
+    detail: {},
+    at,
+    guardSql,
+    guardArgs,
+  });
+  if (!recorded) {
+    return jsonError(503, "giftcard_export_failed", "export audit was not recorded");
+  }
+  const redemptions = await repo.listRedemptionsByGiftcard(giftcardRef, { limit: 500 });
+  const lines = ["redemption_ref,account_ref,status,created_at,credited_at"];
+  for (const redemption of redemptions) {
+    lines.push([
+      redemption.redemptionRef,
+      maskAccountRef(redemption.accountId),
+      redemption.status,
+      redemption.createdAt,
+      redemption.creditedAt ?? "",
+    ].join(","));
+  }
+  return new Response(lines.join("\r\n") + "\r\n", {
+    status: 200,
+    headers: {
+      "content-type": "text/csv; charset=utf-8",
+      "cache-control": "no-store",
+      "content-disposition": `attachment; filename="giftcard-${giftcardRef}-redemptions.csv"`,
+    },
+  });
+}
+
+function genericRedeemError() {
+  return jsonError(400, "giftcard_code_invalid", "code is invalid or expired");
+}
+
+// POST /v1/me/giftcard/redeem { code, channel? }
+// Same write gate as Admin writes; portal login + active account;
+// per-account and per-IP rate limits; generic failure; replaying
+// one's own code returns the original redemption (idempotent).
+export async function handleRedeemGiftcard(request, env, options) {
+  if (request.method !== "POST") return jsonError(405, "method_not_allowed", "method not allowed");
+  const gated = await resolveGate(env);
+  if (gated.response) return gated.response;
+  const auth = options?.authenticator
+    ? await options.authenticator(request, env)
+    : await authenticatePortalAccount(request, env, options);
+  if (auth.response) return auth.response;
+  const accountId = auth.account.id;
+  const nowMs = nowMsOf(options);
+  const limitedAccount = await rateLimitOr429(env.CONTROL_DB, gated.gate, {
+    scope: "giftcard_redeem:account",
+    subjectRef: accountId,
+    limit: RATE_LIMITS.redeemPerAccountPerMinute,
+    nowMs,
+  });
+  if (limitedAccount) return limitedAccount;
+  const ip = request.headers.get("cf-connecting-ip") ?? "";
+  if (typeof ip === "string" && ip.length > 0 && ip.length <= 45 && !/\s/.test(ip)) {
+    const limitedIp = await rateLimitOr429(env.CONTROL_DB, gated.gate, {
+      scope: "giftcard_redeem:ip",
+      subjectRef: (await sha256Hex(ip)).slice(0, 32),
+      limit: RATE_LIMITS.redeemPerIpPerMinute,
+      nowMs,
+    });
+    if (limitedIp) return limitedIp;
+  }
+  const parsed = await readJsonBody(request);
+  if (!parsed || !exactKeys(parsed, ["code", "channel"], ["code"])
+      || typeof parsed.code !== "string") {
+    return genericRedeemError();
+  }
+  const code = parsed.code.trim();
+  const channel = parsed.channel ?? "web";
+  if (!CODE_PATTERN.test(code) || !CHANNELS.has(channel)) {
+    return genericRedeemError();
+  }
+  const at = new Date(nowMs).toISOString();
+  const repo = new GiftcardRepository(env.CONTROL_DB);
+  const codeDigest = await sha256Hex(code);
+  const { guardSql, guardArgs } = giftcardGuard(gated.gate);
+
+  // Idempotent replay of one's own code: return the original
+  // redemption and drive fulfillment if it is still due.
+  const existingCode = await repo.findCodeByDigest(codeDigest);
+  if (existingCode?.redemptionRef && existingCode.claimedByAccountId === accountId) {
+    return redeemResult(env, gated.gate, existingCode.redemptionRef, nowMs, true);
+  }
+
+  let intent;
+  try {
+    intent = await repo.createClaimIntent({
+      codeDigest,
+      accountId,
+      claimChannel: channel,
+      at,
+      expiresAt: new Date(nowMs + GIFTCARD_LIMITS.coinsExpiryDays * DAY_MS).toISOString(),
+      guardSql,
+      guardArgs,
+    });
+  } catch {
+    // One-per-account partial unique index (second code in the same
+    // batch) or a concurrent claim: same generic surface.
+    return genericRedeemError();
+  }
+  if (!intent.created) return genericRedeemError();
+  return redeemResult(env, gated.gate, intent.redemptionRef, nowMs, false);
+}
+
+async function redeemResult(env, gate, redemptionRef, nowMs, replayed) {
+  const repo = new GiftcardRepository(env.CONTROL_DB);
+  let redemption = await repo.findRedemptionByRef(redemptionRef);
+  if (redemption && ["pending", "failed"].includes(redemption.status)) {
+    await claimAndProcessGiftcardRedemption({
+      db: env.CONTROL_DB, gate, redemptionRef, nowMs,
+    }).catch(() => null);
+    redemption = await repo.findRedemptionByRef(redemptionRef);
+  }
+  if (!redemption) return genericRedeemError();
+  const giftcard = await repo.findGiftcardByRef(redemption.giftcardRef);
+  const body = {
+    redemption: {
+      redemptionRef: redemption.redemptionRef,
+      status: redemption.status,
+      kind: giftcard?.kind ?? null,
+      title: giftcard?.title ?? null,
+      creditedAt: redemption.creditedAt,
+      replayed,
+    },
+  };
+  if (redemption.status === "credited" && giftcard) {
+    body.redemption.usage = await redemptionUsage(env.CONTROL_DB, giftcard, redemption);
+    if (giftcard.kind === "coins") {
+      body.redemption.amountUnits = giftcard.spec.amountUnits;
+    }
+  }
+  const status = redemption.status === "credited" ? 200 : 202;
+  return jsonResponse(status, body, replayed ? { "idempotency-replayed": "true" } : {});
+}
+
+export function isGiftcardPath(pathname) {
+  return pathname === "/v1/me/giftcard/redeem"
+    || pathname === "/v1/admin/giftcards"
+    || pathname.startsWith("/v1/admin/giftcards/");
+}
+
+export async function handleGiftcardRequest(request, env, options) {
+  const { pathname } = new URL(request.url);
+  if (pathname === "/v1/me/giftcard/redeem") {
+    return handleRedeemGiftcard(request, env, options);
+  }
+  if (pathname === "/v1/admin/giftcards") {
+    if (request.method === "POST") return handleCreateGiftcard(request, env, options);
+    if (request.method === "GET") return handleListGiftcards(request, env, options);
+    return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  const match = /^\/v1\/admin\/giftcards\/([^/]+)(?:\/(publish|revoke|export\.csv))?$/.exec(pathname);
+  if (!match) return jsonError(404, "not_found", "route not found");
+  const giftcardRef = match[1];
+  if (match[2] === "publish") return handlePublishGiftcard(request, env, options, giftcardRef);
+  if (match[2] === "revoke") return handleRevokeGiftcard(request, env, options, giftcardRef);
+  if (match[2] === "export.csv") return handleExportGiftcard(request, env, options, giftcardRef);
+  return handleGetGiftcard(request, env, options, giftcardRef);
+}

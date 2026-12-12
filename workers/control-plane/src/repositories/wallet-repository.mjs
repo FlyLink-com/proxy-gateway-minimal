@@ -153,6 +153,7 @@ export class WalletRepository {
     sourceDigest,
     policyRef = null,
     policyVersion = null,
+    expiresAt = null,
     actorScope,
     operationType,
     idempotencyDigest,
@@ -188,6 +189,15 @@ export class WalletRepository {
     }
     if (policyVersion !== null && !Number.isSafeInteger(policyVersion)) {
       throw new TypeError("buildCreditStatements requires policyVersion to be an integer or null");
+    }
+    // Lot expiry (giftcard batch 2): only bonus_coins lots may carry
+    // one (the table CHECK enforces the same rule); default null
+    // keeps every existing caller byte-identical in effect.
+    if (expiresAt !== null && (typeof expiresAt !== "string" || expiresAt.length === 0)) {
+      throw new TypeError("buildCreditStatements requires expiresAt to be a string or null");
+    }
+    if (expiresAt !== null && coinType !== "bonus_coins") {
+      throw new TypeError("buildCreditStatements expiresAt is only valid for bonus_coins lots");
     }
 
     const operationRef = ref("walletop");
@@ -226,11 +236,11 @@ export class WalletRepository {
               issued_units,pending_units,available_units,held_units,consumed_units,
               reversed_units,expired_units,source_type,source_ref,policy_ref,policy_version,
               expires_at,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,0,0,0,0,?,?,?,?,NULL,?,?)`,
+            VALUES(?,?,?,?,?,?,?,0,0,0,0,?,?,?,?,?,?,?)`,
           args: [
             lotRef, wallet.wallet_ref, coinType, originRef, amountUnits,
             pending, available, sourceType, sourceRef, policyRef,
-            policyVersion, at, at,
+            policyVersion, expiresAt, at, at,
           ],
         },
         {
