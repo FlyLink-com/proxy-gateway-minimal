@@ -32,6 +32,7 @@
     "server/services",
     "shared/third-party-country-codes.json",
     "shared/domain",
+    "shared/edge-node",
     "agent",
     "ops",
     "public",
