@@ -59,7 +59,9 @@ CREATE TABLE IF NOT EXISTS platform_giftcards (
   revoke_reason TEXT,
   updated_at TEXT NOT NULL,
   CHECK (claim_end_at > claim_start_at),
-  CHECK (julianday(claim_end_at) - julianday(claim_start_at) <= 90),
+  CHECK (julianday(claim_start_at) IS NOT NULL
+    AND julianday(claim_end_at) IS NOT NULL
+    AND julianday(claim_end_at) - julianday(claim_start_at) <= 90),
   CHECK (kind = 'coins' OR audience = 'registered'),
   CHECK (
     (kind = 'subscription' AND node_id IS NOT NULL AND length(node_id) > 0)
@@ -71,31 +73,38 @@ CREATE TABLE IF NOT EXISTS platform_giftcards (
       AND json_extract(spec_json, '$.coinType') = 'bonus_coins'
       AND typeof(json_extract(spec_json, '$.amountUnits')) = 'integer'
       AND json_extract(spec_json, '$.amountUnits') > 0
+      AND typeof(json_extract(spec_json, '$.expiryDays')) = 'integer'
       AND json_extract(spec_json, '$.expiryDays') = 7
       AND json_extract(spec_json, '$.amountUnits') * total_codes <= 10000
-    )
+    ) IS 1
     OR (
       kind = 'subscription'
       AND json_extract(spec_json, '$.activation') = 'queued'
       AND (
         (
           json_extract(spec_json, '$.plan') = 'offerv_plan_30d_50gb_monthly_v1'
+          AND typeof(json_extract(spec_json, '$.monthlyTrafficGb')) = 'integer'
           AND json_extract(spec_json, '$.monthlyTrafficGb') = 50
+          AND typeof(json_extract(spec_json, '$.durationDays')) = 'integer'
           AND json_extract(spec_json, '$.durationDays') = 30
         )
         OR (
           json_extract(spec_json, '$.plan') = 'offerv_plan_30d_100gb_monthly_v1'
+          AND typeof(json_extract(spec_json, '$.monthlyTrafficGb')) = 'integer'
           AND json_extract(spec_json, '$.monthlyTrafficGb') = 100
+          AND typeof(json_extract(spec_json, '$.durationDays')) = 'integer'
           AND json_extract(spec_json, '$.durationDays') = 30
         )
         OR (
           json_extract(spec_json, '$.plan') = 'offerv_plan_365d_200gb_monthly_v1'
+          AND typeof(json_extract(spec_json, '$.monthlyTrafficGb')) = 'integer'
           AND json_extract(spec_json, '$.monthlyTrafficGb') = 200
+          AND typeof(json_extract(spec_json, '$.durationDays')) = 'integer'
           AND json_extract(spec_json, '$.durationDays') = 365
         )
       )
       AND json_extract(spec_json, '$.monthlyTrafficGb') * total_codes <= 5000
-    )
+    ) IS 1
   ),
   CHECK (
     (

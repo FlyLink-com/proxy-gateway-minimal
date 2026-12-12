@@ -194,6 +194,26 @@ test("table CHECKs reject illegal combinations and hard-cap breaches", async (t)
   await assert.rejects(insertBatch({
     status: "revoked", revoked_by_ref: "admin-synth-1", revoked_at: T0,
   }));
+  // Missing spec fields must not slip through a NULL-valued CHECK:
+  // annual plan without monthlyTrafficGb at total_codes=1000 would
+  // otherwise bypass the 5000 GB cap.
+  await assert.rejects(insertBatch({
+    kind: "subscription",
+    audience: "registered",
+    node_id: "node-synth-1",
+    total_codes: 1000,
+    spec_json: JSON.stringify({
+      plan: "offerv_plan_365d_200gb_monthly_v1",
+      durationDays: 365, activation: "queued",
+    }),
+  }));
+  await assert.rejects(insertBatch({
+    spec_json: JSON.stringify({ coinType: "bonus_coins", expiryDays: 7 }),
+  }));
+  // Garbage claim-window dates are refused, not NULL-passed.
+  await assert.rejects(insertBatch({
+    claim_start_at: "not-a-date", claim_end_at: "also-not-a-date",
+  }));
   // The legal row lands.
   await insertBatch({});
 
@@ -560,6 +580,7 @@ test("fulfillment lease flow: claim, fail-retry, credit, reconciliation, expire"
     ...GUARD,
   });
   assert.equal(swept.expired, 1);
+  assert.equal(swept.reconciliationRequired, 0);
   const expired = await repo.findRedemptionByRef(second.redemptionRef);
   assert.equal(expired.status, "expired");
 
@@ -827,4 +848,89 @@ test("guard failure aborts batch creation with zero writes", async (t) => {
     .prepare("SELECT COUNT(*) AS n FROM platform_giftcard_events")
     .first();
   assert.equal(events.n, 0);
+});
+
+test("processing intent past expiry with lapsed lease goes to reconciliation, not expired", async (t) => {
+  const { mf, db } = await createWorker({ seed: false });
+  t.after(() => mf.dispose());
+  const repo = new GiftcardRepository(db);
+  await seedAccount(db, "acct-unknown-1", "2026-01-01T00:00:00.000Z");
+  const giftcardRef = await makeCoinsBatch(repo);
+  await issueCodes(repo, giftcardRef, ["SYNTHCODE-unknown-0001", "SYNTHCODE-unknown-0002"]);
+  await repo.publishGiftcard({ giftcardRef, actorRef: "admin-synth-1", at: T0, ...GUARD });
+  const intent = await repo.createClaimIntent({
+    codeDigest: digestOf("SYNTHCODE-unknown-0001"),
+    accountId: "acct-unknown-1",
+    claimChannel: "web",
+    at: IN_WINDOW,
+    expiresAt: "2026-12-21T00:00:00.000Z",
+    ...GUARD,
+  });
+  assert.equal(intent.created, true);
+  const claimed = await repo.claimNextRedemption({
+    at: IN_WINDOW,
+    leaseToken: "lease-unknown",
+    leaseUntil: "2026-12-20T00:00:30.000Z",
+    ...GUARD,
+  });
+  assert.equal(claimed.status, "processing");
+
+  // Lease lapsed and intent past expiry: outcome unknown, so the row
+  // must block in reconciliation_required and keep the account's
+  // one-per-batch slot occupied.
+  const swept = await repo.expireDueRedemptions({
+    at: "2026-12-22T00:00:00.000Z",
+    ...GUARD,
+  });
+  assert.equal(swept.expired, 0);
+  assert.equal(swept.reconciliationRequired, 1);
+  const row = await repo.findRedemptionByRef(intent.redemptionRef);
+  assert.equal(row.status, "reconciliation_required");
+  assert.equal(row.lastError, "fulfillment_outcome_unknown_expired_lease");
+  await assert.rejects(repo.createClaimIntent({
+    codeDigest: digestOf("SYNTHCODE-unknown-0002"),
+    accountId: "acct-unknown-1",
+    claimChannel: "web",
+    at: IN_WINDOW,
+    expiresAt: CLAIM_END,
+    ...GUARD,
+  }));
+});
+
+test("failRedemption replay does not duplicate the audit event", async (t) => {
+  const { mf, db } = await createWorker({ seed: false });
+  t.after(() => mf.dispose());
+  const repo = new GiftcardRepository(db);
+  await seedAccount(db, "acct-failreplay-1", "2026-01-01T00:00:00.000Z");
+  const giftcardRef = await makeCoinsBatch(repo);
+  await issueCodes(repo, giftcardRef, ["SYNTHCODE-failreplay-0001"]);
+  await repo.publishGiftcard({ giftcardRef, actorRef: "admin-synth-1", at: T0, ...GUARD });
+  await repo.createClaimIntent({
+    codeDigest: digestOf("SYNTHCODE-failreplay-0001"),
+    accountId: "acct-failreplay-1",
+    claimChannel: "web",
+    at: IN_WINDOW,
+    expiresAt: CLAIM_END,
+    ...GUARD,
+  });
+  const claimed = await repo.claimNextRedemption({
+    at: IN_WINDOW,
+    leaseToken: "lease-failreplay",
+    leaseUntil: "2026-12-20T00:00:30.000Z",
+    ...GUARD,
+  });
+  const failArgs = {
+    redemptionRef: claimed.redemptionRef,
+    leaseToken: "lease-failreplay",
+    outcome: "failed",
+    lastError: "synthetic_transient",
+    nextAttemptAt: "2026-12-20T01:00:00.000Z",
+    at: IN_WINDOW,
+    ...GUARD,
+  };
+  assert.equal((await repo.failRedemption(failArgs)).updated, true);
+  assert.equal((await repo.failRedemption(failArgs)).updated, false);
+  const failEvents = (await repo.listEventsByGiftcard(giftcardRef))
+    .filter((event) => event.eventType === "fulfillment_failed");
+  assert.equal(failEvents.length, 1);
 });

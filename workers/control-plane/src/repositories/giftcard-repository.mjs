@@ -755,19 +755,27 @@ export class GiftcardRepository {
             SELECT ?, giftcard_ref, redemption_ref,
               ?, 'system', 'giftcard_fulfillment', ?, ?
             FROM platform_giftcard_redemptions
-            WHERE redemption_ref=? AND status=? AND updated_at=?`,
+            WHERE redemption_ref=? AND status=? AND updated_at=?
+              AND NOT EXISTS(SELECT 1 FROM platform_giftcard_events
+                WHERE redemption_ref=? AND event_type=?
+                  AND json_extract(detail_json, '$.leaseToken') = ?)`,
         )
         .bind(
           ref("gfev"), eventType,
-          JSON.stringify({ lastError }), at, redemptionRef, outcome, at,
+          JSON.stringify({ lastError, leaseToken }), at,
+          redemptionRef, outcome, at, redemptionRef, eventType, leaseToken,
         ),
     ]);
     return { updated: Number(results?.[0]?.meta?.changes ?? 0) === 1 };
   }
 
-  // Sweep due intents past expires_at to expired. Processing rows are
-  // only swept once their lease has also lapsed, so a live fulfillment
-  // is never expired from underneath its worker.
+  // Sweep intents past expires_at. Pending (never claimed) and failed
+  // (executor explicitly recorded a retryable failure) rows expire.
+  // A processing row whose lease lapsed has an unknown outcome: the
+  // downstream effect may already have landed, so it moves to
+  // reconciliation_required instead of expiring — expiring it would
+  // free the account to claim a second code in the same batch and
+  // risk a double grant. A live lease is never swept.
   async expireDueRedemptions({ at, guardSql, guardArgs }) {
     requireString(at, "at");
     requireGuard(guardSql, guardArgs);
@@ -778,15 +786,27 @@ export class GiftcardRepository {
               SET status='expired', lease_token=NULL, lease_until=NULL,
                   updated_at=?
             WHERE expires_at <= ?
-              AND (
-                status IN ('pending', 'failed')
-                OR (status='processing' AND lease_until <= ?)
-              )
+              AND status IN ('pending', 'failed')
+              AND (${guardSql})`,
+        )
+        .bind(at, at, ...guardArgs),
+      this.db
+        .prepare(
+          `UPDATE platform_giftcard_redemptions
+              SET status='reconciliation_required',
+                  lease_token=NULL, lease_until=NULL,
+                  last_error='fulfillment_outcome_unknown_expired_lease',
+                  updated_at=?
+            WHERE expires_at <= ?
+              AND status='processing' AND lease_until <= ?
               AND (${guardSql})`,
         )
         .bind(at, at, at, ...guardArgs),
     ]);
-    return { expired: Number(results?.[0]?.meta?.changes ?? 0) };
+    return {
+      expired: Number(results?.[0]?.meta?.changes ?? 0),
+      reconciliationRequired: Number(results?.[1]?.meta?.changes ?? 0),
+    };
   }
 
   async findRedemptionByRef(redemptionRef) {
