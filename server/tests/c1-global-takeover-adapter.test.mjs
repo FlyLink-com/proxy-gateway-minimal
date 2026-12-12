@@ -1,5 +1,9 @@
 // Worker fencing batch 3: global takeover mode (design §3.3 path 1 /
-// §3.5) in c1-d1-data-delta-adapter.mjs.
+// §3.5) in c1-d1-data-delta-adapter.mjs, route B (Yi 2026-12-12):
+// RECOVERY is the freeze equivalent -- source D1/RECOVERY/20, seed
+// D1/RECOVERY/20, activation RECOVERY -> D1_ACTIVE/21. The final test
+// produces the source row through the real single-writer-authority
+// state machine (D1_ACTIVE/19 -> RECOVERY/20), never a direct INSERT.
 //
 // The source is an in-memory better-sqlite3 BWH (platform_writer_authority
 // singleton, id = 1); the target is an in-memory better-sqlite3 D1 seeded
@@ -21,11 +25,16 @@ import {
   GLOBAL_TAKEOVER_SOURCE_SQL,
   GLOBAL_TAKEOVER_TARGET_SQL,
 } from '../services/platform/c1/c1-d1-data-delta-adapter.mjs';
+import {
+  ensureWriterAuthority,
+  readWriterAuthority,
+  transitionWriterAuthority,
+} from '../services/platform/single-writer-authority.mjs';
 
 const DB = createRequire(import.meta.url)('better-sqlite3');
 const FREEZE_DIGEST = 'c'.repeat(64);
 const SNAPSHOT_DIGEST = 'b'.repeat(64);
-const FREEZE_REF = 'T1-freeze-ref';
+const FREEZE_REF = 'T3-freeze-ref';
 const FIXED_NOW = () => new Date('2026-12-12T00:00:00.000Z');
 
 const RECEIPT = Object.freeze({
@@ -61,7 +70,7 @@ function seedSource(db, row = {}) {
   db.prepare(
     'INSERT INTO platform_writer_authority (id, authority, phase, epoch, updated_at, receipt_ref) VALUES (1, ?, ?, ?, ?, ?)',
   ).run(
-    row.authority ?? 'BWH', row.phase ?? 'FROZEN', row.epoch ?? 20,
+    row.authority ?? 'D1', row.phase ?? 'RECOVERY', row.epoch ?? 20,
     '2026-12-12T00:00:00.000Z', row.receiptRef ?? FREEZE_REF,
   );
 }
@@ -104,7 +113,7 @@ function codeOf(promise) {
   );
 }
 
-test('takeover: FROZEN/20 seed -> D1_ACTIVE/21 activation under the receipt, exactly as designed', async () => {
+test('takeover route B: RECOVERY/20 seed -> D1_ACTIVE/21 activation under the receipt', async () => {
   const { source, target } = fixtures();
   const adapter = takeover(source, target);
 
@@ -118,7 +127,7 @@ test('takeover: FROZEN/20 seed -> D1_ACTIVE/21 activation under the receipt, exa
   assert.deepEqual(evidence, {
     transitionId: 'takeover-global-1',
     approver: 'yi',
-    from: { authority: 'BWH', phase: 'FROZEN', epoch: 20 },
+    from: { authority: 'D1', phase: 'RECOVERY', epoch: 20 },
     to: { authority: 'D1', phase: 'D1_ACTIVE', epoch: 21 },
     receiptRef: FREEZE_DIGEST,
     freezeReceiptRef: FREEZE_REF,
@@ -139,7 +148,7 @@ test('takeover: FROZEN/20 seed -> D1_ACTIVE/21 activation under the receipt, exa
   // The source BWH row is untouched (read-only from the takeover side).
   assert.deepEqual(
     source.prepare(GLOBAL_TAKEOVER_SOURCE_SQL).get(),
-    { authority: 'BWH', phase: 'FROZEN', epoch: 20, receipt_ref: FREEZE_REF },
+    { authority: 'D1', phase: 'RECOVERY', epoch: 20, receipt_ref: FREEZE_REF },
   );
 });
 
@@ -161,21 +170,30 @@ test('takeover: verifyTarget is untouched and never invoked by the takeover', as
 });
 
 test('takeover: precondition failures, one by one', async () => {
-  // Source not frozen (still D1_ACTIVE/19: the freeze never happened).
+  // Source not in RECOVERY (still D1_ACTIVE/19: the freeze never happened).
   {
     const { source, target } = fixtures({ authority: 'D1', phase: 'D1_ACTIVE', epoch: 19 });
     assert.equal(
       await codeOf(takeover(source, target).verifyTakeoverPreconditions(RECEIPT)),
-      'takeover_source_not_frozen',
+      'takeover_source_not_recovery',
     );
-    assert.equal(await codeOf(takeover(source, target).runTakeover(RECEIPT)), 'takeover_source_not_frozen');
+    assert.equal(await codeOf(takeover(source, target).runTakeover(RECEIPT)), 'takeover_source_not_recovery');
   }
-  // Source frozen at the wrong epoch (21, not the receipt's 20).
+  // Route A shape (BWH/FROZEN/20) is refused: route B is the only path.
+  {
+    const { source, target } = fixtures({ authority: 'BWH', phase: 'FROZEN', epoch: 20 });
+    assert.equal(
+      await codeOf(takeover(source, target).verifyTakeoverPreconditions(RECEIPT)),
+      'takeover_source_not_recovery',
+    );
+    assert.equal(await codeOf(takeover(source, target).runTakeover(RECEIPT)), 'takeover_source_not_recovery');
+  }
+  // Source in RECOVERY at the wrong epoch (21, not the receipt's 20).
   {
     const { source, target } = fixtures({ epoch: 21 });
     assert.equal(
       await codeOf(takeover(source, target).verifyTakeoverPreconditions(RECEIPT)),
-      'takeover_source_not_frozen',
+      'takeover_source_not_recovery',
     );
   }
   // Freeze receipt not in place: source row carries a different ref.
@@ -268,7 +286,7 @@ test('takeover: exactly-once -- a second run refuses, and a race between verify 
     beforeBatch: async (statements) => {
       if (statements[0]?.sql.startsWith('INSERT INTO platform_writer_authority_global')) {
         target2.prepare(
-          "INSERT INTO platform_writer_authority_global (singleton, authority, phase, epoch, changed_at, receipt_ref) VALUES (1, 'BWH', 'FROZEN', 20, '2026-12-12T00:00:00.000Z', ?)",
+          "INSERT INTO platform_writer_authority_global (singleton, authority, phase, epoch, changed_at, receipt_ref) VALUES (1, 'D1', 'RECOVERY', 20, '2026-12-12T00:00:00.000Z', ?)",
         ).run('f'.repeat(64));
       }
     },
@@ -276,7 +294,7 @@ test('takeover: exactly-once -- a second run refuses, and a race between verify 
   assert.equal(await codeOf(racy.runTakeover(RECEIPT)), 'takeover_seed_denied');
   // The racer's row is the one in place; the takeover wrote nothing.
   assert.equal(readTargetRow(target2).receipt_ref, 'f'.repeat(64));
-  assert.equal(readTargetRow(target2).phase, 'FROZEN');
+  assert.equal(readTargetRow(target2).phase, 'RECOVERY');
 });
 
 test('takeover: the 0020 guards the takeover relies on refuse illegal moves directly', async () => {
@@ -285,7 +303,7 @@ test('takeover: the 0020 guards the takeover relies on refuse illegal moves dire
   // A second seed INSERT is refused exactly-once, even with a receipt.
   assert.throws(
     () => target.prepare(
-      "INSERT INTO platform_writer_authority_global (singleton, authority, phase, epoch, changed_at, receipt_ref) VALUES (1, 'BWH', 'FROZEN', 20, '2026-12-12T00:00:00.000Z', ?)",
+      "INSERT INTO platform_writer_authority_global (singleton, authority, phase, epoch, changed_at, receipt_ref) VALUES (1, 'D1', 'RECOVERY', 20, '2026-12-12T00:00:00.000Z', ?)",
     ).run(FREEZE_DIGEST),
     /writer_authority_global_insert_denied/,
   );
@@ -329,5 +347,58 @@ test('takeover: adapter requires transports, and the SQL texts are pinned', asyn
   assert.equal(
     GLOBAL_TAKEOVER_TARGET_SQL,
     'SELECT authority, phase, epoch, receipt_ref FROM platform_writer_authority_global WHERE singleton = 1',
+  );
+});
+
+test('takeover route B: source row produced by the real state machine D1_ACTIVE/19 -> RECOVERY/20 (no INSERT bypass)', async () => {
+  const source = new DB(':memory:');
+  const target = new DB(':memory:');
+  seedTarget(target);
+  // Real single-writer-authority code end to end: bootstrap BWH_ACTIVE/1,
+  // then only legal transitionWriterAuthority moves. Epoch 19 must land
+  // on D1_ACTIVE (odd epochs after the FROZEN/2 -> D1_ACTIVE/3 switch,
+  // RECOVERY/D1_ACTIVE alternating), mirroring production BWH.
+  ensureWriterAuthority(source, { now: FIXED_NOW });
+  transitionWriterAuthority(source, { to: 'FROZEN', expectedEpoch: 1, now: FIXED_NOW });
+  transitionWriterAuthority(source, { to: 'D1_ACTIVE', expectedEpoch: 2, now: FIXED_NOW });
+  for (let epoch = 3; epoch < 19; epoch += 2) {
+    transitionWriterAuthority(source, { to: 'RECOVERY', expectedEpoch: epoch, now: FIXED_NOW });
+    transitionWriterAuthority(source, { to: 'D1_ACTIVE', expectedEpoch: epoch + 1, now: FIXED_NOW });
+  }
+  const at19 = readWriterAuthority(source);
+  assert.deepEqual(
+    { authority: at19.authority, phase: at19.phase, epoch: at19.epoch },
+    { authority: 'D1', phase: 'D1_ACTIVE', epoch: 19 },
+  );
+  // The route A freeze is illegal in the real state machine.
+  assert.throws(
+    () => transitionWriterAuthority(source, { to: 'FROZEN', expectedEpoch: 19, now: FIXED_NOW }),
+    (error) => error.code === 'writer_transition_illegal',
+  );
+  // Route B freeze: T3 D1_ACTIVE/19 -> RECOVERY/20 with the freeze ref.
+  const frozen = transitionWriterAuthority(source, {
+    to: 'RECOVERY', expectedEpoch: 19, receiptRef: FREEZE_REF, now: FIXED_NOW,
+  });
+  assert.deepEqual(
+    { authority: frozen.authority, phase: frozen.phase, epoch: frozen.epoch, receiptRef: frozen.receiptRef },
+    { authority: 'D1', phase: 'RECOVERY', epoch: 20, receiptRef: FREEZE_REF },
+  );
+  // RECOVERY -> BWH_ACTIVE stays sealed in the real state machine too.
+  assert.throws(
+    () => transitionWriterAuthority(source, { to: 'BWH_ACTIVE', expectedEpoch: 20, now: FIXED_NOW }),
+    (error) => error.code === 'writer_transition_blocked',
+  );
+  // The takeover consumes exactly this source row.
+  const evidence = await takeover(source, target).runTakeover(RECEIPT);
+  assert.deepEqual(evidence.from, { authority: 'D1', phase: 'RECOVERY', epoch: 20 });
+  assert.deepEqual(evidence.to, { authority: 'D1', phase: 'D1_ACTIVE', epoch: 21 });
+  assert.deepEqual(readTargetRow(target), {
+    authority: 'D1', phase: 'D1_ACTIVE', epoch: 21, receipt_ref: FREEZE_DIGEST,
+  });
+  // Source mirror stays RECOVERY/20.
+  const mirror = readWriterAuthority(source);
+  assert.deepEqual(
+    { authority: mirror.authority, phase: mirror.phase, epoch: mirror.epoch },
+    { authority: 'D1', phase: 'RECOVERY', epoch: 20 },
   );
 });
