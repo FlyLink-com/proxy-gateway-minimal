@@ -531,7 +531,13 @@ export class GiftcardRepository {
             AND (? IS NULL OR g.audience = ?)
             AND (
               ? IS NULL
-              OR (g.status = ? AND ? NOT IN ('expired','exhausted'))
+              OR (g.status = ? AND ? IN ('draft','revoked'))
+              OR (? = 'active' AND g.status='active' AND g.claim_end_at>?
+                  AND (NOT EXISTS (SELECT 1 FROM platform_giftcard_codes c4
+                                    WHERE c4.giftcard_ref=g.giftcard_ref)
+                       OR EXISTS (SELECT 1 FROM platform_giftcard_codes c5
+                                   WHERE c5.giftcard_ref=g.giftcard_ref
+                                     AND c5.status='unclaimed')))
               OR (? = 'expired' AND g.status='active' AND g.claim_end_at<=?)
               OR (? = 'exhausted' AND g.status='active' AND g.claim_end_at>?
                   AND EXISTS (SELECT 1 FROM platform_giftcard_codes c2
@@ -544,7 +550,8 @@ export class GiftcardRepository {
           LIMIT ? OFFSET ?`,
       )
       .bind(kind, kind, audience, audience,
-        status, status, status, status, now, status, now, limit, offset)
+        status, status, status, status, now,
+        status, now, status, now, limit, offset)
       .all();
     return results.map((row) => {
       const giftcard = toGiftcard(row);

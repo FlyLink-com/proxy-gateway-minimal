@@ -194,7 +194,9 @@ async function fulfillSubscription(db, gate, redemption, giftcard, at) {
   const trafficLimitBytes = spec.monthlyTrafficGb * GIB;
 
   // Portal vehicle: reuse the account's delivered/issued request +
-  // tenant when one exists (extend-only expiry covers the queued
+  // tenant only when it stays live until validFrom (extending an
+  // already-expired tenant would resurrect it before the queued
+  // window starts); extend-only expiry covers the queued
   // window; promotion rebinds when the queued plan starts), else
   // create tenant + portal request so mint has its prerequisites.
   const vehicle = await db.prepare(
@@ -203,9 +205,10 @@ async function fulfillSubscription(db, gate, redemption, giftcard, at) {
        JOIN subscription_tenants t ON t.id = p.tenant_id
       WHERE p.portal_user_ref=? AND p.status IN ('delivered','issued')
         AND p.tenant_id IS NOT NULL AND t.status='active' AND t.node_id=?
+        AND t.expires_at>=?
       ORDER BY p.valid_until DESC, p.updated_at DESC, p.id DESC
       LIMIT 1`,
-  ).bind(redemption.accountId, nodeId).first().catch(() => null);
+  ).bind(redemption.accountId, nodeId, validFrom).first().catch(() => null);
   const tenantId = vehicle?.tenant_id
     ?? digestRef("tenant", "giftcard\0" + redemption.redemptionRef);
 
