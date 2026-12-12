@@ -80,6 +80,7 @@ import {
   handleAdminWriterAuthorityGlobalTransition,
 } from "./admin-writer-authority-routes.mjs";
 import { handleSupportRequest, isSupportPath } from "./support-routes.mjs";
+import { handleGiftcardRequest, isGiftcardPath } from "./giftcard-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -351,6 +352,13 @@ export default {
         const handled = await handleSupportRequest(request, env);
         if (handled) return handled;
       }
+      // Admin giftcard (batch 2): /v1/admin/giftcards/* +
+      // /v1/me/giftcard/redeem. Writes (incl. redeem) sit behind
+      // GIFT_CARD_WRITE_PRODUCTION_ENABLED (default off) + the
+      // money gate inside the handlers; mounting deploys nothing.
+      if (isGiftcardPath(pathname)) {
+        return await handleGiftcardRequest(request, env, undefined);
+      }
       // Worker fencing (batch 3): the global authority transition
       // route. Admin face only, behind fresh-MFA Admin auth + the
       // default-off WRITER_AUTHORITY_WRITE_ENABLED gate inside the
@@ -541,6 +549,20 @@ export default {
           }));
         } catch { /* fail closed: no tick on gate mismatch */ }
       }
+      if (env.GIFT_CARD_WRITE_PRODUCTION_ENABLED === "true") {
+        try {
+          const gate = await resolveMoneyWriteGate(env, {
+            allowProduction: true,
+            productionFlag: "GIFT_CARD_WRITE_PRODUCTION_ENABLED",
+          });
+          const { runGiftcardTickIsolated } = await import(
+            "./giftcard-fulfillment.mjs");
+          ctx.waitUntil(runGiftcardTickIsolated({
+            db: env.CONTROL_DB, gate,
+            nowMs: event?.scheduledTime ?? Date.now(),
+          }));
+        } catch { /* fail closed: no tick on gate mismatch */ }
+      }
       if (env.CHECKOUT_WRITE_PRODUCTION_ENABLED === "true") {
         try {
           const gate = await resolveMoneyWriteGate(env, {
@@ -587,6 +609,20 @@ export default {
     }
     if (!env || env.BUSINESS_WRITE_ISOLATION_MODE !== "synthetic_only"
         || !env.CONTROL_DB) return;
+    // Giftcard synthetic tick: epoch from the global authority row
+    // via the money gate (synthetic marker required), independent
+    // of the checkout scheduler epoch below.
+    try {
+      const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
+      const gate = await resolveMoneyWriteGate(env, {
+        allowProduction: true,
+        productionFlag: "GIFT_CARD_WRITE_PRODUCTION_ENABLED",
+      });
+      const { runGiftcardTickIsolated } = await import("./giftcard-fulfillment.mjs");
+      ctx.waitUntil(runGiftcardTickIsolated({
+        db: env.CONTROL_DB, gate, nowMs: event?.scheduledTime ?? Date.now(),
+      }));
+    } catch { /* fail closed: no tick on gate mismatch */ }
     let epoch;
     try {
       epoch = parseWriterEpoch(env.BUSINESS_SCHEDULER_EPOCH);

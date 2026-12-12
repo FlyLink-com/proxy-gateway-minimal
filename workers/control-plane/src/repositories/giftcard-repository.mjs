@@ -529,11 +529,29 @@ export class GiftcardRepository {
           FROM platform_giftcards g
           WHERE (? IS NULL OR g.kind = ?)
             AND (? IS NULL OR g.audience = ?)
-            AND (? IS NULL OR g.status = ?)
+            AND (
+              ? IS NULL
+              OR (g.status = ? AND ? IN ('draft','revoked'))
+              OR (? = 'active' AND g.status='active' AND g.claim_end_at>?
+                  AND (NOT EXISTS (SELECT 1 FROM platform_giftcard_codes c4
+                                    WHERE c4.giftcard_ref=g.giftcard_ref)
+                       OR EXISTS (SELECT 1 FROM platform_giftcard_codes c5
+                                   WHERE c5.giftcard_ref=g.giftcard_ref
+                                     AND c5.status='unclaimed')))
+              OR (? = 'expired' AND g.status='active' AND g.claim_end_at<=?)
+              OR (? = 'exhausted' AND g.status='active' AND g.claim_end_at>?
+                  AND EXISTS (SELECT 1 FROM platform_giftcard_codes c2
+                               WHERE c2.giftcard_ref=g.giftcard_ref)
+                  AND NOT EXISTS (SELECT 1 FROM platform_giftcard_codes c3
+                                   WHERE c3.giftcard_ref=g.giftcard_ref
+                                     AND c3.status='unclaimed'))
+            )
           ORDER BY g.created_at DESC, g.giftcard_ref DESC
           LIMIT ? OFFSET ?`,
       )
-      .bind(kind, kind, audience, audience, status, status, limit, offset)
+      .bind(kind, kind, audience, audience,
+        status, status, status, status, now,
+        status, now, status, now, limit, offset)
       .all();
     return results.map((row) => {
       const giftcard = toGiftcard(row);
@@ -674,10 +692,41 @@ export class GiftcardRepository {
     return row ? toRedemption(row) : null;
   }
 
-  // processing -> credited CAS under the lease token. Exactly one of
-  // entitlementRef (subscription) / lotRef (coins) must be set; the
-  // table CHECK also pins it against source_type.
-  async completeRedemption({
+  // Lease-claim one specific redemption (inline redeem path; the
+  // tick uses claimNextRedemption). Same eligibility as the queue
+  // claim: pending/failed due, or processing with a lapsed lease.
+  // Returns the claimed redemption or null.
+  async claimRedemptionByRef({ redemptionRef, at, leaseToken, leaseUntil, guardSql, guardArgs }) {
+    for (const [value, name] of [
+      [redemptionRef, "redemptionRef"], [at, "at"],
+      [leaseToken, "leaseToken"], [leaseUntil, "leaseUntil"],
+    ]) requireString(value, name);
+    requireGuard(guardSql, guardArgs);
+    const row = await this.db
+      .prepare(
+        `UPDATE platform_giftcard_redemptions
+            SET status='processing', lease_token=?, lease_until=?,
+                lease_generation=lease_generation+1,
+                attempt_count=attempt_count+1, updated_at=?
+          WHERE redemption_ref = ?
+            AND next_attempt_at <= ? AND expires_at > ?
+            AND (
+              status IN ('pending', 'failed')
+              OR (status='processing' AND lease_until <= ?)
+            )
+            AND (${guardSql})
+          RETURNING ${REDEMPTION_PROJECTION}`,
+      )
+      .bind(leaseToken, leaseUntil, at, redemptionRef, at, at, at, ...guardArgs)
+      .first();
+    return row ? toRedemption(row) : null;
+  }
+
+  // Statement-builder form of completeRedemption (batch 2): the
+  // fulfillment executor batches these descriptors together with the
+  // wallet credit / subscription assembly statements so the grant
+  // and the credited transition land atomically or not at all.
+  buildCompleteRedemptionStatements({
     redemptionRef, leaseToken, entitlementRef = null, lotRef = null,
     at, guardSql, guardArgs,
   }) {
@@ -690,20 +739,18 @@ export class GiftcardRepository {
         "completeRedemption requires exactly one of entitlementRef / lotRef",
       );
     }
-    const results = await this.db.batch([
-      this.db
-        .prepare(
-          `UPDATE platform_giftcard_redemptions
+    return [
+      {
+        sql: `UPDATE platform_giftcard_redemptions
               SET status='credited', entitlement_ref=?, lot_ref=?,
                   lease_token=NULL, lease_until=NULL,
                   credited_at=?, updated_at=?
             WHERE redemption_ref=? AND status='processing'
               AND lease_token=? AND (${guardSql})`,
-        )
-        .bind(entitlementRef, lotRef, at, at, redemptionRef, leaseToken, ...guardArgs),
-      this.db
-        .prepare(
-          `INSERT INTO platform_giftcard_events(event_ref,giftcard_ref,redemption_ref,
+        args: [entitlementRef, lotRef, at, at, redemptionRef, leaseToken, ...guardArgs],
+      },
+      {
+        sql: `INSERT INTO platform_giftcard_events(event_ref,giftcard_ref,redemption_ref,
               event_type,actor_type,actor_ref,detail_json,created_at)
             SELECT ?, giftcard_ref, redemption_ref,
               'fulfillment_credited', 'system', 'giftcard_fulfillment', ?, ?
@@ -711,13 +758,23 @@ export class GiftcardRepository {
             WHERE redemption_ref=? AND status='credited' AND credited_at=?
               AND NOT EXISTS(SELECT 1 FROM platform_giftcard_events
                 WHERE redemption_ref=? AND event_type='fulfillment_credited')`,
-        )
-        .bind(
+        args: [
           ref("gfev"),
           JSON.stringify({ entitlementRef, lotRef }), at, redemptionRef, at,
           redemptionRef,
-        ),
-    ]);
+        ],
+      },
+    ];
+  }
+
+  // processing -> credited CAS under the lease token. Exactly one of
+  // entitlementRef (subscription) / lotRef (coins) must be set; the
+  // table CHECK also pins it against source_type.
+  async completeRedemption(params) {
+    const statements = this.buildCompleteRedemptionStatements(params);
+    const results = await this.db.batch(
+      statements.map(({ sql, args }) => this.db.prepare(sql).bind(...args)),
+    );
     return { credited: Number(results?.[0]?.meta?.changes ?? 0) === 1 };
   }
 
@@ -831,10 +888,21 @@ export class GiftcardRepository {
     return row ? toRedemption(row) : null;
   }
 
+  async findRedemptionByCodeRef(codeRef) {
+    const row = await this.db
+      .prepare(
+        `SELECT ${REDEMPTION_PROJECTION} FROM platform_giftcard_redemptions
+          WHERE code_ref = ?`,
+      )
+      .bind(codeRef)
+      .first();
+    return row ? toRedemption(row) : null;
+  }
+
   async listRedemptionsByGiftcard(giftcardRef, { limit = 100, offset = 0 } = {}) {
     requireString(giftcardRef, "giftcardRef");
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
-      throw new TypeError("listRedemptionsByGiftcard limit must be 1..500");
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      throw new TypeError("listRedemptionsByGiftcard limit must be 1..1000");
     }
     if (!Number.isSafeInteger(offset) || offset < 0) {
       throw new TypeError("listRedemptionsByGiftcard offset must be non-negative");
