@@ -509,9 +509,12 @@ async function userMonitorRegistrations(db, url, options) {
   const attributionSql = kind === "share"
     ? "b.referrer_id IS NOT NULL"
     : "b.referrer_id IS NULL";
+  // The referrer join is LEFT and on the accounts primary key, so it
+  // never multiplies population rows; total/accounts/links share it.
   const populationSql = `
       FROM platform_accounts a
       LEFT JOIN platform_referral_bindings b ON b.account_id = a.id
+      LEFT JOIN platform_accounts r ON r.id = b.referrer_id
      WHERE a.created_at >= ? AND a.created_at < ?
        AND json_valid(a.metadata_json)
        AND json_extract(a.metadata_json, '$.registrationSource')
@@ -526,22 +529,14 @@ async function userMonitorRegistrations(db, url, options) {
     accountRows = await all(db, `
       SELECT a.id, a.created_at, a.metadata_json,
              r.metadata_json AS referrer_metadata_json
-        ${populationSql.replace(
-          "LEFT JOIN platform_referral_bindings b ON b.account_id = a.id",
-          `LEFT JOIN platform_referral_bindings b ON b.account_id = a.id
-      LEFT JOIN platform_accounts r ON r.id = b.referrer_id`,
-        )}
+        ${populationSql}
        ORDER BY a.created_at DESC, a.id DESC
        LIMIT ${MAX_REGISTRATION_ACCOUNTS + 1}`, effFrom, effTo);
     if (kind === "share") {
       linkRows = await all(db, `
         SELECT b.referrer_id, r.metadata_json AS referrer_metadata_json,
                COUNT(*) AS count
-          ${populationSql.replace(
-            "LEFT JOIN platform_referral_bindings b ON b.account_id = a.id",
-            `LEFT JOIN platform_referral_bindings b ON b.account_id = a.id
-      LEFT JOIN platform_accounts r ON r.id = b.referrer_id`,
-          )}
+          ${populationSql}
          GROUP BY b.referrer_id`, effFrom, effTo);
     }
   } catch (error) {
