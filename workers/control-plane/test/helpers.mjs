@@ -61,6 +61,12 @@ const migrationPaths = [
   // Pre-0023 compatibility is covered by a dedicated test that builds
   // its own database without this file.
   fileURLToPath(new URL("../migrations-staging-explicit-only/0023_support_ticket_fields_slice.sql", import.meta.url)),
+  // 0024 Support related-order link (related_order_id/kind): same
+  // explicit-only directory and policy as 0015/0023; applied here so
+  // handler tests run against the linked schema. Pre-0024
+  // compatibility is covered by a dedicated test that drops the
+  // columns again.
+  fileURLToPath(new URL("../migrations-staging-explicit-only/0024_support_related_order_slice.sql", import.meta.url)),
   // Worker fencing batch 1 (2026-12-12): global authority domain, parallel
   // to the Agent domain in 0005/0006. No authority seed row in this batch.
   fileURLToPath(new URL("../migrations/0020_writer_authority_global_slice.sql", import.meta.url)),

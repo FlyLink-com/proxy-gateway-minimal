@@ -54,6 +54,14 @@ export const SUPPORT_PLATFORMS = Object.freeze([
 export const SUPPORT_URGENCIES = Object.freeze(["general", "urgent", "critical"]);
 export const SUPPORT_URGENCY_DEFAULT = "general";
 
+// Related-order link (0024): a ticket may reference one of the creator's
+// own orders. "commerce" = platform_coin_commerce_orders.order_ref,
+// "recharge" = platform_payment_orders.payment_order_ref. The kind
+// discriminates the two order tables, whose refs share one namespace
+// on the wire (both surface as orderRef in the portal).
+export const SUPPORT_RELATED_ORDER_KINDS = Object.freeze(["commerce", "recharge"]);
+const RELATED_ORDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
 export const SUPPORT_CLOSE_REASONS = Object.freeze([
   "resolved",
   "duplicate",
@@ -196,6 +204,24 @@ export function validateContactEmail(raw) {
 // True when a create carries new-field data that an old (pre-0023)
 // schema cannot store; such a create must fail closed rather than
 // silently drop the data. Default-only values are storable anywhere.
+export function validateRelatedOrderId(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string" || !RELATED_ORDER_ID_PATTERN.test(raw)) {
+    throw new SupportValidationError(
+      "relatedOrderId must be 1-128 characters of [A-Za-z0-9._:-]",
+    );
+  }
+  return raw;
+}
+
+export function validateRelatedOrderKind(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!SUPPORT_RELATED_ORDER_KINDS.includes(raw)) {
+    throw new SupportValidationError("relatedOrderKind must be commerce or recharge");
+  }
+  return raw;
+}
+
 export function hasNonDefaultUpgradeFields({ title, platform, urgency, contactEmail }) {
   return (
     title !== null ||
@@ -229,12 +255,20 @@ const TICKET_BASE_COLUMNS =
 const TICKET_UPGRADE_COLUMNS = "title, platform, urgency, contact_email";
 const TICKET_UPGRADE_COLUMNS_ABSENT =
   "NULL AS title, NULL AS platform, 'general' AS urgency, NULL AS contact_email";
+// 0024 columns, same constant-projection treatment as 0023.
+const TICKET_RELATED_ORDER_COLUMNS = "related_order_id, related_order_kind";
+const TICKET_RELATED_ORDER_COLUMNS_ABSENT =
+  "NULL AS related_order_id, NULL AS related_order_kind";
 
-function ticketColumns(hasUpgradeColumns) {
+function ticketColumns(hasUpgradeColumns, hasRelatedOrderColumns = false) {
   return (
     TICKET_BASE_COLUMNS +
     ", " +
-    (hasUpgradeColumns ? TICKET_UPGRADE_COLUMNS : TICKET_UPGRADE_COLUMNS_ABSENT)
+    (hasUpgradeColumns ? TICKET_UPGRADE_COLUMNS : TICKET_UPGRADE_COLUMNS_ABSENT) +
+    ", " +
+    (hasRelatedOrderColumns
+      ? TICKET_RELATED_ORDER_COLUMNS
+      : TICKET_RELATED_ORDER_COLUMNS_ABSENT)
   );
 }
 
@@ -243,6 +277,7 @@ function ticketColumns(hasUpgradeColumns) {
 // negative result is re-probed on every call so applying 0023 takes
 // effect immediately, without waiting for an isolate recycle.
 const upgradeSchemaCache = new WeakMap();
+const relatedOrderSchemaCache = new WeakMap();
 
 export function projectTicketRow(row) {
   return {
@@ -262,6 +297,8 @@ export function projectTicketRow(row) {
     platform: row.platform ?? null,
     urgency: row.urgency ?? SUPPORT_URGENCY_DEFAULT,
     contactEmail: row.contact_email ?? null,
+    relatedOrderId: row.related_order_id ?? null,
+    relatedOrderKind: row.related_order_kind ?? null,
     createdAtMs: row.created_at_ms,
     updatedAtMs: row.updated_at_ms,
   };
@@ -280,7 +317,10 @@ export const SUPPORT_SAFETY = Object.freeze({
 // message original text. messageLength is the FIRST user-visible message's
 // character count; messageCount counts only messages the caller may see
 // (internal notes excluded for callers without internal_notes.read).
-export function summarizeTicket(ticket, { firstMessageLength, messageCount, forAdmin, accountRef }) {
+export function summarizeTicket(
+  ticket,
+  { firstMessageLength, messageCount, forAdmin, accountRef, relatedOrder = null },
+) {
   const summary = {
     id: ticket.id,
     category: ticket.category,
@@ -289,6 +329,13 @@ export function summarizeTicket(ticket, { firstMessageLength, messageCount, forA
     platform: ticket.platform ?? null,
     urgency: ticket.urgency ?? SUPPORT_URGENCY_DEFAULT,
     contactEmail: ticket.contactEmail ?? null,
+    // Related-order link (0024): the id/kind the creator attached plus
+    // the compact order projection resolved at read time (null when no
+    // order is linked, or when the order row no longer resolves for
+    // this account — never another account's order data).
+    relatedOrderId: ticket.relatedOrderId ?? null,
+    relatedOrderKind: ticket.relatedOrderKind ?? null,
+    relatedOrder,
     status: ticket.status,
     messageProvided: true,
     messageLength: firstMessageLength,
@@ -350,12 +397,16 @@ export class SupportTicketRepository {
   // All four columns must be present; a partial application is treated
   // as not-ready (reads project constants, non-default writes fail
   // closed) rather than guessing per column.
-  async hasUpgradeColumns() {
-    if (upgradeSchemaCache.get(this.db) === true) return true;
+  async ticketColumnNames() {
     const { results } = await this.db
       .prepare("PRAGMA table_info(platform_support_tickets)")
       .all();
-    const names = new Set((results ?? []).map((row) => row.name));
+    return new Set((results ?? []).map((row) => row.name));
+  }
+
+  async hasUpgradeColumns() {
+    if (upgradeSchemaCache.get(this.db) === true) return true;
+    const names = await this.ticketColumnNames();
     const value = ["title", "platform", "urgency", "contact_email"].every((name) =>
       names.has(name),
     );
@@ -363,8 +414,79 @@ export class SupportTicketRepository {
     return value;
   }
 
+  // Whether migration 0024 has been applied. Same caching policy as
+  // hasUpgradeColumns: only a positive result is cached.
+  async hasRelatedOrderColumns() {
+    if (relatedOrderSchemaCache.get(this.db) === true) return true;
+    const names = await this.ticketColumnNames();
+    const value = ["related_order_id", "related_order_kind"].every((name) =>
+      names.has(name),
+    );
+    if (value) relatedOrderSchemaCache.set(this.db, true);
+    return value;
+  }
+
+  async schemaFlags() {
+    const [upgrade, relatedOrder] = await Promise.all([
+      this.hasUpgradeColumns(),
+      this.hasRelatedOrderColumns(),
+    ]);
+    return { upgrade, relatedOrder };
+  }
+
+  // Resolve a related-order reference against the order tables,
+  // scoped to the owning account. Returns the compact projection
+  // { id, kind, status, amountUnits|amountMinor..., createdAt } or
+  // null when no row with that ref belongs to the account — a
+  // nonexistent ref and another account's order are deliberately
+  // indistinguishable (no existence oracle across accounts).
+  // kind === null searches commerce first, then recharge.
+  async findOwnedRelatedOrder({ accountId, relatedOrderId, relatedOrderKind }) {
+    const kinds = relatedOrderKind ? [relatedOrderKind] : ["commerce", "recharge"];
+    for (const kind of kinds) {
+      const row = kind === "commerce"
+        ? await this.db
+            .prepare(
+              "SELECT order_ref, payment_status, amount_units, created_at " +
+                "FROM platform_coin_commerce_orders " +
+                "WHERE order_ref = ? AND account_id = ?",
+            )
+            .bind(relatedOrderId, accountId)
+            .first()
+        : await this.db
+            .prepare(
+              "SELECT payment_order_ref, status, amount_minor, currency, " +
+                "expected_paid_coin_units, created_at " +
+                "FROM platform_payment_orders " +
+                "WHERE payment_order_ref = ? AND account_id = ?",
+            )
+            .bind(relatedOrderId, accountId)
+            .first();
+      if (!row) continue;
+      return kind === "commerce"
+        ? {
+            id: row.order_ref,
+            kind,
+            status: row.payment_status,
+            amountUnits: row.amount_units,
+            createdAt: row.created_at,
+          }
+        : {
+            id: row.payment_order_ref,
+            kind,
+            status: row.status,
+            amountMinor: row.amount_minor,
+            currency: row.currency,
+            expectedPaidCoinUnits: row.expected_paid_coin_units,
+            createdAt: row.created_at,
+          };
+    }
+    return null;
+  }
+
   async findTicketById(id) {
-    const columns = ticketColumns(await this.hasUpgradeColumns());
+    const flags = await this.schemaFlags();
+    const columns = ticketColumns(flags.upgrade, flags.relatedOrder);
     const row = await this.db
       .prepare(`SELECT ${columns} FROM platform_support_tickets WHERE id = ?`)
       .bind(id)
@@ -466,7 +588,8 @@ export class SupportTicketRepository {
     // status/category filters and q = id/title substring search. Before
     // 0023 the title column does not exist, so q searches the id only
     // (same pre-0023 degradation as the Admin list).
-    const hasUpgrade = await this.hasUpgradeColumns();
+    const flags = await this.schemaFlags();
+    const hasUpgrade = flags.upgrade;
     const filters = ["account_id = ?"];
     const values = [accountId];
     if (status) {
@@ -489,7 +612,7 @@ export class SupportTicketRepository {
     }
     const rows = await this.db
       .prepare(
-        `SELECT ${ticketColumns(hasUpgrade)} FROM platform_support_tickets ` +
+        `SELECT ${ticketColumns(flags.upgrade, flags.relatedOrder)} FROM platform_support_tickets ` +
           `WHERE ${filters.join(" AND ")}` +
           (cursorMs !== null
             ? " AND (created_at_ms < ? OR (created_at_ms = ? AND id < ?))"
@@ -533,7 +656,8 @@ export class SupportTicketRepository {
     // exist: urgency/platform filters then match only the projected
     // defaults (urgency "general", platform null) and q searches the
     // ticket id only, instead of erroring on a missing column.
-    const hasUpgrade = await this.hasUpgradeColumns();
+    const flags = await this.schemaFlags();
+    const hasUpgrade = flags.upgrade;
     if (urgency) {
       if (hasUpgrade) {
         filters.push("urgency = ?");
@@ -562,7 +686,7 @@ export class SupportTicketRepository {
     }
     const rows = await this.db
       .prepare(
-        `SELECT ${ticketColumns(hasUpgrade)} FROM platform_support_tickets ` +
+        `SELECT ${ticketColumns(flags.upgrade, flags.relatedOrder)} FROM platform_support_tickets ` +
           (filters.length > 0 ? `WHERE ${filters.join(" AND ")}` : "") +
           (cursorMs !== null
             ? `${filters.length > 0 ? " AND" : " WHERE"} ` +
@@ -673,55 +797,61 @@ export class SupportTicketRepository {
       urgency: ticket.urgency ?? SUPPORT_URGENCY_DEFAULT,
       contactEmail: ticket.contactEmail ?? null,
     };
-    const hasUpgrade = await this.hasUpgradeColumns();
+    const flags = await this.schemaFlags();
+    const hasUpgrade = flags.upgrade;
+    const relatedOrderId = ticket.relatedOrderId ?? null;
+    const relatedOrderKind = ticket.relatedOrderKind ?? null;
+    if (!flags.relatedOrder && relatedOrderId !== null) {
+      // Pre-0024 schema: same fail-closed rule as 0023 — never
+      // silently drop the order link the user attached.
+      throw new SupportSchemaNotReadyError();
+    }
     if (!hasUpgrade && hasNonDefaultUpgradeFields(upgrade)) {
       // Pre-0023 schema: never silently drop user-supplied data and
       // never error on a missing column; fail closed with a typed
       // error the route maps to 503 support_schema_not_ready.
       throw new SupportSchemaNotReadyError();
     }
-    const ticketInsert = hasUpgrade
-      ? this.db
-          .prepare(
-            "INSERT INTO platform_support_tickets " +
-              "(id, account_id, category, client_target, subscription_request_ref, status, " +
-              "assigned_to, version, last_message_at_ms, closed_at_ms, close_reason, " +
-              "close_reason_detail, created_at_ms, updated_at_ms, " +
-              "title, platform, urgency, contact_email) " +
-              "VALUES (?, ?, ?, ?, ?, 'OPEN', NULL, 1, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)",
-          )
-          .bind(
-            ticket.id,
-            ticket.accountId,
-            ticket.category,
-            ticket.clientTarget,
-            ticket.subscriptionRequestRef ?? null,
-            ticket.createdAtMs,
-            ticket.createdAtMs,
-            ticket.createdAtMs,
-            upgrade.title,
-            upgrade.platform,
-            upgrade.urgency,
-            upgrade.contactEmail,
-          )
-      : this.db
-          .prepare(
-            "INSERT INTO platform_support_tickets " +
-              "(id, account_id, category, client_target, subscription_request_ref, status, " +
-              "assigned_to, version, last_message_at_ms, closed_at_ms, close_reason, " +
-              "close_reason_detail, created_at_ms, updated_at_ms) " +
-              "VALUES (?, ?, ?, ?, ?, 'OPEN', NULL, 1, ?, NULL, NULL, NULL, ?, ?)",
-          )
-          .bind(
-            ticket.id,
-            ticket.accountId,
-            ticket.category,
-            ticket.clientTarget,
-            ticket.subscriptionRequestRef ?? null,
-            ticket.createdAtMs,
-            ticket.createdAtMs,
-            ticket.createdAtMs,
-          );
+    // Four schema shapes (0023 x 0024); each insert lists exactly the
+    // columns that exist so a pre-migration database never errors on a
+    // missing column and no user data is silently dropped (the two
+    // fail-closed checks above cover the lossy combinations).
+    const insertColumns = [
+      "id", "account_id", "category", "client_target",
+      "subscription_request_ref", "status", "assigned_to", "version",
+      "last_message_at_ms", "closed_at_ms", "close_reason",
+      "close_reason_detail", "created_at_ms", "updated_at_ms",
+    ];
+    const insertValues = [
+      "?", "?", "?", "?", "?", "'OPEN'", "NULL", "1", "?", "NULL",
+      "NULL", "NULL", "?", "?",
+    ];
+    const insertBinds = [
+      ticket.id,
+      ticket.accountId,
+      ticket.category,
+      ticket.clientTarget,
+      ticket.subscriptionRequestRef ?? null,
+      ticket.createdAtMs,
+      ticket.createdAtMs,
+      ticket.createdAtMs,
+    ];
+    if (hasUpgrade) {
+      insertColumns.push("title", "platform", "urgency", "contact_email");
+      insertValues.push("?", "?", "?", "?");
+      insertBinds.push(upgrade.title, upgrade.platform, upgrade.urgency, upgrade.contactEmail);
+    }
+    if (flags.relatedOrder) {
+      insertColumns.push("related_order_id", "related_order_kind");
+      insertValues.push("?", "?");
+      insertBinds.push(relatedOrderId, relatedOrderKind);
+    }
+    const ticketInsert = this.db
+      .prepare(
+        "INSERT INTO platform_support_tickets " +
+          `(${insertColumns.join(", ")}) VALUES (${insertValues.join(", ")})`,
+      )
+      .bind(...insertBinds);
     const results = await this.db.batch([
       this.gate(epoch),
       ticketInsert,
