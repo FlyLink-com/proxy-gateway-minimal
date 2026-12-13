@@ -521,6 +521,15 @@ export async function handleCredentialMaterialSync(request, env) {
     if (!retro) return jsonError(503, "subscription_unavailable");
   }
   try {
+    // P1-1: only credentials whose entitlement is currently in window
+    // may exist as runtime users. Same eligibility rule as
+    // eligibleRequest (delivered/issued request, active entitlement
+    // with valid_from <= now < valid_until, active unexpired tenant);
+    // expired/revoked/not-yet-started (queued) credentials are omitted
+    // so sync never creates them and the node-side orphan guard
+    // removes any already-created runtime entry. No grace period
+    // exists in the entitlement model.
+    const atIso = new Date().toISOString();
     const placeholders = body.channels.map(() => "?").join(", ");
     const { results } = await env.CONTROL_DB.prepare(
       `SELECT c.edge_channel_ref AS channel, c.edge_credential_ref AS ref,
@@ -528,8 +537,15 @@ export async function handleCredentialMaterialSync(request, env) {
          FROM platform_portal_edge_credentials c
          JOIN subscription_credential_materials m
            ON m.credential_ref = c.edge_credential_ref
-        WHERE c.edge_channel_ref IN (${placeholders})`)
-      .bind(...body.channels).all();
+         JOIN platform_portal_access_requests p ON p.id = c.request_id
+         JOIN platform_entitlements e ON e.id = p.entitlement_ref
+         JOIN subscription_tenants t ON t.id = p.tenant_id
+        WHERE c.edge_channel_ref IN (${placeholders})
+          AND p.status IN ('delivered', 'issued')
+          AND e.account_id = p.portal_user_ref
+          AND e.status = 'active' AND e.valid_from <= ? AND e.valid_until > ?
+          AND t.status = 'active' AND t.expires_at > ?`)
+      .bind(...body.channels, atIso, atIso, atIso).all();
     return jsonResponse(200, {
       items: results || [], ...(retro ? { retro } : {}) });
   } catch {

@@ -15,9 +15,18 @@
 // majority of a config (partial-data guard). No material values are
 // logged. One-time retro-rotation of pre-rotation resets is requested
 // by setting CREDENTIAL_SYNC_RETRO_CUTOFF to the rotation ship time.
-import { createDecipheriv } from "node:crypto";
+//
+// TUIC metering (P1-2): mihomo reports usage by runtime uuid, and the
+// collector resolves uuid -> credentialRef from the protected material
+// store file (EDGE_CREDENTIAL_MATERIAL_PATH, re-read every poll).
+// Credentials issued only in D1 (giftcard/first purchase) have no
+// record there, so their TUIC traffic was unmetered. When the store
+// path is configured, sync merges the current TUIC materials into it
+// (add/update only, never deletes; the store owner may rewrite the
+// file from memory and drop merged records, the next sync re-adds).
+import { createDecipheriv, createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chownSync, copyFileSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, copyFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const CHANNELS = [
@@ -267,6 +276,76 @@ export function syncXray(text, byRef) {
   };
 }
 
+const SAFE_REF_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function materialDigest(material) {
+  return `sha256:${createHash("sha256").update(material.uuid)
+    .update("\0").update(material.password).digest("hex")}`;
+}
+
+// Merge current TUIC materials into the protected material store so
+// the metering collector can resolve uuid -> credentialRef. Pure:
+// takes the parsed store (array or {records, pending}) and materials
+// [{ref, uuid, password}]; returns the next store object plus counts.
+// Existing records for other channels/refs and pending entries are
+// preserved untouched; nothing is deleted (stale records are the
+// store owner's retention concern, and a uuid absent from the mihomo
+// config reports no usage).
+export function mergeTuicMaterialRecords(parsed, materials) {
+  const isArray = Array.isArray(parsed);
+  const records = isArray ? parsed
+    : (Array.isArray(parsed?.records) ? parsed.records : null);
+  if (!records) throw new Error("material store records are invalid");
+  const byRef = new Map(records.map((r) => [r?.credentialRef, r]));
+  let added = 0;
+  let updated = 0;
+  for (const material of materials) {
+    if (!SAFE_REF_RE.test(material?.ref || "")
+        || !material?.uuid || !material?.password) continue;
+    const digest = materialDigest(material);
+    const existing = byRef.get(material.ref);
+    if (!existing) {
+      const record = {
+        credentialRef: material.ref,
+        materialDigest: digest,
+        material: { uuid: material.uuid, password: material.password },
+      };
+      records.push(record);
+      byRef.set(material.ref, record);
+      added += 1;
+    } else if (existing.material?.uuid !== material.uuid
+        || existing.material?.password !== material.password
+        || existing.materialDigest !== digest) {
+      existing.materialDigest = digest;
+      existing.material = { uuid: material.uuid, password: material.password };
+      updated += 1;
+    }
+  }
+  const next = isArray ? { version: 1, records, pending: [] }
+    : { ...parsed, records, pending: parsed.pending || [] };
+  return { next, added, updated };
+}
+
+function applyTuicMaterialMerge(materials) {
+  const path = String(process.env.EDGE_CREDENTIAL_MATERIAL_PATH
+    || process.env.CREDENTIAL_SYNC_MATERIAL_STORE_PATH || "").trim();
+  if (!path || !materials.length) return { added: 0, updated: 0, skipped: true };
+  const parsed = existsSync(path)
+    ? JSON.parse(readFileSync(path, "utf8")) : { records: [], pending: [] };
+  const { next, added, updated } = mergeTuicMaterialRecords(parsed, materials);
+  if ((!added && !updated) || dryRun) return { added, updated, skipped: false };
+  const tmp = `${path}.candidate-credential-sync`;
+  writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  if (existsSync(path)) {
+    const { uid, gid } = statSync(path);
+    chownSync(tmp, uid, gid);
+    copyFileSync(path, `${path}.bak-credential-sync`);
+  }
+  renameSync(tmp, path);
+  chmodSync(path, 0o600);
+  return { added, updated, skipped: false };
+}
+
 function applyConfig(path, nextText, validate) {
   const candidate = path.replace(/(\.[^.]+)$/, ".candidate-credential-sync$1");
   writeFileSync(candidate, nextText, { mode: 0o600 });
@@ -321,11 +400,21 @@ async function main() {
       { encoding: "utf8" }).trim();
     if (active !== "active") throw new Error(`${job.service} not active after restart`);
   }
+  let tuicMap = null;
+  let tuicMapError = null;
+  try {
+    tuicMap = applyTuicMaterialMerge(byChannel.get(CHANNELS[1]));
+  } catch (error) {
+    tuicMapError = String(error?.message || error).slice(0, 120);
+  }
   console.log(JSON.stringify({
-    ok: true, dryRun, materials: items.length,
+    ok: !tuicMapError, dryRun, materials: items.length,
     changed: summary, removed: removedSummary, added: addedSummary,
+    ...(tuicMap ? { tuicMap } : {}),
+    ...(tuicMapError ? { tuicMapError } : {}),
     ...(retro ? { retro } : {}),
   }));
+  if (tuicMapError) process.exitCode = 1;
 }
 
 if (process.argv[1]

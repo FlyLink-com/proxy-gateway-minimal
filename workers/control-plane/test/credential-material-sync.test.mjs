@@ -108,3 +108,68 @@ test("sync additions refused under majority-orphan guard", () => {
   assert.equal(out.removed, 0);
   assert.ok(!out.text.includes("cred-new"));
 });
+
+// P1-2: TUIC metering resolves uuid -> credentialRef from the
+// protected material store; sync must merge current TUIC materials
+// into it (including backfilling already-added runtime users).
+import { mergeTuicMaterialRecords } from "../../../agent/credential-material-sync.mjs";
+
+function meteringMap(store, channelRef) {
+  // Mirrors mihomoMaterialCredentialMap in server/state.mjs.
+  const map = {};
+  for (const record of store.records) {
+    if (record.credentialRef.endsWith(`_${channelRef}`)) {
+      map[record.material.uuid] = record.credentialRef;
+    }
+  }
+  return map;
+}
+
+test("tuic material merge adds mapping and metering resolves it", () => {
+  const uuid = "33333333-4444-4555-8666-777777777777";
+  const store = { version: 1, records: [
+    { credentialRef: "edgecred_old_channel-vultr-a-tuic",
+      materialDigest: "sha256:old",
+      material: { uuid: "11111111-2222-4333-8444-555555555555", password: "p0" } },
+    { credentialRef: "edgecred_old_channel-sgp-a-tuic",
+      materialDigest: "sha256:sgp",
+      material: { uuid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", password: "p1" } },
+  ], pending: [{ rotationRef: "rot1" }] };
+  const out = mergeTuicMaterialRecords(store, [
+    { ref: "edgecred_new_channel-vultr-a-tuic", uuid, password: "p-new" },
+  ]);
+  assert.equal(out.added, 1);
+  assert.equal(out.updated, 0);
+  assert.equal(out.next.records.length, 3);
+  assert.deepEqual(out.next.pending, [{ rotationRef: "rot1" }]);
+  const map = meteringMap(out.next, "channel-vultr-a-tuic");
+  assert.equal(map[uuid], "edgecred_new_channel-vultr-a-tuic");
+  // Idempotent replay (store owner rewrite + next sync re-add path).
+  const replay = mergeTuicMaterialRecords(out.next, [
+    { ref: "edgecred_new_channel-vultr-a-tuic", uuid, password: "p-new" },
+  ]);
+  assert.equal(replay.added, 0);
+  assert.equal(replay.updated, 0);
+});
+
+test("tuic material merge updates rotated material, never deletes", () => {
+  const store = { version: 1, records: [
+    { credentialRef: "edgecred_a_channel-vultr-a-tuic",
+      materialDigest: "sha256:stale",
+      material: { uuid: "11111111-2222-4333-8444-555555555555", password: "old" } },
+    { credentialRef: "edgecred_gone_channel-vultr-a-tuic",
+      materialDigest: "sha256:gone",
+      material: { uuid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", password: "x" } },
+  ], pending: [] };
+  const out = mergeTuicMaterialRecords(store, [
+    { ref: "edgecred_a_channel-vultr-a-tuic",
+      uuid: "22222222-3333-4444-8555-666666666666", password: "new" },
+  ]);
+  assert.equal(out.added, 0);
+  assert.equal(out.updated, 1);
+  assert.equal(out.next.records.length, 2);
+  const map = meteringMap(out.next, "channel-vultr-a-tuic");
+  assert.equal(map["22222222-3333-4444-8555-666666666666"],
+    "edgecred_a_channel-vultr-a-tuic");
+  assert.equal(map["11111111-2222-4333-8444-555555555555"], undefined);
+});
