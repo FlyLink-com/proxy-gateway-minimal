@@ -380,21 +380,29 @@ export async function handleCreateGiftcard(request, env, options) {
   }
   const repo = new GiftcardRepository(env.CONTROL_DB);
   const { guardSql, guardArgs } = giftcardGuard(auth.gate);
-  let giftcardRef;
-  try {
-    ({ giftcardRef } = await repo.createGiftcard({
-      kind, audience, title, note, nodeId, spec, totalCodes,
-      themeSnapshot: theme.snapshot,
-      claimStartAt, claimEndAt,
-      createdByRef: auth.actor.accountRef, at, guardSql, guardArgs,
-    }));
-  } catch (error) {
-    if (error?.code === "giftcard_theme_schema_not_ready") {
-      return jsonError(503, "giftcard_theme_schema_not_ready",
-        "giftcard theme schema is not ready");
-    }
-    return jsonError(503, "giftcard_create_failed", "giftcard batch was not created");
+  // Create idempotency (audit P1): an Idempotency-Key makes the
+  // batch ref deterministic per actor+key, and draft+codes+events
+  // land in ONE atomic D1 batch. A retry (double click, timeout)
+  // collides on the PK, aborts the whole batch, and returns the
+  // existing batch WITHOUT codes -- plaintext was returned once
+  // (C4) and cannot be re-issued; the Admin must revoke+recreate
+  // with a fresh key if it never received them. Same key with a
+  // different request digest is a 409, never a silent second batch.
+  const idempotencyKey = request.headers.get("idempotency-key");
+  if (idempotencyKey !== null
+      && !/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(idempotencyKey)) {
+    return jsonError(400, "invalid_idempotency_key",
+      "Idempotency-Key must be 8..128 chars of [A-Za-z0-9._:-]");
   }
+  const requestDigest = await sha256Hex(JSON.stringify({
+    kind, audience, title, note, nodeId, spec, totalCodes,
+    claimStartAt: parsed.claimStartAt ?? null, claimWindowDays,
+    themeId: theme.snapshot.themeId, packagingId: theme.snapshot.packagingId,
+  }));
+  const giftcardRef = idempotencyKey
+    ? "gft_" + (await sha256Hex(
+        `giftcard-create\0${auth.actor.accountRef}\0${idempotencyKey}`)).slice(0, 32)
+    : undefined;
   // C4: plaintext exists only in this response. Digests + prefix
   // are what reach D1; the plaintext is never stored or logged.
   const plaintexts = Array.from({ length: totalCodes }, () => randomBase64Url(24));
@@ -406,23 +414,55 @@ export async function handleCreateGiftcard(request, env, options) {
       codePrefix: plaintext.slice(0, 6),
     });
   }
-  let inserted;
+  let created;
   try {
-    ({ inserted } = await repo.insertCodes({
-      giftcardRef, codes, actorRef: auth.actor.accountRef, at, guardSql, guardArgs,
-    }));
-  } catch {
-    inserted = 0;
+    created = await repo.createGiftcard({
+      ...(giftcardRef ? { giftcardRef } : {}),
+      kind, audience, title, note, nodeId, spec, totalCodes,
+      themeSnapshot: theme.snapshot,
+      claimStartAt, claimEndAt,
+      createdByRef: auth.actor.accountRef, at, guardSql, guardArgs,
+      codes,
+      createMeta: idempotencyKey ? {
+        idempotencyKeyDigest: await sha256Hex(idempotencyKey),
+        requestDigest,
+      } : null,
+    });
+  } catch (error) {
+    if (error?.code === "giftcard_theme_schema_not_ready") {
+      return jsonError(503, "giftcard_theme_schema_not_ready",
+        "giftcard theme schema is not ready");
+    }
+    if (giftcardRef) {
+      const existing = await repo.findGiftcardByRef(giftcardRef).catch(() => null);
+      if (existing) {
+        const events = await repo.listEventsByGiftcard(giftcardRef, { limit: 5 })
+          .catch(() => []);
+        const createdEvent = (events || []).find((e) => e.eventType === "created");
+        if (createdEvent?.detail?.requestDigest === requestDigest) {
+          const counts = await repo.getGiftcardCounts(giftcardRef);
+          return jsonResponse(200, {
+            giftcard: projectGiftcard(existing, counts, at),
+            codes: [],
+            codesCsv: "code\r\n",
+            codesNotice: "idempotent replay: plaintext codes were returned once "
+              + "on the first create and cannot be retrieved again; "
+              + "revoke and recreate with a new Idempotency-Key if they were lost",
+            idempotentReplay: true,
+          }, { "idempotency-replayed": "true" });
+        }
+        return jsonError(409, "giftcard_idempotency_conflict",
+          "Idempotency-Key was already used with a different create request");
+      }
+    }
+    return jsonError(503, "giftcard_create_failed", "giftcard batch was not created");
   }
-  if (inserted !== totalCodes) {
-    // Digests that landed are unusable without their plaintext;
-    // the draft batch can be revoked and recreated. Never return
-    // a partial plaintext set as if it were complete.
+  if (created.inserted !== totalCodes) {
     return jsonError(503, "giftcard_codes_failed",
       "codes were not fully issued; revoke the draft batch and recreate it");
   }
-  const giftcard = await repo.findGiftcardByRef(giftcardRef);
-  const counts = await repo.getGiftcardCounts(giftcardRef);
+  const giftcard = await repo.findGiftcardByRef(created.giftcardRef);
+  const counts = await repo.getGiftcardCounts(created.giftcardRef);
   return jsonResponse(201, {
     giftcard: projectGiftcard(giftcard, counts, at),
     codes: plaintexts,

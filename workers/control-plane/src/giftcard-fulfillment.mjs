@@ -191,15 +191,37 @@ function materialDigest(material) {
     .update("\0").update(material.password).digest("hex")}`;
 }
 
+function parseChannelRefs(value) {
+  try {
+    const parsed = JSON.parse(value || "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((ref) => typeof ref === "string" && ref.length > 0);
+  } catch { return []; }
+}
+
 async function planEdgeProvisioning(db, { env, requestId, nodeId }) {
+  // node_ref is the registry identity; the runtime channels a node
+  // serves live in channel_refs_json (P1-1: never write node_ref as
+  // edge_channel_ref -- they coincide only for the current vultr
+  // registrations, and an异名 node would silently get material on a
+  // channel no runtime reads). Selected node's channels first
+  // (primary = its first channel), then every other active node's
+  // channels, deduped (two nodes may list the same channel).
   const { results } = await db.prepare(
-    `SELECT node_ref FROM platform_edge_registered_nodes
+    `SELECT node_ref, channel_refs_json FROM platform_edge_registered_nodes
       WHERE status='active' ORDER BY node_ref ASC LIMIT ?`,
   ).bind(MAX_EDGE_CHANNELS + 1).all();
-  const active = (results || []).map((row) => row.node_ref).filter(Boolean);
-  if (!active.includes(nodeId)) reject("node_unavailable");
-  if (active.length > MAX_EDGE_CHANNELS) reject("edge_material_unavailable");
-  const channels = [nodeId, ...active.filter((ref) => ref !== nodeId)];
+  const active = (results || []).filter((row) => row.node_ref);
+  const selected = active.find((row) => row.node_ref === nodeId);
+  if (!selected) reject("node_unavailable");
+  const selectedChannels = parseChannelRefs(selected.channel_refs_json);
+  if (!selectedChannels.length) reject("node_unavailable");
+  const channels = [...new Set([
+    ...selectedChannels,
+    ...active.filter((row) => row.node_ref !== nodeId)
+      .flatMap((row) => parseChannelRefs(row.channel_refs_json)),
+  ])];
+  if (channels.length > MAX_EDGE_CHANNELS) reject("edge_material_unavailable");
   const existing = new Map();
   const { results: rows } = await db.prepare(
     `SELECT c.edge_channel_ref AS channel, c.edge_credential_ref AS ref,
@@ -454,7 +476,7 @@ async function fulfillSubscription(db, gate, redemption, giftcard, at, env) {
         JOIN subscription_credential_materials m
           ON m.credential_ref = c.edge_credential_ref
         WHERE c.request_id=? AND c.edge_channel_ref=?)`,
-    guardArgs: [...guardArgs, entitlementRef, vehicleRequestId, nodeId],
+    guardArgs: [...guardArgs, entitlementRef, vehicleRequestId, edgePlan.channels[0]],
   });
   for (const { sql, args } of complete) s(sql, ...args);
   const results = await db.batch(statements);

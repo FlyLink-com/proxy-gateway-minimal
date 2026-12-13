@@ -4,9 +4,13 @@
 // and rewrites the hysteria2/tuic/xray user configs so credentials
 // rotated by a subscription reset stop authenticating with the old
 // uuid/password. Entries already present are updated to the current
-// material; runtime entries with no current material (stale/orphan
-// credentials) are removed so they stop authenticating. Nothing is
-// added or resurrected. Orphan removal is skipped when a channel
+// material; material with no runtime entry yet (new-user giftcard /
+// first purchase provisioning) is ADDED so the node actually creates
+// the user (P1-2: D1 material alone never authenticated anyone);
+// runtime entries with no current material (stale/orphan
+// credentials) are removed so they stop authenticating. Additions
+// and orphan removal share the partial-data guard below. Orphan
+// removal is skipped when a channel
 // returns no material at all, and refused when orphans would be the
 // majority of a config (partial-data guard). No material values are
 // logged. One-time retro-rotation of pre-rotation resets is requested
@@ -99,6 +103,15 @@ function orphanRemovals(entries, orphans, materialCount) {
   return orphans;
 }
 
+// Additions are refused under the same partial-data signal that
+// refuses orphan removal (majority-orphan config = material set is
+// probably not the node's truth); empty material adds nothing.
+function additionsAllowed(entries, orphans, materialCount) {
+  if (!materialCount) return false;
+  if (entries >= 10 && orphans * 2 > entries) return false;
+  return true;
+}
+
 // hysteria2: auth.userpass maps credentialRef -> password. Only the
 // userpass section is touched; other config keys are never entries.
 export function syncHysteria(text, byRef) {
@@ -106,16 +119,27 @@ export function syncHysteria(text, byRef) {
   let entries = 0;
   let orphans = 0;
   let inUserpass = false;
-  const lines = text.split("\n").map((line) => {
+  let insertAt = -1;
+  let indent = "    ";
+  const seen = new Set();
+  const original = text.split("\n");
+  const lines = original.map((line, index) => {
     const section = /^(\s*)([A-Za-z0-9._:-]+):\s*$/.exec(line);
     if (section && section[1].length <= 2) {
       inUserpass = section[2] === "userpass";
+      if (inUserpass) {
+        insertAt = index + 1;
+        indent = `${section[1]}  `;
+      }
       return line;
     }
     if (!inUserpass) return line;
     const match = /^(\s+)([A-Za-z0-9._:-]+):\s*(\S+)\s*$/.exec(line);
     if (!match) return line;
     entries += 1;
+    seen.add(match[2]);
+    indent = match[1];
+    insertAt = index + 1;
     const material = byRef.get(match[2]);
     if (!material) { orphans += 1; return null; }
     if (yamlUnscalar(match[3]) === material.password) return line;
@@ -123,9 +147,23 @@ export function syncHysteria(text, byRef) {
     return `${match[1]}${match[2]}: ${yamlScalar(material.password)}`;
   });
   const removed = orphanRemovals(entries, orphans, byRef.size);
-  const out = (removed ? lines.filter((l) => l !== null)
-    : lines.map((l, i) => (l === null ? text.split("\n")[i] : l))).join("\n");
-  return { text: out, changed, removed, orphans };
+  const out = lines.map((l, i) => (l === null && !removed ? original[i] : l))
+    .filter((l) => l !== null);
+  let added = 0;
+  if (insertAt >= 0 && additionsAllowed(entries, orphans, byRef.size)) {
+    let at = insertAt;
+    for (let i = 0; i < insertAt; i += 1) {
+      if (lines[i] === null && removed) at -= 1;
+    }
+    const additions = [];
+    for (const [ref, material] of byRef) {
+      if (seen.has(ref)) continue;
+      additions.push(`${indent}${ref}: ${yamlScalar(material.password)}`);
+      added += 1;
+    }
+    out.splice(at, 0, ...additions);
+  }
+  return { text: out.join("\n"), changed, removed, orphans, added };
 }
 
 // mihomo tuic: listeners[].users maps uuid -> password. Reset keeps
@@ -135,17 +173,27 @@ export function syncTuic(text, byUuid) {
   let entries = 0;
   let orphans = 0;
   let inUsers = false;
+  let insertAt = -1;
+  let indent = "      ";
+  const seen = new Set();
   const original = text.split("\n");
-  const lines = original.map((line) => {
+  const lines = original.map((line, index) => {
     const section = /^(\s*)([A-Za-z0-9._:-]+):\s*$/.exec(line);
     if (section && section[1].length <= 4) {
       inUsers = section[2] === "users";
+      if (inUsers) {
+        insertAt = index + 1;
+        indent = `${section[1]}  `;
+      }
       return line;
     }
     if (!inUsers) return line;
     const match = /^(\s+)("?)([0-9a-fA-F-]{36})\2:\s*(\S+)\s*$/.exec(line);
     if (!match) return line;
     entries += 1;
+    seen.add(match[3].toLowerCase());
+    indent = match[1];
+    insertAt = index + 1;
     const material = byUuid.get(match[3].toLowerCase());
     if (!material) { orphans += 1; return null; }
     if (yamlUnscalar(match[4]) === material.password) return line;
@@ -153,9 +201,23 @@ export function syncTuic(text, byUuid) {
     return `${match[1]}${match[2]}${match[3]}${match[2]}: ${yamlScalar(material.password)}`;
   });
   const removed = orphanRemovals(entries, orphans, byUuid.size);
-  const out = (removed ? lines.filter((l) => l !== null)
-    : lines.map((l, i) => (l === null ? original[i] : l))).join("\n");
-  return { text: out, changed, removed, orphans };
+  const out = lines.map((l, i) => (l === null && !removed ? original[i] : l))
+    .filter((l) => l !== null);
+  let added = 0;
+  if (insertAt >= 0 && additionsAllowed(entries, orphans, byUuid.size)) {
+    let at = insertAt;
+    for (let i = 0; i < insertAt; i += 1) {
+      if (lines[i] === null && removed) at -= 1;
+    }
+    const additions = [];
+    for (const [uuid, material] of byUuid) {
+      if (seen.has(uuid.toLowerCase())) continue;
+      additions.push(`${indent}${uuid}: ${yamlScalar(material.password)}`);
+      added += 1;
+    }
+    out.splice(at, 0, ...additions);
+  }
+  return { text: out.join("\n"), changed, removed, orphans, added };
 }
 
 // xray: inbounds[].settings.clients[] {id: uuid, email: credentialRef}.
@@ -164,9 +226,11 @@ export function syncXray(text, byRef) {
   let changed = 0;
   let entries = 0;
   let orphans = 0;
+  const seen = new Set();
   for (const inbound of config.inbounds || []) {
     for (const client of inbound?.settings?.clients || []) {
       entries += 1;
+      seen.add(client.email);
       const material = byRef.get(client.email);
       if (!material) { orphans += 1; continue; }
       if (client.id !== material.uuid) {
@@ -184,9 +248,22 @@ export function syncXray(text, byRef) {
       }
     }
   }
+  let added = 0;
+  if (additionsAllowed(entries, orphans, byRef.size)) {
+    const target = (config.inbounds || [])
+      .find((inbound) => Array.isArray(inbound?.settings?.clients));
+    if (target) {
+      const template = target.settings.clients[0] || {};
+      for (const [ref, material] of byRef) {
+        if (seen.has(ref)) continue;
+        target.settings.clients.push({ ...template, id: material.uuid, email: ref });
+        added += 1;
+      }
+    }
+  }
   return {
-    text: changed || removed ? `${JSON.stringify(config, null, 2)}\n` : text,
-    changed, removed, orphans,
+    text: changed || removed || added ? `${JSON.stringify(config, null, 2)}\n` : text,
+    changed, removed, orphans, added,
   };
 }
 
@@ -230,12 +307,14 @@ async function main() {
   ];
   const summary = {};
   const removedSummary = {};
+  const addedSummary = {};
   for (const job of jobs) {
     const current = readFileSync(job.path, "utf8");
-    const { text, changed, removed } = job.sync(current);
+    const { text, changed, removed, added } = job.sync(current);
     summary[job.name] = changed;
     removedSummary[job.name] = removed;
-    if ((!changed && !removed) || dryRun) continue;
+    addedSummary[job.name] = added || 0;
+    if ((!changed && !removed && !added) || dryRun) continue;
     applyConfig(job.path, text, job.validate);
     execFileSync("systemctl", ["restart", job.service], { stdio: "pipe" });
     const active = execFileSync("systemctl", ["is-active", job.service],
@@ -244,7 +323,7 @@ async function main() {
   }
   console.log(JSON.stringify({
     ok: true, dryRun, materials: items.length,
-    changed: summary, removed: removedSummary,
+    changed: summary, removed: removedSummary, added: addedSummary,
     ...(retro ? { retro } : {}),
   }));
 }
