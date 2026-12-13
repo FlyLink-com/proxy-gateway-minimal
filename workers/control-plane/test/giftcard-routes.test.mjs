@@ -21,6 +21,8 @@ import {
 } from "../src/giftcard-routes.mjs";
 import { runGiftcardTickIsolated } from "../src/giftcard-fulfillment.mjs";
 import { resetCognitoJwksCacheForTests } from "../src/cognito-verifier.mjs";
+import { createPortalTotpSecretProtector } from
+  "../../../shared/domain/security/portal-totp-verifier.mjs";
 
 globalThis.crypto ??= webcrypto;
 
@@ -138,6 +140,7 @@ test.before(async () => {
     COGNITO_ADMIN_CLIENT_IDS: "test-admin-client",
     COGNITO_ADMIN_REQUIRE_MFA: "true",
     BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+    THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: Buffer.alloc(32, 7).toString("base64url"),
   };
   // Global authority (money gate) post-takeover shape + marker.
   await db.prepare(
@@ -554,6 +557,14 @@ test("subscription: queued behind existing entitlement, explicit node, vehicle r
       WHERE portal_user_ref='acct-gc-user-sub'`,
   ).first();
   assert.equal(portalCount.n, 1);
+  // Reused vehicle that lacked edge material is repaired in place.
+  const repaired = await db.prepare(
+    `SELECT COUNT(*) AS n FROM platform_portal_edge_credentials c
+       JOIN subscription_credential_materials m
+         ON m.credential_ref = c.edge_credential_ref
+      WHERE c.request_id='portal-existing-1' AND c.edge_channel_ref='node-gc-1'`,
+  ).first();
+  assert.equal(repaired.n, 1);
   // Queued entitlement must not become the tenant's latest link yet.
   const queuedLink = await db.prepare(
     "SELECT COUNT(*) AS n FROM platform_issued_subscription_links WHERE request_id=?",
@@ -897,4 +908,107 @@ test("preview: unauthenticated face value, generic failures, gate closed, IP lim
   const wrongMethod = await call(handlePreviewGiftcard,
     req("/v1/giftcard/preview", { method: "GET" }), env);
   assert.equal(wrongMethod.status, 405);
+});
+
+test("new-user subscription redeem provisions per-order edge material; replay converges", async () => {
+  const old = new Date(NOW_MS - 30 * DAY_MS).toISOString();
+  await seedAccount("acct-gc-edge-new", { createdAt: old });
+  await seedBinding("acct-gc-edge-new", "cognito-portal",
+    "bbbbbbbb-0000-0000-0000-000000000101");
+  await seedAccount("acct-gc-edge-nokey", { createdAt: old });
+  await seedBinding("acct-gc-edge-nokey", "cognito-portal",
+    "bbbbbbbb-0000-0000-0000-000000000102");
+  const created = await call(handleCreateGiftcard,
+    req("/v1/admin/giftcards", {
+      method: "POST", jwt: SUPER(),
+      body: {
+        kind: "subscription", title: "edge provisioning", totalCodes: 2,
+        plan: "offerv_plan_30d_50gb_monthly_v1", nodeId: "node-gc-1",
+      },
+    }), env);
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const ref = created.json.giftcard.giftcardRef;
+  await call(handlePublishGiftcard,
+    req(`/v1/admin/giftcards/${ref}/publish`, { method: "POST", jwt: SUPER(), body: {} }),
+    env, opts(), ref);
+
+  const redeemed = await call(handleRedeemGiftcard,
+    req("/v1/me/giftcard/redeem", {
+      method: "POST",
+      jwt: portalToken("bbbbbbbb-0000-0000-0000-000000000101"),
+      body: { code: created.json.codes[0] },
+    }), env);
+  assert.equal(redeemed.status, 200, JSON.stringify(redeemed.json));
+  assert.equal(redeemed.json.redemption.status, "credited");
+  const portal = await db.prepare(
+    `SELECT * FROM platform_portal_access_requests
+      WHERE portal_user_ref='acct-gc-edge-new'`).first();
+  assert.equal(portal.edge_channel_ref, "node-gc-1");
+  assert.ok(portal.edge_credential_ref);
+  assert.ok(portal.edge_material_digest?.startsWith("sha256:"));
+  const active = await db.prepare(
+    `SELECT COUNT(*) AS n FROM platform_edge_registered_nodes WHERE status='active'`,
+  ).first();
+  const creds = await db.prepare(
+    `SELECT c.edge_channel_ref AS channel, c.edge_credential_ref AS ref,
+            c.edge_material_digest AS digest, m.protected_material AS protected
+       FROM platform_portal_edge_credentials c
+       JOIN subscription_credential_materials m
+         ON m.credential_ref = c.edge_credential_ref
+      WHERE c.request_id = ? ORDER BY c.ordinal ASC`,
+  ).bind(portal.id).all();
+  assert.equal(creds.results.length, active.n);
+  assert.equal(creds.results[0].channel, "node-gc-1");
+  const protector = createPortalTotpSecretProtector({
+    key: env.THIRD_PARTY_SUBSCRIPTION_SECRET_KEY });
+  for (const cred of creds.results) {
+    const material = JSON.parse(protector.unprotect(cred.protected));
+    assert.match(material.uuid, /^[0-9a-f-]{36}$/);
+    assert.ok(material.password.length >= 32);
+  }
+  const digestsBefore = creds.results.map((c) => c.digest).join(",");
+
+  // Replay of the same code: same redemption, no new material, no rotation.
+  const replay = await call(handleRedeemGiftcard,
+    req("/v1/me/giftcard/redeem", {
+      method: "POST",
+      jwt: portalToken("bbbbbbbb-0000-0000-0000-000000000101"),
+      body: { code: created.json.codes[0] },
+    }), env);
+  assert.equal(replay.status, 200, JSON.stringify(replay.json));
+  assert.equal(replay.json.redemption.redemptionRef,
+    redeemed.json.redemption.redemptionRef);
+  const after = await db.prepare(
+    `SELECT GROUP_CONCAT(edge_material_digest, ',') AS digests, COUNT(*) AS n
+       FROM (SELECT edge_material_digest FROM platform_portal_edge_credentials
+              WHERE request_id = ? ORDER BY ordinal ASC)`,
+  ).bind(portal.id).first();
+  assert.equal(after.n, active.n);
+  assert.equal(after.digests, digestsBefore);
+
+  // Missing protector key: fulfillment must not credit without
+  // material; the tick with the key present completes it exactly once.
+  const noKeyEnv = { ...env };
+  delete noKeyEnv.THIRD_PARTY_SUBSCRIPTION_SECRET_KEY;
+  const blocked = await call(handleRedeemGiftcard,
+    req("/v1/me/giftcard/redeem", {
+      method: "POST",
+      jwt: portalToken("bbbbbbbb-0000-0000-0000-000000000102"),
+      body: { code: created.json.codes[1] },
+    }), noKeyEnv);
+  assert.notEqual(blocked.json.redemption.status, "credited",
+    JSON.stringify(blocked.json));
+  const summary = await runGiftcardTickIsolated({
+    db, gate: { mode: "synthetic", epoch: 21 },
+    nowMs: NOW_MS + 6 * 60_000, env,
+  });
+  assert.ok(summary.credited >= 1, JSON.stringify(summary));
+  const healed = await db.prepare(
+    `SELECT COUNT(*) AS n FROM platform_portal_edge_credentials c
+       JOIN platform_portal_access_requests p ON p.id = c.request_id
+       JOIN subscription_credential_materials m
+         ON m.credential_ref = c.edge_credential_ref
+      WHERE p.portal_user_ref='acct-gc-edge-nokey'
+        AND c.edge_channel_ref='node-gc-1'`).first();
+  assert.equal(healed.n, 1);
 });

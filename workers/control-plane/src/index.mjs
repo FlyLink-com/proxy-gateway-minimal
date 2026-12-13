@@ -558,7 +558,7 @@ export default {
           const { runGiftcardTickIsolated } = await import(
             "./giftcard-fulfillment.mjs");
           ctx.waitUntil(runGiftcardTickIsolated({
-            db: env.CONTROL_DB, gate,
+            db: env.CONTROL_DB, gate, env,
             nowMs: event?.scheduledTime ?? Date.now(),
           }));
         } catch { /* fail closed: no tick on gate mismatch */ }
@@ -620,7 +620,7 @@ export default {
       });
       const { runGiftcardTickIsolated } = await import("./giftcard-fulfillment.mjs");
       ctx.waitUntil(runGiftcardTickIsolated({
-        db: env.CONTROL_DB, gate, nowMs: event?.scheduledTime ?? Date.now(),
+        db: env.CONTROL_DB, gate, env, nowMs: event?.scheduledTime ?? Date.now(),
       }));
     } catch { /* fail closed: no tick on gate mismatch */ }
     let epoch;
