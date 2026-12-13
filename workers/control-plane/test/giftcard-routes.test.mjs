@@ -92,8 +92,8 @@ function opts(nowMs = NOW_MS) {
     now: nowMs,
   };
 }
-function req(path, { method = "GET", jwt = null, body = undefined, ip = null } = {}) {
-  const headers = { "content-type": "application/json" };
+function req(path, { method = "GET", jwt = null, body = undefined, ip = null, headers: extra = {} } = {}) {
+  const headers = { "content-type": "application/json", ...extra };
   if (jwt) headers.authorization = `Bearer ${jwt}`;
   if (ip) headers["cf-connecting-ip"] = ip;
   return new Request(`https://worker.test${path}`, {
@@ -562,7 +562,7 @@ test("subscription: queued behind existing entitlement, explicit node, vehicle r
     `SELECT COUNT(*) AS n FROM platform_portal_edge_credentials c
        JOIN subscription_credential_materials m
          ON m.credential_ref = c.edge_credential_ref
-      WHERE c.request_id='portal-existing-1' AND c.edge_channel_ref='node-gc-1'`,
+      WHERE c.request_id='portal-existing-1' AND c.edge_channel_ref='chan-1'`,
   ).first();
   assert.equal(repaired.n, 1);
   // Queued entitlement must not become the tenant's latest link yet.
@@ -945,12 +945,14 @@ test("new-user subscription redeem provisions per-order edge material; replay co
   const portal = await db.prepare(
     `SELECT * FROM platform_portal_access_requests
       WHERE portal_user_ref='acct-gc-edge-new'`).first();
-  assert.equal(portal.edge_channel_ref, "node-gc-1");
+  assert.equal(portal.edge_channel_ref, "chan-1");
   assert.ok(portal.edge_credential_ref);
   assert.ok(portal.edge_material_digest?.startsWith("sha256:"));
-  const active = await db.prepare(
-    `SELECT COUNT(*) AS n FROM platform_edge_registered_nodes WHERE status='active'`,
-  ).first();
+  const activeRows = await db.prepare(
+    `SELECT channel_refs_json FROM platform_edge_registered_nodes WHERE status='active'`,
+  ).all();
+  const active = { n: new Set(activeRows.results
+    .flatMap((r) => JSON.parse(r.channel_refs_json))).size };
   const creds = await db.prepare(
     `SELECT c.edge_channel_ref AS channel, c.edge_credential_ref AS ref,
             c.edge_material_digest AS digest, m.protected_material AS protected
@@ -960,7 +962,7 @@ test("new-user subscription redeem provisions per-order edge material; replay co
       WHERE c.request_id = ? ORDER BY c.ordinal ASC`,
   ).bind(portal.id).all();
   assert.equal(creds.results.length, active.n);
-  assert.equal(creds.results[0].channel, "node-gc-1");
+  assert.equal(creds.results[0].channel, "chan-1");
   const protector = createPortalTotpSecretProtector({
     key: env.THIRD_PARTY_SUBSCRIPTION_SECRET_KEY });
   for (const cred of creds.results) {
@@ -1011,7 +1013,7 @@ test("new-user subscription redeem provisions per-order edge material; replay co
        JOIN subscription_credential_materials m
          ON m.credential_ref = c.edge_credential_ref
       WHERE p.portal_user_ref='acct-gc-edge-nokey'
-        AND c.edge_channel_ref='node-gc-1'`).first();
+        AND c.edge_channel_ref='chan-1'`).first();
   assert.equal(healed.n, 1);
 });
 
@@ -1096,4 +1098,37 @@ test("theme: create defaults/pairings, unknown+mismatch 400, list/detail/preview
   assert.equal(redeemed.json.redemption.themeId, "black-gold");
   assert.equal(redeemed.json.redemption.snapshot.packagingId, "blackgold-box");
   assert.equal(redeemed.json.redemption.snapshot.animationVersion, "v1");
+});
+
+test("create idempotency: same key replay returns batch without codes, different body 409", async () => {
+  const headers = { "idempotency-key": "gc-create-test-0001" };
+  const body = coinsBody({ totalCodes: 2, title: "idempotent batch" });
+  const first = await call(handleCreateGiftcard,
+    req("/v1/admin/giftcards", { method: "POST", jwt: SUPER(), body, headers }), env);
+  assert.equal(first.status, 201, JSON.stringify(first.json));
+  assert.equal(first.json.codes.length, 2);
+  const ref = first.json.giftcard.giftcardRef;
+  const replay = await call(handleCreateGiftcard,
+    req("/v1/admin/giftcards", { method: "POST", jwt: SUPER(), body, headers }), env);
+  assert.equal(replay.status, 200, JSON.stringify(replay.json));
+  assert.equal(replay.json.giftcard.giftcardRef, ref);
+  assert.deepEqual(replay.json.codes, []);
+  assert.equal(replay.json.idempotentReplay, true);
+  const codeCount = await db.prepare(
+    "SELECT COUNT(*) AS n FROM platform_giftcard_codes WHERE giftcard_ref=?",
+  ).bind(ref).first();
+  assert.equal(codeCount.n, 2);
+  const conflict = await call(handleCreateGiftcard,
+    req("/v1/admin/giftcards", {
+      method: "POST", jwt: SUPER(), headers,
+      body: coinsBody({ totalCodes: 2, title: "different batch" }),
+    }), env);
+  assert.equal(conflict.status, 409, JSON.stringify(conflict.json));
+  assert.equal(conflict.json.error.code, "giftcard_idempotency_conflict");
+  const badKey = await call(handleCreateGiftcard,
+    req("/v1/admin/giftcards", {
+      method: "POST", jwt: SUPER(), body,
+      headers: { "idempotency-key": "x" },
+    }), env);
+  assert.equal(badKey.status, 400);
 });

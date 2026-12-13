@@ -264,6 +264,37 @@ export function normalizeGiftcardSpec(kind, spec, totalCodes) {
   throw new TypeError("giftcard kind must be 'subscription' or 'coins'");
 }
 
+
+function validateCodeEntries(codes) {
+  if (!Array.isArray(codes) || codes.length === 0
+    || codes.length > GIFTCARD_LIMITS.maxCodesPerBatch) {
+    throw new TypeError(
+      `codes must be an array of 1..${GIFTCARD_LIMITS.maxCodesPerBatch} entries`,
+    );
+  }
+  for (const code of codes) {
+    if (!code || typeof code !== "object") {
+      throw new TypeError("each code entry must be an object");
+    }
+    for (const forbidden of ["code", "plaintext", "plainCode", "secret"]) {
+      if (forbidden in code) {
+        throw new TypeError(
+          "insertCodes accepts digests only; plaintext codes must never reach the repository",
+        );
+      }
+    }
+    requireString(code.codeRef, "codeRef");
+    if (typeof code.codeDigest !== "string"
+      || !/^[0-9a-f]{64}$/.test(code.codeDigest)) {
+      throw new TypeError("codeDigest must be a lowercase SHA-256 hex digest");
+    }
+    if (typeof code.codePrefix !== "string"
+      || code.codePrefix.length < 4 || code.codePrefix.length > 6) {
+      throw new TypeError("codePrefix must be 4..6 characters");
+    }
+  }
+}
+
 export class GiftcardRepository {
   constructor(db) {
     if (!db || typeof db.prepare !== "function") {
@@ -292,6 +323,8 @@ export class GiftcardRepository {
     at,
     guardSql,
     guardArgs,
+    codes = null,
+    createMeta = null,
   }) {
     for (const [value, name] of [
       [giftcardRef, "giftcardRef"], [kind, "kind"], [audience, "audience"],
@@ -357,10 +390,39 @@ export class GiftcardRepository {
         JSON.stringify({
           kind, audience, totalCodes,
           themeId: snapshot.themeId, packagingId: snapshot.packagingId,
+          ...(createMeta?.idempotencyKeyDigest
+            ? { idempotencyKeyDigest: createMeta.idempotencyKeyDigest,
+                requestDigest: createMeta.requestDigest }
+            : {}),
         }), at,
       );
+    // Atomic create (audit P1): when codes are supplied they land in
+    // the SAME D1 batch as the draft + audit events, so a failure
+    // can never leave an empty draft or codes without their batch,
+    // and an idempotent replay (deterministic giftcardRef) aborts
+    // the whole batch on the PK instead of issuing a second set.
+    let codeStatements = [];
+    if (codes !== null) {
+      validateCodeEntries(codes);
+      if (codes.length !== totalCodes) {
+        throw new TypeError("codes length must equal totalCodes on atomic create");
+      }
+      codeStatements = this.codeInsertStatements({
+        giftcardRef, codes, actorRef: createdByRef, at, guardSql, guardArgs,
+      });
+    }
+    const runBatch = async (giftcardStatement) => {
+      const results = await this.db.batch([
+        giftcardStatement, eventStatement(), ...codeStatements,
+      ]);
+      const inserted = codeStatements.length
+        ? results.slice(2, 2 + codes.length)
+          .reduce((sum, r) => sum + Number(r?.meta?.changes ?? 0), 0)
+        : 0;
+      return { giftcardRef, inserted };
+    };
     try {
-    await this.db.batch([
+    return await runBatch(
       this.db
         .prepare(
           `INSERT INTO platform_giftcards(giftcard_ref,kind,audience,title,note,node_id,
@@ -383,8 +445,7 @@ export class GiftcardRepository {
           snapshot.soundId, snapshot.soundVersion,
           JSON.stringify(snapshot),
         ),
-      eventStatement(),
-    ]);
+    );
     } catch (error) {
       if (!isMissingThemeColumn(error)) throw error;
       if (snapshot.themeId !== "tech-future") {
@@ -392,7 +453,7 @@ export class GiftcardRepository {
         schemaError.code = "giftcard_theme_schema_not_ready";
         throw schemaError;
       }
-      await this.db.batch([
+      return await runBatch(
         this.db
           .prepare(
             `INSERT INTO platform_giftcards(giftcard_ref,kind,audience,title,note,node_id,
@@ -406,10 +467,8 @@ export class GiftcardRepository {
             JSON.stringify(normalizedSpec), totalCodes, claimStartAt, claimEndAt,
             createdByRef, at, at,
           ),
-        eventStatement(),
-      ]);
+      );
     }
-    return { giftcardRef };
   }
 
   // draft -> active CAS. The audit event lands only when this call is
@@ -505,6 +564,45 @@ export class GiftcardRepository {
   // and must never be passed here. Each row lands only while the
   // batch still has room under total_codes, so an over-issue attempt
   // inserts a prefix and reports the real count instead of overshooting.
+  codeInsertStatements({ giftcardRef, codes, actorRef, at, guardSql, guardArgs }) {
+    const statements = codes.map((code) =>
+      this.db
+        .prepare(
+          `INSERT INTO platform_giftcard_codes(code_ref,giftcard_ref,code_digest,
+              code_prefix,status,created_at)
+            SELECT ?,?,?,?,'unclaimed',?
+            WHERE (${guardSql})
+              AND EXISTS(SELECT 1 FROM platform_giftcards
+                WHERE giftcard_ref=? AND status IN ('draft','active'))
+              AND (SELECT COUNT(*) FROM platform_giftcard_codes
+                    WHERE giftcard_ref=?)
+                  < (SELECT total_codes FROM platform_giftcards
+                      WHERE giftcard_ref=?)`,
+        )
+        .bind(
+          code.codeRef, giftcardRef, code.codeDigest, code.codePrefix, at,
+          ...guardArgs, giftcardRef, giftcardRef, giftcardRef,
+        ),
+    );
+    statements.push(
+      this.db
+        .prepare(
+          `INSERT INTO platform_giftcard_events(event_ref,giftcard_ref,redemption_ref,
+              event_type,actor_type,actor_ref,detail_json,created_at)
+            SELECT ?,?,NULL,'codes_issued','admin',?,?,?
+            WHERE (${guardSql})
+              AND EXISTS(SELECT 1 FROM platform_giftcards
+                WHERE giftcard_ref=? AND status IN ('draft','active'))`,
+        )
+        .bind(
+          ref("gfev"), giftcardRef, actorRef,
+          JSON.stringify({ requestedCodes: codes.length }), at, ...guardArgs,
+          giftcardRef,
+        ),
+    );
+    return statements;
+  }
+
   async insertCodes({ giftcardRef, codes, actorRef, at, guardSql, guardArgs }) {
     for (const [value, name] of [
       [giftcardRef, "giftcardRef"], [actorRef, "actorRef"], [at, "at"],
