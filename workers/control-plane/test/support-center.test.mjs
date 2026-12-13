@@ -36,6 +36,7 @@ import {
   handleAppendAdminMessage,
   handleChangeAdminSupportStatus,
   handleListAdminSupportEvents,
+  handleListAdminSupportAssignees,
   isSupportPath,
 } from "../src/support-routes.mjs";
 import {
@@ -378,22 +379,22 @@ test("T-03 capability matrix: plain admin read-only; agent base; explicit grants
   assert.equal(plainReply.json.error.code, "admin_capability_required");
   const plainStatus = await adminStatus(ticketId, "IN_PROGRESS", { jwt: ADMIN_JWT(), version });
   assert.equal(plainStatus.status, 403);
-  const plainAssign = await adminAssign(ticketId, { jwt: ADMIN_JWT(), assignee: "support_agent:1", version });
+  const plainAssign = await adminAssign(ticketId, { jwt: ADMIN_JWT(), assignee: "acct-supt-agent-1", version });
   assert.equal(plainAssign.status, 403);
 
   // support_agent base: reply + status pass; assign + internal notes 403.
   const agentReply = await adminReply(ticketId, { jwt: AGENT_JWT(), message: "您好，已收到您的工单，正在处理中。" });
   assert.equal(agentReply.status, 201);
-  const agentAssign = await adminAssign(ticketId, { jwt: AGENT_JWT(), assignee: "support_agent:1", version: version + 1 });
+  const agentAssign = await adminAssign(ticketId, { jwt: AGENT_JWT(), assignee: "acct-supt-agent-1", version: version + 1 });
   assert.equal(agentAssign.status, 403);
   const agentInternal = await adminReply(ticketId, { jwt: AGENT_JWT(), message: "内部备注：这条不应该能发。", visibility: "internal" });
   assert.equal(agentInternal.status, 403);
 
   // support_agent + explicit grants: assign + internal notes pass.
   const detail2 = await adminDetail(ticketId, AGENT2_JWT());
-  const agent2Assign = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: "support_agent:2", version: detail2.json.ticket.version });
+  const agent2Assign = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: "acct-supt-agent-2", version: detail2.json.ticket.version });
   assert.equal(agent2Assign.status, 200);
-  assert.equal(agent2Assign.json.ticket.assignee, "support_agent:2");
+  assert.equal(agent2Assign.json.ticket.assignee, "acct-supt-agent-2");
   const agent2Internal = await adminReply(ticketId, { jwt: AGENT2_JWT(), message: "内部备注：已确认是旧链接过期。", visibility: "internal" });
   assert.equal(agent2Internal.status, 201);
   assert.equal(agent2Internal.json.message.visibility, "internal");
@@ -416,7 +417,7 @@ test("T-04 state machine: legal walk + illegal edges + close reasons + F-08 clea
   const badStatus = await adminStatus(ticketId, "DONE", { jwt: AGENT_JWT(), version });
   assert.equal(badStatus.status, 400);
   // Assign, then walk IN_PROGRESS -> WAITING_USER -> RESOLVED.
-  const assigned = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: "support_agent:9", version });
+  const assigned = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: "acct-supt-agent-1", version });
   assert.equal(assigned.status, 200);
   version = assigned.json.ticket.version;
   const toProgress = await adminStatus(ticketId, "IN_PROGRESS", { jwt: AGENT_JWT(), version });
@@ -561,14 +562,14 @@ test("T-06 user reopen: once within 30 days, then 409; after 30 days 409", async
 test("T-07 assignment + optimistic lock: assign/unassign/events, stale version 409", async () => {
   const created = await createTicket(USER_JWT());
   const ticketId = created.json.request.id;
-  const assigned = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: "support_agent:7", version: 1 });
+  const assigned = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: "acct-supt-agent-2", version: 1 });
   assert.equal(assigned.status, 200);
   assert.equal(assigned.json.ticket.version, 2);
   const unassigned = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: null, version: 2 });
   assert.equal(unassigned.status, 200);
   assert.equal(unassigned.json.ticket.assignee, null);
   // Stale version is 409 version_conflict.
-  const stale = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: "support_agent:8", version: 2 });
+  const stale = await adminAssign(ticketId, { jwt: AGENT2_JWT(), assignee: "acct-supt-agent-1", version: 2 });
   assert.equal(stale.status, 409);
   assert.equal(stale.json.error.code, "version_conflict");
   const events = await db.prepare(
@@ -968,6 +969,15 @@ test("T-20 relay contract (Worker side): support_write/support_read resolution +
       method: "GET",
     },
   );
+  assert.deepEqual(
+    resolveRelayMoneyRoute("/api/read/v1/admin/support/assignees"),
+    {
+      workerPath: "/v1/admin/support/assignees",
+      kind: "support_read",
+      method: "GET",
+    },
+  );
+  assert.equal(resolveRelayMoneyRoute("/api/read/v1/admin/support/assignees?x=1"), null);
   // Query outside the allowlist is rejected at the relay.
   assert.equal(resolveRelayMoneyRoute("/api/read/v1/admin/support/tickets?foo=bar"), null);
   assert.equal(resolveRelayMoneyRoute("/api/read/v1/admin/support/tickets?status=BOGUS"), null);
@@ -1702,4 +1712,111 @@ test("pre-0024 schema: unlinked creates work, linked create fails closed 503", a
   assert.equal(linked.json.error.code, "support_schema_not_ready");
   const count = await oldDb.prepare("SELECT COUNT(*) AS n FROM platform_support_tickets").first();
   assert.equal(count.n, 1);
+});
+
+
+test("admin reply 1-1200: short greeting + internal note pass; blank/overlong rejected; user side stays 6-1200", async () => {
+  // Fresh clock window: earlier tests exhaust the fixed-clock
+  // per-account rate limits.
+  const T = NOW_S + 3 * 86400;
+  const at = (handler, request) => call(handler, request, opts(T * 1000, T));
+  const created = await at(handleCreateSupportRequest, req("/v1/me/support-requests", {
+    method: "POST", jwt: portalToken(USER_SUB, T), key: nextKey(),
+    body: { category: "other", message: "这条工单用于验证客服短回复。" },
+  }));
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const ticketId = created.json.request.id;
+  const reply = (jwt, message, visibility) => at(handleAppendAdminMessage,
+    req(`/v1/admin/support/tickets/${ticketId}/messages`, {
+      method: "POST", jwt, key: nextKey(),
+      body: visibility ? { message, visibility } : { message },
+    }));
+  // Yi 实测: 客服回复「你好」(2 字) previously rejected by the user-side
+  // 6-1200 rule; admin reply is now 1-1200.
+  const hello = await reply(adminToken(AGENT_SUB, T), "你好");
+  assert.equal(hello.status, 201, JSON.stringify(hello.json));
+  assert.equal(hello.json.message.body, "你好");
+  const oneCharNote = await reply(adminToken(AGENT2_SUB, T), "好", "internal");
+  assert.equal(oneCharNote.status, 201, JSON.stringify(oneCharNote.json));
+  const blank = await reply(adminToken(AGENT_SUB, T), "   \n\t  ");
+  assert.equal(blank.status, 400);
+  assert.equal(blank.json.error.code, "validation_error");
+  const overlong = await reply(adminToken(AGENT_SUB, T), "好".repeat(1201));
+  assert.equal(overlong.status, 400);
+  assert.match(overlong.json.error.message, /1-1200/);
+  const atLimit = await reply(adminToken(AGENT_SUB, T), "好".repeat(1200));
+  assert.equal(atLimit.status, 201, JSON.stringify(atLimit.json).slice(0, 200));
+  // User side is NOT relaxed: create and user append still need 6+.
+  const shortCreate = await at(handleCreateSupportRequest, req("/v1/me/support-requests", {
+    method: "POST", jwt: portalToken(USER_SUB, T), key: nextKey(),
+    body: { category: "other", message: "你好" },
+  }));
+  assert.equal(shortCreate.status, 400);
+  assert.match(shortCreate.json.error.message, /6-1200/);
+  const shortAppend = await at(handleAppendMyMessage,
+    req(`/v1/me/support-requests/${ticketId}/messages`, {
+      method: "POST", jwt: portalToken(USER_SUB, T), key: nextKey(), body: { message: "你好" },
+    }));
+  assert.equal(shortAppend.status, 400);
+  assert.match(shortAppend.json.error.message, /6-1200/);
+});
+
+test("assignees: list only eligible handlers; ineligible assignment rejected; eligible assign audits", async () => {
+  const T = NOW_S + 4 * 86400;
+  const at = (handler, request) => call(handler, request, opts(T * 1000, T));
+  const list = await at(handleListAdminSupportAssignees,
+    req("/v1/admin/support/assignees", { jwt: adminToken(AGENT2_SUB, T) }));
+  assert.equal(list.status, 200, JSON.stringify(list.json));
+  const ids = list.json.items.map((item) => item.id);
+  assert.ok(ids.includes("acct-supt-agent-1"));
+  assert.ok(ids.includes("acct-supt-agent-2"));
+  assert.ok(ids.includes("acct-supt-super-1"));
+  // Plain read-only admin, portal users and suspended accounts are out.
+  assert.ok(!ids.includes("acct-supt-admin-1"));
+  assert.ok(!ids.includes("acct-supt-user-1"));
+  assert.ok(!ids.includes("acct-supt-susp-1"));
+  for (const item of list.json.items) {
+    assert.ok(item.capabilities.includes("support.tickets.reply"));
+    assert.equal(typeof item.displayName, "string");
+    // No raw owner ref / email / subject leaks in the projection.
+    assert.ok(!JSON.stringify(item).includes("owner-acct"));
+    assert.ok(!JSON.stringify(item).includes("@example"));
+  }
+  const agent2 = list.json.items.find((item) => item.id === "acct-supt-agent-2");
+  assert.equal(agent2.role, "support_agent");
+  assert.ok(agent2.capabilities.includes("support.tickets.assign"));
+  const anon = await at(handleListAdminSupportAssignees,
+    req("/v1/admin/support/assignees", {}));
+  assert.equal(anon.status, 401);
+  assert.equal(isSupportPath("/v1/admin/support/assignees"), true);
+  assert.equal(isSupportPath("/api/admin/support/assignees"), true);
+
+  const created = await at(handleCreateSupportRequest, req("/v1/me/support-requests", {
+    method: "POST", jwt: portalToken(USER_SUB, T), key: nextKey(),
+    body: { category: "other", message: "这条工单用于验证指派名单校验。" },
+  }));
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const ticketId = created.json.request.id;
+  const assign = (assignee, version) => at(handleAssignAdminSupportTicket,
+    req(`/v1/admin/support/tickets/${ticketId}/assignment`, {
+      method: "PATCH", jwt: adminToken(AGENT2_SUB, T), key: nextKey(),
+      body: { assignee, version },
+    }));
+  for (const bad of ["acct-supt-admin-1", "acct-supt-user-1", "support_agent:1", "nobody-123"]) {
+    const rejected = await assign(bad, 1);
+    assert.equal(rejected.status, 400, `${bad}: ${JSON.stringify(rejected.json)}`);
+    assert.equal(rejected.json.error.code, "assignee_not_eligible");
+  }
+  const detailBefore = await at(handleGetAdminSupportTicket,
+    req(`/v1/admin/support/tickets/${ticketId}`, { jwt: adminToken(SUPER_SUB, T) }));
+  assert.equal(detailBefore.json.ticket.assignee, null);
+  assert.equal(detailBefore.json.ticket.version, 1);
+  const assigned = await assign("acct-supt-agent-1", 1);
+  assert.equal(assigned.status, 200, JSON.stringify(assigned.json));
+  assert.equal(assigned.json.ticket.assignee, "acct-supt-agent-1");
+  const events = await db.prepare(
+    "SELECT event_type, metadata_json FROM platform_support_events WHERE ticket_id = ? AND event_type = 'assigned'",
+  ).bind(ticketId).all();
+  assert.equal(events.results.length, 1);
+  assert.equal(JSON.parse(events.results[0].metadata_json).assignee, "acct-supt-agent-1");
 });

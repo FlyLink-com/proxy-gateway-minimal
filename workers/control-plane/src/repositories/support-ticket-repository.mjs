@@ -141,12 +141,29 @@ export function foldMessage(text) {
   return String(text).replace(/\s+/g, " ").trim();
 }
 
+// User-side message rule (create + user append): 6-1200 code points
+// after whitespace folding. Unchanged by the Admin reply relaxation.
 export function validateMessageText(raw) {
   if (typeof raw !== "string") throw new SupportValidationError("message must be a string");
   const folded = foldMessage(raw);
   const length = [...folded].length;
   if (length < 6 || length > 1200) {
     throw new SupportValidationError("message must be 6-1200 characters after whitespace folding");
+  }
+  return folded;
+}
+
+// Admin-side message rule (客服 reply + internal note): 1-1200 code
+// points after whitespace folding, so a short greeting like 你好 is
+// sendable; pure-whitespace still folds to empty and is rejected.
+// Deliberately separate from validateMessageText so the user-side
+// 6-1200 rule is not relaxed.
+export function validateAdminMessageText(raw) {
+  if (typeof raw !== "string") throw new SupportValidationError("message must be a string");
+  const folded = foldMessage(raw);
+  const length = [...folded].length;
+  if (length < 1 || length > 1200) {
+    throw new SupportValidationError("message must be 1-1200 characters after whitespace folding");
   }
   return folded;
 }
