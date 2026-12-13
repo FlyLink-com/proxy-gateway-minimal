@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createSign, generateKeyPairSync, webcrypto } from "node:crypto";
-import { getAdminSession, logoutAdminSession, requireAdminMoneySession } from "../src/admin-auth.mjs";
+import { getAdminSession, logoutAdminSession, requireAdminFreshSession, requireAdminMoneySession } from "../src/admin-auth.mjs";
 import { resetCognitoJwksCacheForTests } from "../src/cognito-verifier.mjs";
 
 globalThis.crypto ??= webcrypto;
@@ -115,4 +115,22 @@ test("support_agent never inherits wallet.write: no scope minted, money session 
   const money = await requireAdminMoneySession(request(token(), "POST"), agentEnv, { fetcher });
   assert.equal(money.response.status, 403);
   assert.equal((await money.response.json()).error.code, "admin_money_forbidden");
+});
+
+test("fresh session: support_agent passes with fresh MFA, no wallet scope; stale refused", async () => {
+  resetCognitoJwksCacheForTests();
+  const agentEnv = env({ CONTROL_DB: fakeDb({
+    metadataJson: JSON.stringify({ support_role: "support_agent" }),
+  }) });
+  const fresh = await requireAdminFreshSession(request(token(), "POST"), agentEnv, { fetcher });
+  assert.equal(fresh.actor.surface, "admin");
+  assert.deepEqual(fresh.actor.scopes, []);
+  assert.equal(fresh.actor.supportRole, "support_agent");
+  const stale = await requireAdminFreshSession(
+    request(token({ auth_time: nowS - 16 * 60, iat: nowS - 60 }), "POST"), agentEnv, { fetcher });
+  assert.equal(stale.response.status, 403);
+  assert.equal((await stale.response.json()).error.code, "admin_fresh_mfa_required");
+  const noAuthTime = await requireAdminFreshSession(
+    request(token({ auth_time: undefined }), "POST"), agentEnv, { fetcher });
+  assert.equal(noAuthTime.response.status, 403);
 });

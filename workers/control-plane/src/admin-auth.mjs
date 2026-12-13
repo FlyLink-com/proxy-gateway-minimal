@@ -135,6 +135,32 @@ export async function logoutAdminSession(request, env) {
   return response(200, { ok: true });
 }
 
+function isFreshAuthentication(actor, now) {
+  return Number.isSafeInteger(actor.authTime)
+    && actor.authTime * 1000 <= now + 60000
+    && now - actor.authTime * 1000 <= MFA_MAX_AGE_MS;
+}
+
+// Admin fresh-MFA authorization WITHOUT the wallet.write scope: a
+// verified Cognito Admin token with an active cognito-admin binding
+// and fresh authentication (password + TOTP within MFA_MAX_AGE_MS).
+// Domain capability checks stay with the caller (e.g. giftcard.write
+// / giftcard.read in giftcard-routes.mjs). This exists so a
+// support_agent who also holds an explicit domain grant is not
+// forced to choose between客服 capability and that domain: B-04
+// mints support_agent empty scopes (never wallet.write), and
+// borrowing wallet.write for a non-wallet domain would couple the
+// two authorizations. It grants no money authority by itself.
+export async function requireAdminFreshSession(request, env, options = {}) {
+  const now = options.now ?? Date.now();
+  const result = await authenticateAdmin(request, env, options);
+  if (result.response) return result;
+  if (!isFreshAuthentication(result.actor, now)) {
+    return { response: response(403, { error: { code: "admin_fresh_mfa_required" } }) };
+  }
+  return { actor: result.actor };
+}
+
 // Admin money-write authorization: a verified Cognito Admin token with
 // an active cognito-admin binding, the wallet.write scope, and fresh
 // authentication (password + TOTP within MFA_MAX_AGE_MS).
@@ -143,10 +169,7 @@ export async function requireAdminMoneySession(request, env, options = {}) {
   const result = await authenticateAdmin(request, env, options);
   if (result.response) return result;
   const { actor } = result;
-  const fresh = Number.isSafeInteger(actor.authTime)
-    && actor.authTime * 1000 <= now + 60000
-    && now - actor.authTime * 1000 <= MFA_MAX_AGE_MS;
-  if (!fresh || !actor.scopes.includes("wallet.write")) {
+  if (!isFreshAuthentication(actor, now) || !actor.scopes.includes("wallet.write")) {
     return { response: response(403, { error: { code: "admin_money_forbidden" } }) };
   }
   return { actor };

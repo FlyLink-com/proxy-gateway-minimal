@@ -34,6 +34,7 @@ const SUBS = {
   plain: "aaaaaaaa-0000-0000-0000-000000000002",
   reader: "aaaaaaaa-0000-0000-0000-000000000003",
   supportSuper: "aaaaaaaa-0000-0000-0000-000000000004",
+  supportAgentGiftcard: "aaaaaaaa-0000-0000-0000-000000000005",
   userOld: "bbbbbbbb-0000-0000-0000-000000000001",
   userNew: "bbbbbbbb-0000-0000-0000-000000000002",
   userSub: "bbbbbbbb-0000-0000-0000-000000000003",
@@ -165,6 +166,17 @@ test.before(async () => {
     createdAt: old, metadata: { support_role: "super_admin" },
   });
   await seedBinding("acct-gc-support-super", "cognito-admin", SUBS.supportSuper);
+  // Production shape 2026-12-13: support_agent (empty scopes, never
+  // wallet.write) who also holds the explicit giftcard grant.
+  await seedAccount("acct-gc-support-agent-giftcard", {
+    createdAt: old,
+    metadata: {
+      support_role: "support_agent",
+      giftcard_role: "super_admin",
+      giftcard_capabilities: ["giftcard.write", "giftcard.read"],
+    },
+  });
+  await seedBinding("acct-gc-support-agent-giftcard", "cognito-admin", SUBS.supportAgentGiftcard);
 
   await seedAccount("acct-gc-user-old", { createdAt: old });
   await seedBinding("acct-gc-user-old", "cognito-portal", SUBS.userOld);
@@ -250,7 +262,36 @@ test("capability: plain admin and support super_admin hold nothing; reader reads
       method: "POST", jwt: adminToken(SUBS.super, NOW_S, 16 * 60), body: coinsBody(),
     }), env);
   assert.equal(stale.status, 403);
-  assert.equal(stale.json.error.code, "admin_money_forbidden");
+  assert.equal(stale.json.error.code, "admin_fresh_mfa_required");
+});
+
+test("support_agent + giftcard grant: fresh MFA writes/reads/exports without wallet.write; stale refused", async () => {
+  const agent = () => adminToken(SUBS.supportAgentGiftcard);
+  const created = await call(handleCreateGiftcard,
+    req("/v1/admin/giftcards", { method: "POST", jwt: agent(), body: coinsBody({ totalCodes: 1 }) }), env);
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const ref = created.json.giftcard.giftcardRef;
+  const list = await call(handleListGiftcards,
+    req("/v1/admin/giftcards", { jwt: agent() }), env);
+  assert.equal(list.status, 200);
+  const exported = await call(handleExportGiftcard,
+    req(`/v1/admin/giftcards/${ref}/export.csv`, { jwt: agent() }), env, opts(), ref);
+  assert.equal(exported.status, 200);
+  // Stale MFA (16 min) refuses write and export alike.
+  const staleJwt = adminToken(SUBS.supportAgentGiftcard, NOW_S, 16 * 60);
+  const staleCreate = await call(handleCreateGiftcard,
+    req("/v1/admin/giftcards", { method: "POST", jwt: staleJwt, body: coinsBody() }), env);
+  assert.equal(staleCreate.status, 403);
+  assert.equal(staleCreate.json.error.code, "admin_fresh_mfa_required");
+  const staleExport = await call(handleExportGiftcard,
+    req(`/v1/admin/giftcards/${ref}/export.csv`, { jwt: staleJwt }), env, opts(), ref);
+  assert.equal(staleExport.status, 403);
+  // Cleanup shape: revoke the synthetic draft batch.
+  const revoked = await call(handleRevokeGiftcard,
+    req(`/v1/admin/giftcards/${ref}/revoke`, {
+      method: "POST", jwt: agent(), body: { reason: "synthetic auth test" },
+    }), env, opts(), ref);
+  assert.equal(revoked.status, 200);
 });
 
 test("coins flow: plaintext once, publish, redeem credited, replay idempotent, generic failures", async () => {
