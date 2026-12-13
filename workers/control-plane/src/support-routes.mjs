@@ -103,6 +103,8 @@ import {
   validateTicketPlatform,
   validateTicketUrgency,
   validateContactEmail,
+  validateRelatedOrderId,
+  validateRelatedOrderKind,
   hasNonDefaultUpgradeFields,
   fingerprintFor,
   summarizeTicket,
@@ -276,11 +278,23 @@ async function summarizeWithCounts(repo, ticket, { forAdmin, canSeeInternal }) {
     ticket.id,
     canSeeInternal ? null : "user_visible",
   );
+  // Related-order compact projection (0024), resolved against the
+  // ticket owner's account only: the order row was ownership-checked
+  // at create time, and re-scoping here means a later account change
+  // can never leak another account's order into the summary.
+  const relatedOrder = ticket.relatedOrderId
+    ? await repo.findOwnedRelatedOrder({
+        accountId: ticket.accountId,
+        relatedOrderId: ticket.relatedOrderId,
+        relatedOrderKind: ticket.relatedOrderKind ?? null,
+      })
+    : null;
   return summarizeTicket(ticket, {
     firstMessageLength,
     messageCount,
     forAdmin,
     accountRef: forAdmin ? maskAccountRef(ticket.accountId) : undefined,
+    relatedOrder,
   });
 }
 
@@ -306,11 +320,11 @@ export async function handleCreateSupportRequest(request, env, options) {
   if (
     !exactKeys(
       parsed,
-      ["category", "message", "clientTarget", "subscriptionRequestRef", "title", "platform", "urgency", "contactEmail"],
+      ["category", "message", "clientTarget", "subscriptionRequestRef", "title", "platform", "urgency", "contactEmail", "relatedOrderId", "relatedOrderKind"],
       ["category", "message"],
     )
   ) {
-    return jsonError(400, "validation_error", "request body keys must be exactly: category, message, clientTarget?, subscriptionRequestRef?, title?, platform?, urgency?, contactEmail?");
+    return jsonError(400, "validation_error", "request body keys must be exactly: category, message, clientTarget?, subscriptionRequestRef?, title?, platform?, urgency?, contactEmail?, relatedOrderId?, relatedOrderKind?");
   }
   if (!SUPPORT_CATEGORIES.includes(parsed.category)) {
     return jsonError(400, "validation_error", "category is invalid");
@@ -328,6 +342,8 @@ export async function handleCreateSupportRequest(request, env, options) {
   }
   let messageText;
   let upgrade;
+  let relatedOrderId;
+  let relatedOrderKind;
   try {
     messageText = validateMessageText(parsed.message);
     upgrade = {
@@ -336,11 +352,43 @@ export async function handleCreateSupportRequest(request, env, options) {
       urgency: validateTicketUrgency(parsed.urgency),
       contactEmail: validateContactEmail(parsed.contactEmail),
     };
+    relatedOrderId = validateRelatedOrderId(parsed.relatedOrderId);
+    relatedOrderKind = validateRelatedOrderKind(parsed.relatedOrderKind);
+    if (relatedOrderKind !== null && relatedOrderId === null) {
+      throw new SupportValidationError("relatedOrderKind requires relatedOrderId");
+    }
   } catch (error) {
     return mapSupportError(error);
   }
   const auth = await authenticatePortalAccount(request, env, options);
   if (auth.response) return auth.response;
+  // Related-order ownership (0024): the referenced order must exist
+  // AND belong to the creator. A missing ref and another account's
+  // order return the same 400 related_order_not_found and no ticket
+  // is written (checked before rate limiting / idempotency so a
+  // rejected link consumes neither).
+  let relatedOrder = null;
+  if (relatedOrderId !== null) {
+    try {
+      relatedOrder = await repo.findOwnedRelatedOrder({
+        accountId: auth.account.id,
+        relatedOrderId,
+        relatedOrderKind,
+      });
+    } catch (error) {
+      return mapSupportError(error);
+    }
+    if (!relatedOrder) {
+      return jsonError(
+        400,
+        "related_order_not_found",
+        "related order does not exist for this account",
+      );
+    }
+    // Pin the resolved kind so storage + fingerprint are exact even
+    // when the client omitted it.
+    relatedOrderKind = relatedOrder.kind;
+  }
   const clientTarget = parsed.clientTarget ?? "clash";
   const subscriptionRequestRef = parsed.subscriptionRequestRef ?? null;
   try {
@@ -375,6 +423,7 @@ export async function handleCreateSupportRequest(request, env, options) {
     clientTarget,
     subscriptionRequestRef,
     ...(hasNonDefaultUpgradeFields(upgrade) ? upgrade : {}),
+    ...(relatedOrderId !== null ? { relatedOrderId, relatedOrderKind } : {}),
   });
   let existing;
   try {
@@ -397,6 +446,9 @@ export async function handleCreateSupportRequest(request, env, options) {
       platform: upgrade.platform,
       urgency: upgrade.urgency,
       contactEmail: upgrade.contactEmail,
+      relatedOrderId,
+      relatedOrderKind,
+      relatedOrder,
       status: "OPEN",
       messageProvided: true,
       messageLength: [...messageText].length,
@@ -418,6 +470,8 @@ export async function handleCreateSupportRequest(request, env, options) {
         platform: upgrade.platform,
         urgency: upgrade.urgency,
         contactEmail: upgrade.contactEmail,
+        relatedOrderId,
+        relatedOrderKind,
         createdAtMs: nowMs,
       },
       message: { id: messageId, authorRef: auth.actor.subject, bodyText: messageText, createdAtMs: nowMs },
@@ -868,6 +922,15 @@ export async function handleGetAdminSupportTicket(request, env, options, ticketI
     platform: ticket.platform ?? null,
     urgency: ticket.urgency ?? "general",
     contactEmail: ticket.contactEmail ?? null,
+    relatedOrderId: ticket.relatedOrderId ?? null,
+    relatedOrderKind: ticket.relatedOrderKind ?? null,
+    relatedOrder: ticket.relatedOrderId
+      ? await repo.findOwnedRelatedOrder({
+          accountId: ticket.accountId,
+          relatedOrderId: ticket.relatedOrderId,
+          relatedOrderKind: ticket.relatedOrderKind ?? null,
+        })
+      : null,
     status: ticket.status,
     assignee: ticket.assignedTo ?? null,
     version: ticket.version,

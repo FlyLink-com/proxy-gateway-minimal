@@ -21,9 +21,10 @@
 |---|---|---|---|---|
 | `0015_support_requests_slice.sql` | `329e27f939d62a03b3f67aed3c0fd6d899c5d22ccae5dede1ffc16c54df9b283` | 8221 | 158 | 已合并，未应用 |
 | `0023_support_ticket_fields_slice.sql` | `dc7f831bfdc3c958491356a11e99e411dabe3ddc1ba05d95d60c38073d92ab53` | 2669 | 46 | Support 升级：tickets 加 title/platform/urgency/contact_email 四列 + urgency 索引；合并代码不自动应用，投 Staging/生产须另行批准 |
+| `0024_support_related_order_slice.sql` | `c96aaec767b5e8a812433190d10dd34c4b99614cfaedc5544950d49756df8f91` | 2784 | 46 | Support 订单关联：tickets 加 related_order_id/related_order_kind 两列 + 2 条部分索引；合并代码不自动应用，投生产已由 Yi 于 2026-12-12 批准（指导中心+支持弹窗轮） |
 
 - 清单外任何文件进入本目录即违规：Staging 应用前须核对目录内容与本清单一字不差
-  （含 SHA-256）。改动 0015 / 0023 任何字节（含文件头注释）必须同 PR 更新本表。
+  （含 SHA-256）。改动 0015 / 0023 / 0024 任何字节（含文件头注释）必须同 PR 更新本表。
 - 0023 内容：`platform_support_tickets` 加四列（title 6–100 可空、platform 枚举
   windows/macos/android/ios/other 可空、urgency 枚举 general/urgent/critical
   非空默认 general、contact_email ≤254 可空）+ 1 条 urgency 索引；不改 0015、
@@ -31,6 +32,16 @@
   无新字段数据的创建照常、带非默认新字段的创建 503 `support_schema_not_ready`
   明确失败不静默丢数据）；推荐顺序仍是先投 0023、再部署 Worker、最后前端发新字段。
   `ALTER TABLE ADD COLUMN` 无 IF NOT EXISTS，每库只能应用一次。
+- 0024 内容：`platform_support_tickets` 加两列（related_order_id 1–128 可空、
+  related_order_kind 枚举 commerce/recharge 可空）+ 2 条部分索引（related_order_id、
+  account_id+related_order_id）；不改 0015/0023、不加 FK（订单表属 money 切片，
+  工单须在订单保留期后存活）。归属由应用层在创建时校验：订单行必须存在且
+  account_id 与创建者一致，否则拒绝且不落单；不存在与他人订单同返
+  400 `related_order_not_found`（无跨账户存在性 oracle）。Worker 代码兼容未投
+  0024 的旧表结构（读投影 null、无关联的创建照常、带关联的创建 503
+  `support_schema_not_ready` 明确失败不静默丢关联）；推荐顺序仍是先投 0024、
+  再部署 Worker、最后前端发 relatedOrderId。`ALTER TABLE ADD COLUMN` 无
+  IF NOT EXISTS，每库只能应用一次。
 - 0015 内容：6 张表（tickets / messages / events / attachments / outbox /
   rate_limits）+ 13 条显式 `CREATE INDEX`（含 1 条部分唯一索引）+
   2 条 `UNIQUE` 约束（`messages(ticket_id, seq)`、`outbox.dedup_key`）+

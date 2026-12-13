@@ -1453,3 +1453,253 @@ test("pre-0023 schema: new code reads/writes old shape, non-default fields fail 
   assert.equal(detailJson.ticket.title, null);
   assert.equal(detailJson.ticket.contactEmail, null);
 });
+
+// --- Related order link (0024) ---
+
+const REL_NOW = "2026-12-12T00:00:00.000Z";
+const REL_FUTURE = "2027-12-12T00:00:00.000Z";
+const REL_HEX64 = "a".repeat(64);
+
+async function seedRelatedCommerceOrder(orderRef, accountId) {
+  const walletRef = `wallet-${orderRef}`;
+  const offerVersionRef = `offerv-${orderRef}`;
+  const quoteRef = `quote-${orderRef}`;
+  const holdRef = `hold-${orderRef}`;
+  await db.batch([
+    db.prepare(
+      "INSERT INTO platform_coin_wallets (wallet_ref, account_id, status, version, created_at, updated_at) " +
+        "VALUES (?, ?, 'active', 0, ?, ?)",
+    ).bind(walletRef, accountId, REL_NOW, REL_NOW),
+    db.prepare(
+      "INSERT INTO platform_coin_commerce_offer_versions " +
+        "(offer_version_ref,offer_ref,version,status,category,title_zh,title_en,summary_zh,summary_en," +
+        "important_notices_zh_json,important_notices_en_json,base_coin_units,reference_currency," +
+        "reference_amount_minor,accepted_coin_types_json,delivery_kind,traffic_gb,never_expires,created_at,published_at) " +
+        "VALUES (?, ?, 1, 'published', 'data_pack', 'pack', 'pack', 'pack', 'pack', " +
+        "'[\"notice\"]', '[\"notice\"]', 10, 'CNY', 10, '[\"paid_coins\"]', 'data_pack', 1, 1, ?, ?)",
+    ).bind(offerVersionRef, `offer-${orderRef}`, REL_NOW, REL_NOW),
+    db.prepare(
+      "INSERT INTO platform_coin_commerce_quotes " +
+        "(quote_ref,account_id,offer_version_ref,wallet_version,amount_units,applied_discount_basis_points," +
+        "purchase_availability,shortfall_units,allocation_json,before_balance_json,after_balance_json," +
+        "status,created_at,expires_at) " +
+        "VALUES (?, ?, ?, 0, 10, 0, 'available', 0, '[]', '{}', '{}', 'active', ?, ?)",
+    ).bind(quoteRef, accountId, offerVersionRef, REL_NOW, REL_FUTURE),
+    db.prepare(
+      "INSERT INTO platform_coin_holds " +
+        "(hold_ref, wallet_ref, purpose, purpose_ref, amount_units, status, expires_at, created_at, updated_at) " +
+        "VALUES (?, ?, 'product_purchase', ?, 10, 'active', ?, ?, ?)",
+    ).bind(holdRef, walletRef, orderRef, REL_FUTURE, REL_NOW, REL_NOW),
+    db.prepare(
+      "INSERT INTO platform_coin_commerce_orders " +
+        "(order_ref, account_id, quote_ref, offer_version_ref, hold_ref, amount_units, " +
+        "offer_snapshot_json, allocation_snapshot_json, payment_status, cancel_until, created_at, updated_at) " +
+        "VALUES (?, ?, ?, ?, ?, 10, '{}', '[]', 'captured', ?, ?, ?)",
+    ).bind(orderRef, accountId, quoteRef, offerVersionRef, holdRef, REL_FUTURE, REL_NOW, REL_NOW),
+  ]);
+}
+
+async function seedRelatedRechargeOrder(orderRef, accountId) {
+  await db.prepare(
+    "INSERT INTO platform_payment_orders " +
+      "(payment_order_ref, account_id, offer_ref, create_idempotency_key_digest, create_request_digest, " +
+      "quote_version, expected_paid_coin_units, amount_minor, currency, currency_exponent, " +
+      "quote_digest, adapter_key, payment_method, merchant_binding_ref, status, " +
+      "latest_receipt_ref, wallet_operation_ref, wallet_lot_ref, provider_order_ref, " +
+      "expires_at, created_at, updated_at) " +
+      "VALUES (?, ?, 'offer-rel', ?, ?, 1, 100, 1000, 'CNY', 2, ?, 'synth', 'alipay', 'mb-rel', 'credited', " +
+      "'receipt-rel', 'walletop-rel', 'lot-rel', 'provider-rel', ?, ?, ?)",
+  ).bind(
+    orderRef, accountId, `digest-${orderRef}`, REL_HEX64, REL_HEX64,
+    REL_FUTURE, REL_NOW, REL_NOW,
+  ).run();
+}
+
+// The shared fixture clock puts every earlier create in one 60s rate
+// window; related-order creates run in later windows.
+let relWindow = 0;
+async function createTicketRel(jwt, body) {
+  relWindow += 1;
+  const offsetMs = relWindow * 61_000;
+  const res = await call(
+    handleCreateSupportRequest,
+    req("/v1/me/support-requests", {
+      method: "POST", jwt, key: nextKey(), body,
+    }),
+    opts(NOW_MS + offsetMs, NOW_S + Math.floor(offsetMs / 1000)),
+  );
+  return res;
+}
+
+test("0024 related order: own commerce/recharge orders link, list+detail project compact order", async () => {
+  await seedRelatedCommerceOrder("ord-rel-own-1", "acct-supt-user-1");
+  await seedRelatedRechargeOrder("pay-rel-own-1", "acct-supt-user-1");
+
+  const commerce = await createTicketRel(USER_JWT(), {
+    category: "subscription",
+    message: "这个订单付款后没有到账，请帮忙核查。",
+    title: "订单付款后未到账",
+    relatedOrderId: "ord-rel-own-1",
+    relatedOrderKind: "commerce",
+  });
+  assert.equal(commerce.status, 201, JSON.stringify(commerce.json));
+  assert.equal(commerce.json.request.relatedOrderId, "ord-rel-own-1");
+  assert.equal(commerce.json.request.relatedOrderKind, "commerce");
+  assert.deepEqual(commerce.json.request.relatedOrder, {
+    id: "ord-rel-own-1", kind: "commerce", status: "captured",
+    amountUnits: 10, createdAt: REL_NOW,
+  });
+  const row = await db.prepare(
+    "SELECT related_order_id, related_order_kind FROM platform_support_tickets WHERE id = ?",
+  ).bind(commerce.json.request.id).first();
+  assert.equal(row.related_order_id, "ord-rel-own-1");
+  assert.equal(row.related_order_kind, "commerce");
+
+  // Kind omitted: resolved against both tables, pinned in storage.
+  const recharge = await createTicketRel(USER_JWT(), {
+    category: "subscription",
+    message: "充值订单已经付款但余额没有增加。",
+    title: "充值后余额未增加",
+    relatedOrderId: "pay-rel-own-1",
+  });
+  assert.equal(recharge.status, 201, JSON.stringify(recharge.json));
+  assert.equal(recharge.json.request.relatedOrderKind, "recharge");
+  assert.equal(recharge.json.request.relatedOrder.status, "credited");
+  assert.equal(recharge.json.request.relatedOrder.amountMinor, 1000);
+  assert.equal(recharge.json.request.relatedOrder.currency, "CNY");
+
+  // User list + detail carry the compact projection.
+  const list = await call(
+    handleListMySupportRequests,
+    req("/v1/me/support-requests?limit=100", { jwt: USER_JWT() }),
+  );
+  assert.equal(list.status, 200);
+  const listed = list.json.items.find((item) => item.id === commerce.json.request.id);
+  assert.equal(listed.relatedOrderId, "ord-rel-own-1");
+  assert.equal(listed.relatedOrder.status, "captured");
+  const detail = await userDetail(commerce.json.request.id, USER_JWT());
+  assert.equal(detail.status, 200);
+  assert.equal(detail.json.request.relatedOrder.id, "ord-rel-own-1");
+  assert.equal(detail.json.request.relatedOrder.kind, "commerce");
+
+  // Admin detail sees the same compact projection.
+  const admin = await adminDetail(commerce.json.request.id, AGENT_JWT());
+  assert.equal(admin.status, 200);
+  assert.equal(admin.json.ticket.relatedOrderId, "ord-rel-own-1");
+  assert.equal(admin.json.ticket.relatedOrder.status, "captured");
+
+  // No link: explicit nulls, never omitted.
+  const plain = await createTicketRel(USER_JWT(), {
+    category: "other", message: "没有关联订单的普通工单一条。",
+  });
+  assert.equal(plain.status, 201);
+  assert.equal(plain.json.request.relatedOrderId, null);
+  assert.equal(plain.json.request.relatedOrderKind, null);
+  assert.equal(plain.json.request.relatedOrder, null);
+});
+
+test("0024 related order: cross-account and missing refs rejected identically, nothing written", async () => {
+  await seedRelatedCommerceOrder("ord-rel-other-1", "acct-supt-user-2");
+  const before = await db.prepare("SELECT COUNT(*) AS n FROM platform_support_tickets").first();
+
+  // Another account's real order: same code/shape as a missing ref.
+  const cross = await createTicketRel(USER_JWT(), {
+    category: "subscription",
+    message: "想关联一笔不属于我的订单试试看。",
+    relatedOrderId: "ord-rel-other-1",
+    relatedOrderKind: "commerce",
+  });
+  assert.equal(cross.status, 400, JSON.stringify(cross.json));
+  assert.equal(cross.json.error.code, "related_order_not_found");
+
+  const missing = await createTicketRel(USER_JWT(), {
+    category: "subscription",
+    message: "想关联一笔不存在的订单试试看。",
+    relatedOrderId: "ord-rel-missing-1",
+  });
+  assert.equal(missing.status, 400);
+  assert.equal(missing.json.error.code, "related_order_not_found");
+  assert.equal(missing.json.error.message, cross.json.error.message);
+
+  // Wrong kind for an owned ref is also not found (no table oracle).
+  const wrongKind = await createTicketRel(USER_JWT(), {
+    category: "subscription",
+    message: "用错误类型关联自己的订单试试。",
+    relatedOrderId: "ord-rel-own-1",
+    relatedOrderKind: "recharge",
+  });
+  assert.equal(wrongKind.status, 400);
+  assert.equal(wrongKind.json.error.code, "related_order_not_found");
+
+  // Malformed refs / kind without id are validation errors.
+  const malformed = await createTicketRel(USER_JWT(), {
+    category: "other", message: "关联订单标识格式不合法的一条。",
+    relatedOrderId: "bad ref with spaces",
+  });
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.json.error.code, "validation_error");
+  const kindOnly = await createTicketRel(USER_JWT(), {
+    category: "other", message: "只给类型不给订单标识的一条工单。",
+    relatedOrderKind: "commerce",
+  });
+  assert.equal(kindOnly.status, 400);
+  assert.equal(kindOnly.json.error.code, "validation_error");
+
+  const after = await db.prepare("SELECT COUNT(*) AS n FROM platform_support_tickets").first();
+  assert.equal(after.n, before.n);
+});
+
+test("pre-0024 schema: unlinked creates work, linked create fails closed 503", async (t) => {
+  const worker = await createWorker({ seed: false });
+  t.after(() => worker.mf.dispose());
+  const oldDb = worker.db;
+  await oldDb.prepare("DROP INDEX platform_support_tickets_related_order_idx").run();
+  await oldDb.prepare("DROP INDEX platform_support_tickets_account_related_order_idx").run();
+  for (const column of ["related_order_id", "related_order_kind"]) {
+    await oldDb.prepare(`ALTER TABLE platform_support_tickets DROP COLUMN ${column}`).run();
+  }
+  const oldEnv = { ...env, CONTROL_DB: oldDb };
+  await oldDb.prepare(
+    "INSERT INTO platform_accounts (id, owner_ref, status, created_at, updated_at, metadata_json) " +
+      "VALUES ('acct-supt-old-2', 'owner-old-2', 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '{}')",
+  ).run();
+  await oldDb.prepare(
+    "INSERT INTO platform_identity_bindings " +
+      "(id, account_id, issuer_ref, subject_ref, status, created_at_ms, updated_at_ms, revoked_at_ms) " +
+      "VALUES ('bind-old-2', 'acct-supt-old-2', 'cognito-portal', ?, 'active', ?, ?, NULL)",
+  ).bind(USER_SUB, NOW_MS, NOW_MS).run();
+  await oldDb.prepare("INSERT OR REPLACE INTO checkout_candidate_marker VALUES (1, 'synthetic_only')").run();
+  // Owned recharge order so the ownership check passes and the schema
+  // gate is what rejects the linked create.
+  await oldDb.prepare(
+    "INSERT INTO platform_payment_orders " +
+      "(payment_order_ref, account_id, offer_ref, create_idempotency_key_digest, create_request_digest, " +
+      "quote_version, expected_paid_coin_units, amount_minor, currency, currency_exponent, " +
+      "quote_digest, adapter_key, payment_method, merchant_binding_ref, status, " +
+      "expires_at, created_at, updated_at) " +
+      "VALUES ('pay-rel-old-1', 'acct-supt-old-2', 'offer-rel', 'digest-old', ?, 1, 100, 1000, 'CNY', 2, " +
+      "?, 'synth', 'alipay', 'mb-rel', 'pending', ?, ?, ?)",
+  ).bind(REL_HEX64, REL_HEX64, REL_FUTURE, REL_NOW, REL_NOW).run();
+
+  const create = async (body) => {
+    const res = await handleCreateSupportRequest(
+      req("/v1/me/support-requests", { method: "POST", jwt: USER_JWT(), key: nextKey(), body }),
+      oldEnv,
+      opts(),
+    );
+    return { status: res.status, json: await res.json() };
+  };
+  const plain = await create({ category: "other", message: "旧表结构下无关联创建应该成功。" });
+  assert.equal(plain.status, 201, JSON.stringify(plain.json));
+  assert.equal(plain.json.request.relatedOrderId, null);
+  const linked = await create({
+    category: "subscription",
+    message: "带订单关联的创建在旧表结构下应明确失败。",
+    relatedOrderId: "pay-rel-old-1",
+    relatedOrderKind: "recharge",
+  });
+  assert.equal(linked.status, 503, JSON.stringify(linked.json));
+  assert.equal(linked.json.error.code, "support_schema_not_ready");
+  const count = await oldDb.prepare("SELECT COUNT(*) AS n FROM platform_support_tickets").first();
+  assert.equal(count.n, 1);
+});
