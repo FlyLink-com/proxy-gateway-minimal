@@ -207,6 +207,7 @@ test("migration applies and creates the slice schema verbatim", async (t) => {
     "trigger:platform_giftcard_redemptions_immutable_guard",
     "trigger:platform_giftcards_delete_guard",
     "trigger:platform_giftcards_immutable_guard",
+    "trigger:platform_giftcards_theme_insert_guard",
     "trigger:platform_writer_authority_delete_guard",
     "trigger:platform_writer_authority_global_delete_guard",
     "trigger:platform_writer_authority_global_insert_guard",
