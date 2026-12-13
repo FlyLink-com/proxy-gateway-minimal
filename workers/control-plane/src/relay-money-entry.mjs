@@ -52,7 +52,8 @@
 //
 // Support Center (FL-SUPPORT-CENTER-002, B-05): independent kind
 // "support_write" (never "admin_write") for the three Admin write
-// entries, and kind "support_read" for the three Admin read entries.
+// entries, and kind "support_read" for the Admin read entries
+// (ticket list/detail/events plus the eligible-assignee list).
 // Both forward only Authorization (+ Idempotency-Key on writes) —
 // no Admin session cookie, no Origin — because the Worker verifies
 // the Cognito Admin Bearer and re-checks the six support.*
@@ -71,6 +72,7 @@
 const SUPPORT_WRITE_PATH =
   /^\/api\/write\/v1\/admin\/support\/tickets\/([A-Za-z0-9._:-]{1,128})\/(messages|status|assignment)$/;
 const SUPPORT_READ_LIST_PATH = /^\/api\/read\/v1\/admin\/support\/tickets$/;
+const SUPPORT_READ_ASSIGNEES_PATH = /^\/api\/read\/v1\/admin\/support\/assignees$/;
 const SUPPORT_READ_TICKET_PATH =
   /^\/api\/read\/v1\/admin\/support\/tickets\/([A-Za-z0-9._:-]{1,128})$/;
 const SUPPORT_READ_EVENTS_PATH =
@@ -149,6 +151,14 @@ export function resolveRelaySupportRoute(pathname, search = "") {
       workerPath: `/v1/admin/support/tickets/${write[1]}/${segment}`,
       kind: "support_write",
       method: segment === "assignment" ? "PATCH" : "POST",
+    });
+  }
+  if (SUPPORT_READ_ASSIGNEES_PATH.test(pathname)) {
+    if (search !== "") return null;
+    return Object.freeze({
+      workerPath: "/v1/admin/support/assignees",
+      kind: "support_read",
+      method: "GET",
     });
   }
   if (SUPPORT_READ_LIST_PATH.test(pathname)) {
