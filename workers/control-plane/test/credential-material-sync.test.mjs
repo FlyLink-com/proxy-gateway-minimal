@@ -173,3 +173,47 @@ test("tuic material merge updates rotated material, never deletes", () => {
     "edgecred_a_channel-vultr-a-tuic");
   assert.equal(map["11111111-2222-4333-8444-555555555555"], undefined);
 });
+
+// Entitlement filtering shrinks materials to a minority of runtime
+// entries; the Worker's completeness counts (total/eligible) lift
+// the majority refusal only when they arithmetically account for
+// every runtime entry. Empty set always refused.
+test("complete-set proof lifts majority guard for removal and addition", () => {
+  const entries = Array.from({ length: 12 }, (_, i) =>
+    `    cred${i}: pass${i}`).join("\n");
+  const text = `auth:\n  userpass:\n${entries}\n`;
+  const materials = new Map([
+    ["cred0", { password: "pass0" }],
+    ["cred-new", { password: "pass-new" }],
+  ]);
+  const out = syncHysteria(text, materials, { total: 13, eligible: 2 });
+  assert.equal(out.removed, 11);
+  assert.equal(out.added, 1);
+  assert.match(out.text, /cred-new: pass-new/);
+  assert.ok(!out.text.includes("cred1:"));
+});
+
+test("complete-set proof mismatch keeps majority guard", () => {
+  const entries = Array.from({ length: 12 }, (_, i) =>
+    `    cred${i}: pass${i}`).join("\n");
+  const text = `auth:\n  userpass:\n${entries}\n`;
+  const materials = new Map([
+    ["cred0", { password: "pass0" }],
+    ["cred-new", { password: "pass-new" }],
+  ]);
+  for (const proof of [
+    { total: 13, eligible: 3 },
+    { total: 5, eligible: 2 },
+    { total: 0, eligible: 0 },
+    null,
+    undefined,
+  ]) {
+    const out = syncHysteria(text, materials, proof);
+    assert.equal(out.removed, 0);
+    assert.equal(out.added, 0);
+    assert.equal(out.text, text);
+  }
+  const empty = syncHysteria(text, new Map(), { total: 12, eligible: 0 });
+  assert.equal(empty.removed, 0);
+  assert.equal(empty.text, text);
+});

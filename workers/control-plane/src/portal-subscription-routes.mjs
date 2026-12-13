@@ -546,8 +546,42 @@ export async function handleCredentialMaterialSync(request, env) {
           AND e.status = 'active' AND e.valid_from <= ? AND e.valid_until > ?
           AND t.status = 'active' AND t.expires_at > ?`)
       .bind(...body.channels, atIso, atIso, atIso).all();
+    // Completeness proof for the node-side majority-orphan guard:
+    // entitlement filtering legitimately shrinks the material set to
+    // a minority of runtime entries (most historical credentials are
+    // expired), which the guard would otherwise refuse forever --
+    // blocking both orphan removal and additions of new eligible
+    // users. Per-channel total/eligible counts let sync verify
+    // arithmetically that every runtime entry is accounted for
+    // (eligible material or excluded credential) before it lifts
+    // the majority refusal; the empty-set guard always applies.
+    const counts = await env.CONTROL_DB.prepare(
+      `SELECT c.edge_channel_ref AS channel, COUNT(*) AS total,
+              SUM(CASE WHEN p.status IN ('delivered', 'issued')
+                        AND e.account_id = p.portal_user_ref
+                        AND e.status = 'active'
+                        AND e.valid_from <= ? AND e.valid_until > ?
+                        AND t.status = 'active' AND t.expires_at > ?
+                       THEN 1 ELSE 0 END) AS eligible
+         FROM platform_portal_edge_credentials c
+         JOIN subscription_credential_materials m
+           ON m.credential_ref = c.edge_credential_ref
+         LEFT JOIN platform_portal_access_requests p ON p.id = c.request_id
+         LEFT JOIN platform_entitlements e ON e.id = p.entitlement_ref
+         LEFT JOIN subscription_tenants t ON t.id = p.tenant_id
+        WHERE c.edge_channel_ref IN (${placeholders})
+        GROUP BY c.edge_channel_ref`)
+      .bind(atIso, atIso, atIso, ...body.channels).all();
+    const completeness = {};
+    for (const row of counts.results || []) {
+      completeness[row.channel] = {
+        total: Number(row.total) || 0,
+        eligible: Number(row.eligible) || 0,
+      };
+    }
     return jsonResponse(200, {
-      items: results || [], ...(retro ? { retro } : {}) });
+      items: results || [], completeness,
+      ...(retro ? { retro } : {}) });
   } catch {
     return jsonError(503, "subscription_unavailable");
   }

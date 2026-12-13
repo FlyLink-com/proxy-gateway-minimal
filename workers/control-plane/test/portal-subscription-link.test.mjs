@@ -490,6 +490,9 @@ for (const [name, mutate, expected] of [
         { channels: ["channel-vultr-a-tuic"] },
         { authorization: "Bearer sync-token" }), live);
     assert.equal(sync.status, 200, await sync.clone().text());
-    assert.equal((await sync.json()).items.length, expected);
+    const payload = await sync.json();
+    assert.equal(payload.items.length, expected);
+    assert.deepEqual(payload.completeness["channel-vultr-a-tuic"],
+      { total: 1, eligible: expected });
   });
 }
