@@ -19,10 +19,15 @@
 //   POST /v1/giftcard/preview                unauthenticated
 //                                            face-value preview
 //
-// Authorization (D8): writes require requireAdminMoneySession
-// (Cognito Admin + wallet.write + auth_time within 15 minutes)
-// AND giftcard.write; reads require authenticateAdmin AND
-// giftcard.read. Plain admins hold neither (giftcard-capabilities).
+// Authorization (D8, amended 2026-12-13): writes require
+// requireAdminFreshSession (Cognito Admin + auth_time within
+// 15 minutes, fresh MFA) AND giftcard.write -- deliberately NOT
+// wallet.write, so a support_agent holding an explicit giftcard
+// grant keeps客服 capability (B-04 mints support_agent empty
+// scopes) without gaining wallet money authority. Reads require
+// authenticateAdmin AND giftcard.read; export additionally
+// requires the fresh-MFA session. Plain admins hold neither
+// giftcard capability (giftcard-capabilities).
 //
 // Write gate: every write (Admin writes AND redeem, precheck §4)
 // resolves the money write gate with the giftcard domain switch
@@ -54,7 +59,7 @@
 // to register (unregistered) vs log in (registered); it reveals
 // nothing to anyone not already holding a live code.
 
-import { authenticateAdmin, requireAdminMoneySession } from "./admin-auth.mjs";
+import { authenticateAdmin, requireAdminFreshSession } from "./admin-auth.mjs";
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { cycleUsageFromRollup } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
@@ -148,13 +153,13 @@ async function resolveGate(env) {
 }
 
 // Admin write authorization: gate first (fail-closed zero-write),
-// then fresh-MFA money session, then giftcard.write capability.
+// then fresh-MFA session, then giftcard.write capability.
 async function adminWriteAuth(request, env, options) {
   const gated = await resolveGate(env);
   if (gated.response) return gated;
   const session = options?.sessionValidator
     ? await options.sessionValidator(request, env)
-    : await requireAdminMoneySession(request, env, options);
+    : await requireAdminFreshSession(request, env, options);
   if (session.response) return { response: session.response };
   let capabilities;
   try {
@@ -172,7 +177,7 @@ async function adminReadAuth(request, env, options, { fresh = false } = {}) {
   const session = options?.sessionValidator
     ? await options.sessionValidator(request, env)
     : fresh
-      ? await requireAdminMoneySession(request, env, options)
+      ? await requireAdminFreshSession(request, env, options)
       : await authenticateAdmin(request, env, options);
   if (session.response) return { response: session.response };
   let capabilities;
