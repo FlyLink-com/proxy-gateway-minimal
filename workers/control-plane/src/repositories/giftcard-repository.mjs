@@ -34,6 +34,12 @@
 //   depends on the derived status: createClaimIntent re-checks the
 //   stored status, claim window, code state and audience in one CAS.
 
+import {
+  giftcardThemeSnapshotOf,
+  parseGiftcardThemeSnapshot,
+  resolveGiftcardThemeSelection,
+} from "../giftcard-theme.mjs";
+
 export const GIFTCARD_LIMITS = Object.freeze({
   maxCodesPerBatch: 1000,
   maxCoinsTotalPerBatch: 10000,
@@ -49,11 +55,26 @@ export const GIFTCARD_SUBSCRIPTION_PLANS = Object.freeze({
   offerv_plan_365d_200gb_monthly_v1: Object.freeze({ monthlyTrafficGb: 200, durationDays: 365 }),
 });
 
-const GIFTCARD_PROJECTION =
+const GIFTCARD_LEGACY_PROJECTION =
   "giftcard_ref, kind, audience, title, note, node_id, spec_json, " +
   "total_codes, max_claims_per_account, claim_start_at, claim_end_at, " +
   "status, created_by_ref, created_at, published_by_ref, published_at, " +
   "revoked_by_ref, revoked_at, revoke_reason, updated_at";
+const GIFTCARD_PROJECTION = GIFTCARD_LEGACY_PROJECTION + ", " +
+  "theme_id, theme_version, packaging_id, packaging_version, " +
+  "animation_id, animation_version, effects_id, effects_version, " +
+  "sound_id, sound_version, theme_snapshot_json, theme_locked_at";
+
+// Pre-0026 schema compatibility (0023/0024 support precedent): the
+// themed query runs first; a database without the theme columns
+// falls back to the legacy projection and reads as the default
+// tech-future snapshot. Writes that would lose a non-default theme
+// fail explicitly instead of silently dropping it.
+function isMissingThemeColumn(error) {
+  return /(no such column: (g\.)?|has no column named )(theme_|packaging_|animation_|effects_|sound_)/.test(
+    String(error?.message ?? error),
+  );
+}
 const CODE_PROJECTION =
   "code_ref, giftcard_ref, code_digest, code_prefix, status, " +
   "claimed_by_account_id, claimed_at, claim_channel, redemption_ref, created_at";
@@ -69,6 +90,7 @@ const EVENT_PROJECTION =
 const ref = (prefix) => prefix + "_" + crypto.randomUUID().replaceAll("-", "");
 
 function toGiftcard(row) {
+  const snapshot = giftcardThemeSnapshotOf(row);
   return {
     giftcardRef: row.giftcard_ref,
     kind: row.kind,
@@ -90,6 +112,21 @@ function toGiftcard(row) {
     revokedAt: row.revoked_at,
     revokeReason: row.revoke_reason,
     updatedAt: row.updated_at,
+    themeId: row.theme_id ?? snapshot.themeId,
+    themeVersion: row.theme_version ?? snapshot.themeVersion,
+    packagingId: row.packaging_id ?? snapshot.packagingId,
+    packagingVersion: row.packaging_version ?? snapshot.packagingVersion,
+    animationId: row.animation_id ?? snapshot.animationId,
+    animationVersion: row.animation_version ?? snapshot.animationVersion,
+    effectsId: row.effects_id ?? snapshot.effectsId,
+    effectsVersion: row.effects_version ?? snapshot.effectsVersion,
+    soundId: row.sound_id ?? snapshot.soundId,
+    soundVersion: row.sound_version ?? snapshot.soundVersion,
+    // Stored snapshot verbatim (0026); column/default fallback only
+    // if the JSON is somehow off-catalog, so reads never fail on
+    // presentation data.
+    snapshot,
+    themeLockedAt: row.theme_locked_at ?? null,
   };
 }
 
@@ -245,6 +282,9 @@ export class GiftcardRepository {
     note = "",
     nodeId = null,
     spec,
+    themeId = undefined,
+    packagingId = undefined,
+    themeSnapshot = undefined,
     totalCodes,
     claimStartAt,
     claimEndAt,
@@ -289,31 +329,86 @@ export class GiftcardRepository {
       );
     }
     const normalizedSpec = normalizeGiftcardSpec(kind, spec, totalCodes);
+    // Theme snapshot is backend-generated from the catalog, never
+    // client-supplied: callers pass themeId/packagingId (routes
+    // validate first for the 400 surface) or a snapshot this layer
+    // re-validates against the catalog before storing.
+    let snapshot;
+    if (themeSnapshot !== undefined) {
+      snapshot = parseGiftcardThemeSnapshot(themeSnapshot);
+      if (!snapshot) {
+        throw new TypeError("giftcard theme snapshot is not a catalog snapshot");
+      }
+    } else {
+      const resolved = resolveGiftcardThemeSelection({ themeId, packagingId });
+      if (resolved.error) {
+        throw new TypeError(`giftcard theme selection invalid: ${resolved.error}`);
+      }
+      snapshot = resolved.snapshot;
+    }
+    const eventStatement = () => this.db
+      .prepare(
+        `INSERT INTO platform_giftcard_events(event_ref,giftcard_ref,redemption_ref,
+            event_type,actor_type,actor_ref,detail_json,created_at)
+          VALUES(?,?,NULL,'created','admin',?,?,?)`,
+      )
+      .bind(
+        ref("gfev"), giftcardRef, createdByRef,
+        JSON.stringify({
+          kind, audience, totalCodes,
+          themeId: snapshot.themeId, packagingId: snapshot.packagingId,
+        }), at,
+      );
+    try {
     await this.db.batch([
       this.db
         .prepare(
           `INSERT INTO platform_giftcards(giftcard_ref,kind,audience,title,note,node_id,
               spec_json,total_codes,max_claims_per_account,claim_start_at,claim_end_at,
-              status,created_by_ref,created_at,updated_at)
+              status,created_by_ref,created_at,updated_at,
+              theme_id,theme_version,packaging_id,packaging_version,
+              animation_id,animation_version,effects_id,effects_version,
+              sound_id,sound_version,theme_snapshot_json,theme_locked_at)
             SELECT ?,?,?,CASE WHEN (${guardSql}) THEN ? ELSE NULL END,?,?,?,?,1,?,?,
-              'draft',?,?,?`,
+              'draft',?,?,?, ?,?,?,?,?,?,?,?,?,?,?,NULL`,
         )
         .bind(
           giftcardRef, kind, audience, ...guardArgs, title, note, nodeId,
           JSON.stringify(normalizedSpec), totalCodes, claimStartAt, claimEndAt,
           createdByRef, at, at,
+          snapshot.themeId, snapshot.themeVersion,
+          snapshot.packagingId, snapshot.packagingVersion,
+          snapshot.animationId, snapshot.animationVersion,
+          snapshot.effectsId, snapshot.effectsVersion,
+          snapshot.soundId, snapshot.soundVersion,
+          JSON.stringify(snapshot),
         ),
-      this.db
-        .prepare(
-          `INSERT INTO platform_giftcard_events(event_ref,giftcard_ref,redemption_ref,
-              event_type,actor_type,actor_ref,detail_json,created_at)
-            VALUES(?,?,NULL,'created','admin',?,?,?)`,
-        )
-        .bind(
-          ref("gfev"), giftcardRef, createdByRef,
-          JSON.stringify({ kind, audience, totalCodes }), at,
-        ),
+      eventStatement(),
     ]);
+    } catch (error) {
+      if (!isMissingThemeColumn(error)) throw error;
+      if (snapshot.themeId !== "tech-future") {
+        const schemaError = new Error("giftcard theme schema is not ready (0026)");
+        schemaError.code = "giftcard_theme_schema_not_ready";
+        throw schemaError;
+      }
+      await this.db.batch([
+        this.db
+          .prepare(
+            `INSERT INTO platform_giftcards(giftcard_ref,kind,audience,title,note,node_id,
+                spec_json,total_codes,max_claims_per_account,claim_start_at,claim_end_at,
+                status,created_by_ref,created_at,updated_at)
+              SELECT ?,?,?,CASE WHEN (${guardSql}) THEN ? ELSE NULL END,?,?,?,?,1,?,?,
+                'draft',?,?,?`,
+          )
+          .bind(
+            giftcardRef, kind, audience, ...guardArgs, title, note, nodeId,
+            JSON.stringify(normalizedSpec), totalCodes, claimStartAt, claimEndAt,
+            createdByRef, at, at,
+          ),
+        eventStatement(),
+      ]);
+    }
     return { giftcardRef };
   }
 
@@ -324,14 +419,21 @@ export class GiftcardRepository {
       [giftcardRef, "giftcardRef"], [actorRef, "actorRef"], [at, "at"],
     ]) requireString(value, name);
     requireGuard(guardSql, guardArgs);
-    const results = await this.db.batch([
+    const publishBatch = (withThemeLock) => this.db.batch([
       this.db
         .prepare(
-          `UPDATE platform_giftcards
+          withThemeLock
+            ? `UPDATE platform_giftcards
+              SET status='active', published_by_ref=?, published_at=?,
+                  theme_locked_at=?, updated_at=?
+            WHERE giftcard_ref=? AND status='draft' AND (${guardSql})`
+            : `UPDATE platform_giftcards
               SET status='active', published_by_ref=?, published_at=?, updated_at=?
             WHERE giftcard_ref=? AND status='draft' AND (${guardSql})`,
         )
-        .bind(actorRef, at, at, giftcardRef, ...guardArgs),
+        .bind(...(withThemeLock
+          ? [actorRef, at, at, at, giftcardRef, ...guardArgs]
+          : [actorRef, at, at, giftcardRef, ...guardArgs])),
       this.db
         .prepare(
           `INSERT INTO platform_giftcard_events(event_ref,giftcard_ref,redemption_ref,
@@ -344,6 +446,13 @@ export class GiftcardRepository {
         )
         .bind(ref("gfev"), giftcardRef, actorRef, at, giftcardRef, at, giftcardRef),
     ]);
+    let results;
+    try {
+      results = await publishBatch(true);
+    } catch (error) {
+      if (!isMissingThemeColumn(error)) throw error;
+      results = await publishBatch(false);
+    }
     return { published: Number(results?.[0]?.meta?.changes ?? 0) === 1 };
   }
 
@@ -471,12 +580,19 @@ export class GiftcardRepository {
   }
 
   async findGiftcardByRef(giftcardRef) {
-    const row = await this.db
+    const query = (projection) => this.db
       .prepare(
-        `SELECT ${GIFTCARD_PROJECTION} FROM platform_giftcards WHERE giftcard_ref = ?`,
+        `SELECT ${projection} FROM platform_giftcards WHERE giftcard_ref = ?`,
       )
       .bind(giftcardRef)
       .first();
+    let row;
+    try {
+      row = await query(GIFTCARD_PROJECTION);
+    } catch (error) {
+      if (!isMissingThemeColumn(error)) throw error;
+      row = await query(GIFTCARD_LEGACY_PROJECTION);
+    }
     return row ? toGiftcard(row) : null;
   }
 
@@ -513,9 +629,9 @@ export class GiftcardRepository {
     if (!Number.isSafeInteger(offset) || offset < 0) {
       throw new TypeError("listGiftcards offset must be a non-negative integer");
     }
-    const { results } = await this.db
+    const runList = (projection) => this.db
       .prepare(
-        `SELECT ${GIFTCARD_PROJECTION.split(", ").map((c) => `g.${c}`).join(", ")},
+        `SELECT ${projection.split(", ").map((c) => `g.${c}`).join(", ")},
             (SELECT COUNT(*) FROM platform_giftcard_codes c
               WHERE c.giftcard_ref = g.giftcard_ref) AS issued_codes,
             (SELECT COUNT(*) FROM platform_giftcard_codes c
@@ -551,6 +667,13 @@ export class GiftcardRepository {
         status, status, status, status, now,
         status, now, status, now, limit, offset)
       .all();
+    let results;
+    try {
+      ({ results } = await runList(GIFTCARD_PROJECTION));
+    } catch (error) {
+      if (!isMissingThemeColumn(error)) throw error;
+      ({ results } = await runList(GIFTCARD_LEGACY_PROJECTION));
+    }
     return results.map((row) => {
       const giftcard = toGiftcard(row);
       const counts = {
@@ -582,9 +705,9 @@ export class GiftcardRepository {
   async findPreviewByDigest(codeDigest, at) {
     requireString(codeDigest, "codeDigest");
     requireString(at, "at");
-    const row = await this.db
+    const query = (themeColumns) => this.db
       .prepare(
-        `SELECT g.kind, g.audience, g.title, g.spec_json, g.claim_end_at
+        `SELECT g.kind, g.audience, g.title, g.spec_json, g.claim_end_at${themeColumns}
            FROM platform_giftcard_codes c
            JOIN platform_giftcards g ON g.giftcard_ref = c.giftcard_ref
           WHERE c.code_digest = ?
@@ -594,6 +717,17 @@ export class GiftcardRepository {
       )
       .bind(codeDigest, at, at)
       .first();
+    let row;
+    try {
+      row = await query(`,
+                g.theme_id, g.theme_version, g.packaging_id,
+                g.packaging_version, g.animation_id, g.animation_version,
+                g.effects_id, g.effects_version, g.sound_id,
+                g.sound_version, g.theme_snapshot_json`);
+    } catch (error) {
+      if (!isMissingThemeColumn(error)) throw error;
+      row = await query("");
+    }
     if (!row) return null;
     return {
       kind: row.kind,
@@ -601,6 +735,7 @@ export class GiftcardRepository {
       title: row.title,
       spec: JSON.parse(row.spec_json),
       claimEndAt: row.claim_end_at,
+      snapshot: giftcardThemeSnapshotOf(row),
     };
   }
 

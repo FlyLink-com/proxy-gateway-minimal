@@ -83,6 +83,12 @@ const migrationPaths = [
   // subscription audience domain and adds the preview rate-limit
   // scope. migrations/ only, same as 0021.
   fileURLToPath(new URL("../migrations/0022_giftcard_audience_preview.sql", import.meta.url)),
+  // 0026 Giftcard theme system v1: theme/packaging/animation/
+  // effects/sound id+version columns + immutable snapshot JSON +
+  // publish lock on platform_giftcards. Explicit-only directory,
+  // 0024/0025 precedent; applied here so handler tests run against
+  // the themed schema.
+  fileURLToPath(new URL("../migrations-staging-explicit-only/0026_giftcard_theme_slice.sql", import.meta.url)),
 ];
 
 // Split a migration file into statements the same way applyMigration does.
