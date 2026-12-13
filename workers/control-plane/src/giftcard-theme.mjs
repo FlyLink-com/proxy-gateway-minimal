@@ -102,7 +102,8 @@ export function resolveGiftcardThemeSelection(
     if (resolvedThemeId === undefined) return { error: "unknown_packaging" };
   }
   resolvedThemeId ??= GIFTCARD_DEFAULT_THEME_ID;
-  const catalogEntry = catalog[resolvedThemeId];
+  const catalogEntry = Object.hasOwn(catalog, resolvedThemeId)
+    ? catalog[resolvedThemeId] : undefined;
   if (!catalogEntry) return { error: "unknown_theme" };
   if (!catalogEntry.theme.enabled) return { error: "theme_disabled" };
   if (packagingId !== undefined) {
@@ -132,7 +133,8 @@ export function parseGiftcardThemeSnapshot(value) {
     try { parsed = JSON.parse(value); } catch { return null; }
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const catalogEntry = GIFTCARD_THEME_CATALOG[parsed.themeId];
+  const catalogEntry = Object.hasOwn(GIFTCARD_THEME_CATALOG, parsed.themeId)
+    ? GIFTCARD_THEME_CATALOG[parsed.themeId] : undefined;
   if (!catalogEntry) return null;
   const expected = snapshotOf(catalogEntry);
   for (const key of SNAPSHOT_KEYS) {

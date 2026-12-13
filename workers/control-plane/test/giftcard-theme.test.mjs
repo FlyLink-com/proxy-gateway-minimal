@@ -35,6 +35,9 @@ test("unknown, mismatched and disabled selections are rejected", () => {
     "packaging_mismatch",
   );
   assert.equal(resolveGiftcardThemeSelection({ themeId: 42 }).error, "invalid_selection");
+  for (const themeId of ["__proto__", "constructor", "toString"]) {
+    assert.equal(resolveGiftcardThemeSelection({ themeId }).error, "unknown_theme");
+  }
   const disabledTheme = {
     ...GIFTCARD_THEME_CATALOG,
     "cute-flink": {

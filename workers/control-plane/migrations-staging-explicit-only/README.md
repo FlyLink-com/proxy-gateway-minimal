@@ -23,7 +23,7 @@
 | `0023_support_ticket_fields_slice.sql` | `dc7f831bfdc3c958491356a11e99e411dabe3ddc1ba05d95d60c38073d92ab53` | 2669 | 46 | Support 升级：tickets 加 title/platform/urgency/contact_email 四列 + urgency 索引；合并代码不自动应用，投 Staging/生产须另行批准 |
 | `0024_support_related_order_slice.sql` | `c96aaec767b5e8a812433190d10dd34c4b99614cfaedc5544950d49756df8f91` | 2784 | 46 | Support 订单关联：tickets 加 related_order_id/related_order_kind 两列 + 2 条部分索引；合并代码不自动应用，投生产已由 Yi 于 2026-12-12 批准（指导中心+支持弹窗轮） |
 | `0025_support_admin_short_reply_slice.sql` | `552c34232faa71d10a7ffdb5821af7e5da2758c693091ffd514acadf1261de61` | 6495 | 119 | Admin 短回复：messages body CHECK 6–1200 放宽为 1–1200（重建 messages+attachments+outbox，0022 先例）；用户侧 6–1200 仍由应用层校验；合并代码不自动应用，投生产随 Yi 2026-12-13 工单两修部署，先投迁移再部署 Worker |
-| `0026_giftcard_theme_slice.sql` | `f7c9a7e68cfa265352641c4053c105b363d47e9c48224ca9cec1bf68708c7e21` | 7325 | 142 | 礼品卡主题 v1：批次表加主题/包装/动画/特效/音效 id+version 十列 + 快照 JSON + 发布锁定列，存量回填 tech-future v1；合并代码不自动应用，投生产随 Yi 2026-12-13 礼品卡主题后端部署，先投迁移再灰度 Worker |
+| `0026_giftcard_theme_slice.sql` | `0d84ee7ad66ee0c54bb1211a5520fdfe201f518da75665dbe49bdad5734d5ec3` | 7332 | 142 | 礼品卡主题 v1：批次表加主题/包装/动画/特效/音效 id+version 十列 + 快照 JSON + 发布锁定列，存量回填 tech-future v1；合并代码不自动应用，投生产随 Yi 2026-12-13 礼品卡主题后端部署，先投迁移再灰度 Worker |
 
 - 清单外任何文件进入本目录即违规：Staging 应用前须核对目录内容与本清单一字不差
   （含 SHA-256）。改动 0015 / 0023 / 0024 / 0025 / 0026 任何字节（含文件头注释）必须同 PR 更新本表。

@@ -1209,3 +1209,59 @@ test("0026 theme: default tech snapshot, catalog pairings, publish lock, immutab
   assert.equal(preview.snapshot.themeId, "cute-flink");
   assert.equal(preview.snapshot.packagingId, "cute-robot");
 });
+
+test("0026 insert guard rejects empty/partial snapshot JSON (NULL-safe)", async (t) => {
+  const { mf, db } = await createWorker({ seed: false });
+  t.after(() => mf.dispose());
+  for (const [ref, snapshot] of [
+    ["gft_snap_empty", "{}"],
+    ["gft_snap_null", "null"],
+    ["gft_snap_array", "[]"],
+    ["gft_snap_partial", JSON.stringify({ themeId: "tech-future" })],
+  ]) {
+    await assert.rejects(db.prepare(
+      `INSERT INTO platform_giftcards(giftcard_ref,kind,audience,title,note,node_id,
+          spec_json,total_codes,max_claims_per_account,claim_start_at,claim_end_at,
+          status,created_by_ref,created_at,updated_at,theme_snapshot_json)
+        VALUES(?,'coins','all','forged','',NULL,?,1,1,?,?,'draft',
+          'admin-synth-1',?,?,?)`,
+    ).bind(
+      ref,
+      JSON.stringify({ coinType: "bonus_coins", amountUnits: 10, expiryDays: 7 }),
+      CLAIM_START, CLAIM_END, T0, T0, snapshot,
+    ).run(), /giftcard_theme_snapshot_denied/);
+  }
+});
+
+test("pre-0026 schema: default-theme create falls back, themed create fails explicitly", async (t) => {
+  const mf = new Miniflare({
+    modules: true,
+    script: "export default { fetch() { return new Response('ok'); } };",
+    compatibilityDate: "2025-06-01",
+    d1Databases: { CONTROL_DB: "giftcard-pre0026-test" },
+  });
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("CONTROL_DB");
+  await db.prepare(
+    `CREATE TABLE platform_accounts (id TEXT PRIMARY KEY, status TEXT,
+       created_at TEXT)`,
+  ).run();
+  for (const file of ["0021_giftcard_slice.sql", "0022_giftcard_audience_preview.sql"]) {
+    const sql = await readFile(new URL(`../migrations/${file}`, import.meta.url), "utf8");
+    const statements = splitMigrationStatements(sql);
+    await db.batch(statements.map((statement) => db.prepare(statement)));
+  }
+  const repo = new GiftcardRepository(db);
+  const ref = await makeCoinsBatch(repo);
+  const batch = await repo.findGiftcardByRef(ref);
+  assert.equal(batch.snapshot.themeId, "tech-future");
+  assert.equal(batch.themeLockedAt, null);
+  const published = await repo.publishGiftcard({
+    giftcardRef: ref, actorRef: "admin-synth-1", at: T0, ...GUARD,
+  });
+  assert.equal(published.published, true);
+  await assert.rejects(
+    makeCoinsBatch(repo, { themeId: "black-gold" }),
+    (error) => error.code === "giftcard_theme_schema_not_ready",
+  );
+});

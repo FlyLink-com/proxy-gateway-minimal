@@ -85,7 +85,7 @@ UPDATE platform_giftcards
 
 CREATE TRIGGER platform_giftcards_theme_insert_guard
 BEFORE INSERT ON platform_giftcards
-BEGIN SELECT CASE WHEN NOT (
+BEGIN SELECT CASE WHEN NOT ((
   (
     (NEW.theme_id = 'tech-future' AND NEW.packaging_id = 'tech-hologram'
       AND NEW.animation_id = 'tech-unbox' AND NEW.effects_id = 'tech-spark'
@@ -111,7 +111,7 @@ BEGIN SELECT CASE WHEN NOT (
   AND json_extract(NEW.theme_snapshot_json, '$.effectsVersion') = NEW.effects_version
   AND json_extract(NEW.theme_snapshot_json, '$.soundId') = NEW.sound_id
   AND json_extract(NEW.theme_snapshot_json, '$.soundVersion') = NEW.sound_version
-) THEN RAISE(ABORT, 'giftcard_theme_snapshot_denied') END; END;
+) IS 1) THEN RAISE(ABORT, 'giftcard_theme_snapshot_denied') END; END;
 
 DROP TRIGGER platform_giftcards_immutable_guard;
 

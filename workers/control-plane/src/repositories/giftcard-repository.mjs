@@ -71,7 +71,7 @@ const GIFTCARD_PROJECTION = GIFTCARD_LEGACY_PROJECTION + ", " +
 // tech-future snapshot. Writes that would lose a non-default theme
 // fail explicitly instead of silently dropping it.
 function isMissingThemeColumn(error) {
-  return /no such column: (g\.)?(theme_|packaging_|animation_|effects_|sound_)/.test(
+  return /(no such column: (g\.)?|has no column named )(theme_|packaging_|animation_|effects_|sound_)/.test(
     String(error?.message ?? error),
   );
 }
