@@ -9,6 +9,8 @@
 //   POST /v1/admin/giftcards/:ref/publish    draft -> active
 //   POST /v1/admin/giftcards/:ref/revoke     revoke batch + unclaimed
 //   GET  /v1/admin/giftcards                 list (giftcard.read)
+//   GET  /v1/admin/giftcards/nodes           registered issuance
+//                                            nodes (giftcard.read)
 //   GET  /v1/admin/giftcards/:ref            detail + redemptions +
 //                                            per-lot / entitlement
 //                                            usage (C5)
@@ -482,6 +484,40 @@ export async function handleListGiftcards(request, env, options) {
   return jsonResponse(200, { items });
 }
 
+export async function handleListGiftcardNodes(request, env, options) {
+  if (request.method !== "GET") return jsonError(405, "method_not_allowed", "method not allowed");
+  const auth = await adminReadAuth(request, env, options);
+  if (auth.response) return auth.response;
+  let rows;
+  try {
+    const result = await env.CONTROL_DB.prepare(
+      `SELECT node_ref, region_ref, lifecycle, status, metadata_json
+         FROM platform_edge_registered_nodes
+        ORDER BY status='active' DESC, node_ref LIMIT 500`,
+    ).all();
+    rows = result.results ?? [];
+  } catch {
+    return jsonError(503, "source_unavailable", "node registry is unavailable");
+  }
+  const items = rows.map((row) => {
+    let metadata = {};
+    try { metadata = JSON.parse(row.metadata_json || "{}"); } catch { metadata = {}; }
+    const name = typeof metadata.displayName === "string" && metadata.displayName
+      ? metadata.displayName
+      : typeof metadata.name === "string" && metadata.name
+        ? metadata.name
+        : row.region_ref ? `${row.node_ref}（${row.region_ref}）` : row.node_ref;
+    return {
+      id: row.node_ref,
+      name,
+      status: row.status,
+      lifecycle: row.lifecycle,
+      autoIssuance: metadata.autoIssuance === true,
+    };
+  });
+  return jsonResponse(200, { items });
+}
+
 async function redemptionUsage(db, giftcard, redemption, atIso) {
   if (giftcard.kind === "coins") {
     if (!redemption.lotRef) return null;
@@ -818,6 +854,9 @@ export async function handleGiftcardRequest(request, env, options) {
     if (request.method === "POST") return handleCreateGiftcard(request, env, options);
     if (request.method === "GET") return handleListGiftcards(request, env, options);
     return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  if (pathname === "/v1/admin/giftcards/nodes") {
+    return handleListGiftcardNodes(request, env, options);
   }
   const match = /^\/v1\/admin\/giftcards\/([^/]+)(?:\/(publish|revoke|export\.csv))?$/.exec(pathname);
   if (!match) return jsonError(404, "not_found", "route not found");
