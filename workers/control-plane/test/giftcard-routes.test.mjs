@@ -12,6 +12,7 @@ import {
   handlePublishGiftcard,
   handleRevokeGiftcard,
   handleListGiftcards,
+  handleListGiftcardNodes,
   handleGetGiftcard,
   handleExportGiftcard,
   handleRedeemGiftcard,
@@ -236,6 +237,22 @@ test("write gate closed in production (unset / non-true) rejects admin write and
   const redemptions = await db.prepare(
     "SELECT COUNT(*) AS n FROM platform_giftcard_redemptions").first();
   assert.equal(redemptions.n, 0);
+});
+
+test("nodes list: giftcard.read lists registered issuance nodes; plain admin forbidden", async () => {
+  const reader = await call(handleListGiftcardNodes,
+    req("/v1/admin/giftcards/nodes", { jwt: adminToken(SUBS.reader) }), env);
+  assert.equal(reader.status, 200, JSON.stringify(reader.json));
+  const node = reader.json.items.find((item) => item.id === "node-gc-1");
+  assert.ok(node, JSON.stringify(reader.json));
+  assert.equal(node.status, "active");
+  assert.equal(node.autoIssuance, false);
+  const plain = await call(handleListGiftcardNodes,
+    req("/v1/admin/giftcards/nodes", { jwt: adminToken(SUBS.plain) }), env);
+  assert.equal(plain.status, 403);
+  const viaDispatcher = await call(handleGiftcardRequest,
+    req("/v1/admin/giftcards/nodes", { jwt: adminToken(SUBS.reader) }), env);
+  assert.equal(viaDispatcher.status, 200);
 });
 
 test("capability: plain admin and support super_admin hold nothing; reader reads only; stale MFA rejected", async () => {
