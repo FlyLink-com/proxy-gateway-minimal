@@ -36,6 +36,10 @@ import { markerGuardSql } from "./business-write-gate.mjs";
 import { GiftcardRepository, GIFTCARD_LIMITS } from "./repositories/giftcard-repository.mjs";
 import { WalletRepository } from "./repositories/wallet-repository.mjs";
 import { SubscriptionRepository } from "./repositories/subscription-repository.mjs";
+import { createPortalTotpSecretProtector } from
+  "../../../shared/domain/security/portal-totp-verifier.mjs";
+import { edgeCredentialRefForOrderChannel } from
+  "../../../server/services/edge/order-credential-issuer.mjs";
 
 export const GIFTCARD_WRITE_PRODUCTION_FLAG = "GIFT_CARD_WRITE_PRODUCTION_ENABLED";
 
@@ -154,13 +158,130 @@ async function fulfillCoins(db, gate, redemption, giftcard, at) {
   return { lotRef: credit.lotRef, amountUnits: giftcard.spec.amountUnits, lotExpiresAt };
 }
 
+// Per-order edge material provisioning (new-user fix): owned nodes
+// render only with tenant material (subscription-runtime-routes
+// drops per-order servers without it), and the normal purchase path
+// issues one credential per auto-issuance channel at delivery
+// (portal-access-requests attachEdgeCredentials). Giftcard
+// fulfillment previously created the tenant/portal vehicle with
+// edge_* NULL and no material rows, so a brand-new user's
+// subscription rendered without the owned nodes. Provision the
+// same shape here, in the same atomic batch as the grant: one
+// credential per active registered channel (the registry is the
+// issuance authority; retired channels get nothing), material
+// protector-encrypted into subscription_credential_materials and
+// bound via platform_portal_edge_credentials, exactly the rows the
+// renderer and the credential-material sync read. Deterministic
+// credential refs (order-credential-issuer naming) plus
+// insert-or-ignore make replays converge without rotating live
+// material; a vehicle that already carries complete material for a
+// channel is left untouched.
+const MAX_EDGE_CHANNELS = 16;
+
+function randomMaterialPassword() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function materialDigest(material) {
+  return `sha256:${createHash("sha256").update(material.uuid)
+    .update("\0").update(material.password).digest("hex")}`;
+}
+
+async function planEdgeProvisioning(db, { env, requestId, nodeId }) {
+  const { results } = await db.prepare(
+    `SELECT node_ref FROM platform_edge_registered_nodes
+      WHERE status='active' ORDER BY node_ref ASC LIMIT ?`,
+  ).bind(MAX_EDGE_CHANNELS + 1).all();
+  const active = (results || []).map((row) => row.node_ref).filter(Boolean);
+  if (!active.includes(nodeId)) reject("node_unavailable");
+  if (active.length > MAX_EDGE_CHANNELS) reject("edge_material_unavailable");
+  const channels = [nodeId, ...active.filter((ref) => ref !== nodeId)];
+  const existing = new Map();
+  const { results: rows } = await db.prepare(
+    `SELECT c.edge_channel_ref AS channel, c.edge_credential_ref AS ref,
+            m.credential_ref AS material_ref
+       FROM platform_portal_edge_credentials c
+       LEFT JOIN subscription_credential_materials m
+         ON m.credential_ref = c.edge_credential_ref
+      WHERE c.request_id = ?`,
+  ).bind(requestId).all();
+  for (const row of rows || []) {
+    existing.set(row.channel, { ref: row.ref, hasMaterial: Boolean(row.material_ref) });
+  }
+  const missing = channels.filter((channel) => !existing.get(channel)?.hasMaterial);
+  let protector = null;
+  if (missing.length) {
+    try {
+      protector = createPortalTotpSecretProtector({
+        key: env?.THIRD_PARTY_SUBSCRIPTION_SECRET_KEY,
+      });
+    } catch { reject("edge_material_unavailable"); }
+  }
+  return { channels, existing, protector };
+}
+
+function edgeProvisioningStatements(db, plan, { requestId, entitlementRef, at }) {
+  const statements = [];
+  let primary = null;
+  plan.channels.forEach((channel, ordinal) => {
+    const prior = plan.existing.get(channel);
+    if (prior?.hasMaterial) {
+      if (ordinal === 0) primary = { channel, ref: prior.ref, digest: null };
+      return;
+    }
+    const ref = prior?.ref
+      ?? edgeCredentialRefForOrderChannel(requestId, channel);
+    const material = { uuid: crypto.randomUUID(), password: randomMaterialPassword() };
+    const digest = materialDigest(material);
+    if (ordinal === 0) primary = { channel, ref, digest };
+    statements.push(db.prepare(
+      `INSERT INTO subscription_credential_materials
+         (credential_ref, material_digest, protected_material, created_at, updated_at)
+       SELECT ?, ?, ?, ?, ?
+        WHERE EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)
+       ON CONFLICT(credential_ref) DO NOTHING`,
+    ).bind(ref, digest, plan.protector.protect(JSON.stringify(material)),
+      at, at, entitlementRef));
+    if (prior) {
+      // Edge row exists but its material row was missing: bind the
+      // freshly provisioned material, guarded on the digest that
+      // actually landed (a racing writer's material wins untouched).
+      statements.push(db.prepare(
+        `UPDATE platform_portal_edge_credentials
+            SET edge_material_digest = ?
+          WHERE request_id = ? AND edge_channel_ref = ?
+            AND EXISTS(SELECT 1 FROM subscription_credential_materials
+                        WHERE credential_ref = ? AND material_digest = ?)`,
+      ).bind(digest, requestId, channel, ref, digest));
+    } else {
+      statements.push(db.prepare(
+        `INSERT INTO platform_portal_edge_credentials
+           (request_id, edge_channel_ref, edge_credential_ref,
+            edge_material_digest, ordinal)
+         SELECT ?, ?, ?, ?, ?
+          WHERE EXISTS(SELECT 1 FROM platform_portal_access_requests WHERE id=?)
+            AND EXISTS(SELECT 1 FROM subscription_credential_materials
+                        WHERE credential_ref = ? AND material_digest = ?)
+            AND NOT EXISTS(SELECT 1 FROM platform_portal_edge_credentials
+                            WHERE request_id = ? AND edge_channel_ref = ?)`,
+      ).bind(requestId, channel, ref, digest, ordinal,
+        requestId, ref, digest, requestId, channel));
+    }
+  });
+  return { statements, primary };
+}
+
 const PORTAL_PLAN = Object.freeze({
   offerv_plan_30d_50gb_monthly_v1: "monthly",
   offerv_plan_30d_100gb_monthly_v1: "monthly",
   offerv_plan_365d_200gb_monthly_v1: "yearly",
 });
 
-async function fulfillSubscription(db, gate, redemption, giftcard, at) {
+async function fulfillSubscription(db, gate, redemption, giftcard, at, env) {
   const nodeId = giftcard.nodeId;
   if (!nodeId) reject("giftcard_node_missing");
   const node = await db.prepare(
@@ -211,6 +332,13 @@ async function fulfillSubscription(db, gate, redemption, giftcard, at) {
   ).bind(redemption.accountId, nodeId, validFrom).first().catch(() => null);
   const tenantId = vehicle?.tenant_id
     ?? digestRef("tenant", "giftcard\0" + redemption.redemptionRef);
+  const vehicleRequestId = vehicle?.request_id ?? requestId;
+  const edgePlan = await planEdgeProvisioning(db, {
+    env, requestId: vehicleRequestId, nodeId,
+  });
+  const edgeProvisioning = edgeProvisioningStatements(db, edgePlan, {
+    requestId: vehicleRequestId, entitlementRef, at,
+  });
 
   const { guardSql, guardArgs } = giftcardGuard(gate);
   const lease = leaseGuard(redemption);
@@ -284,13 +412,16 @@ async function fulfillSubscription(db, gate, redemption, giftcard, at) {
           edge_credential_ref,edge_material_digest,
           edge_lifecycle_mutation,event_json)
         SELECT ?,?,?,'clash',?,1,'issued','subscription_active',0,
-          'giftcard_no_trial',?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,0,?
+          'giftcard_no_trial',?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,0,?
         WHERE EXISTS(SELECT 1 FROM subscription_tenants WHERE id=?)
           AND NOT EXISTS(SELECT 1 FROM platform_portal_access_requests WHERE id=?)`,
       requestId, redemption.accountId, PORTAL_PLAN[spec.plan],
       spec.durationDays, at, at, at, giftcard.createdByRef,
       "giftcard_subscription_grant", validUntil, validUntil,
       entitlementRef, redemption.redemptionRef, tenantId,
+      edgeProvisioning.primary?.channel ?? null,
+      edgeProvisioning.primary?.ref ?? null,
+      edgeProvisioning.primary?.digest ?? null,
       JSON.stringify({ type: "giftcard_subscription_grant", redemptionRef: redemption.redemptionRef }),
       tenantId, requestId);
   } else {
@@ -308,16 +439,22 @@ async function fulfillSubscription(db, gate, redemption, giftcard, at) {
       validUntil, validUntil, validUntil, validUntil, at, vehicle.request_id,
       entitlementRef);
   }
+  for (const statement of edgeProvisioning.statements) statements.push(statement);
   const complete = new GiftcardRepository(db).buildCompleteRedemptionStatements({
     redemptionRef: redemption.redemptionRef,
     leaseToken: redemption.leaseToken,
     entitlementRef,
     at,
-    // Credited only when the entitlement actually landed in this
-    // batch (node/account deactivated mid-flight, or a concurrent
-    // claim moved the queue, must not mark the card delivered).
-    guardSql: `${guardSql} AND EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)`,
-    guardArgs: [...guardArgs, entitlementRef],
+    // Credited only when the entitlement AND the selected node's
+    // edge material actually landed in this batch (node/account
+    // deactivated mid-flight, a concurrent claim moving the queue,
+    // or missing material must not mark the card delivered).
+    guardSql: `${guardSql} AND EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)
+      AND EXISTS(SELECT 1 FROM platform_portal_edge_credentials c
+        JOIN subscription_credential_materials m
+          ON m.credential_ref = c.edge_credential_ref
+        WHERE c.request_id=? AND c.edge_channel_ref=?)`,
+    guardArgs: [...guardArgs, entitlementRef, vehicleRequestId, nodeId],
   });
   for (const { sql, args } of complete) s(sql, ...args);
   const results = await db.batch(statements);
@@ -327,7 +464,8 @@ async function fulfillSubscription(db, gate, redemption, giftcard, at) {
       .findEntitlementById(entitlementRef).catch(() => null);
     reject(landed ? "fulfillment_lease_lost" : "subscription_queue_changed");
   }
-  return { entitlementRef, validFrom, validUntil, nodeId, queued: validFrom > at };
+  return { entitlementRef, validFrom, validUntil, nodeId, queued: validFrom > at,
+    edgeChannels: edgePlan.channels.length };
 }
 
 const TERMINAL_CODES = new Set([
@@ -340,13 +478,13 @@ const TERMINAL_CODES = new Set([
 // Fulfill one claimed redemption. Returns { status, ... } and
 // records failed/reconciliation_required under the lease on error;
 // never throws for a domain failure (only for a broken handle).
-export async function processGiftcardRedemption({ db, gate, redemption, nowMs }) {
+export async function processGiftcardRedemption({ db, gate, redemption, nowMs, env }) {
   const at = new Date(nowMs ?? Date.now()).toISOString();
   try {
     const giftcard = await loadBatch(db, redemption);
     const result = giftcard.kind === "coins"
       ? await fulfillCoins(db, gate, redemption, giftcard, at)
-      : await fulfillSubscription(db, gate, redemption, giftcard, at);
+      : await fulfillSubscription(db, gate, redemption, giftcard, at, env);
     return { status: "credited", redemptionRef: redemption.redemptionRef, ...result };
   } catch (error) {
     const code = typeof error?.code === "string" ? error.code : "fulfillment_failed";
@@ -379,7 +517,7 @@ export async function processGiftcardRedemption({ db, gate, redemption, nowMs })
 // Claim (by ref when given, else next due) and fulfill one
 // redemption. Returns null when nothing was claimable.
 export async function claimAndProcessGiftcardRedemption({
-  db, gate, redemptionRef = null, nowMs,
+  db, gate, redemptionRef = null, nowMs, env,
 }) {
   const now = nowMs ?? Date.now();
   const at = new Date(now).toISOString();
@@ -393,7 +531,7 @@ export async function claimAndProcessGiftcardRedemption({
       })
     : await repo.claimNextRedemption({ at, leaseToken, leaseUntil, guardSql, guardArgs });
   if (!claimed) return null;
-  return processGiftcardRedemption({ db, gate, redemption: claimed, nowMs: now });
+  return processGiftcardRedemption({ db, gate, redemption: claimed, nowMs: now, env });
 }
 
 // Expire giftcard bonus lots past expires_at: available ->
@@ -533,7 +671,7 @@ export async function activateGiftcardLinks({ db, gate, nowMs, limit = 16 }) {
 // started. Caller resolves the write gate first; a closed gate
 // means this never runs (fail-closed, zero writes).
 export async function runGiftcardTickIsolated({
-  db, gate, nowMs, limit = 8,
+  db, gate, nowMs, limit = 8, env,
 }) {
   const now = nowMs ?? Date.now();
   const at = new Date(now).toISOString();
@@ -544,7 +682,7 @@ export async function runGiftcardTickIsolated({
   let processed = 0;
   let credited = 0;
   for (let i = 0; i < limit; i += 1) {
-    const result = await claimAndProcessGiftcardRedemption({ db, gate, nowMs: now });
+    const result = await claimAndProcessGiftcardRedemption({ db, gate, nowMs: now, env });
     if (!result) break;
     processed += 1;
     if (result.status === "credited") credited += 1;

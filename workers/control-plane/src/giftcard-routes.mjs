@@ -751,7 +751,7 @@ async function redeemResult(env, gate, redemptionRef, nowMs, replayed) {
   let redemption = await repo.findRedemptionByRef(redemptionRef);
   if (redemption && ["pending", "failed"].includes(redemption.status)) {
     await claimAndProcessGiftcardRedemption({
-      db: env.CONTROL_DB, gate, redemptionRef, nowMs,
+      db: env.CONTROL_DB, gate, redemptionRef, nowMs, env,
     }).catch(() => null);
     redemption = await repo.findRedemptionByRef(redemptionRef);
   }
