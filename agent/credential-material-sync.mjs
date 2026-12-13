@@ -87,6 +87,8 @@ async function fetchMaterials() {
   const body = await response.json();
   return {
     items: Array.isArray(body.items) ? body.items : [],
+    completeness: (body.completeness && typeof body.completeness === "object")
+      ? body.completeness : {},
     retro: body.retro || null,
   };
 }
@@ -106,24 +108,38 @@ function yamlUnscalar(value) {
 // material (fetch/partial-data failure must not wipe a node), and
 // refuse when orphans are the majority of entries (the material set
 // is probably not the node's truth). Returns removals to apply.
-function orphanRemovals(entries, orphans, materialCount) {
+// Entitlement filtering legitimately shrinks the material set to a
+// minority of runtime entries; the Worker's per-channel
+// total/eligible counts prove arithmetically that the set is
+// complete (every runtime entry is an eligible material or an
+// excluded credential) rather than partial data. Only then may the
+// majority refusal lift. The empty-set guard always applies.
+function completeSetProof(proof, entries, materialCount) {
+  return Boolean(proof) && materialCount > 0
+    && Number(proof.eligible) === materialCount
+    && Number(proof.total) >= entries;
+}
+
+function orphanRemovals(entries, orphans, materialCount, proof) {
   if (!materialCount || !orphans) return 0;
-  if (entries >= 10 && orphans * 2 > entries) return 0;
+  if (entries >= 10 && orphans * 2 > entries
+      && !completeSetProof(proof, entries, materialCount)) return 0;
   return orphans;
 }
 
 // Additions are refused under the same partial-data signal that
 // refuses orphan removal (majority-orphan config = material set is
 // probably not the node's truth); empty material adds nothing.
-function additionsAllowed(entries, orphans, materialCount) {
+function additionsAllowed(entries, orphans, materialCount, proof) {
   if (!materialCount) return false;
-  if (entries >= 10 && orphans * 2 > entries) return false;
+  if (entries >= 10 && orphans * 2 > entries
+      && !completeSetProof(proof, entries, materialCount)) return false;
   return true;
 }
 
 // hysteria2: auth.userpass maps credentialRef -> password. Only the
 // userpass section is touched; other config keys are never entries.
-export function syncHysteria(text, byRef) {
+export function syncHysteria(text, byRef, proof) {
   let changed = 0;
   let entries = 0;
   let orphans = 0;
@@ -155,11 +171,11 @@ export function syncHysteria(text, byRef) {
     changed += 1;
     return `${match[1]}${match[2]}: ${yamlScalar(material.password)}`;
   });
-  const removed = orphanRemovals(entries, orphans, byRef.size);
+  const removed = orphanRemovals(entries, orphans, byRef.size, proof);
   const out = lines.map((l, i) => (l === null && !removed ? original[i] : l))
     .filter((l) => l !== null);
   let added = 0;
-  if (insertAt >= 0 && additionsAllowed(entries, orphans, byRef.size)) {
+  if (insertAt >= 0 && additionsAllowed(entries, orphans, byRef.size, proof)) {
     let at = insertAt;
     for (let i = 0; i < insertAt; i += 1) {
       if (lines[i] === null && removed) at -= 1;
@@ -177,7 +193,7 @@ export function syncHysteria(text, byRef) {
 
 // mihomo tuic: listeners[].users maps uuid -> password. Reset keeps
 // the tuic uuid and rotates the password, so uuid is the join key.
-export function syncTuic(text, byUuid) {
+export function syncTuic(text, byUuid, proof) {
   let changed = 0;
   let entries = 0;
   let orphans = 0;
@@ -209,11 +225,11 @@ export function syncTuic(text, byUuid) {
     changed += 1;
     return `${match[1]}${match[2]}${match[3]}${match[2]}: ${yamlScalar(material.password)}`;
   });
-  const removed = orphanRemovals(entries, orphans, byUuid.size);
+  const removed = orphanRemovals(entries, orphans, byUuid.size, proof);
   const out = lines.map((l, i) => (l === null && !removed ? original[i] : l))
     .filter((l) => l !== null);
   let added = 0;
-  if (insertAt >= 0 && additionsAllowed(entries, orphans, byUuid.size)) {
+  if (insertAt >= 0 && additionsAllowed(entries, orphans, byUuid.size, proof)) {
     let at = insertAt;
     for (let i = 0; i < insertAt; i += 1) {
       if (lines[i] === null && removed) at -= 1;
@@ -230,7 +246,7 @@ export function syncTuic(text, byUuid) {
 }
 
 // xray: inbounds[].settings.clients[] {id: uuid, email: credentialRef}.
-export function syncXray(text, byRef) {
+export function syncXray(text, byRef, proof) {
   const config = JSON.parse(text);
   let changed = 0;
   let entries = 0;
@@ -248,7 +264,7 @@ export function syncXray(text, byRef) {
       }
     }
   }
-  const removed = orphanRemovals(entries, orphans, byRef.size);
+  const removed = orphanRemovals(entries, orphans, byRef.size, proof);
   if (removed) {
     for (const inbound of config.inbounds || []) {
       if (inbound?.settings?.clients) {
@@ -258,7 +274,7 @@ export function syncXray(text, byRef) {
     }
   }
   let added = 0;
-  if (additionsAllowed(entries, orphans, byRef.size)) {
+  if (additionsAllowed(entries, orphans, byRef.size, proof)) {
     const target = (config.inbounds || [])
       .find((inbound) => Array.isArray(inbound?.settings?.clients));
     if (target) {
@@ -358,7 +374,7 @@ function applyConfig(path, nextText, validate) {
 
 async function main() {
   const key = protectorKey(required("THIRD_PARTY_SUBSCRIPTION_SECRET_KEY"));
-  const { items, retro } = await fetchMaterials();
+  const { items, completeness, retro } = await fetchMaterials();
   const byChannel = new Map(CHANNELS.map((c) => [c, []]));
   for (const item of items) {
     try {
@@ -374,13 +390,16 @@ async function main() {
 
   const jobs = [
     { name: "hysteria2", path: "/etc/hysteria/config.yaml",
-      sync: (text) => syncHysteria(text, hy2), service: "hysteria2.service" },
+      sync: (text) => syncHysteria(text, hy2, completeness[CHANNELS[0]]),
+      service: "hysteria2.service" },
     { name: "mihomo-tuic", path: "/etc/mihomo/config.yaml",
-      sync: (text) => syncTuic(text, tuic), service: "mihomo-tuic.service",
+      sync: (text) => syncTuic(text, tuic, completeness[CHANNELS[1]]),
+      service: "mihomo-tuic.service",
       validate: (candidate) => execFileSync("/opt/mihomo/bin/mihomo",
         ["-t", "-d", "/etc/mihomo", "-f", candidate], { stdio: "pipe" }) },
     { name: "xray-vless-reality", path: "/etc/xray/config.json",
-      sync: (text) => syncXray(text, vless), service: "xray-vless-reality.service",
+      sync: (text) => syncXray(text, vless, completeness[CHANNELS[2]]),
+      service: "xray-vless-reality.service",
       validate: (candidate) => execFileSync("/opt/xray/bin/xray",
         ["run", "-test", "-config", candidate], { stdio: "pipe" }) },
   ];
