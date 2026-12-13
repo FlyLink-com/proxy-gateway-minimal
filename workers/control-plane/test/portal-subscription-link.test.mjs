@@ -449,3 +449,47 @@ test("default domain is sub.flinkvpn.com; legacy stored URL projects onto it", a
     /filename="FLINK VPN\.yaml"/);
   assert.match(rendered.headers.get("subscription-userinfo") || "", /expire=\d+/);
 });
+
+// P1-1: credential-material sync must only return credentials whose
+// entitlement is currently in window; expired/revoked/queued ones
+// must never become runtime users.
+for (const [name, mutate, expected] of [
+  ["active in-window entitlement is returned", "", 1],
+  ["expired entitlement is omitted",
+    "UPDATE platform_entitlements SET valid_until='2000-01-01T00:00:00.000Z'", 0],
+  ["revoked entitlement is omitted",
+    "UPDATE platform_entitlements SET status='revoked'", 0],
+  ["queued entitlement (valid_from future) is omitted",
+    "UPDATE platform_entitlements SET valid_from='2999-01-01T00:00:00.000Z', valid_until='2999-02-01T00:00:00.000Z'", 0],
+  ["expired tenant is omitted",
+    "UPDATE subscription_tenants SET expires_at='2000-01-01T00:00:00.000Z'", 0],
+  ["disabled tenant is omitted",
+    "UPDATE subscription_tenants SET status='disabled'", 0],
+  ["undelivered request is omitted",
+    "UPDATE platform_portal_access_requests SET status='pending'", 0],
+]) {
+  test(`credential-material sync entitlement filter: ${name}`, async (t) => {
+    const { env, db } = await setup(t);
+    const sql = await readFile(new URL(
+      "../migrations/0012_subscription_credential_materials.sql", import.meta.url), "utf8");
+    await db.batch(splitMigrationStatements(sql).map((x) => db.prepare(x)));
+    const now = new Date().toISOString();
+    await db.batch([
+      db.prepare(`CREATE TABLE platform_portal_edge_credentials (
+        request_id TEXT, edge_channel_ref TEXT, edge_credential_ref TEXT,
+        edge_material_digest TEXT, ordinal INTEGER)`),
+      db.prepare(`INSERT INTO platform_portal_edge_credentials
+        VALUES ('req1','channel-vultr-a-tuic','cred1','sha256:x',0)`),
+      db.prepare(`INSERT INTO subscription_credential_materials VALUES (?,?,?,?,?)`)
+        .bind("cred1", "sha256:x", "v2:aes-256-gcm:synthetic", now, now),
+    ]);
+    if (mutate) await db.prepare(mutate).run();
+    const live = { ...env, CONTROL_PLANE_WRITE_TOKEN: "sync-token" };
+    const sync = await handleCredentialMaterialSync(
+      post("/v1/internal/subscription/credential-materials",
+        { channels: ["channel-vultr-a-tuic"] },
+        { authorization: "Bearer sync-token" }), live);
+    assert.equal(sync.status, 200, await sync.clone().text());
+    assert.equal((await sync.json()).items.length, expected);
+  });
+}
