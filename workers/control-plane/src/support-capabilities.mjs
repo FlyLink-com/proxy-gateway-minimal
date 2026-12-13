@@ -139,3 +139,97 @@ export function authorRoleForSupportRole(role) {
 export function supportRoleFromMetadata(metadataJson) {
   return parseSupportGrants(metadataJson).role;
 }
+
+// --- Eligible assignees (指派下拉名单) ---
+// A ticket may only be assigned to a real, currently-authorized
+// handler: an active account with an active cognito-admin binding
+// whose effective Support capabilities include replying to the user
+// (support_agent base — explicit grants only take effect on that
+// role — or super_admin). Plain read-only admins, portal-only
+// users, suspended accounts and arbitrary hand-typed identifiers are
+// NOT eligible. The list is derived from the same metadata_json
+// authorization source resolveSupportCapabilitiesAndRole reads; no
+// name is ever fabricated.
+export function effectiveSupportCapabilities(role, grants) {
+  if (role === "super_admin") return [...SUPPORT_CAPABILITIES];
+  if (role === "support_agent") {
+    const out = new Set(SUPPORT_AGENT_BASE_CAPABILITIES);
+    for (const capability of grants) out.add(capability);
+    return [...out];
+  }
+  // Mirrors resolveSupportCapabilitiesAndRole exactly: the plain
+  // "admin" (or unknown) role is read-only and explicit grants do
+  // not take effect on it, so it can never be an eligible assignee.
+  return [SUPPORT_TICKETS_READ];
+}
+
+function maskEmailLike(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  const at = trimmed.indexOf("@");
+  if (at > 0 && at < trimmed.length - 1) {
+    return `${trimmed.slice(0, 1)}***@${trimmed.slice(at + 1)}`;
+  }
+  return null;
+}
+
+function assigneeDisplayName(accountId, ownerRef, metadata) {
+  const storedMasked =
+    typeof metadata.displayEmailMasked === "string" && metadata.displayEmailMasked.includes("***@")
+      ? metadata.displayEmailMasked.trim()
+      : null;
+  if (storedMasked) return storedMasked.slice(0, 64);
+  for (const candidate of [metadata.displayName, metadata.displayRef, metadata.loginRef, ownerRef]) {
+    const masked = maskEmailLike(candidate);
+    if (masked) return masked.slice(0, 64);
+  }
+  // A plain (non-email) display name from metadata is operator-facing
+  // already; anything else falls back to the masked account ref so a
+  // raw owner_ref / login identifier is never returned.
+  const plain = typeof metadata.displayName === "string" ? metadata.displayName.trim() : "";
+  if (plain && !plain.includes("@") && !/[\u0000-\u001f\u007f]/.test(plain)) {
+    return plain.slice(0, 64);
+  }
+  return maskAccountRef(accountId);
+}
+
+export async function listEligibleSupportAssignees(db) {
+  let rows;
+  try {
+    const result = await db
+      .prepare(
+        "SELECT a.id, a.owner_ref, a.metadata_json FROM platform_accounts a " +
+          "JOIN platform_identity_bindings b ON b.account_id = a.id " +
+          "AND b.issuer_ref = 'cognito-admin' AND b.status = 'active' " +
+          "WHERE a.status = 'active' ORDER BY a.created_at ASC, a.id ASC LIMIT 500",
+      )
+      .all();
+    rows = result?.results ?? [];
+  } catch {
+    throw new Error("support_capability_source_unavailable");
+  }
+  const items = [];
+  for (const row of rows) {
+    const { role, grants } = parseSupportGrants(row.metadata_json);
+    const capabilities = effectiveSupportCapabilities(role, grants);
+    if (!capabilities.includes(SUPPORT_TICKETS_REPLY)) continue;
+    let metadata = {};
+    try {
+      const parsed = JSON.parse(row.metadata_json ?? "{}");
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) metadata = parsed;
+    } catch { metadata = {}; }
+    items.push({
+      id: row.id,
+      displayName: assigneeDisplayName(row.id, row.owner_ref, metadata),
+      role: role === "super_admin" || role === "support_agent" ? role : "admin",
+      capabilities,
+    });
+  }
+  return items;
+}
+
+export async function isEligibleSupportAssignee(db, assigneeId) {
+  const items = await listEligibleSupportAssignees(db);
+  return items.some((item) => item.id === assigneeId);
+}

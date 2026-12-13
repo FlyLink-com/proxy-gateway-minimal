@@ -14,6 +14,7 @@
 // forward to /v1/admin/..., and 02 §5's /api/admin/... prefix text is to
 // be corrected at review; the two prefixes are one implementation, not
 // two parallel ones):
+//   GET   .../assignees                         eligible assignees (dropdown)
 //   GET   .../tickets                           list (filters: status,
 //                                               category, assignee, urgency,
 //                                               platform; q = id/title search)
@@ -72,6 +73,8 @@ import {
   SUPPORT_INTERNAL_NOTES_WRITE,
   resolveSupportCapabilitiesAndRole,
   hasSupportCapability,
+  listEligibleSupportAssignees,
+  isEligibleSupportAssignee,
   maskAccountRef,
   authorRoleForSupportRole,
 } from "./support-capabilities.mjs";
@@ -99,6 +102,7 @@ import {
   SUPPORT_SAFETY,
   makeSupportId,
   validateMessageText,
+  validateAdminMessageText,
   validateTicketTitle,
   validateTicketPlatform,
   validateTicketUrgency,
@@ -804,6 +808,31 @@ function requireCapability(capabilities, capability) {
 
 // --- Admin handlers ---
 
+// Eligible-assignee list for the assignment / filter dropdowns.
+// Same read capability as the ticket list; returns only the account
+// identifier, a masked display name, the support role and the
+// effective support capability summary — never a raw email, owner
+// ref, Cognito subject or any other metadata.
+export async function handleListAdminSupportAssignees(request, env, options) {
+  if (request.method !== "GET") {
+    return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  const auth = await adminAuth(request, env, options);
+  if (auth.response) return auth.response;
+  const forbidden = requireCapability(auth.capabilities, SUPPORT_TICKETS_READ);
+  if (forbidden) return forbidden;
+  const url = new URL(request.url);
+  const unknown = checkUnknownQuery(url, []);
+  if (unknown) return jsonError(400, "validation_error", `unknown query parameter: ${unknown}`);
+  let items;
+  try {
+    items = await listEligibleSupportAssignees(env.CONTROL_DB);
+  } catch (error) {
+    return mapSupportError(error);
+  }
+  return jsonResponse(200, { items });
+}
+
 export async function handleListAdminSupportTickets(request, env, options) {
   if (request.method !== "GET") {
     return jsonError(405, "method_not_allowed", "method not allowed");
@@ -1013,6 +1042,26 @@ export async function handleAssignAdminSupportTicket(request, env, options, tick
     return mapSupportError(error);
   }
   if (existing) return replayResponse(existing, fingerprint);
+  // The assignee must be a real eligible handler (active account +
+  // active cognito-admin binding + reply capability), not an
+  // arbitrary hand-typed identifier. Unassign (null) is always
+  // allowed. Checked after replay so a retry of an already-applied
+  // assignment still replays even if eligibility later changed.
+  if (assignee !== null) {
+    let eligible;
+    try {
+      eligible = await isEligibleSupportAssignee(env.CONTROL_DB, assignee);
+    } catch (error) {
+      return mapSupportError(error);
+    }
+    if (!eligible) {
+      return jsonError(
+        400,
+        "assignee_not_eligible",
+        "assignee is not an eligible support assignee",
+      );
+    }
+  }
   try {
     const limited = await rateLimitOr429(repo, {
       scope: RATE_LIMIT_SCOPE_ADMIN_WRITE,
@@ -1089,7 +1138,9 @@ export async function handleAppendAdminMessage(request, env, options, ticketId) 
   }
   let messageText;
   try {
-    messageText = validateMessageText(parsed.message);
+    // Admin reply / internal note: 1-1200 (short greetings allowed).
+    // The user-side 6-1200 rule (validateMessageText) is unchanged.
+    messageText = validateAdminMessageText(parsed.message);
   } catch (error) {
     return mapSupportError(error);
   }
@@ -1478,6 +1529,7 @@ export async function handleListAdminSupportEvents(request, env, options, ticket
 const USER_TICKETS_RE = /^\/v1\/me\/support-requests$/;
 const USER_TICKET_RE = /^\/v1\/me\/support-requests\/([^/]+)$/;
 const USER_MESSAGES_RE = /^\/v1\/me\/support-requests\/([^/]+)\/messages$/;
+const ADMIN_ASSIGNEES_RE = /^\/(?:v1|api)\/admin\/support\/assignees$/;
 const ADMIN_TICKETS_RE = /^\/(?:v1|api)\/admin\/support\/tickets$/;
 const ADMIN_TICKET_RE = /^\/(?:v1|api)\/admin\/support\/tickets\/([^/]+)$/;
 const ADMIN_ASSIGNMENT_RE = /^\/(?:v1|api)\/admin\/support\/tickets\/([^/]+)\/assignment$/;
@@ -1490,6 +1542,7 @@ export function isSupportPath(pathname) {
     USER_TICKETS_RE.test(pathname) ||
     USER_TICKET_RE.test(pathname) ||
     USER_MESSAGES_RE.test(pathname) ||
+    ADMIN_ASSIGNEES_RE.test(pathname) ||
     ADMIN_TICKETS_RE.test(pathname) ||
     ADMIN_TICKET_RE.test(pathname) ||
     ADMIN_ASSIGNMENT_RE.test(pathname) ||
@@ -1512,6 +1565,9 @@ export async function handleSupportRequest(request, env, options) {
   }
   if ((match = USER_TICKET_RE.exec(pathname))) {
     return handleGetMySupportRequest(request, env, options, match[1]);
+  }
+  if (ADMIN_ASSIGNEES_RE.test(pathname)) {
+    return handleListAdminSupportAssignees(request, env, options);
   }
   if (ADMIN_TICKETS_RE.test(pathname)) {
     return handleListAdminSupportTickets(request, env, options);

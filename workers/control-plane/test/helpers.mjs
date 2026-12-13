@@ -67,6 +67,11 @@ const migrationPaths = [
   // compatibility is covered by a dedicated test that drops the
   // columns again.
   fileURLToPath(new URL("../migrations-staging-explicit-only/0024_support_related_order_slice.sql", import.meta.url)),
+  // 0025 Admin short reply: messages body CHECK 6-1200 -> 1-1200
+  // (rebuild messages + attachments + outbox). Same explicit-only
+  // policy; applied here so Admin 1-5 char replies can be stored in
+  // handler tests. User-side 6-1200 stays an application-layer rule.
+  fileURLToPath(new URL("../migrations-staging-explicit-only/0025_support_admin_short_reply_slice.sql", import.meta.url)),
   // Worker fencing batch 1 (2026-12-12): global authority domain, parallel
   // to the Agent domain in 0005/0006. No authority seed row in this batch.
   fileURLToPath(new URL("../migrations/0020_writer_authority_global_slice.sql", import.meta.url)),
