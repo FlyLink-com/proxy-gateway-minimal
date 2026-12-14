@@ -366,7 +366,10 @@ export default {
         return await handleSupportAssistantRespond(request, env);
       }
       // Admin giftcard (batch 2): /v1/admin/giftcards/* +
-      // /v1/me/giftcard/redeem. Writes (incl. redeem) sit behind
+      // /v1/me/giftcard/redeem + /v1/me/giftcard/gift-email
+      // (optional email delivery of a held card's claim link;
+      // 503 email_not_configured until a provider is configured).
+      // Writes (incl. redeem) sit behind
       // GIFT_CARD_WRITE_PRODUCTION_ENABLED (default off) + the
       // money gate inside the handlers; mounting deploys nothing.
       if (isGiftcardPath(pathname)) {

@@ -24,6 +24,11 @@ test("relay giftcard routes resolve exact whitelist and rewrite to Worker paths"
   assert.deepEqual(resolveRelayMoneyRoute("/api/write/v1/me/giftcard/redeem"), {
     workerPath: "/v1/me/giftcard/redeem", kind: "user_write", method: "POST",
   });
+  assert.deepEqual(resolveRelayMoneyRoute("/api/write/v1/me/giftcard/gift-email"), {
+    workerPath: "/v1/me/giftcard/gift-email", kind: "user_write", method: "POST",
+  });
+  assert.equal(
+    resolveRelayMoneyRoute("/api/write/v1/me/giftcard/gift-email", "?x=1"), null);
   assert.deepEqual(resolveRelayGiftcardRoute("/api/write/v1/admin/giftcards"), {
     workerPath: "/v1/admin/giftcards", kind: "giftcard_write", method: "POST",
   });

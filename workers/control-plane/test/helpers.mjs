@@ -94,6 +94,8 @@ const migrationPaths = [
   fileURLToPath(new URL("../migrations/0027_telegram_chat_slice.sql", import.meta.url)),
   // 0028 Support assistant daily neuron budget: day totals only.
   fileURLToPath(new URL("../migrations/0028_support_assistant_usage_slice.sql", import.meta.url)),
+  // 0029 Giftcard gift-email rate-limit scopes (table rebuild).
+  fileURLToPath(new URL("../migrations/0029_giftcard_gift_email_slice.sql", import.meta.url)),
 ];
 
 // Split a migration file into statements the same way applyMigration does.

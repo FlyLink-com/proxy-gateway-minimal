@@ -369,6 +369,45 @@ test("giftcard redeem rejects non-whitelist, wrong method, unauthenticated, bad 
   assert.equal(calls, 0);
 });
 
+test("giftcard gift-email forwards bearer + idempotency, strips cookie, validates shape", async () => {
+  const seen = [];
+  const handler = createPortalWriteProxyHandler({
+    env,
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init });
+      return Response.json(
+        { error: { code: "email_not_configured", message: "not configured" } },
+        { status: 503 });
+    },
+  });
+  const res = mockRes();
+  await handler(giftReq({
+    url: "/api/write/v1/me/giftcard/gift-email",
+    body: { code: GIFT_CODE, email: "friend@example.com", message: "hi" },
+  }), res);
+  assert.equal(res.status, 503);
+  assert.match(seen[0].url, /\/api\/write\/v1\/me\/giftcard\/gift-email$/);
+  assert.equal(seen[0].init.headers.authorization, ["Bearer", "test-user-1"].join(" "));
+  assert.equal(seen[0].init.headers["x-flylink-ingress-key"], "test-write-ingress-key");
+  assert.equal(seen[0].init.headers.cookie, undefined);
+  assert.deepEqual(JSON.parse(seen[0].init.body),
+    { code: GIFT_CODE, email: "friend@example.com", message: "hi" });
+  assert.equal(isPortalWriteProxyPath("/api/write/v1/me/giftcard/gift-email"), true);
+  // Bad shapes never reach the relay.
+  for (const body of [
+    { code: "short", email: "friend@example.com" },
+    { code: GIFT_CODE, email: "not-an-email" },
+    { code: GIFT_CODE, email: "friend@example.com", message: "x".repeat(201) },
+    { code: GIFT_CODE, email: "friend@example.com", extra: 1 },
+    { code: GIFT_CODE },
+  ]) {
+    const bad = mockRes();
+    await handler(giftReq({ url: "/api/write/v1/me/giftcard/gift-email", body }), bad);
+    assert.equal(bad.status, 400, JSON.stringify(body));
+  }
+  assert.equal(seen.length, 1);
+});
+
 test("giftcard_write create/publish/revoke/export forward bearer only, strip cookie/origin", async () => {
   const seen = [];
   const handler = createPortalWriteProxyHandler({

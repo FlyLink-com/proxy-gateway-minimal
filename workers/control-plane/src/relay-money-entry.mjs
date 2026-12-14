@@ -31,7 +31,10 @@
 //
 // Giftcard (batch 2/3/4 follow-up): user redeem is a user_write
 // (POST /api/write/v1/me/giftcard/redeem -> Worker
-// /v1/me/giftcard/redeem); the four Admin giftcard write/export
+// /v1/me/giftcard/redeem), and gift-email is the same kind
+// (POST /api/write/v1/me/giftcard/gift-email -> Worker
+// /v1/me/giftcard/gift-email; body carries the held code + the
+// recipient address, forwarded verbatim, never logged); the four Admin giftcard write/export
 // entries are an independent kind "giftcard_write" (never
 // "admin_write"): POST /api/write/v1/admin/giftcards[/:ref/publish|
 // revoke] and GET /api/write/v1/admin/giftcards/:ref/export.csv,
@@ -293,6 +296,9 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
   }),
   "/api/write/v1/me/giftcard/redeem": Object.freeze({
     workerPath: "/v1/me/giftcard/redeem", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/giftcard/gift-email": Object.freeze({
+    workerPath: "/v1/me/giftcard/gift-email", kind: "user_write", method: "POST",
   }),
   "/api/write/v1/giftcard/preview": Object.freeze({
     workerPath: "/v1/giftcard/preview", kind: "giftcard_preview", method: "POST",
