@@ -417,9 +417,65 @@ test("model cannot write or call unregistered tools; invalid tool args are tool 
   ]);
   const toolNames = provider.calls[0].tools.map((t) => t.name);
   assert.deepEqual(toolNames.sort(), [
-    "faq_search", "get_my_orders", "get_my_ticket_detail", "get_my_tickets",
-    "get_my_wallet", "get_my_wallet_ledger", "prepare_ticket_preview",
+    "faq_search", "get_my_entitlements", "get_my_orders",
+    "get_my_ticket_detail", "get_my_tickets", "get_my_usage",
+    "get_my_wallet", "get_my_wallet_ledger", "get_plan_catalog",
+    "prepare_ticket_preview",
   ]);
+});
+
+test("entitlements/usage/catalog tools: own data, published prices only", async () => {
+  await db.prepare(
+    `INSERT INTO platform_entitlements
+       (id, account_id, plan, status, valid_from, valid_until,
+        max_devices, traffic_limit_bytes, created_at, updated_at)
+     VALUES ('ent_ai_own', 'acct-ai-user-1', 'monthly', 'active',
+             '2026-12-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z',
+             3, 50000000000, ?, ?)`,
+  ).bind(NOW_ISO, NOW_ISO).run();
+  await db.prepare(
+    `INSERT INTO platform_entitlements
+       (id, account_id, plan, status, valid_from, valid_until,
+        max_devices, traffic_limit_bytes, created_at, updated_at)
+     VALUES ('ent_ai_other', 'acct-ai-user-2', 'yearly', 'active',
+             '2026-12-01T00:00:00.000Z', '2027-12-01T00:00:00.000Z',
+             5, 999000000000, ?, ?)`,
+  ).bind(NOW_ISO, NOW_ISO).run();
+  await db.prepare(
+    `INSERT INTO platform_usage_rollups
+       (edge_credential_ref, account_id, entitlement_id, request_id,
+        channel_ref, upload_bytes, download_bytes, total_bytes,
+        last_observed_at, updated_at)
+     VALUES ('edge_ai_1', 'acct-ai-user-1', 'ent_ai_own', 'req_ai_1',
+             'chan_ai_1', 1000000000, 4000000000, 5000000000, ?, ?)`,
+  ).bind(NOW_ISO, NOW_ISO).run();
+  const provider = createFakeProvider([
+    [
+      { type: "tool_call", id: "t1", name: "get_my_entitlements", args: {} },
+      { type: "tool_call", id: "t2", name: "get_my_usage", args: {} },
+      { type: "tool_call", id: "t3", name: "get_plan_catalog", args: {} },
+    ],
+    [{ type: "text", text: "已查到。" }],
+  ]);
+  await call(ask("我的套餐什么时候到期，流量用了多少，套餐价格多少"), { provider });
+  const results = provider.calls[1].messages.filter((m) => m.role === "tool");
+  // 3 prefetch + 3 model-called, same tools.
+  assert.equal(results.length, 6);
+  const [ent, usage, catalog] = results.slice(3).map((r) => r.result.result);
+  assert.equal(ent.entitlements.length, 1);
+  assert.equal(ent.entitlements[0].plan, "monthly");
+  assert.equal(ent.entitlements[0].validUntil, "2027-01-01T00:00:00.000Z");
+  assert.equal(usage.usage.length, 1);
+  assert.equal(usage.usage[0].totalBytes, 5000000000);
+  assert.equal(usage.usage[0].trafficLimitBytes, 50000000000);
+  assert.ok(catalog.offers.length >= 1);
+  assert.ok(catalog.offers.every((o) => typeof o.baseCoinUnits === "number"));
+  // Prefetch grounded the same three tools before the model round.
+  // Fake provider records the live conversation array, so calls[0]
+  // also sees later rounds; the first three tool results are prefetch.
+  const prefetch = provider.calls[0].messages.filter((m) => m.role === "tool");
+  assert.ok(prefetch.length >= 3);
+  assert.ok(prefetch[0].result.result.entitlements);
 });
 
 test("prefetch grounds account answers without model tool call", async () => {

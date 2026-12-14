@@ -23,6 +23,7 @@ import {
   validateRelatedOrderKind,
 } from "../repositories/support-ticket-repository.mjs";
 import { redactSensitive } from "./context.mjs";
+import { cycleUsageFromRollup } from "../../../../shared/domain/billing/usage-billing-cycle.mjs";
 import { ASSISTANT_LIMITS } from "./validation.mjs";
 
 export class AssistantToolError extends Error {
@@ -179,6 +180,21 @@ export const ASSISTANT_TOOL_DEFINITIONS = Object.freeze([
       required: ["ticketId"],
       additionalProperties: false,
     },
+  },
+  {
+    name: "get_my_entitlements",
+    description: "List the signed-in user's plan entitlements with plan, status and validity window (expiry).",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "get_my_usage",
+    description: "Get the signed-in user's current-cycle traffic usage per entitlement and quota counters.",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "get_plan_catalog",
+    description: "List published plan offers with exact coin price and delivery terms. The only source for prices.",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "prepare_ticket_preview",
@@ -386,6 +402,118 @@ export function createAssistantToolRegistry({ db, accountId }) {
           createdAt: message.createdAt,
         };
       }),
+    };
+  });
+
+  tools.set("get_my_entitlements", async (args) => {
+    exactArgs(args, [], []);
+    const { results } = await db
+      .prepare(
+        `SELECT plan, status, valid_from, valid_until,
+                max_devices, traffic_limit_bytes
+           FROM platform_entitlements
+          WHERE account_id = ?
+          ORDER BY valid_until DESC, id DESC
+          LIMIT 20`,
+      )
+      .bind(accountId)
+      .all();
+    return {
+      entitlements: (results ?? []).map((row) => ({
+        plan: row.plan,
+        status: row.status,
+        validFrom: row.valid_from,
+        validUntil: row.valid_until,
+        maxDevices: num(row.max_devices),
+        trafficLimitBytes: num(row.traffic_limit_bytes),
+      })),
+      note: "Statuses and validity are exact stored values. trafficLimitBytes is bytes; convert to GB (1 GB = 1000000000 bytes) when reporting. Do not infer remaining days beyond the dates shown.",
+    };
+  });
+
+  tools.set("get_my_usage", async (args) => {
+    exactArgs(args, [], []);
+    // Same current-cycle aggregation as GET /v1/me/usage: rollups are
+    // cumulative, subtract each row's cycle baseline. Credential /
+    // channel refs in rollup rows never leave the Worker.
+    const { results: rollupRows } = await db
+      .prepare(
+        `SELECT r.entitlement_id, r.upload_bytes, r.download_bytes,
+                r.total_bytes, r.last_observed_at, r.cycle_started_at,
+                r.cycle_baseline_upload_bytes, r.cycle_baseline_download_bytes,
+                r.cycle_baseline_total_bytes,
+                e.plan, e.valid_from, e.valid_until, e.traffic_limit_bytes
+           FROM platform_usage_rollups r
+           LEFT JOIN platform_entitlements e ON e.id = r.entitlement_id
+          WHERE r.account_id = ?
+          ORDER BY r.entitlement_id LIMIT 500`,
+      )
+      .bind(accountId)
+      .all();
+    const byEntitlement = new Map();
+    const nowIso = new Date().toISOString();
+    for (const r of rollupRows ?? []) {
+      const cycle = cycleUsageFromRollup(r, {
+        plan: r.plan, validFrom: r.valid_from, validUntil: r.valid_until,
+      }, nowIso);
+      const agg = byEntitlement.get(r.entitlement_id) ?? {
+        plan: r.plan ?? null,
+        validUntil: r.valid_until ?? null,
+        trafficLimitBytes: num(r.traffic_limit_bytes),
+        uploadBytes: 0, downloadBytes: 0, totalBytes: 0,
+        lastObservedAt: null,
+      };
+      agg.uploadBytes += cycle.uploadBytes;
+      agg.downloadBytes += cycle.downloadBytes;
+      agg.totalBytes += cycle.totalBytes;
+      if (!agg.lastObservedAt || r.last_observed_at > agg.lastObservedAt) {
+        agg.lastObservedAt = r.last_observed_at;
+      }
+      byEntitlement.set(r.entitlement_id, agg);
+    }
+    return {
+      usage: [...byEntitlement.values()].slice(0, 20),
+      note: "Current-cycle usage in bytes; convert to GB (1 GB = 1000000000 bytes) when reporting. Remaining = trafficLimitBytes - totalBytes only when trafficLimitBytes is not null; never invent a limit.",
+    };
+  });
+
+  tools.set("get_plan_catalog", async (args) => {
+    exactArgs(args, [], []);
+    const { results } = await db
+      .prepare(
+        `SELECT offer_ref, category, title_zh, title_en, base_coin_units,
+                reference_currency, reference_amount_minor, delivery_kind,
+                duration_days, monthly_traffic_gb, traffic_gb, never_expires,
+                discount_basis_points
+           FROM platform_coin_commerce_offer_versions
+          WHERE status = 'published'
+            AND version = (SELECT MAX(version)
+                             FROM platform_coin_commerce_offer_versions v2
+                            WHERE v2.offer_ref = platform_coin_commerce_offer_versions.offer_ref
+                              AND v2.status = 'published')
+          ORDER BY offer_ref LIMIT 50`,
+      )
+      .bind()
+      .all();
+    return {
+      offers: (results ?? []).map((row) => ({
+        offerRef: row.offer_ref,
+        category: row.category,
+        titleZh: row.title_zh,
+        titleEn: row.title_en,
+        baseCoinUnits: num(row.base_coin_units),
+        referencePrice: {
+          currency: row.reference_currency,
+          amountMinor: num(row.reference_amount_minor),
+        },
+        deliveryKind: row.delivery_kind,
+        durationDays: num(row.duration_days),
+        monthlyTrafficGb: num(row.monthly_traffic_gb),
+        trafficGb: num(row.traffic_gb),
+        neverExpires: row.never_expires === 1,
+        discountBasisPoints: num(row.discount_basis_points),
+      })),
+      note: "Prices are exact published values: baseCoinUnits is Coins; referencePrice.amountMinor is minor currency units (divide by 100). Quote only these; never invent discounts or prices.",
     };
   });
 

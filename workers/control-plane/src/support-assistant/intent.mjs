@@ -28,6 +28,17 @@ const TICKET_CREATE_WORDS = [
   "建工单", "创建工单", "提交工单", "开工单", "转人工", "人工客服",
   "找客服", "create a ticket", "open a ticket", "human agent",
 ];
+const ENTITLEMENT_WORDS = [
+  "到期", "权益", "我的套餐", "套餐什么时候", "还剩多少天", "有效期",
+  "entitlement", "expiry", "expire", "my plan",
+];
+const USAGE_WORDS = [
+  "流量", "用量", "用了多少", "剩余流量", "usage", "traffic used",
+];
+const CATALOG_WORDS = [
+  "价格", "多少钱", "套餐目录", "有哪些套餐", "月卡", "年卡",
+  "price", "pricing", "how much", "plans available",
+];
 const FAQ_WORDS = [
   "下载", "安装", "导入", "连接失败", "连不上", "泄露", "重置",
   "续费", "购买", "套餐", "怎么", "如何", "download", "install",
@@ -87,6 +98,16 @@ export function planAssistantPrefetch(messages) {
         message: [...message].slice(0, 1200).join(""),
       },
     });
+  }
+
+  if (hasAny(lower, ENTITLEMENT_WORDS)) {
+    plan.push({ name: "get_my_entitlements", args: {} });
+  }
+  if (hasAny(lower, USAGE_WORDS)) {
+    plan.push({ name: "get_my_usage", args: {} });
+  }
+  if (hasAny(lower, CATALOG_WORDS)) {
+    plan.push({ name: "get_plan_catalog", args: {} });
   }
 
   if (plan.length === 0 && hasAny(lower, FAQ_WORDS)) {
