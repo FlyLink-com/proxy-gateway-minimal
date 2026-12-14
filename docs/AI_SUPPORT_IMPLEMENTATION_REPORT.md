@@ -1,5 +1,15 @@
 # AI 智能客服实施报告（2026-12-14）
 
+```yaml
+document_metadata:
+  doc_type: evidence
+  lifecycle: active
+  authority_scope: ai_support_implementation_report
+  superseded_by: null
+  last_verified_at: 2026-12-14
+  production_authority: false
+```
+
 > 结论先行：真 AI 客服的代码已在两仓实现并本地验证（assistant-ui 前端 +
 > Worker 后端 + D1 只读工具 + 工单预览确认），但**生产 AI 没有开启**：
 > 独立开关 `PORTAL_SUPPORT_ASSISTANT_ENABLED` 默认关闭、无已批准模型服务、

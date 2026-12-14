@@ -1,5 +1,15 @@
 # AI 智能客服升级 — 架构审计（2026-12-14）
 
+```yaml
+document_metadata:
+  doc_type: evidence
+  lifecycle: active
+  authority_scope: ai_support_architecture_audit
+  superseded_by: null
+  last_verified_at: 2026-12-14
+  production_authority: false
+```
+
 审计基线：前端 `gccltd/flylink-web-portal` main `2c6d787`（PR #94）；后端
 `FlyLink-com/proxy-gateway-minimal` master `7712e56`（PR #1127）。两仓检出干净，
 fetch 后 main/master 未前移（审计时点）。
