@@ -81,6 +81,30 @@ const SUPPORT_USER_READ_LIST_PATH =
   /^\/(?:api\/read\/v1|api)\/me\/support-requests$/;
 const SUPPORT_USER_READ_TICKET_PATH =
   /^\/(?:api\/read\/v1|api)\/me\/support-requests\/([A-Za-z0-9._:-]{1,128})$/;
+// AI support assistant (2026-12-14): independent kind "assistant_chat"
+// (never a payment/support write). Exact POST path only, no query,
+// forwards only Authorization — no Idempotency-Key (chat is not a
+// business write), no cookie, no Origin. The Worker verifies the
+// Cognito Bearer + binding and its own default-off assistant switch.
+// The response is an SSE stream: the relay deployment must pass the
+// body through unbuffered with content-type text/event-stream.
+const ASSISTANT_CHAT_PATH =
+  /^\/(?:api\/write\/v1|api)\/me\/support-assistant\/respond$/;
+
+export function resolveRelayAssistantRoute(pathname, search = "") {
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  if (search !== "") return null;
+  if (!ASSISTANT_CHAT_PATH.test(pathname)) return null;
+  return Object.freeze({
+    workerPath: "/v1/me/support-assistant/respond",
+    kind: "assistant_chat",
+    method: "POST",
+  });
+}
 const SUPPORT_STATUSES = new Set(["OPEN", "IN_PROGRESS", "WAITING_USER", "RESOLVED", "CLOSED"]);
 const SUPPORT_CATEGORIES = new Set(["subscription", "client_import", "account_security", "other"]);
 const SUPPORT_PLATFORMS = new Set(["windows", "macos", "android", "ios", "other"]);
@@ -326,6 +350,8 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
   // so they are resolved before the no-query guard below.
   const support = resolveRelaySupportRoute(pathname, search);
   if (support) return support;
+  const assistant = resolveRelayAssistantRoute(pathname, search);
+  if (assistant) return assistant;
   const giftcard = resolveRelayGiftcardRoute(pathname, search);
   if (giftcard) return giftcard;
   if (search !== "") return null;
@@ -395,6 +421,14 @@ export function relayForwardHeaders(kind, headers = {}) {
     if (typeof idempotencyKey === "string" && idempotencyKey) {
       out["idempotency-key"] = idempotencyKey;
     }
+    return out;
+  }
+  if (kind === "assistant_chat") {
+    // AI assistant chat: only the Cognito Bearer. No Idempotency-Key
+    // (not a business write), no session cookie, no Origin — the
+    // Worker re-checks identity, binding and its assistant switch.
+    const authorization = get("authorization");
+    if (typeof authorization === "string" && authorization) out.authorization = authorization;
     return out;
   }
   if (kind === "support_write" || kind === "support_read") {
