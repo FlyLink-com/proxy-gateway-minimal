@@ -321,6 +321,14 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
     workerPath: "/v1/internal/recharge/callback/xsd",
     kind: "provider_callback", method: "POST",
   }),
+  // Telegram webhook (2026-12-14): Telegram cannot carry the BFF
+  // ingress key; authenticity is the secret_token header the
+  // Worker verifies against TELEGRAM_WEBHOOK_SECRET. Relay
+  // forwards only content-type + that header, nothing else.
+  "/api/telegram/webhook": Object.freeze({
+    workerPath: "/v1/internal/telegram/webhook",
+    kind: "telegram_webhook", method: "POST",
+  }),
 });
 
 const REFERRAL_TOUCH_PATH = /^\/api\/write\/v1\/referral\/touch\/([A-Za-z0-9_-]{32})$/;
@@ -377,6 +385,14 @@ export function relayForwardHeaders(kind, headers = {}) {
   const get = (name) => headers[name] ?? headers[name.toLowerCase()] ?? null;
   if (kind === "provider_callback") {
     return { "content-type": "application/x-www-form-urlencoded" };
+  }
+  if (kind === "telegram_webhook") {
+    const out = { "content-type": "application/json" };
+    const secret = get("x-telegram-bot-api-secret-token");
+    if (typeof secret === "string" && secret) {
+      out["x-telegram-bot-api-secret-token"] = secret;
+    }
+    return out;
   }
   if (kind === "subscription_public") {
     const out = {};

@@ -59,7 +59,7 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
     if (!route || request.method !== route.method) return notFound();
     if (!env?.CF_ACCESS_CLIENT_ID ||
         !env?.CF_ACCESS_CLIENT_SECRET || !env?.WORKER_ORIGIN ||
-        (!["provider_callback", "subscription_public"].includes(route.kind)
+        (!["provider_callback", "subscription_public", "telegram_webhook"].includes(route.kind)
           && !env?.AGENT_FRONT_SECRET)) {
       return Response.json(
         { error: { code: "relay_unavailable", message: "relay is not configured" } },
@@ -69,7 +69,7 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
     // Provider callbacks carry no ingress key (the provider cannot
     // send one); authenticity is the XSD signature the Worker
     // verifies, and the production gate still fails closed.
-    if (!["provider_callback", "subscription_public"].includes(route.kind) &&
+    if (!["provider_callback", "subscription_public", "telegram_webhook"].includes(route.kind) &&
         !timingSafeEqual(request.headers.get("x-flylink-ingress-key"), env.AGENT_FRONT_SECRET)) {
       return Response.json(
         { error: { code: "unauthorized", message: "unauthorized" } },
