@@ -23,6 +23,10 @@
     { "tag": "v1-admin-auth-state", "new_sqlite_classes": ["AdminAuthState"] },
     { "tag": "v2-portal-auth-state", "new_sqlite_classes": ["PortalAuthState"] }
   ],
+  // Workers AI binding for the support assistant (free allocation
+  // only, daily neuron self-cap in src/support-assistant/usage.mjs).
+  // Local config only; production binding is added at deploy time.
+  "ai": { "binding": "AI" },
   "d1_databases": [
     {
       "binding": "CONTROL_DB",

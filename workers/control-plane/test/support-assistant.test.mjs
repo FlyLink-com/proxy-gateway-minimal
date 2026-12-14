@@ -9,6 +9,7 @@ import { createWorker } from "./helpers.mjs";
 import { handleSupportAssistantRespond } from "../src/support-assistant/routes.mjs";
 import { createFakeProvider } from "../src/support-assistant/provider.mjs";
 import { createAssistantRateLimiter } from "../src/support-assistant/rate-limit.mjs";
+import { createD1AssistantBudget } from "../src/support-assistant/usage.mjs";
 import { redactSensitive } from "../src/support-assistant/context.mjs";
 import {
   resolveRelayMoneyRoute,
@@ -281,9 +282,15 @@ test("faq_search tool round-trip; no-answer note when unmatched", async () => {
   ]);
   const res = await call(ask("连接失败怎么办"), { provider });
   const events = sseEvents(res.text);
+  // Deterministic prefetch runs faq_search before the model round,
+  // then the model's own faq_search call runs as a second round.
   assert.deepEqual(
     events.map((e) => e.event),
-    ["tool", "tool", "delta", "done"],
+    ["tool", "tool", "tool", "tool", "delta", "done"],
+  );
+  assert.equal(
+    provider.calls[0].messages.at(-1).result.result.entries[0].id,
+    "connection-fails",
   );
   const toolResult = provider.calls[1].messages.at(-1);
   assert.equal(toolResult.role, "tool");
@@ -319,7 +326,8 @@ test("orders/wallet/ledger tools return own data only", async () => {
   assert.equal(JSON.stringify(orders).includes("order_ai_other"), false);
   const wallet = results[1].result.result;
   assert.equal(wallet.balances[0].availableUnits, 500);
-  const ledger = results[2].result.result;
+  // Prefetch (orders+wallet) precedes the model's own three calls.
+  const ledger = results[4].result.result;
   assert.equal(ledger.entries[0].entryRef, "entry_ai_1");
 });
 
@@ -338,9 +346,10 @@ test("tickets tools: own list/detail; other account detail not found", async () 
     results[0].result.result.tickets.map((t) => t.id),
     ["supt_aiown1_abc123"],
   );
-  assert.deepEqual(results[1].result.result, { found: false });
-  assert.equal(results[2].result.result.found, true);
-  assert.equal(results[2].result.result.messages.length, 1);
+  // Prefetch (own tickets) precedes the model's own three calls.
+  assert.deepEqual(results[2].result.result, { found: false });
+  assert.equal(results[3].result.result.found, true);
+  assert.equal(results[3].result.result.messages.length, 1);
 });
 
 test("prepare_ticket_preview emits preview, creates nothing; bad related order rejected in preview", async () => {
@@ -411,6 +420,57 @@ test("model cannot write or call unregistered tools; invalid tool args are tool 
     "faq_search", "get_my_orders", "get_my_ticket_detail", "get_my_tickets",
     "get_my_wallet", "get_my_wallet_ledger", "prepare_ticket_preview",
   ]);
+});
+
+test("prefetch grounds account answers without model tool call", async () => {
+  const provider = createFakeProvider([
+    [{ type: "text", text: "你的订单状态是 captured。" }],
+  ]);
+  const res = await call(ask("我的订单状态"), { provider });
+  assert.equal(res.status, 200);
+  const toolMessages = provider.calls[0].messages
+    .filter((m) => m.role === "tool");
+  assert.equal(toolMessages.length, 1);
+  assert.equal(
+    toolMessages[0].result.result.commerceOrders[0].id, "order_ai_own",
+  );
+  assert.deepEqual(
+    sseEvents(res.text).map((e) => e.event),
+    ["tool", "tool", "delta", "done"],
+  );
+});
+
+test("daily neuron budget exhausted surfaces SSE error for ticket fallback", async () => {
+  const provider = createFakeProvider([
+    [{ type: "throw", code: "assistant_budget_exhausted", message: "cap" }],
+  ]);
+  const res = await call(ask("你好"), { provider });
+  assert.equal(res.status, 200);
+  assert.deepEqual(sseEvents(res.text), [
+    { event: "error", data: { code: "assistant_budget_exhausted" } },
+  ]);
+});
+
+test("d1 neuron budget: atomic reserve cap, settle, fail-closed table", async () => {
+  const budget = createD1AssistantBudget({
+    db, capNeurons: 100, nowMs: NOW_MS,
+  });
+  assert.equal(await budget.reserve(60), true);
+  assert.equal(await budget.reserve(60), false); // would exceed cap
+  await budget.settle(60, 25);
+  assert.equal(await budget.reserve(75), true); // 25 used + 75 = cap
+  assert.equal(await budget.reserve(1), false);
+  await budget.settle(75, 75);
+  const row = await db.prepare(
+    "SELECT used_neurons, reserved_neurons FROM platform_support_assistant_daily_usage",
+  ).first();
+  assert.deepEqual(
+    { used: row.used_neurons, reserved: row.reserved_neurons },
+    { used: 100, reserved: 0 },
+  );
+  await db.prepare(
+    "DELETE FROM platform_support_assistant_daily_usage",
+  ).run();
 });
 
 test("provider failure and timeout surface as SSE error, not fake success", async () => {

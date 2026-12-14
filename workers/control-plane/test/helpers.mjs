@@ -92,6 +92,8 @@ const migrationPaths = [
   // 0027 Telegram Admin chat slice: conversations/messages tables
   // for the webhook ingest + Admin read-only lists.
   fileURLToPath(new URL("../migrations/0027_telegram_chat_slice.sql", import.meta.url)),
+  // 0028 Support assistant daily neuron budget: day totals only.
+  fileURLToPath(new URL("../migrations/0028_support_assistant_usage_slice.sql", import.meta.url)),
 ];
 
 // Split a migration file into statements the same way applyMigration does.
