@@ -12,8 +12,8 @@ document_metadata:
 
 > 结论先行：真 AI 客服的代码已在两仓实现并本地验证（assistant-ui 前端 +
 > Worker 后端 + D1 只读工具 + 工单预览确认），但**生产 AI 没有开启**：
-> 独立开关 `PORTAL_SUPPORT_ASSISTANT_ENABLED` 默认关闭、无已批准模型服务、
-> 无模型密钥、外部 Relay 尚未同步 `assistant_chat`。用户现在打开抽屉，
+> 独立开关 `PORTAL_SUPPORT_ASSISTANT_ENABLED` 默认关闭、模型密钥
+> 未注入、外部 Relay 尚未同步 `assistant_chat`。用户现在打开抽屉，
 > 看到的是 AI 对话界面；发送消息会收到「AI 客服暂未启用」并可走原工单
 > 流程，不会得到假回答。模型选择与 Relay 同步是上线前两件待决事项。
 
@@ -104,15 +104,26 @@ document_metadata:
   客户端取消静默停、不写 D1、不记对话原文。
 - `index.mjs` 注册路由；挂载本身不启用任何东西（开关默认关）。
 
-## Provider 情况（待决）
+## Provider 情况（DeepSeek，已批准选型）
 
-无已批准模型服务。生产当前无 provider：开关即使打开也会 503
-`assistant_not_configured`。未擅自申请/写入任何模型密钥。
-根目录 Anthropic SDK/`ANTHROPIC_API_KEY` 是本地交接摘要工具配置，
-不是生产 AI 客服能力，未视为已批准。
-待 Yi 裁决：模型选型、密钥注入方式（服务端 Secret/binding）、
-成本与限流额度、是否需要按账户限流。裁决后只需实现一个
-provider 对象注入，接口与工具层不变。
+模型选型（Yi 授权 Muse 推荐）：**DeepSeek `deepseek-flash`**
+（中文客服、成本低；备选 `deepseek-v4-pro`，模型名白名单校验，
+其它值失败关闭）。`provider.mjs` 实现 OpenAI 兼容流式接口
+`POST https://api.deepseek.com/chat/completions`（stream、工具调用
+分片累积、`max_tokens` 1500、temperature 0.3、30s 超时/客户端
+取消经 AbortSignal、上游非 2xx 抛错且不回显响应体）。密钥为
+Worker secret `SUPPORT_ASSISTANT_DEEPSEEK_API_KEY`，只在服务端
+注入；无密钥时 503 `assistant_not_configured` 不造假。
+`SUPPORT_ASSISTANT_MODEL` 可选覆盖（仅白名单内）。
+
+成本限流（`rate-limit.mjs`，模型调用前失败关闭 429
+`assistant_rate_limited`）：单账户 10/分钟、60/小时、估算
+token 12 万/小时；全局 120/分钟、1200/小时、估算 token
+200 万/小时。状态为每 isolate 内存滑动窗口（成本护栏，
+非计费账本），只存时间戳与 token 估算、不存对话原文。
+小范围验证：`PORTAL_SUPPORT_ASSISTANT_ACCOUNT_ALLOWLIST`
+（逗号分隔 account id）设置后仅名单内账户可用，名单外与
+开关关同响应 503 `assistant_not_enabled`。
 
 ## API 清单
 

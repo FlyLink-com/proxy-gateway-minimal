@@ -8,6 +8,7 @@ import { createSign, generateKeyPairSync, webcrypto } from "node:crypto";
 import { createWorker } from "./helpers.mjs";
 import { handleSupportAssistantRespond } from "../src/support-assistant/routes.mjs";
 import { createFakeProvider } from "../src/support-assistant/provider.mjs";
+import { createAssistantRateLimiter } from "../src/support-assistant/rate-limit.mjs";
 import { redactSensitive } from "../src/support-assistant/context.mjs";
 import {
   resolveRelayMoneyRoute,
@@ -72,6 +73,7 @@ async function call(body, { env = envWith(), provider, ...rest } = {}) {
     nowSeconds: NOW_S,
     nowMs: NOW_MS,
     provider,
+    rateLimiter: rest.rateLimiter ?? createAssistantRateLimiter(),
     providerTimeoutMs: rest.providerTimeoutMs,
   });
   const text = await res.text();
@@ -486,4 +488,35 @@ test("relay contract: assistant_chat exact path, headers, no query/idempotency",
     "content-type": "application/json",
     authorization: "Bearer test",
   });
+});
+
+test("allowlist small scope: non-listed account gets not_enabled", async () => {
+  const provider = createFakeProvider([[{ type: "text", text: "hi" }]]);
+  const env = envWith({
+    PORTAL_SUPPORT_ASSISTANT_ACCOUNT_ALLOWLIST: "acct-ai-user-2",
+  });
+  const denied = await call(ask("你好"), { env, provider });
+  assert.equal(denied.status, 503);
+  assert.equal(denied.json.error.code, "assistant_not_enabled");
+  assert.equal(provider.calls.length, 0);
+  const env2 = envWith({
+    PORTAL_SUPPORT_ASSISTANT_ACCOUNT_ALLOWLIST: "acct-ai-user-1, acct-ai-user-2",
+  });
+  const allowed = await call(ask("你好"), { env: env2, provider });
+  assert.equal(allowed.status, 200);
+});
+
+test("rate limit: exhausted limiter returns 429 before provider", async () => {
+  const provider = createFakeProvider([[{ type: "text", text: "hi" }]]);
+  const limiter = createAssistantRateLimiter({
+    perAccountPerMinute: 1, perAccountPerHour: 10,
+    globalPerMinute: 10, globalPerHour: 10,
+    perAccountTokensPerHour: 1_000_000, globalTokensPerHour: 1_000_000,
+  });
+  const first = await call(ask("你好"), { provider, rateLimiter: limiter });
+  assert.equal(first.status, 200);
+  const second = await call(ask("你好"), { provider, rateLimiter: limiter });
+  assert.equal(second.status, 429);
+  assert.equal(second.json.error.code, "assistant_rate_limited");
+  assert.equal(provider.calls.length, 1);
 });
