@@ -170,23 +170,31 @@ export async function handleTelegramWebhook(request, env, options) {
   try {
     if (projected.edited) {
       // Edit of an already-stored message: update in place, no new
-      // row, no message_count increment. Preview refreshes only if
-      // the edited message is still the conversation's latest.
+      // row, no message_count increment. The edit's update_id is
+      // the version: it must exceed the stored one, so a retried or
+      // out-of-order older edit can never overwrite a newer edit
+      // (it falls through to the conflict-ack path below). Preview
+      // refreshes only if the edited message is the conversation's
+      // latest by message_id identity, not by second-granular
+      // sent_at (same-second messages would alias).
       const updated = await env.CONTROL_DB.prepare(
         `UPDATE platform_telegram_messages
-            SET from_id = ?, from_username = ?, from_first_name = ?,
-                kind = ?, text = ?
-          WHERE chat_id = ? AND message_id = ?`,
-      ).bind(projected.fromId, projected.fromUsername,
+            SET update_id = ?, from_id = ?, from_username = ?,
+                from_first_name = ?, kind = ?, text = ?
+          WHERE chat_id = ? AND message_id = ? AND update_id < ?`,
+      ).bind(projected.updateId, projected.fromId, projected.fromUsername,
         projected.fromFirstName, projected.kind, projected.text,
-        projected.chatId, projected.messageId).run();
+        projected.chatId, projected.messageId, projected.updateId).run();
       if ((updated?.meta?.changes ?? 0) > 0) {
         await env.CONTROL_DB.prepare(
           `UPDATE platform_telegram_conversations
               SET last_message_preview = ?, updated_at = ?
             WHERE chat_id = ?
-              AND (last_message_at IS NULL OR last_message_at <= ?)`,
-        ).bind(preview, nowIso, projected.chatId, projected.sentAt).run();
+              AND ? = (SELECT MAX(message_id)
+                         FROM platform_telegram_messages
+                        WHERE chat_id = ?)`,
+        ).bind(preview, nowIso, projected.chatId,
+          projected.messageId, projected.chatId).run();
         return jsonResponse(200,
           { ok: true, stored: true, edited: true, duplicate: false });
       }

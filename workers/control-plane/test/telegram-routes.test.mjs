@@ -146,7 +146,7 @@ test("edited_message updates stored row, no count increment, no 500", async () =
   const rows = db._sqlite.prepare(
     "SELECT update_id, text FROM platform_telegram_messages").all();
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].update_id, 900001);
+  assert.equal(rows[0].update_id, 900010);
   assert.equal(rows[0].text, "你好，改一下：咨询年付套餐");
   const conv = db._sqlite.prepare(
     "SELECT message_count, last_message_preview FROM platform_telegram_conversations WHERE chat_id = ?",
@@ -163,6 +163,39 @@ test("edited_message updates stored row, no count increment, no 500", async () =
   assert.equal(db._sqlite.prepare(
     "SELECT message_count FROM platform_telegram_conversations WHERE chat_id = ?",
   ).get(555000111).message_count, 1);
+});
+
+test("older edit retry never overwrites newer edit; preview by identity", async () => {
+  const db = await makeDb();
+  const env = { CONTROL_DB: db, TELEGRAM_WEBHOOK_SECRET: SECRET };
+  await handleTelegramRequest(webhookRequest(UPDATE), env);
+  const editA = { update_id: 900010, edited_message: {
+    ...UPDATE.message, edit_date: 1765684900, text: "编辑A" } };
+  const editB = { update_id: 900012, edited_message: {
+    ...UPDATE.message, edit_date: 1765684950, text: "编辑B" } };
+  await handleTelegramRequest(webhookRequest(editA), env);
+  await handleTelegramRequest(webhookRequest(editB), env);
+  const retryA = await handleTelegramRequest(webhookRequest(editA), env);
+  assert.equal(retryA.status, 200);
+  assert.equal(db._sqlite.prepare(
+    "SELECT text FROM platform_telegram_messages WHERE chat_id = ? AND message_id = ?",
+  ).get(555000111, 42).text, "编辑B");
+  assert.equal(db._sqlite.prepare(
+    "SELECT message_count FROM platform_telegram_conversations WHERE chat_id = ?",
+  ).get(555000111).message_count, 1);
+  // Same-second second message becomes latest; editing the earlier
+  // one must not replace the preview (sent_at aliasing).
+  const second = { update_id: 900013, message: {
+    ...UPDATE.message, message_id: 43, text: "最新一条" } };
+  await handleTelegramRequest(webhookRequest(second), env);
+  const editEarlier = { update_id: 900014, edited_message: {
+    ...UPDATE.message, edit_date: 1765684999, text: "编辑C" } };
+  await handleTelegramRequest(webhookRequest(editEarlier), env);
+  const conv = db._sqlite.prepare(
+    "SELECT message_count, last_message_preview FROM platform_telegram_conversations WHERE chat_id = ?",
+  ).get(555000111);
+  assert.equal(conv.message_count, 2);
+  assert.equal(conv.last_message_preview, "最新一条");
 });
 
 test("edited_message for never-stored message stores it once", async () => {
