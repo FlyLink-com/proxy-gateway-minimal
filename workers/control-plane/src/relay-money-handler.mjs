@@ -116,7 +116,7 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
     if (route.kind === "giftcard_write"
         || route.kind === "giftcard_preview"
         || route.workerPath === "/v1/me/giftcard/redeem"
-        || route.workerPath === "/v1/me/giftcard/gift-email") {
+        || route.workerPath.startsWith("/v1/me/giftcard/")) {
       // Export is CSV with a filename; redeem rate-limit carries
       // retry-after. Those three headers are part of the giftcard
       // contracts; nothing else passes back.

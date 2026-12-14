@@ -47,6 +47,8 @@
     { "path": "/api/write/v1/admin/user-commerce/reward-clawbacks", "method": "POST", "visibility": "admin" },
     { "path": "/api/write/v1/me/giftcard/redeem", "method": "POST", "visibility": "user" },
     { "path": "/api/write/v1/me/giftcard/gift-email", "method": "POST", "visibility": "user" },
+    { "path": "/api/write/v1/me/giftcard/purchase", "method": "POST", "visibility": "user" },
+    { "path": "/api/write/v1/me/giftcard/my-gifts", "method": "GET", "visibility": "user" },
     { "path": "/api/write/v1/giftcard/preview", "method": "POST", "visibility": "public" }
   ],
   "writePatterns": [
@@ -56,7 +58,8 @@
     { "path": "/api/write/v1/admin/giftcards", "method": "POST", "visibility": "admin" },
     { "path": "/api/write/v1/admin/giftcards/{ref}/publish", "method": "POST", "visibility": "admin" },
     { "path": "/api/write/v1/admin/giftcards/{ref}/revoke", "method": "POST", "visibility": "admin" },
-    { "path": "/api/write/v1/admin/giftcards/{ref}/export.csv", "method": "GET", "visibility": "admin" }
+    { "path": "/api/write/v1/admin/giftcards/{ref}/export.csv", "method": "GET", "visibility": "admin" },
+    { "path": "/api/write/v1/me/giftcard/my-gifts/{ref}/reissue", "method": "POST", "visibility": "user" }
   ],
   "degraded": [
     { "surface": "ads-consent write", "state": "no write route; read-only, attribution stays off" },

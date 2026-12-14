@@ -881,6 +881,9 @@ export class GiftcardRepository {
               AND g.status = 'active'
               AND g.claim_start_at <= ? AND ? < g.claim_end_at
               AND a.status = 'active'
+              AND NOT EXISTS(SELECT 1 FROM platform_giftcard_purchases p
+                WHERE p.giftcard_ref = g.giftcard_ref
+                  AND p.buyer_account_id = ?)
               AND (
                 g.audience = 'all'
                 OR (g.audience = 'registered' AND a.created_at < g.claim_start_at)
@@ -890,7 +893,7 @@ export class GiftcardRepository {
         )
         .bind(
           redemptionRef, accountId, redemptionRef, at, expiresAt, at, at,
-          accountId, codeDigest, at, at, ...guardArgs,
+          accountId, codeDigest, at, at, accountId, ...guardArgs,
         ),
       this.db
         .prepare(
@@ -1231,6 +1234,54 @@ export class GiftcardRepository {
       .bind(giftcardRef, limit, offset)
       .all();
     return results.map(toEvent);
+  }
+
+
+  async findPurchaseByIdempotency(buyerAccountId, idempotencyKeyDigest) {
+    const row = await this.db.prepare(
+      `SELECT p.purchase_ref,p.buyer_account_id,p.giftcard_ref,p.code_ref,
+              p.offer_ref,p.offer_version_ref,p.price_units,p.request_digest,
+              p.created_at,g.title,g.claim_end_at,g.theme_id,
+              c.status AS code_status,c.claimed_at
+         FROM platform_giftcard_purchases p
+         JOIN platform_giftcards g ON g.giftcard_ref=p.giftcard_ref
+         JOIN platform_giftcard_codes c ON c.code_ref=p.code_ref
+        WHERE p.buyer_account_id=? AND p.idempotency_key_digest=?`,
+    ).bind(buyerAccountId, idempotencyKeyDigest).first();
+    return row ?? null;
+  }
+
+  async listPurchasesByBuyer(buyerAccountId, { limit = 50 } = {}) {
+    const { results } = await this.db.prepare(
+      `SELECT p.purchase_ref,p.offer_ref,p.price_units,p.created_at,
+              g.title,g.claim_end_at,g.theme_id,g.status AS batch_status,
+              c.status AS code_status,c.claimed_at
+         FROM platform_giftcard_purchases p
+         JOIN platform_giftcards g ON g.giftcard_ref=p.giftcard_ref
+         JOIN platform_giftcard_codes c ON c.code_ref=p.code_ref
+        WHERE p.buyer_account_id=?
+        ORDER BY p.created_at DESC, p.purchase_ref DESC LIMIT ?`,
+    ).bind(buyerAccountId, limit).all();
+    return results;
+  }
+
+  // Rotate the claim code of a purchased, still-unclaimed card so a
+  // lost link can be reissued; the old link dies with the digest.
+  async rotatePurchasedCode({ purchaseRef, buyerAccountId, codeDigest, codePrefix, at, guardSql, guardArgs }) {
+    requireGuard(guardSql, guardArgs);
+    const results = await this.db.batch([
+      this.db.prepare(
+        `UPDATE platform_giftcard_codes
+            SET code_digest=?, code_prefix=?
+          WHERE code_ref=(SELECT code_ref FROM platform_giftcard_purchases
+                           WHERE purchase_ref=? AND buyer_account_id=?)
+            AND status='unclaimed' AND (${guardSql})
+            AND EXISTS(SELECT 1 FROM platform_giftcards g
+              JOIN platform_giftcard_purchases p ON p.giftcard_ref=g.giftcard_ref
+              WHERE p.purchase_ref=? AND g.status='active' AND ? < g.claim_end_at)`,
+      ).bind(codeDigest, codePrefix, purchaseRef, buyerAccountId, ...guardArgs, purchaseRef, at),
+    ]);
+    return { rotated: Number(results?.[0]?.meta?.changes ?? 0) === 1 };
   }
 
   // Fixed-window counter (support pattern, giftcard-owned scopes).
