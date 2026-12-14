@@ -15,7 +15,11 @@
 // server side, and conversation originals are never logged.
 
 import { authenticatePortalAccount } from "../business-read-routes.mjs";
-import { resolveAssistantProvider } from "./provider.mjs";
+import {
+  ASSISTANT_MAX_OUTPUT_TOKENS,
+  resolveAssistantProvider,
+} from "./provider.mjs";
+import { sharedAssistantRateLimiter } from "./rate-limit.mjs";
 import { runAssistant } from "./service.mjs";
 import {
   ASSISTANT_LIMITS,
@@ -77,12 +81,42 @@ export async function handleSupportAssistantRespond(request, env, options = {}) 
     throw error;
   }
 
+  // Optional small-scope allowlist: when set (comma-separated account
+  // ids), only those accounts may use the assistant; everyone else
+  // sees the same not-enabled response as when the switch is off.
+  const allowlist = typeof env?.PORTAL_SUPPORT_ASSISTANT_ACCOUNT_ALLOWLIST === "string"
+    ? env.PORTAL_SUPPORT_ASSISTANT_ACCOUNT_ALLOWLIST.split(",")
+      .map((id) => id.trim()).filter(Boolean)
+    : [];
+  if (allowlist.length > 0 && !allowlist.includes(auth.account.id)) {
+    return jsonError(
+      503,
+      "assistant_not_enabled",
+      "the AI support assistant is not enabled",
+    );
+  }
+
   const provider = resolveAssistantProvider(env, options);
   if (!provider) {
     return jsonError(
       503,
       "assistant_not_configured",
       "the AI support assistant is not configured",
+    );
+  }
+
+  // Cost guard before any model call: per-account + global rate and
+  // estimated-token budget, fail-closed with 429.
+  const limiter = options.rateLimiter ?? sharedAssistantRateLimiter;
+  const inputChars = messages.reduce(
+    (sum, message) => sum + [...message.text].length, 0,
+  );
+  const estimatedTokens = inputChars + ASSISTANT_MAX_OUTPUT_TOKENS;
+  if (!limiter.tryAcquire(auth.account.id, estimatedTokens, options.nowMs)) {
+    return jsonError(
+      429,
+      "assistant_rate_limited",
+      "the AI support assistant is busy, please try again later",
     );
   }
 

@@ -88,6 +88,7 @@ export async function* runAssistant({
       return;
     }
 
+    conversation.push({ role: "assistant", toolCalls });
     for (const call of toolCalls) {
       yield { event: "tool", data: { name: call.name, status: "running" } };
       const outcome = await executeAssistantTool(
