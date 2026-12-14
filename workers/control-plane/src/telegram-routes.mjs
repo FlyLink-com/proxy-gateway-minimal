@@ -16,7 +16,12 @@
 // mounts no agent route and no outbound/send path at all.
 //
 // Idempotency: update_id is the messages primary key, so Telegram
-// webhook retries store nothing twice. Only display fields are
+// webhook retries store nothing twice. An edited_message carries a
+// NEW update_id for an EXISTING (chat_id, message_id): it updates
+// the stored row in place and never increments the conversation
+// count (inserting it would collide with UNIQUE(chat_id,
+// message_id) and 500, making Telegram retry the edit forever).
+// Only display fields are
 // kept (chat/from names, kind, text/caption capped at 4096 chars);
 // media file ids, raw update JSON and tokens are never stored.
 
@@ -86,6 +91,10 @@ export function projectTelegramUpdate(update) {
   if (!update || typeof update !== "object" || Array.isArray(update)) return null;
   const updateId = update.update_id;
   if (!Number.isSafeInteger(updateId) || updateId < 0) return null;
+  const edited = update.message === undefined
+    && update.channel_post === undefined
+    && (update.edited_message !== undefined
+      || update.edited_channel_post !== undefined);
   const message = update.message ?? update.edited_message
     ?? update.channel_post ?? update.edited_channel_post;
   if (!message || typeof message !== "object") return null;
@@ -99,6 +108,7 @@ export function projectTelegramUpdate(update) {
     : new Date().toISOString();
   return {
     updateId,
+    edited,
     messageId: message.message_id,
     chatId: chat.id,
     chatType: optString(chat.type, 32) ?? "private",
@@ -158,13 +168,38 @@ export async function handleTelegramWebhook(request, env, options) {
   const preview = projected.text
     ? [...projected.text].slice(0, 120).join("") : null;
   try {
+    if (projected.edited) {
+      // Edit of an already-stored message: update in place, no new
+      // row, no message_count increment. Preview refreshes only if
+      // the edited message is still the conversation's latest.
+      const updated = await env.CONTROL_DB.prepare(
+        `UPDATE platform_telegram_messages
+            SET from_id = ?, from_username = ?, from_first_name = ?,
+                kind = ?, text = ?
+          WHERE chat_id = ? AND message_id = ?`,
+      ).bind(projected.fromId, projected.fromUsername,
+        projected.fromFirstName, projected.kind, projected.text,
+        projected.chatId, projected.messageId).run();
+      if ((updated?.meta?.changes ?? 0) > 0) {
+        await env.CONTROL_DB.prepare(
+          `UPDATE platform_telegram_conversations
+              SET last_message_preview = ?, updated_at = ?
+            WHERE chat_id = ?
+              AND (last_message_at IS NULL OR last_message_at <= ?)`,
+        ).bind(preview, nowIso, projected.chatId, projected.sentAt).run();
+        return jsonResponse(200,
+          { ok: true, stored: true, edited: true, duplicate: false });
+      }
+      // Original never stored (edit arrived first / pre-webhook
+      // message): fall through and store it as a new message.
+    }
     const results = await env.CONTROL_DB.batch([
       env.CONTROL_DB.prepare(
         `INSERT INTO platform_telegram_messages
            (update_id, message_id, chat_id, from_id, from_username,
             from_first_name, direction, kind, text, sent_at, received_at)
          VALUES (?, ?, ?, ?, ?, ?, 'inbound', ?, ?, ?, ?)
-         ON CONFLICT(update_id) DO NOTHING`,
+         ON CONFLICT DO NOTHING`,
       ).bind(projected.updateId, projected.messageId, projected.chatId,
         projected.fromId, projected.fromUsername, projected.fromFirstName,
         projected.kind, projected.text, projected.sentAt, nowIso),

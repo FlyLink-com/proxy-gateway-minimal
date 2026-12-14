@@ -551,33 +551,61 @@ export async function handleCredentialMaterialSync(request, env) {
     // a minority of runtime entries (most historical credentials are
     // expired), which the guard would otherwise refuse forever --
     // blocking both orphan removal and additions of new eligible
-    // users. Per-channel total/eligible counts let sync verify
-    // arithmetically that every runtime entry is accounted for
-    // (eligible material or excluded credential) before it lifts
-    // the majority refusal; the empty-set guard always applies.
-    const counts = await env.CONTROL_DB.prepare(
-      `SELECT c.edge_channel_ref AS channel, COUNT(*) AS total,
-              SUM(CASE WHEN p.status IN ('delivered', 'issued')
+    // users. Counts alone cannot prove completeness (an unknown
+    // runtime entry could hide behind a large total), so alongside
+    // total/eligible this sends identity hashes of every excluded
+    // credential on the channel: by credentialRef (hysteria2/xray
+    // join key) and by lowercase material uuid (tuic join key).
+    // Sync lifts the majority refusal only when every orphan pending
+    // deletion is covered by the excluded set; the empty-set guard
+    // always applies. Hashes only -- no refs/uuids leave in clear.
+    const all = await env.CONTROL_DB.prepare(
+      `SELECT c.edge_channel_ref AS channel,
+              c.edge_credential_ref AS ref,
+              m.protected_material AS protected,
+              CASE WHEN p.status IN ('delivered', 'issued')
                         AND e.account_id = p.portal_user_ref
                         AND e.status = 'active'
                         AND e.valid_from <= ? AND e.valid_until > ?
                         AND t.status = 'active' AND t.expires_at > ?
-                       THEN 1 ELSE 0 END) AS eligible
+                       THEN 1 ELSE 0 END AS eligible
          FROM platform_portal_edge_credentials c
          JOIN subscription_credential_materials m
            ON m.credential_ref = c.edge_credential_ref
          LEFT JOIN platform_portal_access_requests p ON p.id = c.request_id
          LEFT JOIN platform_entitlements e ON e.id = p.entitlement_ref
          LEFT JOIN subscription_tenants t ON t.id = p.tenant_id
-        WHERE c.edge_channel_ref IN (${placeholders})
-        GROUP BY c.edge_channel_ref`)
+        WHERE c.edge_channel_ref IN (${placeholders})`)
       .bind(atIso, atIso, atIso, ...body.channels).all();
+    let protector = null;
+    try {
+      protector = createPortalTotpSecretProtector({
+        key: env.THIRD_PARTY_SUBSCRIPTION_SECRET_KEY });
+    } catch { protector = null; }
     const completeness = {};
-    for (const row of counts.results || []) {
-      completeness[row.channel] = {
-        total: Number(row.total) || 0,
-        eligible: Number(row.eligible) || 0,
+    for (const row of all.results || []) {
+      const entry = completeness[row.channel] ??= {
+        total: 0, eligible: 0,
+        excludedRefHashes: [], excludedUuidHashes: [],
       };
+      entry.total += 1;
+      if (Number(row.eligible) === 1) {
+        entry.eligible += 1;
+        continue;
+      }
+      entry.excludedRefHashes.push(sha256Hex(row.ref));
+      // Tuic joins on uuid, which lives inside the protected
+      // material. If it cannot be read, omit the hash: sync then
+      // keeps the guard for that orphan (fail closed), while
+      // ref-joined channels are unaffected.
+      try {
+        const material = protector
+          ? JSON.parse(protector.unprotect(row.protected)) : null;
+        if (material?.uuid) {
+          entry.excludedUuidHashes.push(
+            sha256Hex(String(material.uuid).toLowerCase()));
+        }
+      } catch { /* omitted hash keeps the tuic guard closed */ }
     }
     return jsonResponse(200, {
       items: results || [], completeness,

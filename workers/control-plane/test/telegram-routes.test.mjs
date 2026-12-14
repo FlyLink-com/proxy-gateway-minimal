@@ -126,6 +126,63 @@ test("webhook stores once; duplicate update_id does not double count", async () 
   assert.deepEqual(await ignored.json(), { ok: true, stored: false, ignored: true });
 });
 
+test("edited_message updates stored row, no count increment, no 500", async () => {
+  const db = await makeDb();
+  const env = { CONTROL_DB: db, TELEGRAM_WEBHOOK_SECRET: SECRET };
+  const first = await handleTelegramRequest(webhookRequest(UPDATE), env);
+  assert.equal(first.status, 200);
+  // Edit: new update_id, same (chat_id, message_id). Previously the
+  // insert collided with UNIQUE(chat_id, message_id) and threw.
+  const edit = {
+    update_id: 900010,
+    edited_message: {
+      ...UPDATE.message, edit_date: 1765684900, text: "你好，改一下：咨询年付套餐",
+    },
+  };
+  const edited = await handleTelegramRequest(webhookRequest(edit), env);
+  assert.equal(edited.status, 200);
+  assert.deepEqual(await edited.json(),
+    { ok: true, stored: true, edited: true, duplicate: false });
+  const rows = db._sqlite.prepare(
+    "SELECT update_id, text FROM platform_telegram_messages").all();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].update_id, 900001);
+  assert.equal(rows[0].text, "你好，改一下：咨询年付套餐");
+  const conv = db._sqlite.prepare(
+    "SELECT message_count, last_message_preview FROM platform_telegram_conversations WHERE chat_id = ?",
+  ).get(555000111);
+  assert.equal(conv.message_count, 1);
+  assert.equal(conv.last_message_preview, "你好，改一下：咨询年付套餐");
+  // Same (chat_id, message_id) re-delivered as a plain message with
+  // a fresh update_id also acknowledges instead of 500ing.
+  const redelivered = await handleTelegramRequest(
+    webhookRequest({ ...UPDATE, update_id: 900011 }), env);
+  assert.equal(redelivered.status, 200);
+  assert.deepEqual(await redelivered.json(),
+    { ok: true, stored: false, duplicate: true });
+  assert.equal(db._sqlite.prepare(
+    "SELECT message_count FROM platform_telegram_conversations WHERE chat_id = ?",
+  ).get(555000111).message_count, 1);
+});
+
+test("edited_message for never-stored message stores it once", async () => {
+  const db = await makeDb();
+  const env = { CONTROL_DB: db, TELEGRAM_WEBHOOK_SECRET: SECRET };
+  const edit = {
+    update_id: 900020,
+    edited_message: { ...UPDATE.message, text: "编辑后的第一条" },
+  };
+  const res = await handleTelegramRequest(webhookRequest(edit), env);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(),
+    { ok: true, stored: true, duplicate: false });
+  assert.equal(db._sqlite.prepare(
+    "SELECT message_count FROM platform_telegram_conversations WHERE chat_id = ?",
+  ).get(555000111).message_count, 1);
+  assert.equal(projectTelegramUpdate(edit).edited, true);
+  assert.equal(projectTelegramUpdate(UPDATE).edited, false);
+});
+
 test("admin lists require admin auth (unauthenticated never reads)", async () => {
   const db = await makeDb();
   const res = await handleTelegramRequest(

@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+
+const idHash = (key) =>
+  createHash("sha256").update(String(key), "utf8").digest("hex");
 import {
   syncHysteria, syncTuic, syncXray,
 } from "../../../agent/credential-material-sync.mjs";
@@ -175,9 +179,10 @@ test("tuic material merge updates rotated material, never deletes", () => {
 });
 
 // Entitlement filtering shrinks materials to a minority of runtime
-// entries; the Worker's completeness counts (total/eligible) lift
-// the majority refusal only when they arithmetically account for
-// every runtime entry. Empty set always refused.
+// entries; the Worker's completeness proof lifts the majority
+// refusal only when every orphan pending deletion is identity-
+// covered by the excluded set (hashes of excluded credentialRefs /
+// uuids). Counts alone never lift it. Empty set always refused.
 test("complete-set proof lifts majority guard for removal and addition", () => {
   const entries = Array.from({ length: 12 }, (_, i) =>
     `    cred${i}: pass${i}`).join("\n");
@@ -186,11 +191,94 @@ test("complete-set proof lifts majority guard for removal and addition", () => {
     ["cred0", { password: "pass0" }],
     ["cred-new", { password: "pass-new" }],
   ]);
-  const out = syncHysteria(text, materials, { total: 13, eligible: 2 });
+  const excludedRefHashes = Array.from({ length: 11 }, (_, i) =>
+    idHash(`cred${i + 1}`));
+  const out = syncHysteria(text, materials,
+    { total: 13, eligible: 2, excludedRefHashes, excludedUuidHashes: [] });
   assert.equal(out.removed, 11);
   assert.equal(out.added, 1);
   assert.match(out.text, /cred-new: pass-new/);
   assert.ok(!out.text.includes("cred1:"));
+});
+
+test("counts-only proof and uncovered orphan keep majority guard", () => {
+  const entries = Array.from({ length: 12 }, (_, i) =>
+    `    cred${i}: pass${i}`).join("\n");
+  const text = `auth:\n  userpass:\n${entries}\n`;
+  const materials = new Map([
+    ["cred0", { password: "pass0" }],
+    ["cred-new", { password: "pass-new" }],
+  ]);
+  // Counts arithmetically match but no identity set: no lift.
+  const countsOnly = syncHysteria(text, materials, { total: 13, eligible: 2 });
+  assert.equal(countsOnly.removed, 0);
+  assert.equal(countsOnly.added, 0);
+  assert.equal(countsOnly.text, text);
+  // One orphan (cred11) is unknown to the Worker -- not in the
+  // excluded set -- so the whole majority deletion stays refused
+  // even though total still covers the entry count.
+  const partial = syncHysteria(text, materials, {
+    total: 13, eligible: 2,
+    excludedRefHashes: Array.from({ length: 10 }, (_, i) =>
+      idHash(`cred${i + 1}`)),
+    excludedUuidHashes: [],
+  });
+  assert.equal(partial.removed, 0);
+  assert.equal(partial.added, 0);
+  assert.equal(partial.text, text);
+});
+
+test("tuic proof covers orphans by uuid hash, not by ref hash", () => {
+  const keep = "11111111-2222-4333-8444-555555555555";
+  const orphans = Array.from({ length: 11 }, (_, i) =>
+    `aaaaaaaa-bbbb-4ccc-8ddd-${String(i).padStart(12, "0")}`);
+  const text = [
+    "listeners:", "  - name: tuic-in", "    users:",
+    `      ${keep}: pass0`,
+    ...orphans.map((u) => `      ${u}: stale`),
+    "    certificate: /etc/mihomo/cert.pem", "",
+  ].join("\n");
+  const materials = new Map([[keep, { password: "pass0" }]]);
+  const byRef = syncTuic(text, materials, {
+    total: 12, eligible: 1,
+    excludedRefHashes: orphans.map(idHash), excludedUuidHashes: [],
+  });
+  assert.equal(byRef.removed, 0);
+  assert.equal(byRef.text, text);
+  const byUuid = syncTuic(text, materials, {
+    total: 12, eligible: 1,
+    excludedRefHashes: [], excludedUuidHashes: orphans.map(idHash),
+  });
+  assert.equal(byUuid.removed, 11);
+  assert.ok(!byUuid.text.includes(orphans[0]));
+  assert.match(byUuid.text, new RegExp(`${keep}: pass0`));
+});
+
+test("xray full replacement keeps flow template captured before deletion", () => {
+  // Every existing client is an orphan; additions must still carry
+  // flow xtls-rprx-vision from the pre-deletion template.
+  const clients = Array.from({ length: 12 }, (_, i) => ({
+    id: `old-uuid-${i}`, email: `cred${i}`, flow: "xtls-rprx-vision",
+  }));
+  const text = JSON.stringify({ inbounds: [{ settings: { clients } }] });
+  const materials = new Map([["cred-new", { uuid: "uuid-new" }]]);
+  const out = syncXray(text, materials, {
+    total: 13, eligible: 1,
+    excludedRefHashes: clients.map((c) => idHash(c.email)),
+    excludedUuidHashes: [],
+  });
+  assert.equal(out.removed, 12);
+  assert.equal(out.added, 1);
+  assert.deepEqual(JSON.parse(out.text).inbounds[0].settings.clients,
+    [{ flow: "xtls-rprx-vision", id: "uuid-new", email: "cred-new" }]);
+  // Fresh config with no client to template from builds the
+  // complete vless-reality client explicitly.
+  const fresh = syncXray(
+    JSON.stringify({ inbounds: [{ settings: { clients: [] } }] }),
+    materials);
+  assert.equal(fresh.added, 1);
+  assert.deepEqual(JSON.parse(fresh.text).inbounds[0].settings.clients,
+    [{ flow: "xtls-rprx-vision", id: "uuid-new", email: "cred-new" }]);
 });
 
 test("complete-set proof mismatch keeps majority guard", () => {
@@ -201,9 +289,10 @@ test("complete-set proof mismatch keeps majority guard", () => {
     ["cred0", { password: "pass0" }],
     ["cred-new", { password: "pass-new" }],
   ]);
+  const covered = Array.from({ length: 11 }, (_, i) => idHash(`cred${i + 1}`));
   for (const proof of [
-    { total: 13, eligible: 3 },
-    { total: 5, eligible: 2 },
+    { total: 13, eligible: 3, excludedRefHashes: covered },
+    { total: 5, eligible: 2, excludedRefHashes: covered },
     { total: 0, eligible: 0 },
     null,
     undefined,
