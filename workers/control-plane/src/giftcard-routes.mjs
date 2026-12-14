@@ -18,8 +18,21 @@
 //                                            fresh MFA + audited
 // User surface:
 //   POST /v1/me/giftcard/redeem              claim + inline fulfill
+//   POST /v1/me/giftcard/gift-email          email a held card's
+//                                            claim link to a friend
 //   POST /v1/giftcard/preview                unauthenticated
 //                                            face-value preview
+//
+// Gift email (2026-12-14): the holder of an unclaimed code may have
+// its claim link emailed to a friend. Email is an optional delivery
+// channel only -- the link carries the code, whoever holds it can
+// claim, and the recipient address is never stored and never
+// restricts claiming. Codes have no recorded owner (bearer
+// instruments), so possession + a live unclaimed state (the preview
+// lookup) is the strongest check the data model supports; login,
+// the write gate and per-account/per-code rate limits bound abuse.
+// Until RESEND_API_KEY + GIFTCARD_EMAIL_FROM are configured the
+// route fails closed 503 email_not_configured and sends nothing.
 //
 // Authorization (D8, amended 2026-12-13): writes require
 // requireAdminFreshSession (Cognito Admin + auth_time within
@@ -88,6 +101,11 @@ import {
   giftcardThemeSnapshotOf,
   resolveGiftcardThemeSelection,
 } from "./giftcard-theme.mjs";
+import {
+  buildGiftcardGiftEmail,
+  isValidGiftEmailAddress,
+  resolveGiftcardEmailProvider,
+} from "./giftcard-email.mjs";
 
 const MAX_BODY_BYTES = 8192;
 const REF_PATTERN = /^gft_[a-f0-9]{32}$/;
@@ -104,6 +122,8 @@ const RATE_LIMITS = Object.freeze({
   redeemPerAccountPerMinute: 10,
   redeemPerIpPerMinute: 30,
   previewPerIpPerMinute: 10,
+  giftEmailPerAccountPerMinute: 5,
+  giftEmailPerCodePerMinute: 3,
 });
 
 function jsonResponse(status, body, extraHeaders = {}) {
@@ -929,9 +949,89 @@ export async function handlePreviewGiftcard(request, env, options) {
   });
 }
 
+const GIFT_EMAIL_MESSAGE_PATTERN = /^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]{0,200}$/;
+
+// POST /v1/me/giftcard/gift-email { code, email, message? }
+// Login + write gate (same as redeem); per-account and per-code
+// rate limits; the code must be live and unclaimed (preview lookup,
+// generic failure otherwise, so claimed/unknown/expired are
+// indistinguishable); the recipient address is used only as the
+// mail `to` and is never stored. Unconfigured provider fails
+// closed BEFORE the code lookup, so the 503 leaks nothing about
+// the code. Provider failure is a generic 502 with no detail.
+export async function handleGiftEmailGiftcard(request, env, options) {
+  if (request.method !== "POST") return jsonError(405, "method_not_allowed", "method not allowed");
+  const gated = await resolveGate(env);
+  if (gated.response) return gated.response;
+  const auth = options?.authenticator
+    ? await options.authenticator(request, env)
+    : await authenticatePortalAccount(request, env, options);
+  if (auth.response) return auth.response;
+  const accountId = auth.account.id;
+  const nowMs = nowMsOf(options);
+  const limitedAccount = await rateLimitOr429(env.CONTROL_DB, gated.gate, {
+    scope: "giftcard_gift_email:account",
+    subjectRef: accountId,
+    limit: RATE_LIMITS.giftEmailPerAccountPerMinute,
+    nowMs,
+  });
+  if (limitedAccount) return limitedAccount;
+  const parsed = await readJsonBody(request);
+  if (!parsed || !exactKeys(parsed, ["code", "email", "message"], ["code", "email"])
+      || typeof parsed.code !== "string" || typeof parsed.email !== "string") {
+    return jsonError(400, "invalid_body", "gift-email body is invalid");
+  }
+  const code = parsed.code.trim();
+  const email = parsed.email.trim();
+  const message = parsed.message ?? "";
+  if (!CODE_PATTERN.test(code)) return genericRedeemError();
+  if (!isValidGiftEmailAddress(email)) {
+    return jsonError(400, "invalid_email", "email address is invalid");
+  }
+  if (typeof message !== "string" || !GIFT_EMAIL_MESSAGE_PATTERN.test(message)) {
+    return jsonError(400, "invalid_body", "message must be at most 200 characters");
+  }
+  const provider = resolveGiftcardEmailProvider(env, options?.emailFetchImpl);
+  if (!provider) {
+    return jsonError(503, "email_not_configured",
+      "gift email is not configured in this environment");
+  }
+  const at = new Date(nowMs).toISOString();
+  const codeDigest = await sha256Hex(code);
+  const preview = await new GiftcardRepository(env.CONTROL_DB)
+    .findPreviewByDigest(codeDigest, at);
+  if (!preview) return genericRedeemError();
+  const limitedCode = await rateLimitOr429(env.CONTROL_DB, gated.gate, {
+    scope: "giftcard_gift_email:code",
+    subjectRef: codeDigest.slice(0, 32),
+    limit: RATE_LIMITS.giftEmailPerCodePerMinute,
+    nowMs,
+  });
+  if (limitedCode) return limitedCode;
+  const mail = buildGiftcardGiftEmail({ env, code, preview, message });
+  // Idempotency: the BFF requires and forwards an Idempotency-Key;
+  // pass a well-formed one to the provider so a retry after a lost
+  // response dedupes instead of delivering twice. Malformed/absent
+  // keys simply send without provider dedupe (rate limits still
+  // bound repeats); no send record is stored either way.
+  const idempotencyKey = request.headers.get("idempotency-key");
+  try {
+    await provider.send({
+      to: email, subject: mail.subject, text: mail.text, html: mail.html,
+      idempotencyKey: typeof idempotencyKey === "string"
+        && /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(idempotencyKey)
+        ? idempotencyKey : undefined,
+    });
+  } catch {
+    return jsonError(502, "email_send_failed", "gift email could not be sent");
+  }
+  return jsonResponse(200, { sent: true });
+}
+
 export function isGiftcardPath(pathname) {
   return pathname === "/v1/giftcard/preview"
     || pathname === "/v1/me/giftcard/redeem"
+    || pathname === "/v1/me/giftcard/gift-email"
     || pathname === "/v1/admin/giftcards"
     || pathname.startsWith("/v1/admin/giftcards/");
 }
@@ -943,6 +1043,9 @@ export async function handleGiftcardRequest(request, env, options) {
   }
   if (pathname === "/v1/me/giftcard/redeem") {
     return handleRedeemGiftcard(request, env, options);
+  }
+  if (pathname === "/v1/me/giftcard/gift-email") {
+    return handleGiftEmailGiftcard(request, env, options);
   }
   if (pathname === "/v1/admin/giftcards") {
     if (request.method === "POST") return handleCreateGiftcard(request, env, options);

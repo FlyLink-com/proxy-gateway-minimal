@@ -46,6 +46,7 @@
     { "path": "/api/write/v1/admin/user-commerce/settlement-rate", "method": "PUT", "visibility": "admin" },
     { "path": "/api/write/v1/admin/user-commerce/reward-clawbacks", "method": "POST", "visibility": "admin" },
     { "path": "/api/write/v1/me/giftcard/redeem", "method": "POST", "visibility": "user" },
+    { "path": "/api/write/v1/me/giftcard/gift-email", "method": "POST", "visibility": "user" },
     { "path": "/api/write/v1/giftcard/preview", "method": "POST", "visibility": "public" }
   ],
   "writePatterns": [
