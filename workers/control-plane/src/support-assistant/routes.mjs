@@ -8,7 +8,8 @@
 //   3. Cognito Bearer + D1 binding -> account (authenticatePortalAccount)
 //   4. strict body validation (user/assistant text turns only)
 //   5. provider must be configured, else 503 assistant_not_configured
-//      (no approved model service yet: no fake production answers)
+//      (Workers AI binding + daily neuron budget guard; no model
+//      key exists and no fake production answers are ever served)
 // Success is an SSE stream (delta/tool/ticket_preview/done/error).
 // The browser never reaches this route directly: Portal BFF -> Relay
 // (kind assistant_chat) -> Worker. Relay/model keys never leave the
@@ -20,6 +21,10 @@ import {
   resolveAssistantProvider,
 } from "./provider.mjs";
 import { sharedAssistantRateLimiter } from "./rate-limit.mjs";
+import {
+  createD1AssistantBudget,
+  resolveDailyNeuronCap,
+} from "./usage.mjs";
 import { runAssistant } from "./service.mjs";
 import {
   ASSISTANT_LIMITS,
@@ -96,7 +101,13 @@ export async function handleSupportAssistantRespond(request, env, options = {}) 
     );
   }
 
-  const provider = resolveAssistantProvider(env, options);
+  const capNeurons = resolveDailyNeuronCap(env);
+  const budget = options.budget ?? (capNeurons === null || !env.CONTROL_DB
+    ? null
+    : createD1AssistantBudget({
+      db: env.CONTROL_DB, capNeurons, nowMs: options.nowMs,
+    }));
+  const provider = resolveAssistantProvider(env, { ...options, budget });
   if (!provider) {
     return jsonError(
       503,
@@ -105,8 +116,10 @@ export async function handleSupportAssistantRespond(request, env, options = {}) 
     );
   }
 
-  // Cost guard before any model call: per-account + global rate and
-  // estimated-token budget, fail-closed with 429.
+  // Abuse guard before any model call: per-account + global rate
+  // and estimated-token budget, fail-closed with 429. The daily
+  // neuron hard cap itself is enforced per model round by the
+  // provider's reserve/settle budget guard (usage.mjs).
   const limiter = options.rateLimiter ?? sharedAssistantRateLimiter;
   const inputChars = messages.reduce(
     (sum, message) => sum + [...message.text].length, 0,

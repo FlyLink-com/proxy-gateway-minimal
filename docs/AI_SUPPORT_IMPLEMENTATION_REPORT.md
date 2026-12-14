@@ -11,11 +11,12 @@ document_metadata:
 ```
 
 > 结论先行：真 AI 客服的代码已在两仓实现并本地验证（assistant-ui 前端 +
-> Worker 后端 + D1 只读工具 + 工单预览确认），但**生产 AI 没有开启**：
-> 独立开关 `PORTAL_SUPPORT_ASSISTANT_ENABLED` 默认关闭、模型密钥
-> 未注入、外部 Relay 尚未同步 `assistant_chat`。用户现在打开抽屉，
-> 看到的是 AI 对话界面；发送消息会收到「AI 客服暂未启用」并可走原工单
-> 流程，不会得到假回答。模型选择与 Relay 同步是上线前两件待决事项。
+> Worker 后端 + D1 只读工具 + 工单预览确认）。模型改用 Cloudflare
+> Workers AI 绑定（Yi 定：只用免费额度、超额自动停、转工单兜底、
+> 不产生费用），不需要 DeepSeek/Claude 密钥。独立开关
+> `PORTAL_SUPPORT_ASSISTANT_ENABLED` 默认关闭；开关关闭时用户发送
+> 消息会收到「AI 客服暂未启用」并可走原工单流程，不会得到假回答。
+> Relay `assistant_chat` 已同步部署（见 PR Deploy Note）。
 
 状态区分（不冒充）：
 
@@ -24,7 +25,7 @@ document_metadata:
 | 代码已实现 | 是（前端仓 + 后端仓，见下） |
 | 本地测试 | 是（实数见「测试结果」） |
 | 本地端到端 | 是（合成数据，BFF→Relay 契约→Worker→D1/Fake Provider） |
-| Relay 已接通 | **否**（只有契约代码 + 精确改动清单，外部 Relay 未同步） |
+| Relay 已接通 | 是（外部 Relay 已同步 `assistant_chat` 并部署，探针到 Worker） |
 | Staging | **否**（未部署 staging） |
 | 生产已部署 | 代码部署见 PR Deploy Note；**AI 开关保持关闭**，部署 ≠ 开关开启 |
 
@@ -95,8 +96,13 @@ document_metadata:
   （Bearer/JWT/订阅链接/token 参数/labelled secret/长 opaque token）。
 - `provider.mjs`：Provider 契约
   `stream({system,messages,tools,signal})` 产出 text/tool_call 事件，
-  支持流式/超时/取消/错误/输出长度上限。只认注入对象，
-  不读模型 key、不造假生产回答。`createFakeProvider` 仅测试用。
+  支持流式/超时/取消/错误/输出长度上限。生产实现为 Workers AI
+  绑定（`env.AI`），无模型 key、不造假生产回答。
+  `createFakeProvider` 仅测试用。
+- `intent.mjs`：服务端意图路由。模型轮次前按最后一句确定性预取
+  匹配的只读工具（订单/钱包/账变/工单/FAQ/工单预览），账户数据
+  先落到模型上下文，不依赖模型是否主动调工具，杜绝编造。
+- `usage.mjs` + 迁移 `0028`：每日 neuron 自计数封顶（见下）。
 - `tools.mjs`：服务端注册 7 个只读工具（见权限矩阵），Schema 严格
   校验、account 只来自绑定上下文、查询全 account-scoped、
   5s 超时、结果脱敏且 ≤8000 字。
@@ -104,23 +110,36 @@ document_metadata:
   客户端取消静默停、不写 D1、不记对话原文。
 - `index.mjs` 注册路由；挂载本身不启用任何东西（开关默认关）。
 
-## Provider 情况（DeepSeek，已批准选型）
+## Provider 情况（Cloudflare Workers AI，免费额度封顶）
 
-模型选型（Yi 授权 Muse 推荐）：**DeepSeek `deepseek-flash`**
-（中文客服、成本低；备选 `deepseek-v4-pro`，模型名白名单校验，
-其它值失败关闭）。`provider.mjs` 实现 OpenAI 兼容流式接口
-`POST https://api.deepseek.com/chat/completions`（stream、工具调用
-分片累积、`max_tokens` 1500、temperature 0.3、30s 超时/客户端
-取消经 AbortSignal、上游非 2xx 抛错且不回显响应体）。密钥为
-Worker secret `SUPPORT_ASSISTANT_DEEPSEEK_API_KEY`，只在服务端
-注入；无密钥时 503 `assistant_not_configured` 不造假。
-`SUPPORT_ASSISTANT_MODEL` 可选覆盖（仅白名单内）。
+模型选型（Yi 定：只用免费额度，超额自动停，转工单兜底，不产生
+费用）：**Workers AI `@cf/zai-org/glm-4.7-flash`**，经 Worker AI
+绑定 `env.AI` 调用，不需要 DeepSeek/Claude 密钥。选型依据
+（Cloudflare 官方模型目录/定价页，2026-12-14 现查）：智谱 GLM
+多语言模型，为对话与多轮工具调用优化，支持 function calling 与
+流式，131k 上下文，零数据保留；neuron 定价便宜（输入 5,500
+neurons/百万 token、输出 36,400 neurons/百万 token，即官方
+$0.0605/$0.40 每百万 token），10,000 neurons/天免费额度约可支撑
+上百次客服对话。模型名白名单只含该模型，其它
+`SUPPORT_ASSISTANT_MODEL` 值失败关闭；每轮输出上限 800 token、
+temperature 0.3、30s 超时/客户端取消、上游错误不回显细节。
 
-成本限流（`rate-limit.mjs`，模型调用前失败关闭 429
-`assistant_rate_limited`）：单账户 10/分钟、60/小时、估算
-token 12 万/小时；全局 120/分钟、1200/小时、估算 token
-200 万/小时。状态为每 isolate 内存滑动窗口（成本护栏，
-非计费账本），只存时间戳与 token 估算、不存对话原文。
+免费封顶（`usage.mjs`，迁移 `0028_support_assistant_usage_slice`）：
+Cloudflare 每账户 10,000 neurons/天免费（00:00 UTC 重置），付费
+计划超额会计费，因此自计数硬停在 **9,000 neurons/天（90%）**，
+留 1,000 安全余量；`SUPPORT_ASSISTANT_DAILY_NEURON_CAP` 只能调低
+（上限 9,500，非法值失败关闭）。每轮模型调用前按最坏情况预留
+（输入 token 上界估算 × 输入费率 + 800 输出 token × 输出费率），
+D1 原子预留（并发 isolate 不超额），轮后按 Workers AI 报告的
+usage 结算，无 usage 时按预留最坏值结算。计数表只存日总量，
+不存对话/账户。计数失败、超限、模型错误、超时统一走 SSE error，
+前端显示「智能客服暂时无法回复，请稍后再试，或点下方『直接提交
+工单』」，绝不假回答、绝不产生付费调用。
+
+滥用限流（`rate-limit.mjs`，模型调用前失败关闭 429
+`assistant_rate_limited`）：单账户 5/分钟、30/小时、估算 token
+6 万/小时；全局 30/分钟、300/小时、估算 token 60 万/小时。
+状态为每 isolate 内存滑动窗口，只存时间戳与 token 估算。
 小范围验证：`PORTAL_SUPPORT_ASSISTANT_ACCOUNT_ALLOWLIST`
 （逗号分隔 account id）设置后仅名单内账户可用，名单外与
 开关关同响应 503 `assistant_not_enabled`。
@@ -154,9 +173,10 @@ Authorization，不转发 Idempotency-Key/cookie/Origin）；
 非公开 kind。
 
 **外部 Relay 实际实现不在两仓**（Vercel 项目
-flylink-agent-control-relay），本轮无法访问，未同步前生产链路
-不通、不宣称端到端打通、不绕 Relay 直连 Worker。外部 Relay
-上线 AI 前须同步以下精确改动：
+flylink-agent-control-relay），已按以下清单同步并部署
+（`assistant_chat` 精确路由、只转发 Authorization、SSE 不缓冲、
+60s 超时、日志不记原文；探针实证见 PR Deploy Note）。
+浏览器不直连 Worker。清单原文保留备查：
 
 1. 新增精确路由 `POST /api/me/support-assistant/respond`
    （无 query，其它 assistant 形状路径 404/403 失败关闭）。
@@ -260,24 +280,18 @@ provider 零调用。**这证明两仓本地可组合，不证明外部 Relay
   不必要敏感信息不发给模型：历史脱敏 + system prompt 明令 +
   输入框提示勿发。日志不记完整对话原文/凭据/订阅材料
   （assistant 模块不打日志）。
-- 首期内存会话，不新增 D1 聊天表，无新迁移（迁移仍至 0022，
-  explicit-only 0023/0024/0025 未动），不自动应用任何迁移。
+- 首期内存会话，不新增 D1 聊天表；唯一新迁移 0028 是 neuron
+  日计数表（只存日总量），应用前须 D1 bookmark。
 - 独立开关默认关，与 `BUSINESS_WRITE`/`SUPPORT_WRITE` 门禁独立；
-  无模型配置失败关闭。生产部署只部署代码本身：不开 AI 开关、
-  不写模型密钥、不改生产 Relay/Vercel env、不改支付业务开关。
+  无 AI 绑定/无计数表/超封顶一律失败关闭转工单。无模型密钥
+  需要注入；不改支付业务开关。
 
 ## 阻塞与上线审批
 
-真实阻塞（非纸面）：
-
-1. **模型服务未批准**：只有接口 + Fake Provider。需 Yi 裁决
-   模型选型、密钥注入、成本/限流后才能接真模型。
-2. **外部 Relay 未同步**：按上节清单改 Relay 并部署后，
-   生产链路才通；未同步前不宣称端到端打通。
-
-上线顺序建议（每步单独放行）：① Yi 定模型与密钥注入 →
-② 外部 Relay 同步 `assistant_chat` 并验证 SSE 不缓冲 →
-③ 服务端注入 provider + 开 `PORTAL_SUPPORT_ASSISTANT_ENABLED`
-（先小范围/内部账号）→ ④ 真实链路验收（流式/工具/工单确认/
-越权/限流）→ ⑤ 全量开启。任一步失败关开关即回退到工单兜底，
-现有客服/工单不受影响。
+上线顺序：① 合并本 PR → ② D1 bookmark 后应用迁移 0028 →
+③ Worker 灰度部署（保现有 bindings，只增 AI 绑定；开关保持关，
+探针 503）→ ④ 开 `PORTAL_SUPPORT_ASSISTANT_ENABLED` +
+allowlist 小范围合成验证（FAQ/本人订单钱包工单/越权拒绝/
+超限停转工单/流式中断）→ ⑤ 扩范围。任一步失败关开关即回退
+到工单兜底，现有客服/工单不受影响。每日 9,000 neurons 自封顶
+保证不产生 Workers AI 费用；超限当天自动停、次日 UTC 恢复。

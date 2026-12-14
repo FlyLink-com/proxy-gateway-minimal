@@ -1,4 +1,4 @@
-// AI support assistant cost / rate limiting (2026-12-14).
+// AI support assistant abuse / rate limiting (2026-12-14).
 //
 // Per-account and global sliding-window limits plus an hourly
 // estimated-token budget, all fail-closed (429 assistant_rate_limited)
@@ -8,14 +8,18 @@
 // stored: only timestamps and token estimates per account id.
 
 export const ASSISTANT_RATE_LIMITS = Object.freeze({
-  perAccountPerMinute: 10,
-  perAccountPerHour: 60,
-  globalPerMinute: 120,
-  globalPerHour: 1_200,
+  // Sized to the free Workers AI allocation: one conversation
+  // costs roughly 50-100 neurons, so the 9,000/day self-cap covers
+  // about a hundred conversations; these windows stop one account
+  // (or a burst) from draining the day's budget.
+  perAccountPerMinute: 5,
+  perAccountPerHour: 30,
+  globalPerMinute: 30,
+  globalPerHour: 300,
   // Estimated tokens: input chars (CJK ~1 token/char upper bound)
   // plus the provider output cap reserved per request.
-  perAccountTokensPerHour: 120_000,
-  globalTokensPerHour: 2_000_000,
+  perAccountTokensPerHour: 60_000,
+  globalTokensPerHour: 600_000,
 });
 
 const MINUTE = 60_000;
