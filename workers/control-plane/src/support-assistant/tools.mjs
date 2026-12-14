@@ -263,7 +263,7 @@ export function createAssistantToolRegistry({ db, accountId }) {
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       })),
-      note: "Statuses are exact stored values. Creation, payment and arrival are distinct; do not infer a state that is not shown.",
+      note: "Statuses are exact stored values. Creation, payment and arrival are distinct; do not infer a state that is not shown. amountUnits and expectedPaidCoinUnits are coin units. amountMinor is minor currency units (divide by 100 for the major unit, e.g. 1000 minor = 10.00 CNY); never report amountMinor as the major amount.",
     };
   });
 
