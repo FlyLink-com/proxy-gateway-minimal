@@ -336,6 +336,17 @@ function validGiftcardBody(route, parsed) {
     && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(parsed.nodeId);
 }
 
+// Linear-time plausible-email shape (one @, dotted domain, no
+// whitespace); the Worker owns the authoritative validation.
+function plausibleEmail(value) {
+  if (typeof value !== "string" || /\s/.test(value)) return false;
+  const at = value.indexOf("@");
+  if (at < 1 || at !== value.lastIndexOf("@")) return false;
+  const domain = value.slice(at + 1);
+  const dot = domain.indexOf(".");
+  return dot > 0 && dot < domain.length - 1 && !domain.startsWith("-");
+}
+
 export function createPortalWriteProxyHandler({
   env = process.env,
   fetchImpl = fetch,
@@ -499,31 +510,7 @@ export function createPortalWriteProxyHandler({
             || !/^[A-Za-z0-9_-]{32}$/.test(parsed.code.trim())
             || typeof parsed.email !== "string"
             || parsed.email.trim().length < 3 || parsed.email.trim().length > 254
-            || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parsed.email.trim())
-            || (parsed.message !== undefined
-              && (typeof parsed.message !== "string"
-                || parsed.message.length > 200
-                || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(parsed.message)))) {
-          sendJson(res, 400, { error: "invalid_body" });
-          return;
-        }
-        upstreamBody = {
-          code: parsed.code.trim(),
-          email: parsed.email.trim(),
-          ...(parsed.message !== undefined ? { message: parsed.message } : {}),
-        };
-      } else if (route.action === "gift_email") {
-        // Shape mirrors the Worker: 32-char code, plausible email,
-        // optional message <= 200 chars. The Worker re-validates
-        // everything and owns the generic code failure surface.
-        const keys = Object.keys(parsed);
-        if (!["code", "email"].every((field) => keys.includes(field))
-            || !keys.every((key) => ["code", "email", "message"].includes(key))
-            || typeof parsed.code !== "string"
-            || !/^[A-Za-z0-9_-]{32}$/.test(parsed.code.trim())
-            || typeof parsed.email !== "string"
-            || parsed.email.trim().length < 3 || parsed.email.trim().length > 254
-            || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parsed.email.trim())
+            || !plausibleEmail(parsed.email.trim())
             || (parsed.message !== undefined
               && (typeof parsed.message !== "string"
                 || parsed.message.length > 200
