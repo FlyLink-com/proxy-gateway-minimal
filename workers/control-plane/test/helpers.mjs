@@ -89,6 +89,9 @@ const migrationPaths = [
   // 0024/0025 precedent; applied here so handler tests run against
   // the themed schema.
   fileURLToPath(new URL("../migrations-staging-explicit-only/0026_giftcard_theme_slice.sql", import.meta.url)),
+  // 0027 Telegram Admin chat slice: conversations/messages tables
+  // for the webhook ingest + Admin read-only lists.
+  fileURLToPath(new URL("../migrations/0027_telegram_chat_slice.sql", import.meta.url)),
 ];
 
 // Split a migration file into statements the same way applyMigration does.
