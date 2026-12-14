@@ -80,6 +80,10 @@ import {
   handleAdminWriterAuthorityGlobalTransition,
 } from "./admin-writer-authority-routes.mjs";
 import { handleSupportRequest, isSupportPath } from "./support-routes.mjs";
+import {
+  handleSupportAssistantRespond,
+  isSupportAssistantPath,
+} from "./support-assistant/routes.mjs";
 import { handleGiftcardRequest, isGiftcardPath } from "./giftcard-routes.mjs";
 import { handleTelegramRequest, isTelegramPath } from "./telegram-routes.mjs";
 
@@ -352,6 +356,14 @@ export default {
       if (isSupportPath(pathname)) {
         const handled = await handleSupportRequest(request, env);
         if (handled) return handled;
+      }
+      // AI support assistant (2026-12-14): POST
+      // /v1/me/support-assistant/respond, SSE stream. Independent
+      // default-off switch PORTAL_SUPPORT_ASSISTANT_ENABLED inside
+      // the handler; no provider configured fails closed. Mounting
+      // the route enables nothing by itself.
+      if (isSupportAssistantPath(pathname)) {
+        return await handleSupportAssistantRespond(request, env);
       }
       // Admin giftcard (batch 2): /v1/admin/giftcards/* +
       // /v1/me/giftcard/redeem. Writes (incl. redeem) sit behind

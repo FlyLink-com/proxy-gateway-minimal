@@ -124,6 +124,13 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
         if (value) responseHeaders[name] = value;
       }
     }
+    if (route.kind === "assistant_chat") {
+      // SSE stream: content-type must pass through and the body is
+      // returned unbuffered below (upstream.body), never read whole.
+      const contentType = upstream.headers.get("content-type");
+      if (contentType) responseHeaders["content-type"] = contentType;
+      responseHeaders["x-accel-buffering"] = "no";
+    }
     if (route.kind === "referral_touch") {
       const location = upstream.headers.get("location");
       const setCookie = upstream.headers.get("set-cookie");
