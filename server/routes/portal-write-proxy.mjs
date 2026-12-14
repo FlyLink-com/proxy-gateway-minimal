@@ -27,7 +27,11 @@
 //
 // Giftcard (batch 2/3/4 follow-up): user redeem rides this proxy
 // as a user_write (POST /api/write/v1/me/giftcard/redeem, body
-// { code, channel? }); the four Admin giftcard write/export entries
+// { code, channel? }), as does gift-email (POST
+// /api/write/v1/me/giftcard/gift-email, body { code, email,
+// message? } -- email is an optional delivery channel for the
+// claim link, never a claim restriction; the address and code are
+// forwarded verbatim and never logged here); the four Admin giftcard write/export entries
 // ride it as an independent kind "giftcard_write" (never
 // "admin_write"): POST /api/write/v1/admin/giftcards[/:ref/publish|
 // revoke] and GET /api/write/v1/admin/giftcards/:ref/export.csv.
@@ -93,6 +97,10 @@ export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
   "/api/write/v1/me/giftcard/redeem": Object.freeze({
     kind: "user_write", method: "POST", fields: ["code"],
     optionalFields: ["channel"],
+  }),
+  "/api/write/v1/me/giftcard/gift-email": Object.freeze({
+    kind: "user_write", method: "POST", fields: ["code", "email"],
+    optionalFields: ["message"], action: "gift_email",
   }),
   "/api/write/v1/giftcard/preview": Object.freeze({
     kind: "giftcard_preview", method: "POST", fields: ["code"],
@@ -480,6 +488,54 @@ export function createPortalWriteProxyHandler({
         for (const key of [...route.fields, ...(route.optionalFields ?? [])]) {
           if (parsed[key] !== undefined) upstreamBody[key] = parsed[key];
         }
+      } else if (route.action === "gift_email") {
+        // Shape mirrors the Worker: 32-char code, plausible email,
+        // optional message <= 200 chars. The Worker re-validates
+        // everything and owns the generic code failure surface.
+        const keys = Object.keys(parsed);
+        if (!["code", "email"].every((field) => keys.includes(field))
+            || !keys.every((key) => ["code", "email", "message"].includes(key))
+            || typeof parsed.code !== "string"
+            || !/^[A-Za-z0-9_-]{32}$/.test(parsed.code.trim())
+            || typeof parsed.email !== "string"
+            || parsed.email.trim().length < 3 || parsed.email.trim().length > 254
+            || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parsed.email.trim())
+            || (parsed.message !== undefined
+              && (typeof parsed.message !== "string"
+                || parsed.message.length > 200
+                || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(parsed.message)))) {
+          sendJson(res, 400, { error: "invalid_body" });
+          return;
+        }
+        upstreamBody = {
+          code: parsed.code.trim(),
+          email: parsed.email.trim(),
+          ...(parsed.message !== undefined ? { message: parsed.message } : {}),
+        };
+      } else if (route.action === "gift_email") {
+        // Shape mirrors the Worker: 32-char code, plausible email,
+        // optional message <= 200 chars. The Worker re-validates
+        // everything and owns the generic code failure surface.
+        const keys = Object.keys(parsed);
+        if (!["code", "email"].every((field) => keys.includes(field))
+            || !keys.every((key) => ["code", "email", "message"].includes(key))
+            || typeof parsed.code !== "string"
+            || !/^[A-Za-z0-9_-]{32}$/.test(parsed.code.trim())
+            || typeof parsed.email !== "string"
+            || parsed.email.trim().length < 3 || parsed.email.trim().length > 254
+            || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parsed.email.trim())
+            || (parsed.message !== undefined
+              && (typeof parsed.message !== "string"
+                || parsed.message.length > 200
+                || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(parsed.message)))) {
+          sendJson(res, 400, { error: "invalid_body" });
+          return;
+        }
+        upstreamBody = {
+          code: parsed.code.trim(),
+          email: parsed.email.trim(),
+          ...(parsed.message !== undefined ? { message: parsed.message } : {}),
+        };
       } else if (route.kind === "giftcard_preview") {
         // Same generic surface as the Worker: malformed shape is
         // indistinguishable from an unknown/ineligible code.
