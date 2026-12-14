@@ -102,6 +102,13 @@ export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
     kind: "user_write", method: "POST", fields: ["code", "email"],
     optionalFields: ["message"], action: "gift_email",
   }),
+  "/api/write/v1/me/giftcard/purchase": Object.freeze({
+    kind: "user_write", method: "POST", fields: ["offerRef"],
+    optionalFields: ["themeId"],
+  }),
+  "/api/write/v1/me/giftcard/my-gifts": Object.freeze({
+    kind: "user_write", method: "GET", fields: [],
+  }),
   "/api/write/v1/giftcard/preview": Object.freeze({
     kind: "giftcard_preview", method: "POST", fields: ["code"],
   }),
@@ -179,6 +186,7 @@ export const PORTAL_GIFTCARD_WRITE_TEMPLATES = Object.freeze([
   "/api/write/v1/admin/giftcards/{ref}/publish",
   "/api/write/v1/admin/giftcards/{ref}/revoke",
   "/api/write/v1/admin/giftcards/{ref}/export.csv",
+  "/api/write/v1/me/giftcard/my-gifts/{ref}/reissue",
 ]);
 
 export function resolveGiftcardWriteRoute(pathname) {
@@ -200,6 +208,9 @@ function resolveRoute(pathname) {
   }
   if (REFERRAL_TOUCH_PATH.test(pathname) || PUBLIC_REFERRAL_PATH.test(pathname)) {
     return { kind: "referral_touch", method: "GET" };
+  }
+  if (/^\/api\/write\/v1\/me\/giftcard\/my-gifts\/gfp_[a-f0-9]{32}\/reissue$/.test(pathname)) {
+    return { kind: "user_write", method: "POST", fields: [] };
   }
   return resolveSupportWriteRoute(pathname)
     ?? resolveGiftcardWriteRoute(pathname);

@@ -679,12 +679,17 @@ test("immutable triggers refuse created_at/by and spec rewrites; facts cannot be
     ).bind(giftcardRef).run(),
     /giftcard_immutable_field_denied/,
   );
+  // Migration 0030: digest/prefix rotation is allowed only while the code
+  // stays unclaimed (mall purchase reissue); identity fields stay immutable.
   await assert.rejects(
     db.prepare(
-      "UPDATE platform_giftcard_codes SET code_digest = ? WHERE giftcard_ref = ?",
-    ).bind(digestOf("SYNTHCODE-imm-9999"), giftcardRef).run(),
+      "UPDATE platform_giftcard_codes SET code_ref = 'code_other' WHERE giftcard_ref = ?",
+    ).bind(giftcardRef).run(),
     /giftcard_code_immutable_field_denied/,
   );
+  await db.prepare(
+    "UPDATE platform_giftcard_codes SET code_digest = ? WHERE giftcard_ref = ?",
+  ).bind(digestOf("SYNTHCODE-imm-9999"), giftcardRef).run();
   await assert.rejects(
     db.prepare("DELETE FROM platform_giftcards WHERE giftcard_ref = ?")
       .bind(giftcardRef).run(),

@@ -102,6 +102,11 @@ import {
   resolveGiftcardThemeSelection,
 } from "./giftcard-theme.mjs";
 import {
+  GIFTCARD_PURCHASE_ACCEPTED_COIN_TYPES,
+  assertGiftcardPurchaseCoinTypes,
+  assertNoGiftSourcedAllocations,
+} from "./giftcard-antiloop.mjs";
+import {
   buildGiftcardGiftEmail,
   isValidGiftEmailAddress,
   resolveGiftcardEmailProvider,
@@ -124,6 +129,7 @@ const RATE_LIMITS = Object.freeze({
   previewPerIpPerMinute: 10,
   giftEmailPerAccountPerMinute: 5,
   giftEmailPerCodePerMinute: 3,
+  purchasePerAccountPerMinute: 10,
 });
 
 function jsonResponse(status, body, extraHeaders = {}) {
@@ -949,6 +955,375 @@ export async function handlePreviewGiftcard(request, env, options) {
   });
 }
 
+// ---- Mall purchase (2026-12-14) ----
+// POST /v1/me/giftcard/purchase { offerRef, themeId? }
+// Debits ONLY paid_coins (anti-loop: bonus/reward/gift-sourced lots
+// can never fund a gift-card purchase), issues one active
+// single-code subscription batch at the catalog price, records the
+// buyer (claim CAS refuses buyer==claimant), all in ONE D1 batch:
+// purchase row (guarded insert aborts the batch on any stale fact),
+// wallet operation receipt, lot debits, ledger entries, wallet
+// version bump, batch, code, audit events. Idempotency-Key is
+// required; a replay rotates the still-unclaimed code and returns
+// the fresh link instead of charging twice.
+const PURCHASE_OFFER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+async function portalAuth(request, env, options) {
+  const gated = await resolveGate(env);
+  if (gated.response) return gated;
+  const auth = options?.authenticator
+    ? await options.authenticator(request, env)
+    : await authenticatePortalAccount(request, env, options);
+  if (auth.response) return auth;
+  return { gate: gated.gate, accountId: auth.account.id };
+}
+
+function purchaseProjection(row, code, replayed) {
+  return {
+    purchaseRef: row.purchase_ref,
+    offerRef: row.offer_ref,
+    title: row.title,
+    priceCoins: row.price_units,
+    themeId: row.theme_id,
+    status: row.code_status,
+    claimEndAt: row.claim_end_at,
+    createdAt: row.created_at,
+    ...(code ? { code } : {}),
+    replayed,
+  };
+}
+
+export async function handlePurchaseGiftcard(request, env, options) {
+  if (request.method !== "POST") return jsonError(405, "method_not_allowed", "method not allowed");
+  const auth = await portalAuth(request, env, options);
+  if (auth.response) return auth.response;
+  const { accountId } = auth;
+  const nowMs = nowMsOf(options);
+  const limited = await rateLimitOr429(env.CONTROL_DB, auth.gate, {
+    scope: "giftcard_purchase:account", subjectRef: accountId,
+    limit: RATE_LIMITS.purchasePerAccountPerMinute, nowMs,
+  });
+  if (limited) return limited;
+  const idempotencyKey = request.headers.get("idempotency-key");
+  if (!idempotencyKey || !/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(idempotencyKey)) {
+    return jsonError(400, "invalid_idempotency_key",
+      "Idempotency-Key must be 8..128 chars of [A-Za-z0-9._:-]");
+  }
+  const parsed = await readJsonBody(request);
+  if (!parsed || !exactKeys(parsed, ["offerRef", "themeId"], ["offerRef"])
+      || typeof parsed.offerRef !== "string"
+      || !PURCHASE_OFFER_PATTERN.test(parsed.offerRef)) {
+    return jsonError(400, "invalid_body", "purchase body is invalid");
+  }
+  const theme = resolveGiftcardThemeSelection({ themeId: parsed.themeId });
+  if (theme.error) {
+    return jsonError(400, "giftcard_theme_invalid",
+      "themeId must name an enabled catalog theme");
+  }
+  const db = env.CONTROL_DB;
+  const repo = new GiftcardRepository(db);
+  const { guardSql, guardArgs } = giftcardGuard(auth.gate);
+  const at = new Date(nowMs).toISOString();
+  const idempotencyKeyDigest = await sha256Hex(idempotencyKey);
+  const requestDigest = await sha256Hex(JSON.stringify({
+    offerRef: parsed.offerRef, themeId: theme.snapshot.themeId,
+  }));
+
+  // Replay: same buyer+key returns the original purchase with a
+  // rotated code (old link dies), never a second debit.
+  const existing = await repo.findPurchaseByIdempotency(accountId, idempotencyKeyDigest)
+    .catch(() => null);
+  if (existing) {
+    if (existing.request_digest !== requestDigest) {
+      return jsonError(409, "giftcard_idempotency_conflict",
+        "Idempotency-Key was already used with a different purchase request");
+    }
+    if (existing.code_status !== "unclaimed") {
+      return jsonResponse(200, { purchase: purchaseProjection(existing, null, true) },
+        { "idempotency-replayed": "true" });
+    }
+    const code = randomBase64Url(24);
+    const rotated = await repo.rotatePurchasedCode({
+      purchaseRef: existing.purchase_ref, buyerAccountId: accountId,
+      codeDigest: await sha256Hex(code), codePrefix: code.slice(0, 6),
+      at, guardSql, guardArgs,
+    });
+    if (!rotated.rotated) {
+      return jsonError(409, "giftcard_purchase_conflict",
+        "card is no longer reissuable");
+    }
+    return jsonResponse(200, { purchase: purchaseProjection(existing, code, true) },
+      { "idempotency-replayed": "true" });
+  }
+
+  const offer = await db.prepare(
+    `SELECT offer_ref, offer_version_ref, category, delivery_kind,
+            base_coin_units, duration_days, monthly_traffic_gb, title_zh
+       FROM platform_coin_commerce_offer_versions
+      WHERE offer_ref=? AND status='published'`,
+  ).bind(parsed.offerRef).first().catch(() => null);
+  const plan = offer ? GIFTCARD_SUBSCRIPTION_PLANS[offer.offer_version_ref] : null;
+  if (!offer || offer.category !== "plan"
+      || offer.delivery_kind !== "subscription_plan" || !plan
+      || plan.monthlyTrafficGb !== offer.monthly_traffic_gb
+      || plan.durationDays !== offer.duration_days
+      || !Number.isSafeInteger(offer.base_coin_units)
+      || offer.base_coin_units < 1) {
+    return jsonError(400, "offer_unavailable",
+      "offer is not a giftable published plan");
+  }
+  const priceUnits = offer.base_coin_units;
+  assertGiftcardPurchaseCoinTypes(GIFTCARD_PURCHASE_ACCEPTED_COIN_TYPES);
+
+  const node = await db.prepare(
+    `SELECT node_ref FROM platform_edge_registered_nodes
+      WHERE status='active'
+        AND json_extract(metadata_json,'$.autoIssuance')=1
+      ORDER BY node_ref LIMIT 1`,
+  ).first().catch(() => null);
+  if (!node) {
+    return jsonError(503, "giftcard_node_unavailable",
+      "no auto-issuance node is registered");
+  }
+
+  const wallet = await db.prepare(
+    "SELECT wallet_ref,status,version FROM platform_coin_wallets WHERE account_id=?",
+  ).bind(accountId).first().catch(() => null);
+  if (!wallet || wallet.status !== "active") {
+    return jsonError(402, "insufficient_paid_coins",
+      "paid coin balance is insufficient");
+  }
+  const { results: lots } = await db.prepare(
+    `SELECT lot_ref, available_units, source_type FROM platform_coin_lots
+      WHERE wallet_ref=? AND coin_type='paid_coins' AND available_units>0
+        AND source_type NOT IN ('giftcard_coins_grant')
+      ORDER BY created_at, lot_ref`,
+  ).bind(wallet.wallet_ref).all();
+  const allocations = [];
+  let remaining = priceUnits;
+  for (const lot of lots) {
+    if (remaining === 0) break;
+    const take = Math.min(lot.available_units, remaining);
+    allocations.push({
+      lotRef: lot.lot_ref, amountUnits: take,
+      coinType: "paid_coins", sourceType: lot.source_type,
+    });
+    remaining -= take;
+  }
+  if (remaining > 0) {
+    return jsonError(402, "insufficient_paid_coins",
+      "paid coin balance is insufficient; gift and reward coins cannot buy gift cards");
+  }
+  assertNoGiftSourcedAllocations(allocations);
+
+  const claimEndAt = new Date(nowMs + 90 * DAY_MS).toISOString();
+  const title = `${offer.title_zh}礼品卡`;
+  const spec = {
+    plan: offer.offer_version_ref,
+    monthlyTrafficGb: plan.monthlyTrafficGb,
+    durationDays: plan.durationDays,
+    activation: "queued",
+  };
+  const snapshot = theme.snapshot;
+  const purchaseRef = "gfp_" + (await sha256Hex(
+    `giftcard-purchase\0${accountId}\0${idempotencyKey}`)).slice(0, 32);
+  const giftcardRef = "gft_" + crypto.randomUUID().replaceAll("-", "");
+  const codeRef = "gfc_" + crypto.randomUUID().replaceAll("-", "");
+  const operationRef = "coinop_" + crypto.randomUUID().replaceAll("-", "");
+  const code = randomBase64Url(24);
+  const codeDigest = await sha256Hex(code);
+  const prevVersion = wallet.version;
+  const nextVersion = prevVersion + 1;
+  const p = (sql, ...args) => db.prepare(sql).bind(...args);
+  const lotGuards = allocations.map(() =>
+    `EXISTS(SELECT 1 FROM platform_coin_lots WHERE lot_ref=?
+       AND wallet_ref=? AND coin_type='paid_coins' AND available_units>=?
+       AND source_type NOT IN ('giftcard_coins_grant'))`).join(" AND ");
+  const lotGuardArgs = allocations.flatMap((a) => [a.lotRef, wallet.wallet_ref, a.amountUnits]);
+  try {
+    await db.batch([
+      // Guarded purchase insert FIRST (FKs deferrable, targets land
+      // later in this batch): any stale fact nulls the PK and
+      // aborts the whole batch with zero writes.
+      p(`INSERT INTO platform_giftcard_purchases(purchase_ref,buyer_account_id,
+            giftcard_ref,code_ref,offer_ref,offer_version_ref,price_units,
+            coin_type,wallet_ref,operation_ref,idempotency_key_digest,
+            request_digest,status,created_at)
+          SELECT CASE WHEN (${guardSql})
+            AND EXISTS(SELECT 1 FROM platform_accounts
+              WHERE id=? AND status='active')
+            AND EXISTS(SELECT 1 FROM platform_coin_wallets
+              WHERE wallet_ref=? AND account_id=? AND status='active' AND version=?)
+            AND EXISTS(SELECT 1 FROM platform_coin_commerce_offer_versions
+              WHERE offer_ref=? AND offer_version_ref=? AND status='published'
+                AND base_coin_units=?)
+            AND EXISTS(SELECT 1 FROM platform_edge_registered_nodes
+              WHERE node_ref=? AND status='active'
+                AND json_extract(metadata_json,'$.autoIssuance')=1)
+            AND ${lotGuards}
+            THEN ? ELSE NULL END,?,?,?,?,?,?,'paid_coins',?,?,?,?, 'completed',?`,
+        ...guardArgs, accountId, wallet.wallet_ref, accountId, prevVersion,
+        offer.offer_ref, offer.offer_version_ref, priceUnits, node.node_ref,
+        ...lotGuardArgs, purchaseRef, accountId, giftcardRef, codeRef, offer.offer_ref,
+        offer.offer_version_ref, priceUnits, wallet.wallet_ref, operationRef,
+        idempotencyKeyDigest, requestDigest, at),
+      p(`INSERT INTO platform_coin_operation_receipts(operation_ref,wallet_ref,
+            actor_scope,operation_type,idempotency_key_digest,request_digest,
+            status,previous_wallet_version,resulting_wallet_version,
+            resulting_wallet_status,result_ref,safe_result_code,
+            created_at,completed_at)
+          VALUES(?,?,'portal:' || ?,'giftcard_purchase',?,?,'succeeded',?,?,
+            'active',?,'giftcard_purchase_completed',?,?)`,
+        operationRef, wallet.wallet_ref, accountId, idempotencyKeyDigest,
+        requestDigest, prevVersion, nextVersion, purchaseRef, at, at),
+      ...allocations.map((a) => p(
+        `UPDATE platform_coin_lots
+            SET available_units=available_units-?,
+                consumed_units=consumed_units+?, updated_at=?
+          WHERE lot_ref=? AND available_units>=?`,
+        a.amountUnits, a.amountUnits, at, a.lotRef, a.amountUnits)),
+      ...allocations.map((a) => p(
+        `INSERT INTO platform_coin_ledger_entries(entry_ref,operation_ref,
+            wallet_ref,lot_ref,operation,amount_units,hold_ref,order_ref,
+            source_type,source_ref,actor_type,actor_ref,
+            previous_wallet_version,resulting_wallet_version,
+            resulting_wallet_status,occurred_at)
+          VALUES(?,?,?,?, 'giftcard_purchase_debit',?,NULL,?,
+            'giftcard_purchase',?,'account',?,?,?,'active',?)`,
+        "coinentry_" + crypto.randomUUID().replaceAll("-", ""),
+        operationRef, wallet.wallet_ref, a.lotRef, a.amountUnits,
+        purchaseRef, purchaseRef, accountId, prevVersion, nextVersion, at)),
+      p(`UPDATE platform_coin_wallets SET version=?, updated_at=?
+          WHERE wallet_ref=? AND version=?`,
+        nextVersion, at, wallet.wallet_ref, prevVersion),
+      p(`INSERT INTO platform_giftcards(giftcard_ref,kind,audience,title,note,
+            node_id,spec_json,total_codes,max_claims_per_account,
+            claim_start_at,claim_end_at,status,created_by_ref,created_at,
+            published_by_ref,published_at,updated_at,
+            theme_id,theme_version,packaging_id,packaging_version,
+            animation_id,animation_version,effects_id,effects_version,
+            sound_id,sound_version,theme_snapshot_json,theme_locked_at)
+          VALUES(?,'subscription','all',?,'',?,?,1,1,?,?,'active',?,?,?,?,?,
+            ?,?,?,?,?,?,?,?,?,?,?,?)`,
+        giftcardRef, title, node.node_ref, JSON.stringify(spec), at, claimEndAt,
+        accountId, at, accountId, at, at,
+        snapshot.themeId, snapshot.themeVersion,
+        snapshot.packagingId, snapshot.packagingVersion,
+        snapshot.animationId, snapshot.animationVersion,
+        snapshot.effectsId, snapshot.effectsVersion,
+        snapshot.soundId, snapshot.soundVersion,
+        JSON.stringify(snapshot), at),
+      p(`INSERT INTO platform_giftcard_codes(code_ref,giftcard_ref,code_digest,
+            code_prefix,status,created_at)
+          VALUES(?,?,?,?,'unclaimed',?)`,
+        codeRef, giftcardRef, codeDigest, code.slice(0, 6), at),
+      p(`INSERT INTO platform_giftcard_events(event_ref,giftcard_ref,
+            redemption_ref,event_type,actor_type,actor_ref,detail_json,created_at)
+          VALUES(?,?,NULL,'created','account',?,?,?)`,
+        "gfev_" + crypto.randomUUID().replaceAll("-", ""), giftcardRef, accountId,
+        JSON.stringify({ purchaseRef, offerRef: offer.offer_ref, priceUnits }), at),
+      p(`INSERT INTO platform_giftcard_events(event_ref,giftcard_ref,
+            redemption_ref,event_type,actor_type,actor_ref,detail_json,created_at)
+          VALUES(?,?,NULL,'published','account',?,'{}',?)`,
+        "gfev_" + crypto.randomUUID().replaceAll("-", ""), giftcardRef, accountId, at),
+    ]);
+  } catch {
+    // Concurrent replay of the same key: return the winner rotated.
+    const winner = await repo.findPurchaseByIdempotency(accountId, idempotencyKeyDigest)
+      .catch(() => null);
+    if (winner && winner.request_digest === requestDigest
+        && winner.code_status === "unclaimed") {
+      const fresh = randomBase64Url(24);
+      const rotated = await repo.rotatePurchasedCode({
+        purchaseRef: winner.purchase_ref, buyerAccountId: accountId,
+        codeDigest: await sha256Hex(fresh), codePrefix: fresh.slice(0, 6),
+        at, guardSql, guardArgs,
+      }).catch(() => ({ rotated: false }));
+      if (rotated.rotated) {
+        return jsonResponse(200, { purchase: purchaseProjection(winner, fresh, true) },
+          { "idempotency-replayed": "true" });
+      }
+    }
+    return jsonError(409, "giftcard_purchase_conflict",
+      "purchase could not be completed; retry with the same Idempotency-Key");
+  }
+  return jsonResponse(201, {
+    purchase: {
+      purchaseRef, offerRef: offer.offer_ref, title, priceCoins: priceUnits,
+      themeId: snapshot.themeId, status: "unclaimed", claimEndAt,
+      createdAt: at, code, replayed: false,
+    },
+  });
+}
+
+// GET /v1/me/giftcard/my-gifts -- buyer's purchased cards + stats.
+export async function handleMyGifts(request, env, options) {
+  if (request.method !== "GET") return jsonError(405, "method_not_allowed", "method not allowed");
+  const auth = await portalAuth(request, env, options);
+  if (auth.response) return auth.response;
+  const rows = await new GiftcardRepository(env.CONTROL_DB)
+    .listPurchasesByBuyer(auth.accountId, { limit: 50 }).catch(() => null);
+  if (!rows) return jsonError(503, "source_unavailable", "my gifts are unavailable");
+  const nowIso = new Date(nowMsOf(options)).toISOString();
+  const items = rows.map((row) => ({
+    purchaseRef: row.purchase_ref,
+    offerRef: row.offer_ref,
+    title: row.title,
+    priceCoins: row.price_units,
+    themeId: row.theme_id,
+    status: row.code_status === "unclaimed" && nowIso >= row.claim_end_at
+      ? "expired" : row.code_status,
+    claimEndAt: row.claim_end_at,
+    createdAt: row.created_at,
+    claimedAt: row.claimed_at,
+  }));
+  return jsonResponse(200, {
+    items,
+    stats: {
+      sent: items.length,
+      pending: items.filter((i) => i.status === "unclaimed").length,
+      claimed: items.filter((i) => i.status === "claimed").length,
+    },
+  });
+}
+
+// POST /v1/me/giftcard/my-gifts/:purchaseRef/reissue
+export async function handleReissueGiftcard(request, env, options, purchaseRef) {
+  if (request.method !== "POST") return jsonError(405, "method_not_allowed", "method not allowed");
+  if (!/^gfp_[a-f0-9]{32}$/.test(purchaseRef ?? "")) {
+    return jsonError(404, "giftcard_not_found", "purchase not found");
+  }
+  const auth = await portalAuth(request, env, options);
+  if (auth.response) return auth.response;
+  const nowMs = nowMsOf(options);
+  const limited = await rateLimitOr429(env.CONTROL_DB, auth.gate, {
+    scope: "giftcard_purchase:account", subjectRef: auth.accountId,
+    limit: RATE_LIMITS.purchasePerAccountPerMinute, nowMs,
+  });
+  if (limited) return limited;
+  const at = new Date(nowMs).toISOString();
+  const { guardSql, guardArgs } = giftcardGuard(auth.gate);
+  const code = randomBase64Url(24);
+  const rotated = await new GiftcardRepository(env.CONTROL_DB).rotatePurchasedCode({
+    purchaseRef, buyerAccountId: auth.accountId,
+    codeDigest: await sha256Hex(code), codePrefix: code.slice(0, 6),
+    at, guardSql, guardArgs,
+  }).catch(() => ({ rotated: false }));
+  if (!rotated.rotated) {
+    return jsonError(409, "giftcard_purchase_conflict",
+      "card is claimed, expired, or not yours");
+  }
+  const row = await env.CONTROL_DB.prepare(
+    `SELECT p.purchase_ref,p.offer_ref,p.price_units,p.created_at,
+            g.title,g.claim_end_at,g.theme_id,c.status AS code_status
+       FROM platform_giftcard_purchases p
+       JOIN platform_giftcards g ON g.giftcard_ref=p.giftcard_ref
+       JOIN platform_giftcard_codes c ON c.code_ref=p.code_ref
+      WHERE p.purchase_ref=? AND p.buyer_account_id=?`,
+  ).bind(purchaseRef, auth.accountId).first();
+  return jsonResponse(200, { purchase: purchaseProjection(row, code, false) });
+}
+
 const GIFT_EMAIL_MESSAGE_PATTERN = /^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]{0,200}$/;
 
 // POST /v1/me/giftcard/gift-email { code, email, message? }
@@ -1032,6 +1407,9 @@ export function isGiftcardPath(pathname) {
   return pathname === "/v1/giftcard/preview"
     || pathname === "/v1/me/giftcard/redeem"
     || pathname === "/v1/me/giftcard/gift-email"
+    || pathname === "/v1/me/giftcard/purchase"
+    || pathname === "/v1/me/giftcard/my-gifts"
+    || /^\/v1\/me\/giftcard\/my-gifts\/[^/]+\/reissue$/.test(pathname)
     || pathname === "/v1/admin/giftcards"
     || pathname.startsWith("/v1/admin/giftcards/");
 }
@@ -1047,6 +1425,14 @@ export async function handleGiftcardRequest(request, env, options) {
   if (pathname === "/v1/me/giftcard/gift-email") {
     return handleGiftEmailGiftcard(request, env, options);
   }
+  if (pathname === "/v1/me/giftcard/purchase") {
+    return handlePurchaseGiftcard(request, env, options);
+  }
+  if (pathname === "/v1/me/giftcard/my-gifts") {
+    return handleMyGifts(request, env, options);
+  }
+  const reissue = /^\/v1\/me\/giftcard\/my-gifts\/([^/]+)\/reissue$/.exec(pathname);
+  if (reissue) return handleReissueGiftcard(request, env, options, reissue[1]);
   if (pathname === "/v1/admin/giftcards") {
     if (request.method === "POST") return handleCreateGiftcard(request, env, options);
     if (request.method === "GET") return handleListGiftcards(request, env, options);

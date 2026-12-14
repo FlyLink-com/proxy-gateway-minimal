@@ -300,6 +300,12 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
   "/api/write/v1/me/giftcard/gift-email": Object.freeze({
     workerPath: "/v1/me/giftcard/gift-email", kind: "user_write", method: "POST",
   }),
+  "/api/write/v1/me/giftcard/purchase": Object.freeze({
+    workerPath: "/v1/me/giftcard/purchase", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/giftcard/my-gifts": Object.freeze({
+    workerPath: "/v1/me/giftcard/my-gifts", kind: "user_write", method: "GET",
+  }),
   "/api/write/v1/giftcard/preview": Object.freeze({
     workerPath: "/v1/giftcard/preview", kind: "giftcard_preview", method: "POST",
   }),
@@ -371,6 +377,13 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
   if (search !== "") return null;
   if (Object.hasOwn(RELAY_MONEY_ROUTES, pathname)) {
     return RELAY_MONEY_ROUTES[pathname];
+  }
+  const reissue = /^\/api\/write\/v1\/me\/giftcard\/my-gifts\/(gfp_[a-f0-9]{32})\/reissue$/.exec(pathname);
+  if (reissue) {
+    return Object.freeze({
+      workerPath: `/v1/me/giftcard/my-gifts/${reissue[1]}/reissue`,
+      kind: "user_write", method: "POST",
+    });
   }
   const touch = REFERRAL_TOUCH_PATH.exec(pathname);
   if (touch) {
