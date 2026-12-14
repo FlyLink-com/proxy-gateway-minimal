@@ -81,6 +81,7 @@ import {
 } from "./admin-writer-authority-routes.mjs";
 import { handleSupportRequest, isSupportPath } from "./support-routes.mjs";
 import { handleGiftcardRequest, isGiftcardPath } from "./giftcard-routes.mjs";
+import { handleTelegramRequest, isTelegramPath } from "./telegram-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -358,6 +359,13 @@ export default {
       // money gate inside the handlers; mounting deploys nothing.
       if (isGiftcardPath(pathname)) {
         return await handleGiftcardRequest(request, env, undefined);
+      }
+      // Telegram Admin chat (2026-12-14): webhook ingest behind the
+      // secret-token header + Admin read-only conversation/message
+      // lists behind support.tickets.read. No send path is mounted.
+      if (isTelegramPath(pathname)) {
+        const handled = await handleTelegramRequest(request, env, undefined);
+        if (handled) return handled;
       }
       // Worker fencing (batch 3): the global authority transition
       // route. Admin face only, behind fresh-MFA Admin auth + the
