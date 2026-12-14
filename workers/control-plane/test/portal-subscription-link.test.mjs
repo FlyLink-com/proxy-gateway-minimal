@@ -492,7 +492,15 @@ for (const [name, mutate, expected] of [
     assert.equal(sync.status, 200, await sync.clone().text());
     const payload = await sync.json();
     assert.equal(payload.items.length, expected);
-    assert.deepEqual(payload.completeness["channel-vultr-a-tuic"],
-      { total: 1, eligible: expected });
+    const { createHash } = await import("node:crypto");
+    const credHash = createHash("sha256").update("cred1", "utf8")
+      .digest("hex");
+    assert.deepEqual(payload.completeness["channel-vultr-a-tuic"], {
+      total: 1, eligible: expected,
+      excludedRefHashes: expected ? [] : [credHash],
+      // Synthetic protected material is undecryptable, so no uuid
+      // hash is emitted (tuic guard stays closed for that orphan).
+      excludedUuidHashes: [],
+    });
   });
 }

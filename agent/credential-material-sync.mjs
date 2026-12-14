@@ -109,31 +109,46 @@ function yamlUnscalar(value) {
 // refuse when orphans are the majority of entries (the material set
 // is probably not the node's truth). Returns removals to apply.
 // Entitlement filtering legitimately shrinks the material set to a
-// minority of runtime entries; the Worker's per-channel
-// total/eligible counts prove arithmetically that the set is
-// complete (every runtime entry is an eligible material or an
-// excluded credential) rather than partial data. Only then may the
-// majority refusal lift. The empty-set guard always applies.
-function completeSetProof(proof, entries, materialCount) {
-  return Boolean(proof) && materialCount > 0
-    && Number(proof.eligible) === materialCount
-    && Number(proof.total) >= entries;
+// minority of runtime entries. Counts alone cannot prove the set
+// is complete: an unknown runtime entry (no credential row at all)
+// could hide behind a coincidentally large total. The Worker
+// therefore also sends identity hashes of every excluded credential
+// on the channel (excludedRefHashes by credentialRef,
+// excludedUuidHashes by lowercase material uuid); the majority
+// refusal lifts only when EVERY orphan pending deletion is covered
+// by that excluded set, i.e. each orphan is a known credential the
+// entitlement filter deliberately omitted. A proof without the
+// identity set (older Worker) never lifts the guard. The empty-set
+// guard always applies.
+function identityHash(key) {
+  return createHash("sha256").update(String(key), "utf8").digest("hex");
 }
 
-function orphanRemovals(entries, orphans, materialCount, proof) {
+function completeSetProof(proof, entries, materialCount, orphanKeys, hashField) {
+  if (!proof || materialCount <= 0
+      || Number(proof.eligible) !== materialCount
+      || !(Number(proof.total) >= entries)) return false;
+  const excluded = proof[hashField];
+  if (!Array.isArray(excluded)) return false;
+  const covered = new Set(excluded);
+  return orphanKeys.every((key) => typeof key === "string" && key.length > 0
+    && covered.has(identityHash(key)));
+}
+
+function orphanRemovals(entries, orphans, materialCount, proof, orphanKeys, hashField) {
   if (!materialCount || !orphans) return 0;
   if (entries >= 10 && orphans * 2 > entries
-      && !completeSetProof(proof, entries, materialCount)) return 0;
+      && !completeSetProof(proof, entries, materialCount, orphanKeys, hashField)) return 0;
   return orphans;
 }
 
 // Additions are refused under the same partial-data signal that
 // refuses orphan removal (majority-orphan config = material set is
 // probably not the node's truth); empty material adds nothing.
-function additionsAllowed(entries, orphans, materialCount, proof) {
+function additionsAllowed(entries, orphans, materialCount, proof, orphanKeys, hashField) {
   if (!materialCount) return false;
   if (entries >= 10 && orphans * 2 > entries
-      && !completeSetProof(proof, entries, materialCount)) return false;
+      && !completeSetProof(proof, entries, materialCount, orphanKeys, hashField)) return false;
   return true;
 }
 
@@ -143,6 +158,7 @@ export function syncHysteria(text, byRef, proof) {
   let changed = 0;
   let entries = 0;
   let orphans = 0;
+  const orphanKeys = [];
   let inUserpass = false;
   let insertAt = -1;
   let indent = "    ";
@@ -166,16 +182,18 @@ export function syncHysteria(text, byRef, proof) {
     indent = match[1];
     insertAt = index + 1;
     const material = byRef.get(match[2]);
-    if (!material) { orphans += 1; return null; }
+    if (!material) { orphans += 1; orphanKeys.push(match[2]); return null; }
     if (yamlUnscalar(match[3]) === material.password) return line;
     changed += 1;
     return `${match[1]}${match[2]}: ${yamlScalar(material.password)}`;
   });
-  const removed = orphanRemovals(entries, orphans, byRef.size, proof);
+  const removed = orphanRemovals(entries, orphans, byRef.size, proof,
+    orphanKeys, "excludedRefHashes");
   const out = lines.map((l, i) => (l === null && !removed ? original[i] : l))
     .filter((l) => l !== null);
   let added = 0;
-  if (insertAt >= 0 && additionsAllowed(entries, orphans, byRef.size, proof)) {
+  if (insertAt >= 0 && additionsAllowed(entries, orphans, byRef.size, proof,
+      orphanKeys, "excludedRefHashes")) {
     let at = insertAt;
     for (let i = 0; i < insertAt; i += 1) {
       if (lines[i] === null && removed) at -= 1;
@@ -197,6 +215,7 @@ export function syncTuic(text, byUuid, proof) {
   let changed = 0;
   let entries = 0;
   let orphans = 0;
+  const orphanKeys = [];
   let inUsers = false;
   let insertAt = -1;
   let indent = "      ";
@@ -220,16 +239,20 @@ export function syncTuic(text, byUuid, proof) {
     indent = match[1];
     insertAt = index + 1;
     const material = byUuid.get(match[3].toLowerCase());
-    if (!material) { orphans += 1; return null; }
+    if (!material) {
+      orphans += 1; orphanKeys.push(match[3].toLowerCase()); return null;
+    }
     if (yamlUnscalar(match[4]) === material.password) return line;
     changed += 1;
     return `${match[1]}${match[2]}${match[3]}${match[2]}: ${yamlScalar(material.password)}`;
   });
-  const removed = orphanRemovals(entries, orphans, byUuid.size, proof);
+  const removed = orphanRemovals(entries, orphans, byUuid.size, proof,
+    orphanKeys, "excludedUuidHashes");
   const out = lines.map((l, i) => (l === null && !removed ? original[i] : l))
     .filter((l) => l !== null);
   let added = 0;
-  if (insertAt >= 0 && additionsAllowed(entries, orphans, byUuid.size, proof)) {
+  if (insertAt >= 0 && additionsAllowed(entries, orphans, byUuid.size, proof,
+      orphanKeys, "excludedUuidHashes")) {
     let at = insertAt;
     for (let i = 0; i < insertAt; i += 1) {
       if (lines[i] === null && removed) at -= 1;
@@ -251,20 +274,37 @@ export function syncXray(text, byRef, proof) {
   let changed = 0;
   let entries = 0;
   let orphans = 0;
+  const orphanKeys = [];
   const seen = new Set();
+  // Capture the client template BEFORE orphan removal: when every
+  // existing client is an orphan, reading clients[0] after deletion
+  // loses the flow (xtls-rprx-vision) and any other per-client
+  // fields, and newly added users would authenticate without them.
+  // Prefer a client carrying a flow; strip identity fields.
+  let template = null;
+  for (const inbound of config.inbounds || []) {
+    for (const client of inbound?.settings?.clients || []) {
+      if (!client || typeof client !== "object") continue;
+      if (!template || (client.flow && !template.flow)) {
+        const { id: _id, email: _email, ...rest } = client;
+        template = rest;
+      }
+    }
+  }
   for (const inbound of config.inbounds || []) {
     for (const client of inbound?.settings?.clients || []) {
       entries += 1;
       seen.add(client.email);
       const material = byRef.get(client.email);
-      if (!material) { orphans += 1; continue; }
+      if (!material) { orphans += 1; orphanKeys.push(client.email); continue; }
       if (client.id !== material.uuid) {
         client.id = material.uuid;
         changed += 1;
       }
     }
   }
-  const removed = orphanRemovals(entries, orphans, byRef.size, proof);
+  const removed = orphanRemovals(entries, orphans, byRef.size, proof,
+    orphanKeys, "excludedRefHashes");
   if (removed) {
     for (const inbound of config.inbounds || []) {
       if (inbound?.settings?.clients) {
@@ -274,14 +314,19 @@ export function syncXray(text, byRef, proof) {
     }
   }
   let added = 0;
-  if (additionsAllowed(entries, orphans, byRef.size, proof)) {
+  if (additionsAllowed(entries, orphans, byRef.size, proof,
+      orphanKeys, "excludedRefHashes")) {
     const target = (config.inbounds || [])
       .find((inbound) => Array.isArray(inbound?.settings?.clients));
     if (target) {
-      const template = target.settings.clients[0] || {};
+      // No pre-existing client to template from (fresh config): this
+      // channel is vless-reality, whose clients require the vision
+      // flow; build the complete client explicitly.
+      const base = template && Object.keys(template).length > 0
+        ? template : { flow: "xtls-rprx-vision" };
       for (const [ref, material] of byRef) {
         if (seen.has(ref)) continue;
-        target.settings.clients.push({ ...template, id: material.uuid, email: ref });
+        target.settings.clients.push({ ...base, id: material.uuid, email: ref });
         added += 1;
       }
     }
