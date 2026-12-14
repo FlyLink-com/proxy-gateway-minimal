@@ -129,7 +129,7 @@ export function resolveGiftcardEmailProvider(env, fetchImpl) {
   }
   const doFetch = typeof fetchImpl === "function" ? fetchImpl : fetch;
   return Object.freeze({
-    async send({ to, subject, text, html }) {
+    async send({ to, subject, text, html, idempotencyKey }) {
       let response;
       try {
         response = await doFetch(RESEND_ENDPOINT, {
@@ -137,6 +137,11 @@ export function resolveGiftcardEmailProvider(env, fetchImpl) {
           headers: {
             authorization: `Bearer ${apiKey.trim()}`,
             "content-type": "application/json",
+            // Provider-side dedupe: a client retry with the same
+            // Idempotency-Key (response lost after the provider
+            // accepted) must not deliver a second mail.
+            ...(typeof idempotencyKey === "string" && idempotencyKey
+              ? { "idempotency-key": idempotencyKey } : {}),
           },
           body: JSON.stringify({ from: from.trim(), to: [to], subject, text, html }),
           signal: AbortSignal.timeout(SEND_TIMEOUT_MS),

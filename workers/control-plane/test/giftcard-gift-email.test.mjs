@@ -72,8 +72,8 @@ function fixtureFetch() {
 const opts = (extra = {}) => ({
   fetcher: fixtureFetch(), nowSeconds: NOW_S, nowMs: NOW_MS, now: NOW_MS, ...extra,
 });
-function req(path, { method = "POST", jwt = null, body = undefined } = {}) {
-  const headers = { "content-type": "application/json" };
+function req(path, { method = "POST", jwt = null, body = undefined, headers: extra = {} } = {}) {
+  const headers = { "content-type": "application/json", ...extra };
   if (jwt) headers.authorization = `Bearer ${jwt}`;
   return new Request(`https://worker.test${path}`, {
     method, headers,
@@ -346,6 +346,28 @@ test("per-account rate limit: 5 attempts per minute, then 429", async () => {
     { code: codes[5], email: "friend@example.com" }, { options: later });
   assert.equal(sixth.status, 429, sixth.text);
   assert.equal(mock.seen.length, 0);
+});
+
+test("idempotency key forwards to the provider for dedupe; malformed does not", async () => {
+  const mock = mockProvider();
+  const options = atMinute(30, { emailFetchImpl: mock.fetchImpl });
+  const res = await call(handleGiftEmailGiftcard,
+    req("/v1/me/giftcard/gift-email", {
+      jwt: portalToken(SUB_USER),
+      body: { code: codes[5], email: "friend@example.com" },
+      headers: { "idempotency-key": "giftcard-synthetic-key-0001" },
+    }), mailEnv(), options);
+  assert.equal(res.status, 200, res.text);
+  assert.equal(mock.seen[0].init.headers["idempotency-key"],
+    "giftcard-synthetic-key-0001");
+  const bad = await call(handleGiftEmailGiftcard,
+    req("/v1/me/giftcard/gift-email", {
+      jwt: portalToken(SUB_USER),
+      body: { code: codes[5], email: "friend@example.com" },
+      headers: { "idempotency-key": "bad key with spaces!!" },
+    }), mailEnv(), atMinute(31, { emailFetchImpl: mock.fetchImpl }));
+  assert.equal(bad.status, 200, bad.text);
+  assert.equal(mock.seen[1].init.headers["idempotency-key"], undefined);
 });
 
 test("email builder: subscription face and claim-origin override", () => {

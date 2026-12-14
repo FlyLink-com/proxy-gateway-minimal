@@ -1009,9 +1009,18 @@ export async function handleGiftEmailGiftcard(request, env, options) {
   });
   if (limitedCode) return limitedCode;
   const mail = buildGiftcardGiftEmail({ env, code, preview, message });
+  // Idempotency: the BFF requires and forwards an Idempotency-Key;
+  // pass a well-formed one to the provider so a retry after a lost
+  // response dedupes instead of delivering twice. Malformed/absent
+  // keys simply send without provider dedupe (rate limits still
+  // bound repeats); no send record is stored either way.
+  const idempotencyKey = request.headers.get("idempotency-key");
   try {
     await provider.send({
       to: email, subject: mail.subject, text: mail.text, html: mail.html,
+      idempotencyKey: typeof idempotencyKey === "string"
+        && /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(idempotencyKey)
+        ? idempotencyKey : undefined,
     });
   } catch {
     return jsonError(502, "email_send_failed", "gift email could not be sent");
