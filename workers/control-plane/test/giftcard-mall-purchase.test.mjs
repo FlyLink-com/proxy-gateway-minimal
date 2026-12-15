@@ -4,11 +4,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
-import { createWorker } from "./helpers.mjs";
+import { createWorker, splitMigrationStatements } from "./helpers.mjs";
+import { readFile } from "node:fs/promises";
 import {
   handlePurchaseGiftcard, handleMyGifts, handleReissueGiftcard,
   handleRedeemGiftcard, handlePreviewGiftcard, isGiftcardPath,
 } from "../src/giftcard-routes.mjs";
+import { handleAdminBackend } from "../src/admin-backend-routes.mjs";
 
 globalThis.crypto ??= webcrypto;
 const NOW_MS = Date.UTC(2026, 11, 14, 12, 0, 0);
@@ -199,4 +201,147 @@ test("reissue rotates unclaimed card; claimed card refused", async () => {
     req(`/v1/me/giftcard/my-gifts/${second.json.purchase.purchaseRef}/reissue`, { body: {} }),
     as("acct-friend"), second.json.purchase.purchaseRef);
   assert.equal(stranger.status, 409);
+});
+
+// Sweep P1-1 (2026-12-15): guard failure must abort the whole batch.
+// Simulate a concurrent spend draining the selected paid lot between
+// the handler's balance read and its batch: the purchase must 409
+// with zero writes (no card, no ledger, no receipt, wallet version
+// untouched) instead of issuing an unpaid card with NULL ref.
+test("concurrent lot drain aborts purchase with zero writes", async () => {
+  // Downgrade purchases to the exact 0030 shape (purchase_ref TEXT
+  // PRIMARY KEY, no NOT NULL) so this proves the CODE guard aborts
+  // even before migration 0031 lands; 0031 is re-applied after.
+  const downgrade = [
+    "ALTER TABLE platform_giftcard_purchases RENAME TO platform_giftcard_purchases_0031",
+    `CREATE TABLE platform_giftcard_purchases (
+       purchase_ref TEXT PRIMARY KEY,
+       buyer_account_id TEXT NOT NULL REFERENCES platform_accounts(id),
+       giftcard_ref TEXT NOT NULL UNIQUE REFERENCES platform_giftcards(giftcard_ref) DEFERRABLE INITIALLY DEFERRED,
+       code_ref TEXT NOT NULL UNIQUE REFERENCES platform_giftcard_codes(code_ref) DEFERRABLE INITIALLY DEFERRED,
+       offer_ref TEXT NOT NULL, offer_version_ref TEXT NOT NULL,
+       price_units INTEGER NOT NULL CHECK (typeof(price_units) = 'integer' AND price_units > 0),
+       coin_type TEXT NOT NULL CHECK (coin_type = 'paid_coins'),
+       wallet_ref TEXT NOT NULL REFERENCES platform_coin_wallets(wallet_ref),
+       operation_ref TEXT NOT NULL UNIQUE REFERENCES platform_coin_operation_receipts(operation_ref) DEFERRABLE INITIALLY DEFERRED,
+       idempotency_key_digest TEXT NOT NULL, request_digest TEXT NOT NULL,
+       status TEXT NOT NULL CHECK (status = 'completed'),
+       created_at TEXT NOT NULL,
+       UNIQUE (buyer_account_id, idempotency_key_digest))`,
+    `INSERT INTO platform_giftcard_purchases SELECT * FROM platform_giftcard_purchases_0031`,
+    "DROP TABLE platform_giftcard_purchases_0031",
+    `CREATE INDEX platform_giftcard_purchases_buyer_idx
+       ON platform_giftcard_purchases(buyer_account_id, created_at DESC, purchase_ref DESC)`,
+    `CREATE TRIGGER platform_giftcard_purchases_update_guard
+       BEFORE UPDATE ON platform_giftcard_purchases
+       BEGIN SELECT RAISE(ABORT, 'giftcard_purchase_update_denied'); END`,
+    `CREATE TRIGGER platform_giftcard_purchases_delete_guard
+       BEFORE DELETE ON platform_giftcard_purchases
+       BEGIN SELECT RAISE(ABORT, 'giftcard_purchase_delete_denied'); END`,
+  ];
+  await db.batch(downgrade.map((sql) => db.prepare(sql)));
+  await seedAccount("acct-race", [
+    { type: "paid_coins", units: 20, source: "recharge" },
+  ]);
+  const counts = async () => {
+    const row = await db.prepare(
+      `SELECT
+        (SELECT count(*) FROM platform_giftcard_purchases
+          WHERE buyer_account_id='acct-race') AS purchases,
+        (SELECT count(*) FROM platform_coin_ledger_entries
+          WHERE wallet_ref='wallet-acct-race') AS ledger,
+        (SELECT count(*) FROM platform_coin_operation_receipts
+          WHERE wallet_ref='wallet-acct-race'
+            AND operation_type='giftcard_purchase') AS receipts,
+        (SELECT count(*) FROM platform_giftcards
+          WHERE created_by_ref='acct-race') AS cards,
+        (SELECT version FROM platform_coin_wallets
+          WHERE account_id='acct-race') AS version`).first();
+    return row;
+  };
+  assert.deepEqual(await counts(),
+    { purchases: 0, ledger: 0, receipts: 0, cards: 0, version: 0 });
+  let drained = false;
+  const racingDb = {
+    prepare: (sql) => db.prepare(sql),
+    batch: async (statements) => {
+      if (!drained) {
+        drained = true;
+        // Concurrent consumer takes the whole lot first.
+        await db.prepare(
+          `UPDATE platform_coin_lots
+              SET available_units=0, consumed_units=20
+            WHERE lot_ref='lot-acct-race-0'`).run();
+      }
+      return db.batch(statements);
+    },
+  };
+  const res = await handlePurchaseGiftcard(
+    req("/v1/me/giftcard/purchase", {
+      body: { offerRef: "offer_plan_30d_50gb_monthly", themeId: "black-gold" },
+      key: "buy-key-race-1",
+    }),
+    { ...env, CONTROL_DB: racingDb }, as("acct-race"));
+  assert.equal(res.status, 409, await res.clone().text());
+  assert.deepEqual(await counts(),
+    { purchases: 0, ledger: 0, receipts: 0, cards: 0, version: 0 });
+  const nullRefs = await db.prepare(
+    "SELECT count(*) AS n FROM platform_giftcard_purchases WHERE purchase_ref IS NULL",
+  ).first();
+  assert.equal(nullRefs.n, 0);
+  // Re-apply 0031: restores NOT NULL and proves the migration copies
+  // existing purchases intact.
+  const before = await db.prepare(
+    "SELECT count(*) AS n FROM platform_giftcard_purchases").first();
+  const sql0031 = await readFile(
+    new URL("../migrations/0031_giftcard_purchase_ref_not_null.sql", import.meta.url),
+    "utf8");
+  await db.batch(splitMigrationStatements(sql0031).map((sql) => db.prepare(sql)));
+  const after = await db.prepare(
+    "SELECT count(*) AS n FROM platform_giftcard_purchases").first();
+  assert.equal(after.n, before.n);
+  const cols = await db.prepare(
+    "PRAGMA table_info(platform_giftcard_purchases)").all();
+  const refCol = cols.results.find((c) => c.name === "purchase_ref");
+  assert.equal(refCol.notnull, 1);
+  assert.equal(refCol.pk, 1);
+});
+
+// Sweep P1-2 (2026-12-15): giftcard_purchase_debit must be a known
+// ledger category for admin consumers; after a purchase the buyer's
+// admin coins view returns 200 with the correct debit deltas, and
+// the user-commerce ledger lists it as a debit.
+test("admin coins and commerce ledger accept giftcard_purchase_debit", async () => {
+  const actor = {
+    subject: "admin-subject-1", accountRef: "cognito-admin:admin-subject-1",
+    scopes: ["admin"], authTime: Math.floor(NOW_MS / 1000) - 60,
+    expiresAt: Math.floor(NOW_MS / 1000) + 3600,
+  };
+  const options = { now: NOW_MS, sessionValidator: async () => ({ actor }) };
+  const coinsRes = await handleAdminBackend(
+    new Request("https://admin.test/api/admin/platform/user-monitor/accounts/acct-rich/coins"),
+    env, options);
+  const coins = await coinsRes.json();
+  assert.equal(coinsRes.status, 200, JSON.stringify(coins));
+  const debits = coins.entries.filter((e) => e.category === "giftcard_purchase_debit");
+  assert.equal(debits.length, 2);
+  for (const entry of debits) {
+    assert.equal(entry.coinType, "paid_coins");
+    assert.equal(entry.amountUnits, 20);
+    assert.equal(entry.availableDeltaUnits, -20);
+    assert.equal(entry.pendingDeltaUnits, 0);
+    assert.equal(entry.heldDeltaUnits, 0);
+    assert.equal(entry.totalDeltaUnits, -20);
+  }
+  const ledgerRes = await handleAdminBackend(
+    new Request("https://admin.test/api/admin/user-commerce/ledger?accountId=acct-rich&from=2026-12-01&to=2026-12-31"),
+    env, options);
+  const ledger = await ledgerRes.json();
+  assert.equal(ledgerRes.status, 200, JSON.stringify(ledger));
+  const purchases = ledger.entries.filter((e) => e.title === "礼品卡购买");
+  assert.equal(purchases.length, 2);
+  for (const entry of purchases) {
+    assert.equal(entry.direction, "debit");
+    assert.equal(entry.coins, "20");
+  }
 });
