@@ -26,7 +26,8 @@ const LEDGER_OPERATIONS = Object.freeze([
   "available_to_reversed",
   "held_to_consumed",
   "available_to_expired",
-  "held_to_expired"
+  "held_to_expired",
+  "giftcard_purchase_debit"
 ]);
 
 function fail(code) {
@@ -265,6 +266,7 @@ function ledgerTitle(operation, sourceType) {
   }
   if (operation === "pending_to_reversed" || operation === "available_to_reversed") return "奖励划扣";
   if (operation === "held_to_consumed") return "消费扣款";
+  if (operation === "giftcard_purchase_debit") return "礼品卡购买";
   return "过期扣减";
 }
 

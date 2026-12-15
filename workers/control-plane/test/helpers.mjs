@@ -98,6 +98,8 @@ const migrationPaths = [
   fileURLToPath(new URL("../migrations/0029_giftcard_gift_email_slice.sql", import.meta.url)),
   // 0030 Giftcard mall purchase (buyer record, reissue rotation).
   fileURLToPath(new URL("../migrations/0030_giftcard_mall_purchase_slice.sql", import.meta.url)),
+  // 0031 Giftcard purchase guard hardening (purchase_ref NOT NULL).
+  fileURLToPath(new URL("../migrations/0031_giftcard_purchase_ref_not_null.sql", import.meta.url)),
 ];
 
 // Split a migration file into statements the same way applyMigration does.

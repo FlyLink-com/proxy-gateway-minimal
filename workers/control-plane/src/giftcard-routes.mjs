@@ -1143,13 +1143,15 @@ export async function handlePurchaseGiftcard(request, env, options) {
   try {
     await db.batch([
       // Guarded purchase insert FIRST (FKs deferrable, targets land
-      // later in this batch): any stale fact nulls the PK and
-      // aborts the whole batch with zero writes.
+      // later in this batch): any stale fact nulls buyer_account_id
+      // (NOT NULL since 0030, unlike the TEXT PRIMARY KEY which SQLite
+      // allows to be NULL) and aborts the whole batch with zero
+      // writes. Migration 0031 also pins purchase_ref NOT NULL.
       p(`INSERT INTO platform_giftcard_purchases(purchase_ref,buyer_account_id,
             giftcard_ref,code_ref,offer_ref,offer_version_ref,price_units,
             coin_type,wallet_ref,operation_ref,idempotency_key_digest,
             request_digest,status,created_at)
-          SELECT CASE WHEN (${guardSql})
+          SELECT ?, CASE WHEN (${guardSql})
             AND EXISTS(SELECT 1 FROM platform_accounts
               WHERE id=? AND status='active')
             AND EXISTS(SELECT 1 FROM platform_coin_wallets
@@ -1161,10 +1163,11 @@ export async function handlePurchaseGiftcard(request, env, options) {
               WHERE node_ref=? AND status='active'
                 AND json_extract(metadata_json,'$.autoIssuance')=1)
             AND ${lotGuards}
-            THEN ? ELSE NULL END,?,?,?,?,?,?,'paid_coins',?,?,?,?, 'completed',?`,
-        ...guardArgs, accountId, wallet.wallet_ref, accountId, prevVersion,
-        offer.offer_ref, offer.offer_version_ref, priceUnits, node.node_ref,
-        ...lotGuardArgs, purchaseRef, accountId, giftcardRef, codeRef, offer.offer_ref,
+            THEN ? ELSE NULL END,?,?,?,?,?,'paid_coins',?,?,?,?, 'completed',?`,
+        purchaseRef, ...guardArgs, accountId, wallet.wallet_ref, accountId,
+        prevVersion, offer.offer_ref, offer.offer_version_ref, priceUnits,
+        node.node_ref, ...lotGuardArgs, accountId, giftcardRef, codeRef,
+        offer.offer_ref,
         offer.offer_version_ref, priceUnits, wallet.wallet_ref, operationRef,
         idempotencyKeyDigest, requestDigest, at),
       p(`INSERT INTO platform_coin_operation_receipts(operation_ref,wallet_ref,

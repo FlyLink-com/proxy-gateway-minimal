@@ -38,6 +38,7 @@ const LEDGER_CATEGORIES = new Set([
   "credit", "pending_to_reversed", "available_to_reversed",
   "pending_to_available", "available_to_held", "held_to_available",
   "held_to_consumed", "held_to_expired", "available_to_expired",
+  "giftcard_purchase_debit",
 ]);
 const REGISTRATION_SOURCE_SQL = `
   CASE WHEN json_valid(metadata_json)
@@ -650,7 +651,8 @@ function ledgerDeltas(category, amountUnits) {
     case "held_to_available": return [amountUnits, 0, -amountUnits, 0];
     case "held_to_consumed":
     case "held_to_expired": return [0, 0, -amountUnits, -amountUnits];
-    case "available_to_expired": return [-amountUnits, 0, 0, -amountUnits];
+    case "available_to_expired":
+    case "giftcard_purchase_debit": return [-amountUnits, 0, 0, -amountUnits];
     default: return fail(503, "source_unavailable");
   }
 }
@@ -991,6 +993,7 @@ const STORED_TIME = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{3}))?Z$/;
 const COMMERCE_LEDGER_OPERATIONS = [
   "credit", "pending_to_reversed", "available_to_reversed",
   "held_to_consumed", "available_to_expired", "held_to_expired",
+  "giftcard_purchase_debit",
 ];
 
 function daysInMonth(year, month) {
@@ -1129,6 +1132,7 @@ function ledgerTitle(operation, sourceType) {
   }
   if (operation === "pending_to_reversed" || operation === "available_to_reversed") return "奖励划扣";
   if (operation === "held_to_consumed") return "消费扣款";
+  if (operation === "giftcard_purchase_debit") return "礼品卡购买";
   return "过期扣减";
 }
 
