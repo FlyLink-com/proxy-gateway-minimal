@@ -22,6 +22,14 @@ function requiredText(value, field) {
   return normalized;
 }
 
+function safeRef(value, field) {
+  const normalized = requiredText(value, field);
+  if (!SAFE_REF_PATTERN.test(normalized)) {
+    throw readerError("validation_error", `${field} must be a safe reference`);
+  }
+  return normalized;
+}
+
 function isoText(value, field) {
   const raw = requiredText(value, field);
   const date = new Date(raw);
@@ -282,6 +290,7 @@ export function createFileMihomoConnectionDeltaStateStore({ statePath } = {}) {
 export function createMihomoConnectionDeltaUsageReader({
   controllerUrl,
   metricsPath = "/connections",
+  sourceRef,
   controllerSecret,
   credentialRefByRuntimeUser,
   stateStore = createInMemoryMihomoConnectionDeltaStateStore(),
@@ -354,7 +363,7 @@ export function createMihomoConnectionDeltaUsageReader({
     }));
 
     return {
-      sourceRef: "mihomo_connection_delta",
+      sourceRef: text(sourceRef) ? safeRef(sourceRef, "sourceRef") : "mihomo_connection_delta",
       accountingMode: "delta",
       observedAt,
       intervalStartedAt: isoText(previousState.lastObservedAt || since || observedAt, "intervalStartedAt"),

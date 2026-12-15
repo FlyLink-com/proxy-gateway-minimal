@@ -2,7 +2,7 @@ import { types as utilTypes } from "node:util";
 
 import {
   normalizeCoinCommerceOffer
-} from "./coin-commerce-domain.mjs";
+} from "../../../shared/domain/commerce/coin-commerce-domain.mjs";
 import {
   snapshotWalletFirstResourceEffectControlAdapter,
   snapshotWalletFirstResourceEffectRuntimeAdapter

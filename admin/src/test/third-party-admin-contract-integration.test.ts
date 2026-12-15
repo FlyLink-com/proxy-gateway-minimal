@@ -27,7 +27,7 @@ const GENERATE_PUBLIC_DTO = String.raw`
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { createPortalTotpSecretProtector } from "./server/services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "./shared/domain/security/portal-totp-verifier.mjs";
 import { applyThirdPartySubscriptionMigrations, REQUIRED_THIRD_PARTY_SUBSCRIPTION_MIGRATION_ID, REQUIRED_THIRD_PARTY_SUBSCRIPTION_DDL_CHECKSUM } from "./server/services/platform/third-party-subscription-migrations.mjs";
 import { createSqliteThirdPartySubscriptionStore } from "./server/services/platform/third-party-subscription-store.mjs";
 import { decorateThirdPartyServers } from "./server/services/platform/third-party-subscription-render.mjs";

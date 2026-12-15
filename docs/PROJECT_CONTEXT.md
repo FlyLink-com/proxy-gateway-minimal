@@ -1,6 +1,6 @@
 # Project Context
 
-Last updated: 2026-10-12 UTC.
+Last updated: 2026-12-10 UTC.
 
 ```yaml
 document_metadata:
@@ -8,20 +8,28 @@ document_metadata:
   lifecycle: active
   authority_scope: project_context
   superseded_by: null
-  last_verified_at: 2026-10-12
+  last_verified_at: 2026-12-10
   production_authority: false
 ```
 
 > Status:
 > - Type: Active current-state handoff
 > - Risk: C
-> - Source reconciliation cutoff:
->   `master@483f535ee6d90fe222b866591ade19a7776b1d47` (observed 2026-10-11 UTC)
-> - Source/production boundary: #764 reset/collector and preserved #767 guard
->   are recorded BWH overlays; #769 is desktop Portal only. None establishes
->   a whole-master backend deployment. Current runtime alignment was not read
+> - Most recent source cutoff: `master@9e033a4a` (#1071, 2026-12-10).
+>   The earlier full source reconciliation record
+>   `master@eadefd98357a6bb616c5dd54c984ec265695acad` (2026-10-23 UTC) is a
+>   historical snapshot, not current Master.
+> - Source/production boundary (2026-12-10): production control plane is
+>   Cloudflare Worker + D1, including the Admin backend; all frontends
+>   (company site / mobile / web / portal / sub / Admin) are hosted on
+>   Vercel and do not pass through BWH; BWH remains only as a child node
+>   plus a few legacy endpoints; metering is reported by the Agent to
+>   Worker/D1 every 60 seconds. Monthly-card-after-annual-card queueing is
+>   in progress, not yet merged or deployed. Dated BWH overlay records
+>   below (#764/#767/#769/#785/#786) are historical and do not describe
+>   current serving.
 > - Delivery navigation projection:
->   [GCC WebOS — Delivery Project #1](https://github.com/orgs/gccwebos-com/projects/1)
+>   [GCC WebOS — Delivery Project #1](https://github.com/orgs/FlyLink-com/projects/1)
 > - Earlier A3, expiry, source-capability and provider observations retain
 >   their original dates; new PR reads do not refresh their runtime evidence
 > - Production state: Refer to `docs/CURRENT_RELEASE_STATE.md`; this handoff
@@ -37,6 +45,14 @@ This file is the compact entrypoint for continuing
 records under `docs/`, not in this handoff. It does not authorize production,
 provider, DNS, Nginx, systemd, firewall, schema, deploy, promotion, rollback,
 credential, payment, subscription-material, or customer-data actions.
+
+## Scoped continuation (2026-12-10)
+
+Production has cut over to Cloudflare Worker + D1 with Vercel frontends;
+BWH is a child node plus a few legacy endpoints. See
+[CURRENT_RELEASE_STATE.md](CURRENT_RELEASE_STATE.md) for the dated
+2026-12-10 production summary. Older scoped continuations below retain
+their original dates.
 
 ## Scoped continuation (2026-10-12)
 
@@ -59,7 +75,7 @@ Use the repository entry order required by `AGENTS.md` and restated by
 4. `git status --short --branch`
 5. `docs/README.md`
 6. The subsystem README relevant to the task
-7. [GCC WebOS — Delivery Project #1](https://github.com/orgs/gccwebos-com/projects/1) to navigate relevant
+7. [GCC WebOS — Delivery Project #1](https://github.com/orgs/FlyLink-com/projects/1) to navigate relevant
    Issue/PR items, followed by fresh native records
 8. Live GitHub, deployment, or production inventory required by the task risk
 
@@ -125,12 +141,84 @@ Keep these distinctions explicit:
   a migration, a default-off adapter, and a successful artifact run are
   source/build evidence, not deployed runtime state.
 
+## Scoped continuation (2026-10-23)
+
+The newer [source reconciliation](CURRENT_RELEASE_STATE.md#source-reconciliation-2026-10-23)
+advances the source cutoff to `master@eadefd98357a6bb616c5dd54c984ec265695acad`
+and records the merged third-party distribution (#762/#771 and the Admin
+node workspace series), data-pack (#753), usage-ledger
+(#789/#790/#791/#792/#794; #793 is still an open Draft),
+distribution-routing (#796) and Admin user-commerce (#799) source lines,
+plus the current six open Draft PRs. The 2026-10-12 continuation below is
+superseded where it describes third-party subscription work as planning:
+that work landed as source on 2026-10-13 and is not deployed by either
+closeout. This is a GitHub-record reconciliation, not a fresh production
+read; merged source does not establish a whole-master backend deployment.
+Re-read the native PRs before work. The delivery navigation projection now
+points at the renamed FlyLink-com organization. That link update does not
+migrate the pinned read-only Project export contract:
+`project-state/project-v2-contract.json` still fixes `target.owner` and
+`target.repository` to the pre-rename `gccwebos-com` values, and changing
+that checksum-pinned contract is a separate reviewed contract change
+outside this docs-only alignment.
+
+## DDD Context Map (2026-11-11; derived PR classification)
+
+The business spine above remains the stable architecture boundary. The detailed
+bounded-context catalogue, ownership distinctions, context relationships, and
+2026-11-11 PR-to-domain snapshot are maintained in
+[DDD Context Map](project-map/DDD_CONTEXT_MAP.md).
+
+That map is a derived classification, not a second live queue or a service
+decomposition plan. Native GitHub PRs still own current status, exact HEAD,
+reviews, and checks; source contracts and code own implemented behavior. Its
+PR snapshot does not refresh the source/production cutoffs or runtime evidence
+recorded elsewhere in this handoff.
+
+## Approved Cloudflare Control-Plane Target (2026-11-04; not deployed)
+
+The owner approved the target direction for Cloudflare Workers to host the
+control-plane API and one Cloudflare D1 database to become the authoritative
+business-control store after separately gated implementation and migration.
+
+Target responsibility split:
+
+- Cloudflare Worker: authenticated Admin / User Portal / client control-plane
+  API, domain services, authorization, safe audit, and the asynchronous D1
+  repository layer.
+- One D1 database: first target is the existing shared `control.sqlite`
+  boundary; domains that currently share this database remain in one
+  transactional control store.
+- BWH and edge nodes: data-plane agent, protocol runtimes, protected local
+  runtime material, config-test/apply, node health, and usage collection.
+- BWH agent communication: authenticated outbound polling/receipt protocol;
+  no direct D1 access, no D1 credentials on nodes, and no public Admin surface
+  on a data-plane node.
+
+This is an approved target, not current runtime state. The source cutoff still
+uses Node/Express, synchronous `better-sqlite3`, and SQLite. The root
+`wrangler.jsonc` remains static-assets-only; no Worker API, D1 binding, remote
+D1 resource, or production route has been created by this decision.
+
+The initial D1 scope is one database matching the shared `control.sqlite`
+path. `subscriptions.sqlite` and the optional third-party subscription store
+remain outside the first cutover until their ownership and API dependencies
+are explicitly resolved. Raw edge credential material remains in protected
+BWH custody and is never migrated into D1.
+
+No dual writes are permitted. SQLite remains authoritative until an exact
+Risk A migration and cutover gate is completed. Remote Cloudflare resources,
+secrets, routes, DNS, production data inventory, schema/data migration, and
+production cutover each require their own approval. See
+`docs/CLOUDFLARE_D1_DATABASE_EVALUATION.md` and
+`docs/CLOUDFLARE_PUBLIC_SITE_CI.md`.
+
 ## Repository And Delivery Index
 
-Repository: `gccwebos-com/proxy-gateway-minimal`
+Repository: `FlyLink-com/proxy-gateway-minimal`
 
-The source cutoff inspected for this docs-only alignment is
-`master@483f535ee6d90fe222b866591ade19a7776b1d47`. Resolve the live `master`
+The source cutoff inspected for the 2026-10-23 docs-only alignment is
+`master@eadefd98357a6bb616c5dd54c984ec265695acad`. Resolve the live `master`
 SHA before a later source decision. The
 [2026-10-11 reconciliation](CURRENT_RELEASE_STATE.md#source-and-deployment-reconciliation-2026-10-11)
 records exact-source validation, dated deployment composition, open Drafts and
@@ -148,7 +236,7 @@ were Draft at that cutoff. Client repositories were not refreshed by this
 Company-site publication is separate: the recorded BWH cutover retained the
 existing company apex/www site and did not deploy a new site build.
 
-Use [GCC WebOS — Delivery Project #1](https://github.com/orgs/gccwebos-com/projects/1)
+Use [GCC WebOS — Delivery Project #1](https://github.com/orgs/FlyLink-com/projects/1)
 only to navigate mutable Issue/PR, status, lane and risk projections. Resolve
 scope, sequencing and completion from fresh native records and exact-SHA checks.
 `project-state/*.json` remains dated compatibility input, not a parallel task
@@ -392,7 +480,7 @@ Use these entrypoints:
 - `docs/ACCOUNT_RESOURCE_AUTHORITY_LIFECYCLE.md`: exact resource-authority and
   Quote-provenance lifecycle
 - `docs/TRAFFIC_ACCOUNTING_QUOTA_GATEWAY_PLAN.md`: traffic usage evidence plan
-- [GCC WebOS — Delivery Project #1](https://github.com/orgs/gccwebos-com/projects/1): mutable navigation projection
+- [GCC WebOS — Delivery Project #1](https://github.com/orgs/FlyLink-com/projects/1): mutable navigation projection
 - `docs/GITHUB_ISSUE_PR_WORKFLOW.md`: Issue, PR, and Project authority boundaries
 - `docs/production-replacement-records/`: dated production execution evidence
 - `docs/archive/`: superseded plans and historical context

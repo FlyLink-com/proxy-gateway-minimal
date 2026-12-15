@@ -2,7 +2,7 @@ import { normalizeNode } from "./node-registry.mjs";
 import {
   PER_ORDER_CREDENTIAL_MODE,
   SHARED_NODE_MODE
-} from "./validation.mjs";
+} from "../../../shared/domain/subscription/validation.mjs";
 
 const CONSERVATIVE_STABLE_PROTOCOLS = new Set(["vless"]);
 const UDP_QUIC_STYLE_PROTOCOLS = new Set(["tuic", "hysteria2", "h3", "http3", "http-3", "quic"]);

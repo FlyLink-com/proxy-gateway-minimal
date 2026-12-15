@@ -7,7 +7,7 @@ import { buildCredentialReconciliationApplyPlan } from "../services/edge/credent
 import {
   createXrayVlessRealityExplicitRestartAdapter,
   createXrayVlessRealityHostRuntimeAdapter
-} from "../services/edge/xray-vless-reality-runtime-adapter.mjs";
+} from "../../shared/edge-node/xray-vless-reality-runtime-adapter.mjs";
 
 const CHANNEL = "channel-synthetic-vless-reality";
 const CREDENTIAL_A = "edgecred_synthetic_a";

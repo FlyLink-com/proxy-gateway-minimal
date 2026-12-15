@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { createApp } from "../app.mjs";
-import { createEdgeCredentialMaterialStore } from "../services/edge/credential-material-store.mjs";
+import { createEdgeCredentialMaterialStore } from "../../shared/edge-node/credential-material-store.mjs";
 import { createOrderEdgeCredentialIssuer } from "../services/edge/order-credential-issuer.mjs";
 import { createPortalAccessRequestService } from "../services/platform/portal-access-requests.mjs";
 import { listen } from "./helpers/listen.mjs";

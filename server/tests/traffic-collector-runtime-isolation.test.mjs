@@ -82,7 +82,7 @@ for (const [label, flags] of [
         }
       });
       assert.equal(code, 0, errors);
-      assert.equal(JSON.parse(output).collectorCount, 2);
+      assert.equal(JSON.parse(output).collectorCount, 1); // owned hy2 only; SGP destroyed
       assert.notEqual(runtimeEnv, env);
       assert.deepEqual(env, original);
       assert.equal(readerCalls, 0);

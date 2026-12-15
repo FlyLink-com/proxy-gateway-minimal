@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { maskEmail } from "./email-masking.mjs";
 import {
   TRIAL_DURATION_DAYS,
   TRIAL_TRAFFIC_LIMIT_BYTES
@@ -119,13 +120,16 @@ function safeRegistrationSummary({
 }) {
   const summary = {
     action: "portal_registration_created",
-    userRef,
+    // Display only: the registration response shows the masked email, never
+    // the raw address. The raw email stays in storage (E-01) and is used for
+    // login resolution inside the server only.
+    userRef: maskEmail(userRef),
     status: "registered",
     planIntent,
     nextAction: "enter_user_panel",
     safety: {
       noSubscriptionUrl: true,
-      emailReturnedToAccountOwner: true,
+      maskedEmailReturnedToAccountOwner: true,
       noInternalAccountIdReturned: true,
       rawPasswordReturned: false,
       rawEntryTokenVisibleOnce: false,
@@ -169,6 +173,7 @@ export function createPortalRegistrationService(options = {}) {
   const welcomeCoinGrantRefFactory = options.welcomeCoinGrantRefFactory
     || (() => defaultRef("welcome_grant"));
   const registrationWelcomeCoinsEnabled = options.registrationWelcomeCoinsEnabled === true;
+  const registrationDisabled = options.registrationDisabled === true;
   const registrationWelcomeCoinsCanaryEmailEligibilityReader =
     options.registrationWelcomeCoinsCanaryEmailEligibilityReader;
   const registrationRiskWindowMs = options.registrationRiskWindowMs ?? DEFAULT_REGISTRATION_RISK_WINDOW_MS;
@@ -276,6 +281,9 @@ export function createPortalRegistrationService(options = {}) {
   }
 
   function submitRegistration(input = {}, serverContext = {}) {
+    if (registrationDisabled) {
+      throw registrationError("registration_disabled", "registration is disabled");
+    }
     const now = isoNow(nowFn);
     const email = normalizeEmail(input.email);
     const password = normalizePassword(input.password);
@@ -319,6 +327,7 @@ export function createPortalRegistrationService(options = {}) {
           subscriptionLimit: 1,
           loginRef: email,
           displayRef: email,
+          displayEmailMasked: maskEmail(email),
           contactDigest: emailDigest,
           loginDigest: emailDigest,
           displayDigest: digest(displayName),

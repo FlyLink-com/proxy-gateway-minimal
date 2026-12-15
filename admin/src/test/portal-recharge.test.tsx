@@ -193,6 +193,31 @@ describe("Portal recharge client", () => {
     })).resolves.toEqual(alternativeOrder);
   });
 
+  test("accepts the compiled XSD action origin without build config", async () => {
+    const xsdOrder = {
+      ...rechargeOrder("entry_ready"),
+      currency: "CNY",
+      adapterKey: "xsd_v1",
+      paymentMethod: "alipay",
+      providerOrderRef: "xsd_order_default_origin_1",
+      nextAction: {
+        type: "redirect",
+        url: "https://www.xsd8866.com/pay/synthetic-1",
+        expiresAt: "2026-08-01T00:10:00.000Z",
+      },
+    };
+    const fetchFn = vi.fn(async () => new Response(
+      JSON.stringify({ recharge: { order: xsdOrder } }),
+      { status: 201, headers: { "Content-Type": "application/json" } },
+    ));
+    const client = createHttpUserPortalClient({ fetchFn });
+    await expect(client.recharge.createOrder({
+      sessionRef: "session_recharge_1",
+      offerRef: "coins_10",
+      idempotencyKey: "create_xsd_default_origin_1",
+    })).resolves.toEqual(xsdOrder);
+  });
+
   test("fails closed when the Portal build action-origin JSON is invalid", () => {
     expect(() => createHttpUserPortalClient({
       rechargeTrustedActionOriginsJson: "{invalid-json",
@@ -1711,6 +1736,64 @@ describe("Portal recharge interaction", () => {
     }
   });
 
+  test("keeps the Alipay payment entry across settlement polls whose readback omits it", async () => {
+    vi.useFakeTimers();
+    try {
+      const createdOrder: PortalRechargeOrder = {
+        ...rechargeOrder("entry_ready"),
+        adapterKey: "xsd_v1",
+        paymentMethod: "alipay",
+        currency: "CNY",
+        nextAction: {
+          type: "redirect",
+          url: "https://www.xsd8866.com/pay/example",
+          expiresAt: "2026-08-01T00:10:00.000Z",
+        },
+      };
+      // Read projections never carry the transient entry URL.
+      const readbackOrder: PortalRechargeOrder = { ...createdOrder, nextAction: null };
+      const paymentRedirect = vi.fn();
+      const client: PortalRechargeClient = {
+        listOffers: vi.fn(async () => [OFFER]),
+        listOrders: vi.fn(async () => []),
+        createOrder: vi.fn(async () => createdOrder),
+        getOrder: vi.fn(async () => readbackOrder),
+        captureOrder: vi.fn(async () => rechargeOrder("pending")),
+      };
+
+      render(createElement(RechargeHarness, {
+        client,
+        paymentRedirect,
+        refreshWallet: vi.fn(),
+      }));
+
+      await act(async () => { await Promise.resolve(); });
+      fireEvent.click(screen.getByRole("button", { name: "Recharge Coins" }));
+      fireEvent.click(screen.getByRole("button", {
+        name: "Create order and pay for 30 Coins, USD 1.00, option 1",
+      }));
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.getByRole("button", {
+        name: "Pay with Alipay, continue this recharge",
+      })).toBeInTheDocument();
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(4_100); });
+
+      expect(client.getOrder).toHaveBeenCalledTimes(2);
+      expect(paymentRedirect).not.toHaveBeenCalled();
+      // The QR code is gated on the same canPay entry; it must not
+      // vanish (or degrade to "start a new recharge") after polling.
+      expect(screen.getByRole("button", {
+        name: "Pay with Alipay, continue this recharge",
+      })).toBeInTheDocument();
+      expect(screen.queryByRole("button", {
+        name: "Start a new recharge",
+      })).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("stops successful non-terminal settlement polling at the two minute deadline", async () => {
     vi.useFakeTimers();
     try {
@@ -1895,7 +1978,7 @@ describe("Portal recharge interaction", () => {
     }
   });
 
-  test("hands off an unresolved created claim when a redirect becomes ready exactly once", async () => {
+  test("shows the Alipay QR entry in the dialog when a created claim becomes ready, without redirecting", async () => {
     vi.useFakeTimers();
     try {
       const unresolvedOrder: PortalRechargeOrder = {
@@ -1944,17 +2027,10 @@ describe("Portal recharge interaction", () => {
 
       expect(client.createOrder).toHaveBeenCalledTimes(1);
       expect(client.captureOrder).not.toHaveBeenCalled();
-      expect(paymentRedirect).toHaveBeenCalledTimes(1);
-      expect(paymentRedirect).toHaveBeenCalledWith(
-        "https://cashier.example.com/checkout?token=delayed_safe",
-      );
-      expect(JSON.parse(String(window.sessionStorage.getItem(
-        "gccwebos-portal-recharge-return-v1",
-      )))).toEqual({
-        version: 1,
-        orderRef: "payment_order_1",
-        captureIdempotencyKey: expect.stringMatching(/^portal_capture_/),
-      });
+      expect(paymentRedirect).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", {
+        name: "Pay with Alipay, continue this recharge",
+      })).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }

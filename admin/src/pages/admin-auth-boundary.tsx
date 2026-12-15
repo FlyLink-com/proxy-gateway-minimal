@@ -6,378 +6,159 @@ import {
   type ReactNode
 } from "react";
 import {
-  AdminAuthError,
-  createAdminAuthClient,
-  type AdminAuthClient,
-  type AdminAuthErrorCode
-} from "../app/admin-auth-client";
+  AdminCognitoLogin,
+  clearAdminCognitoSession,
+  installAdminAuthFetchInterceptor,
+  restoreAdminCognitoSession,
+  type AdminCognitoStep
+} from "../app/admin-cognito-auth";
 
-const REQUEST_TIMEOUT_MS = 15_000;
-const MAX_TIMEOUT_MS = 2_147_483_647;
-
-type View =
-  | "session"
-  | "login"
-  | "setup"
-  | "challenge"
-  | "ready"
-  | "logout_unconfirmed";
-
-const ERROR_COPY: Record<AdminAuthErrorCode, string> = {
-  session: "登录状态已失效，请重新登录。",
-  permission: "当前账户没有管理权限。",
-  rate_limited: "尝试过于频繁，请稍后再试。",
-  unavailable: "服务暂时不可用，请稍后重试。",
-  invalid: "请求无效，请检查输入后重试。",
-  network: "网络异常，请检查连接后重试。"
-};
-
-function safeErrorCopy(error: unknown): string {
-  if (error instanceof AdminAuthError) {
-    return ERROR_COPY[error.code];
-  }
-  if (error instanceof DOMException && error.name === "AbortError") {
-    return ERROR_COPY.network;
-  }
-  return ERROR_COPY.invalid;
-}
-
-function delayUntil(iso: string): number {
-  const at = Date.parse(iso);
-  if (!Number.isFinite(at)) {
-    return 0;
-  }
-  return Math.max(0, Math.min(at - Date.now(), MAX_TIMEOUT_MS));
-}
+// Admin login goes through the AWS identity cloud
+// (flylink-cognito-admin-prod): email + password (SRP), first login
+// sets a new password from the invitation temporary password and
+// enrolls an authenticator app (TOTP), later logins enter the TOTP
+// code. The access token is held in memory and attached to Admin API
+// calls by the fetch interceptor.
+type View = "session" | "login" | "newPassword" | "totpSetup" | "totp" | "ready";
 
 export function AdminAuthBoundary({
-  children,
-  createClient
+  children
 }: {
   children: (controls: { onSessionExpired: () => void }) => ReactNode;
-  createClient?: () => AdminAuthClient;
 }) {
-  const clientRef = useRef<AdminAuthClient | null>(null);
-  if (!clientRef.current) {
-    clientRef.current = (createClient ?? createAdminAuthClient)();
-  }
-  const client = clientRef.current;
-
+  const loginRef = useRef<AdminCognitoLogin | null>(null);
   const [view, setView] = useState<View>("session");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
   const [code, setCode] = useState("");
-  const [challengeRef, setChallengeRef] = useState<string | null>(null);
-  const [challengeExpiresAt, setChallengeExpiresAt] = useState<string | null>(null);
-  const [sessionExpiresAt, setSessionExpiresAt] = useState<string | null>(null);
+  const [secretCode, setSecretCode] = useState("");
   const [errorText, setErrorText] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
 
-  const generationRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
-  const timerRef = useRef<number | null>(null);
-  const busyRef = useRef(false);
-  const mountedRef = useRef(true);
-
-  const clearTimer = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-  }, []);
-
-  const abortPendingRequest = useCallback(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-  }, []);
-
-  const beginRequest = useCallback(() => {
-    abortPendingRequest();
-    generationRef.current += 1;
-    const generation = generationRef.current;
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    return {
-      generation,
-      signal: controller.signal,
-      finish() {
-        window.clearTimeout(timeout);
-        if (abortRef.current === controller) {
-          abortRef.current = null;
-        }
-      }
-    };
-  }, [abortPendingRequest]);
-
-  const invalidateInFlight = useCallback(() => {
-    abortPendingRequest();
-    generationRef.current += 1;
-    busyRef.current = false;
-    setLoading(false);
-  }, [abortPendingRequest]);
-
-  const isCurrent = useCallback((generation: number, signal?: AbortSignal) => {
-    return mountedRef.current && generation === generationRef.current && !signal?.aborted;
-  }, []);
-
-  const clearBusyIfGeneration = useCallback((generation: number) => {
-    if (mountedRef.current && generation === generationRef.current) {
-      busyRef.current = false;
-      setLoading(false);
-    }
-  }, []);
-
-  const resetSecrets = useCallback(() => {
+  const applyStep = useCallback((step: AdminCognitoStep) => {
+    setErrorText(null);
     setPassword("");
+    setNewPassword("");
     setCode("");
-    setChallengeRef(null);
-    setChallengeExpiresAt(null);
+    if (step.kind === "session") {
+      installAdminAuthFetchInterceptor();
+      setExpiresAtMs(step.expiresAtMs);
+      setSecretCode("");
+      setView("ready");
+    } else if (step.kind === "newPassword") {
+      setView("newPassword");
+    } else if (step.kind === "totpSetup") {
+      setSecretCode(step.secretCode);
+      setView("totpSetup");
+    } else {
+      setView("totp");
+    }
   }, []);
 
-  const expireSession = useCallback(() => {
-    clearTimer();
-    invalidateInFlight();
-    setSessionExpiresAt(null);
-    resetSecrets();
-    setErrorText(ERROR_COPY.session);
-    setView("login");
-  }, [clearTimer, invalidateInFlight, resetSecrets]);
+  const fail = useCallback((fallbackView: View) => {
+    setErrorText("登录失败，请检查输入后重试。");
+    setPassword("");
+    setNewPassword("");
+    setCode("");
+    setView(fallbackView);
+  }, []);
 
-  const expireChallenge = useCallback(() => {
-    clearTimer();
-    invalidateInFlight();
-    resetSecrets();
-    setErrorText("验证已过期，请重新登录。");
+  useEffect(() => {
+    let cancelled = false;
+    void restoreAdminCognitoSession().then((step) => {
+      if (cancelled) return;
+      if (step) applyStep(step);
+      else setView("login");
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [applyStep]);
+
+  useEffect(() => {
+    if (view !== "ready" || !expiresAtMs) return;
+    const delay = Math.max(0, Math.min(expiresAtMs - Date.now(), 2_147_483_647));
+    const timer = window.setTimeout(() => {
+      void restoreAdminCognitoSession().then((step) => {
+        if (step) applyStep(step);
+        else {
+          setErrorText("登录状态已失效，请重新登录。");
+          setView("login");
+        }
+      });
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [view, expiresAtMs, applyStep]);
+
+  const run = useCallback(
+    async (action: () => Promise<AdminCognitoStep>, fallbackView: View) => {
+      if (loading) return;
+      setLoading(true);
+      setErrorText(null);
+      try {
+        applyStep(await action());
+      } catch {
+        fail(fallbackView);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [loading, applyStep, fail]
+  );
+
+  const submitLogin = (event: React.FormEvent) => {
+    event.preventDefault();
+    const login = new AdminCognitoLogin();
+    loginRef.current = login;
+    const capturedPassword = password;
+    setPassword("");
+    void run(() => login.start(email, capturedPassword), "login");
+  };
+
+  const submitNewPassword = (event: React.FormEvent) => {
+    event.preventDefault();
+    const login = loginRef.current;
+    if (!login) return;
+    const captured = newPassword;
+    setNewPassword("");
+    void run(() => login.submitNewPassword(captured), "newPassword");
+  };
+
+  const submitTotp = (event: React.FormEvent) => {
+    event.preventDefault();
+    const login = loginRef.current;
+    if (!login) return;
+    const captured = code;
+    setCode("");
+    void run(
+      () => (view === "totpSetup" ? login.submitTotpSetup(captured) : login.submitTotp(captured)),
+      view
+    );
+  };
+
+  const submitLogout = () => {
+    clearAdminCognitoSession();
+    loginRef.current = null;
+    setExpiresAtMs(null);
+    setSecretCode("");
+    setErrorText(null);
     setView("login");
-  }, [clearTimer, invalidateInFlight, resetSecrets]);
+  };
 
   const onSessionExpired = useCallback(() => {
-    expireSession();
-  }, [expireSession]);
-
-  const loadSession = useCallback(async () => {
-    if (busyRef.current) {
-      return;
-    }
-    busyRef.current = true;
-    setLoading(true);
-    setErrorText(null);
-    const req = beginRequest();
-    try {
-      const status = await client.session(req.signal);
-      if (!isCurrent(req.generation, req.signal)) {
-        return;
-      }
-      if (status.authenticated) {
-        setSessionExpiresAt(status.expiresAt);
-        resetSecrets();
-        setView("ready");
-        return;
-      }
-      setSessionExpiresAt(null);
-      if (status.setupRequired) {
-        resetSecrets();
-        setView("setup");
-        return;
-      }
-      resetSecrets();
-      setView("login");
-    } catch (error) {
-      if (!mountedRef.current || req.generation !== generationRef.current) {
-        return;
-      }
-      if (error instanceof AdminAuthError && error.code === "session") {
-        expireSession();
-        return;
-      }
-      setView("session");
-      setErrorText(safeErrorCopy(error));
-    } finally {
-      req.finish();
-      clearBusyIfGeneration(req.generation);
-    }
-  }, [beginRequest, clearBusyIfGeneration, client, expireSession, isCurrent, resetSecrets]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    void loadSession();
-    return () => {
-      mountedRef.current = false;
-      clearTimer();
-      invalidateInFlight();
-    };
-  }, [clearTimer, invalidateInFlight, loadSession]);
-
-  useEffect(() => {
-    clearTimer();
-    if (view === "ready" && sessionExpiresAt) {
-      timerRef.current = window.setTimeout(expireSession, delayUntil(sessionExpiresAt));
-    }
-    if (view === "challenge" && challengeExpiresAt) {
-      timerRef.current = window.setTimeout(expireChallenge, delayUntil(challengeExpiresAt));
-    }
-    return () => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-    };
-  }, [view, sessionExpiresAt, challengeExpiresAt, clearTimer, expireSession, expireChallenge]);
-
-  const submitLogin = useCallback(
-    async (event: React.FormEvent) => {
-      event.preventDefault();
-      if (busyRef.current) {
-        return;
-      }
-      const capturedPassword = password;
-      setPassword("");
-      busyRef.current = true;
-      setLoading(true);
-      setErrorText(null);
-      const req = beginRequest();
-      try {
-        const challenge = await client.login(
-          { password: capturedPassword },
-          req.signal
-        );
-        if (!isCurrent(req.generation, req.signal)) {
-          return;
-        }
-        setChallengeRef(challenge.challengeRef);
-        setChallengeExpiresAt(challenge.expiresAt);
-        setCode("");
-        setView("challenge");
-      } catch (error) {
-        if (!mountedRef.current || req.generation !== generationRef.current) {
-          return;
-        }
-        if (error instanceof AdminAuthError && error.code === "session") {
-          setErrorText("账户或密码不正确。");
-          setView("login");
-          return;
-        }
-        setErrorText(safeErrorCopy(error));
-        setView("login");
-      } finally {
-        req.finish();
-        clearBusyIfGeneration(req.generation);
-      }
-    },
-    [beginRequest, clearBusyIfGeneration, client, isCurrent, password]
-  );
-
-  const submitVerify = useCallback(
-    async (event: React.FormEvent) => {
-      event.preventDefault();
-      if (busyRef.current || !challengeRef) {
-        return;
-      }
-      const capturedCode = code;
-      setCode("");
-      busyRef.current = true;
-      setLoading(true);
-      setErrorText(null);
-      const req = beginRequest();
-      let verified = false;
-      try {
-        await client.verify({ challengeRef, code: capturedCode }, req.signal);
-        verified = true;
-        if (!isCurrent(req.generation, req.signal)) {
-          return;
-        }
-        const status = await client.session(req.signal);
-        if (!isCurrent(req.generation, req.signal)) {
-          return;
-        }
-        if (!status.authenticated) {
-          resetSecrets();
-          setErrorText(ERROR_COPY.session);
-          setView("login");
-          return;
-        }
-        setSessionExpiresAt(status.expiresAt);
-        resetSecrets();
-        setView("ready");
-      } catch (error) {
-        if (!mountedRef.current || req.generation !== generationRef.current) {
-          return;
-        }
-        if (error instanceof AdminAuthError && error.code === "session") {
-          if (verified) {
-            resetSecrets();
-            setErrorText(ERROR_COPY.session);
-            setView("login");
-            return;
-          }
-          setErrorText(ERROR_COPY.invalid);
-          setView("challenge");
-          return;
-        }
-        if (verified) {
-          setChallengeRef(null);
-          setChallengeExpiresAt(null);
-          setCode("");
-          setErrorText(safeErrorCopy(error));
-          setView("session");
-          return;
-        }
-        setErrorText(safeErrorCopy(error));
-        setView("challenge");
-      } finally {
-        req.finish();
-        clearBusyIfGeneration(req.generation);
-      }
-    },
-    [beginRequest, challengeRef, clearBusyIfGeneration, client, code, isCurrent, resetSecrets]
-  );
-
-  const submitLogout = useCallback(async () => {
-    clearTimer();
-    invalidateInFlight();
-    setSessionExpiresAt(null);
-    resetSecrets();
-    setView("logout_unconfirmed");
-    busyRef.current = true;
-    setLoading(true);
-    setErrorText(null);
-    const req = beginRequest();
-    try {
-      await client.logout(req.signal);
-      if (!isCurrent(req.generation, req.signal)) {
-        return;
-      }
-      setView("login");
-    } catch (error) {
-      if (!mountedRef.current || req.generation !== generationRef.current) {
-        return;
-      }
-      if (error instanceof DOMException && error.name === "AbortError") {
-        setErrorText(safeErrorCopy(error));
-      } else {
-        setErrorText("退出未确认，请重试。");
-      }
-      setView("logout_unconfirmed");
-    } finally {
-      req.finish();
-      clearBusyIfGeneration(req.generation);
-    }
-  }, [
-    beginRequest,
-    clearBusyIfGeneration,
-    clearTimer,
-    client,
-    invalidateInFlight,
-    isCurrent,
-    resetSecrets
-  ]);
+    clearAdminCognitoSession();
+    setExpiresAtMs(null);
+    setErrorText("登录状态已失效，请重新登录。");
+    setView("login");
+  }, []);
 
   const renderError = errorText ? (
     <p className="admin-auth-error" role="alert">
       {errorText}
     </p>
   ) : null;
-
   const loadingHint = loading ? <p>正在验证…</p> : null;
 
   return (
@@ -385,7 +166,7 @@ export function AdminAuthBoundary({
       {view === "ready" ? (
         <section className="admin-auth-card">
           <div className="admin-auth-actions">
-            <button type="button" onClick={() => void submitLogout()} disabled={loading}>
+            <button type="button" onClick={submitLogout} disabled={loading}>
               退出登录
             </button>
           </div>
@@ -395,30 +176,26 @@ export function AdminAuthBoundary({
         <section className="admin-auth-card">
           <h1>Admin Console</h1>
           <p>GCC WebOS</p>
-          {view === "setup" ? (
-            <>
-              <p>管理员安全设置尚未完成，公网入口不支持初始化，请联系维护人员通过受限渠道完成。</p>
-              {renderError}
-              <div className="admin-auth-actions">
-                <button type="button" onClick={() => void loadSession()} disabled={loading}>
-                  重试
-                </button>
-              </div>
-            </>
-          ) : null}
           {view === "session" ? (
             <>
               {renderError}
-              {loadingHint}
-              <div className="admin-auth-actions">
-                <button type="button" onClick={() => void loadSession()} disabled={loading}>
-                  重试
-                </button>
-              </div>
+              {loadingHint ?? <p>正在验证…</p>}
             </>
           ) : null}
           {view === "login" ? (
-            <form onSubmit={(event) => void submitLogin(event)}>
+            <form onSubmit={submitLogin}>
+              <div className="admin-auth-field">
+                <label htmlFor="admin-auth-email">邮箱</label>
+                <input
+                  id="admin-auth-email"
+                  name="email"
+                  type="email"
+                  autoComplete="username"
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                  disabled={loading}
+                />
+              </div>
               <div className="admin-auth-field">
                 <label htmlFor="admin-auth-password">密码</label>
                 <input
@@ -440,8 +217,39 @@ export function AdminAuthBoundary({
               </div>
             </form>
           ) : null}
-          {view === "challenge" ? (
-            <form onSubmit={(event) => void submitVerify(event)}>
+          {view === "newPassword" ? (
+            <form onSubmit={submitNewPassword}>
+              <p>首次登录，请设置新密码（至少 12 位，含大小写字母、数字和符号）。</p>
+              <div className="admin-auth-field">
+                <label htmlFor="admin-auth-new-password">新密码</label>
+                <input
+                  id="admin-auth-new-password"
+                  name="newPassword"
+                  type="password"
+                  autoComplete="new-password"
+                  value={newPassword}
+                  onChange={(event) => setNewPassword(event.target.value)}
+                  disabled={loading}
+                />
+              </div>
+              {renderError}
+              {loadingHint}
+              <div className="admin-auth-actions">
+                <button type="submit" disabled={loading}>
+                  设置新密码
+                </button>
+              </div>
+            </form>
+          ) : null}
+          {view === "totpSetup" || view === "totp" ? (
+            <form onSubmit={submitTotp}>
+              {view === "totpSetup" ? (
+                <p>
+                  请在验证器应用中添加此密钥，然后输入 6 位验证码完成绑定：
+                  <br />
+                  <code>{secretCode}</code>
+                </p>
+              ) : null}
               <div className="admin-auth-field">
                 <label htmlFor="admin-auth-code">动态验证码</label>
                 <input
@@ -463,17 +271,6 @@ export function AdminAuthBoundary({
                 </button>
               </div>
             </form>
-          ) : null}
-          {view === "logout_unconfirmed" ? (
-            <>
-              {renderError}
-              {loadingHint}
-              <div className="admin-auth-actions">
-                <button type="button" onClick={() => void submitLogout()} disabled={loading}>
-                  重试
-                </button>
-              </div>
-            </>
           ) : null}
         </section>
       )}

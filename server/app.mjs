@@ -18,6 +18,12 @@ import { networkRoutes } from "./routes/network.mjs";
 import { adminSubscriptionRoutes } from "./routes/admin-subscriptions.mjs";
 import { adminPlatformRoutes } from "./routes/admin-platform.mjs";
 import { adminUserMonitorRoutes } from "./routes/admin-user-monitor.mjs";
+import { adminUserCommerceRoutes } from "./routes/admin-user-commerce.mjs";
+import { adminOrderStatusSummaryRoutes } from "./routes/admin-order-status-summary.mjs";
+import { adminD1FreezeRoutes } from "./routes/admin-d1-freeze.mjs";
+import { adminD1FreezeLocalRoutes } from "./routes/admin-d1-freeze-local.mjs";
+import { adminC1FreezeLocalRoutes } from "./routes/admin-c1-freeze-local.mjs";
+import { adminRechargeConfirmationGrossRoutes } from "./routes/admin-recharge-confirmation-gross.mjs";
 import { adminThirdPartySubscriptionRoutes } from "./routes/admin-third-party-subscriptions.mjs";
 import { adminSubscriptionDistributionRoutes } from "./routes/admin-subscription-distribution.mjs";
 import {
@@ -28,6 +34,8 @@ import {
 import { subscriptionRoutes } from "./routes/subscription.mjs";
 import { publicLeadRoutes } from "./routes/public-leads.mjs";
 import { userPortalRoutes } from "./routes/user-portal.mjs";
+import { createPortalReadProxyHandler, isPortalReadProxyPath } from "./routes/portal-read-proxy.mjs";
+import { createPortalWriteProxyHandler, isPortalWriteProxyPath } from "./routes/portal-write-proxy.mjs";
 import { createPortalBrowserSessionTransport } from "./services/platform/portal-browser-session-transport.mjs";
 import { portalCoinCommerceRoutes } from "./routes/portal-coin-commerce.mjs";
 import { createPortalCoinWalletRouter } from "./routes/portal-coin-wallet.mjs";
@@ -44,17 +52,34 @@ const PAYMENT_CALLBACK_PATHS = Object.freeze([
 ]);
 const ADMIN_CAPABILITY_PROTECTED_PATHS = [
   "/api/admin/overview",
-  "/api/admin/operations/overview"
+  "/api/admin/operations/overview",
+  "/api/admin/operations/dashboard-summary",
+  "/api/admin/operations/order-status-summary",
+  "/api/admin/operations/recharge-confirmation-gross",
+  // Loopback + local-key freeze entry (C1 cutover): authorized by
+  // the route's own guard (freeze-local-auth.mjs), not by a console
+  // token. These paths must be public to the console-token gate, or
+  // a session-less loopback request is 401 before it reaches the
+  // router.
+  "/api/admin/platform/d1-freeze-local",
+  "/api/admin/platform/d1-freeze-local/status",
+  // Loopback + local-key C1 freeze entry (C1 cutover supplement):
+  // same authorization as d1-freeze-local, freezing the Agent row
+  // instead of the global row.
+  "/api/admin/platform/c1-freeze-local",
+  "/api/admin/platform/c1-freeze-local/status"
 ];
 const PORTAL_SUBSCRIPTION_LINK_RESET_PATH = "/api/portal/access-requests/reset-link";
 const USER_PORTAL_PUBLIC_PATHS = [
   "/api/portal/browser-session",
   "/api/portal/browser-session/logout",
+  "/api/portal/ads-consent",
   "/api/portal/human-challenges",
   "/api/portal/registration",
   "/api/portal/registration/email-verification",
   "/api/portal/password/session",
   "/api/portal/password/second-factor",
+  "/api/portal/authority/session",
   "/api/portal/entry/enroll",
   "/api/portal/session",
   "/api/portal/access-requests",
@@ -356,6 +381,32 @@ export function createApp(state, options = {}) {
   app.use(["/api/admin", "/api/admin-auth"], createAdminBrowserBoundary({
     publicEnabled: adminPublicLoginEnabled, origin: state.platform?.adminBrowserOrigin
   }));
+  // Subscription Worker takeover (2026-12-09): when enabled, BWH no
+  // longer renders public /sub/* nor accepts Admin subscription /
+  // third-party / distribution writes; the Worker/D1 is the single
+  // writer and renderer (public traffic reaches it via relay +
+  // nginx). Admin reads stay available for inspection. Default off
+  // keeps every existing deployment byte-identical in behaviour.
+  const subscriptionWorkerTakeover = options.subscriptionWorkerTakeoverEnabled
+    ?? process.env.SUBSCRIPTION_WORKER_TAKEOVER_ENABLED === "true";
+  if (subscriptionWorkerTakeover) {
+    app.use((req, res, next) => {
+      const path = req.path.toLowerCase();
+      const isPublicSubscription = path === "/sub" || path.startsWith("/sub/")
+        || path === "/api/subscription/status";
+      const isAdminSubscriptionWrite = !["GET", "HEAD", "OPTIONS"].includes(req.method)
+        && /^\/api\/admin\/(subscriptions|subscription-artifacts|third-party-subscriptions)(\/|$)/.test(path);
+      if (isPublicSubscription || isAdminSubscriptionWrite) {
+        res.set("Cache-Control", "no-store");
+        res.status(410).json({ error: {
+          code: "subscription_moved_to_worker",
+          message: "subscription rendering and Admin writes moved to the Worker",
+        } });
+        return;
+      }
+      next();
+    });
+  }
   // These sensitive routes can be rejected before their handlers by cookie/CSRF
   // or JSON parsing middleware. Those failures retain their privacy headers.
   const isSubscriptionLinkMutation = req => [
@@ -386,8 +437,11 @@ export function createApp(state, options = {}) {
   }
   app.use((req, res, next) => {
     const path = req.path.toLowerCase();
+    const writeProxyEnv = options.portalWriteProxyEnv ?? process.env;
+    const publicTouchProxied = writeProxyEnv.PORTAL_MONEY_WRITE_ENABLED === "true"
+      && Boolean(writeProxyEnv.PORTAL_WRITE_RELAY_INGRESS_KEY);
     if (state.platform?.portalReferralsEnabled !== true
-      && (path.startsWith('/r/') || path === '/api/portal/referral' || path.startsWith('/api/portal/referral/'))) {
+      && ((path.startsWith('/r/') && !publicTouchProxied) || path === '/api/portal/referral' || path.startsWith('/api/portal/referral/'))) {
       res.status(404).end(); return;
     }
     next();
@@ -533,6 +587,48 @@ export function createApp(state, options = {}) {
       resolveClientIpFn: clientIpResolver
     }));
   }
+  // Identity sync-cut BFF read proxy: mounted only when the relay
+  // ingress key is configured (switch-time server env). Unconfigured =
+  // routes absent, existing behavior unchanged. The handler enforces
+  // its own Bearer + GET whitelist; Worker verifies the Cognito token.
+  const portalReadProxyEnv = options.portalReadProxyEnv ?? process.env;
+  if (portalReadProxyEnv.PORTAL_READ_RELAY_INGRESS_KEY) {
+    const portalReadProxy = createPortalReadProxyHandler({
+      env: portalReadProxyEnv,
+      fetchImpl: options.portalReadProxyFetch,
+    });
+    app.use((req, res, next) => {
+      if (isPortalReadProxyPath(req.path)) {
+        void portalReadProxy(req, res);
+        return;
+      }
+      next();
+    });
+  }
+  // Money-batch BFF write proxy: mounted only when explicitly
+  // enabled with its relay ingress key. Unconfigured = routes
+  // absent and flag-on writes fail closed in the client; there is
+  // no BWH fallback and no dual write. The Support Center write
+  // relay rides the same proxy behind its own flag
+  // PORTAL_SUPPORT_WRITE_ENABLED (independent of the money flag):
+  // the proxy handler gates each kind on its own flag.
+  const portalWriteProxyEnv = options.portalWriteProxyEnv ?? process.env;
+  if ((portalWriteProxyEnv.PORTAL_MONEY_WRITE_ENABLED === "true"
+      || portalWriteProxyEnv.PORTAL_SUPPORT_WRITE_ENABLED === "true")
+      && portalWriteProxyEnv.PORTAL_WRITE_RELAY_INGRESS_KEY) {
+    const portalWriteProxy = createPortalWriteProxyHandler({
+      env: portalWriteProxyEnv,
+      fetchImpl: options.portalWriteProxyFetch,
+      resolveClientIpFn: clientIpResolver,
+    });
+    app.use((req, res, next) => {
+      if (isPortalWriteProxyPath(req.path)) {
+        void portalWriteProxy(req, res);
+        return;
+      }
+      next();
+    });
+  }
   app.use(createAuthMiddleware({
     token: state.consoleToken,
     publicPaths: authPublicPaths,
@@ -540,7 +636,7 @@ export function createApp(state, options = {}) {
   }));
   app.use(publicLeadRoutes(state));
   if (userPortalRoutesEnabled) {
-    app.use(userPortalRoutes(state, { browserSessions }));
+    app.use(userPortalRoutes(state, { browserSessions, resolveClientIpFn: clientIpResolver }));
   }
   app.get("/api/status", statusRoutes(state));
   if (localProxyControlRoutesEnabled(state)) {
@@ -567,6 +663,14 @@ export function createApp(state, options = {}) {
     app.use(adminPlatformRoutes(state));
   }
   app.use(adminUserMonitorRoutes(state));
+  app.use(adminUserCommerceRoutes(state));
+  if (state.platform?.adminAuthorizationEnabled === true) {
+    app.use(adminOrderStatusSummaryRoutes(state));
+    app.use(adminRechargeConfirmationGrossRoutes(state));
+    app.use(adminD1FreezeRoutes(state));
+    app.use(adminD1FreezeLocalRoutes(state));
+    app.use(adminC1FreezeLocalRoutes(state));
+  }
   app.use(adminSubscriptionDistributionRoutes(state));
   app.use(adminThirdPartySubscriptionRoutes(state));
   app.use("/sub", createRateLimitMiddleware({
@@ -584,6 +688,7 @@ export function createApp(state, options = {}) {
     }));
   }
   app.use(subscriptionRoutes(state, {
+    d1UsageRead: options.d1SubscriptionUsageRead === true,
     resolveClientIpFn: clientIpResolver
   }));
   app.use(diagnosticsRoutes(state));

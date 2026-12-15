@@ -10,7 +10,7 @@ import { applyCoinCommerceMigrations, COIN_COMMERCE_MIGRATIONS,
   REQUIRED_COIN_COMMERCE_MIGRATION_ID } from "../services/platform/coin-commerce-migrations.mjs";
 import { applyCoinWalletMigrations, COIN_WALLET_MIGRATIONS,
   REQUIRED_COIN_WALLET_MIGRATION_ID } from "../services/platform/coin-wallet-migrations.mjs";
-import { COIN_COMMERCE_DATA_PACK_CANDIDATES } from "../services/platform/coin-commerce-production-catalog.mjs";
+import { COIN_COMMERCE_DATA_PACK_CANDIDATES } from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import { createSqliteSubscriptionControlStore } from "../services/platform/subscription-control-db.mjs";
 import { createCoinCommerceDataPackFulfillmentHandler } from "../services/platform/coin-commerce-data-pack-fulfillment.mjs";
 import { createDataPlaneDesiredStateNotifier } from "../services/edge/data-plane-desired-state-notifier.mjs";

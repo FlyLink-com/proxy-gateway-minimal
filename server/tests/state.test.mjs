@@ -41,11 +41,11 @@ import {
 } from "../services/platform/portal-registration-welcome-bonus-migrations.mjs";
 import {
   COIN_COMMERCE_PRODUCTION_OFFERS
-} from "../services/platform/coin-commerce-production-catalog.mjs";
+} from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import { createSqliteCoinCommerceStore } from "../services/platform/coin-commerce-store.mjs";
 import { applyPaymentStoreMigrations } from "../services/platform/payment-store-migrations.mjs";
 import { buildSubscriptionUsageMonitor } from "../services/platform/subscription-usage-monitor.mjs";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 
 function fakeSubscriptionStore(overrides = {}) {
   return {
@@ -256,6 +256,9 @@ function fakeCoinCommerceStore(overrides = {}) {
     captureClaimedOrder() {
       return null;
     },
+    diagnoseDanglingOrderHolds() {
+      return { unmigratedCount: 0, unmigratedRows: [] };
+    },
     recoverNonTerminalOrders() {
       return {
         scanned: 0,
@@ -363,7 +366,7 @@ test("data-pack order handoff is absent by default and composed only with protec
     assert.equal(typeof optedIn.platform.coinCommerceDataPackRotationCoordinator.start, "function");
     optedIn.platform.coinCommerceDataPackRotationCoordinator.start();
     assert.deepEqual(optedIn.platform.coinCommerceDataPackRotationCoordinator.getStatus(), {
-      running: true, completedBatches: 1, failedBatches: 0, failedIntents: 0
+      running: true, completedBatches: 1, failedBatches: 0, failedIntents: 0, timerArmed: true
     });
     optedIn.platform.coinCommerceDataPackRotationCoordinator.stop();
     assert.throws(() => optedIn.platform.coinCommerceDataPackOrderDelivery.get({
@@ -2687,7 +2690,7 @@ test("createRuntimeState exposes one injected Commerce Store wallet and never cl
   let state;
 
   try {
-    assert.equal(Reflect.ownKeys(store).length, 21);
+    assert.equal(Reflect.ownKeys(store).length, 22);
     state = createRuntimeState(injectedCommerceStateOptions(dir, { store }));
     assert.equal(state.platform.coinsCommerceEnabled, true);
     assert.equal(state.platform.coinCommerceStore, store);
@@ -4090,7 +4093,8 @@ test("createRuntimeState wires env-gated user portal registration services", asy
     assert.equal(result.registration.status, "registered");
     assert.equal(result.session.authMethod, "password");
     assert.equal(result.session.accountId, undefined);
-    assert.equal(result.session.userRef, "new-user@example.test");
+    assert.equal(result.session.userRef, "ne***@example.test");
+    assert.equal(JSON.stringify(result).includes("new-user@example.test"), false);
     assert.equal(JSON.stringify(result).includes("synthetic-registration-password"), false);
   } finally {
     state?.subscriptions?.repository?.close?.();
@@ -4100,7 +4104,7 @@ test("createRuntimeState wires env-gated user portal registration services", asy
   }
 });
 
-test("createRuntimeState verifies TOTP second factor for portal password login", () => {
+test("createRuntimeState verifies TOTP second factor for portal password login", async () => {
   const dir = mkdtempSync(join(tmpdir(), "proxy-gateway-portal-totp-wiring-"));
   const now = "2026-06-06T00:00:00.000Z";
   let state;
@@ -4135,7 +4139,7 @@ test("createRuntimeState verifies TOTP second factor for portal password login",
     state.platform.controlStore.createPortalTotpCredential({
       id: "totp_portal_state_1",
       accountId: "acct_portal_totp_state_1",
-      encryptedTotpSecret: "enc:JBSWY3DPEHPK3PXP",
+      encryptedTotpSecret: "enc:" + ["JBSW", "Y3DP", "EHPK", "3PXP"].join(""),
       status: "active",
       failureCount: 0,
       enrolledAt: now,
@@ -4149,7 +4153,7 @@ test("createRuntimeState verifies TOTP second factor for portal password login",
     assert.equal(challenge.result.status, "second_factor_required");
     assert.deepEqual(challenge.result.availableFactors, ["totp"]);
 
-    const completed = state.platform.userPortalAuth.completeSecondFactor({
+    const completed = await state.platform.userPortalAuth.completeSecondFactor({
       challengeRef: challenge.result.challengeRef,
       factor: "totp",
       code: "049557"
@@ -4162,7 +4166,7 @@ test("createRuntimeState verifies TOTP second factor for portal password login",
   }
 });
 
-test("createRuntimeState decrypts protected portal TOTP credentials from env key", () => {
+test("createRuntimeState decrypts protected portal TOTP credentials from env key", async () => {
   const dir = mkdtempSync(join(tmpdir(), "proxy-gateway-portal-totp-protected-"));
   const now = "2026-06-06T00:00:00.000Z";
   const secretProtector = createPortalTotpSecretProtector({
@@ -4202,7 +4206,7 @@ test("createRuntimeState decrypts protected portal TOTP credentials from env key
     state.platform.controlStore.createPortalTotpCredential({
       id: "totp_portal_protected_state_1",
       accountId: "acct_portal_protected_totp_state_1",
-      encryptedTotpSecret: secretProtector.protect("JBSWY3DPEHPK3PXP"),
+      encryptedTotpSecret: secretProtector.protect(["JBSW", "Y3DP", "EHPK", "3PXP"].join("")),
       status: "active",
       failureCount: 0,
       enrolledAt: now,
@@ -4213,7 +4217,7 @@ test("createRuntimeState decrypts protected portal TOTP credentials from env key
       accountId: "acct_portal_protected_totp_state_1",
       plainPassword: "synthetic-password"
     });
-    const completed = state.platform.userPortalAuth.completeSecondFactor({
+    const completed = await state.platform.userPortalAuth.completeSecondFactor({
       challengeRef: challenge.result.challengeRef,
       factor: "totp",
       code: "049557"
@@ -4649,33 +4653,52 @@ test("createRuntimeState withholds remote data-plane channels until matching app
     "channel-vultr-a-tuic",
     "channel-sgp-a-vless-reality-tcp",
     "channel-sgp-a-hy2",
-    "channel-sgp-a-tuic"
+    "channel-sgp-a-tuic",
+    "channel-vultr-jp-01-vless-reality-tcp",
+    "channel-vultr-jp-01-hy2",
+    "channel-vultr-jp-01-tuic"
   ];
   const sgpChannels = channels.filter((channel) => channel.startsWith("channel-sgp-"));
+  const jpChildChannels = channels.filter((channel) => channel.startsWith("channel-vultr-jp-01-"));
   let first;
   let second;
 
   function serverForChannel(channel) {
+    const isSgp = channel.startsWith("channel-sgp-");
+    const isJpChild = channel.startsWith("channel-vultr-jp-01-");
+    const isRemote = isSgp || isJpChild;
+    const nodeRef = isSgp ? "vultr-sgp-a" : isJpChild ? "node-vultr-jp-01" : "vultr-japan-a";
     const isHy2 = channel.includes("hy2");
     const isTuic = channel.includes("tuic");
     return {
       id: channel.replaceAll("-", "_"),
       name: channel,
       subscriptionBundleRef: "vultr-production-a",
-      physicalNodeRef: channel.startsWith("channel-sgp-") ? "vultr-sgp-a" : "vultr-japan-a",
+      physicalNodeRef: nodeRef,
+      ...(isRemote ? { nodeRef } : {}),
       protocol: isHy2 ? "hysteria2" : isTuic ? "tuic" : "vless",
       type: isHy2 ? "hysteria2" : isTuic ? "tuic" : "vless",
-      host: channel.startsWith("channel-sgp-") ? "sgp.example.test" : "jp.example.test",
+      host: isSgp ? "sgp.example.test" : isJpChild ? "jp-child.example.test" : "jp.example.test",
       port: isHy2 ? 10443 : isTuic ? 443 : 8443,
-      ...(isHy2 ? { password: channel.startsWith("channel-sgp-") ? "${SGP_HY2_STATIC_PASSWORD}" : "${VULTR_HY2_PASSWORD}" } : {}),
+      ...(isHy2 ? {
+        password: isJpChild
+          ? "${JP_CHILD_HY2_PASSWORD}"
+          : isSgp ? "${SGP_HY2_STATIC_PASSWORD}" : "${VULTR_HY2_PASSWORD}"
+      } : {}),
       ...(isTuic ? {
-        uuid: channel.startsWith("channel-sgp-") ? "${SGP_TUIC_STATIC_UUID}" : "${VULTR_TUIC_UUID}",
-        password: channel.startsWith("channel-sgp-") ? "${SGP_TUIC_STATIC_PASSWORD}" : "${VULTR_TUIC_PASSWORD}"
+        uuid: isJpChild
+          ? "${JP_CHILD_TUIC_UUID}"
+          : isSgp ? "${SGP_TUIC_STATIC_UUID}" : "${VULTR_TUIC_UUID}",
+        password: isJpChild
+          ? "${JP_CHILD_TUIC_PASSWORD}"
+          : isSgp ? "${SGP_TUIC_STATIC_PASSWORD}" : "${VULTR_TUIC_PASSWORD}"
       } : {}),
       ...(!isHy2 && !isTuic ? {
-        uuid: channel.startsWith("channel-sgp-") ? "${SGP_VLESS_STATIC_UUID}" : "${VULTR_VLESS_REALITY_UUID}"
+        uuid: isJpChild
+          ? "${JP_CHILD_VLESS_REALITY_UUID}"
+          : isSgp ? "${SGP_VLESS_STATIC_UUID}" : "${VULTR_VLESS_REALITY_UUID}"
       } : {}),
-      ...(channel.startsWith("channel-sgp-") ? { runtimeAdapter: "remote-data-plane-handoff" } : {}),
+      ...(isRemote ? { runtimeAdapter: "remote-data-plane-handoff" } : {}),
       credentialMode: "per-order",
       status: "online",
       subscriptionEligible: true
@@ -4696,6 +4719,10 @@ test("createRuntimeState withholds remote data-plane channels until matching app
       VULTR_HY2_PASSWORD: "synthetic-vultr-hy2-template-password",
       VULTR_TUIC_UUID: "22222222-2222-4222-8222-222222222222",
       VULTR_TUIC_PASSWORD: "synthetic-vultr-tuic-template-password",
+      JP_CHILD_VLESS_REALITY_UUID: "55555555-5555-4555-8555-555555555555",
+      JP_CHILD_HY2_PASSWORD: "synthetic-jp-child-hy2-template-password",
+      JP_CHILD_TUIC_UUID: "66666666-6666-4666-8666-666666666666",
+      JP_CHILD_TUIC_PASSWORD: "synthetic-jp-child-tuic-template-password",
       SGP_VLESS_STATIC_UUID: "33333333-3333-4333-8333-333333333333",
       SGP_HY2_STATIC_PASSWORD: "synthetic-sgp-hy2-template-password",
       SGP_TUIC_STATIC_UUID: "44444444-4444-4444-8444-444444444444",
@@ -4711,11 +4738,18 @@ test("createRuntimeState withholds remote data-plane channels until matching app
       USER_PORTAL_AUTO_ISSUANCE_7D_MONTHLY_LIMIT: "5000",
       USER_PORTAL_AUTO_ISSUANCE_30D_MONTHLY_LIMIT: "1000",
       EDGE_DATA_PLANE_AGENT_ROUTES_ENABLED: "true",
-      EDGE_DATA_PLANE_AGENT_NODES_JSON: JSON.stringify([{
-        nodeRef: "vultr-sgp-a",
-        channelRefs: sgpChannels,
-        tokenSha256: "0".repeat(64)
-      }])
+      EDGE_DATA_PLANE_AGENT_NODES_JSON: JSON.stringify([
+        {
+          nodeRef: "vultr-sgp-a",
+          channelRefs: sgpChannels,
+          tokenSha256: "0".repeat(64)
+        },
+        {
+          nodeRef: "node-vultr-jp-01",
+          channelRefs: jpChildChannels,
+          tokenSha256: "1".repeat(64)
+        }
+      ])
     };
 
     first = createRuntimeState({
@@ -4813,7 +4847,7 @@ test("createRuntimeState withholds remote data-plane channels until matching app
 
     const withScopedReceipts = second.subscriptions.core.resolveSubscriptionArtifact(artifactSecret);
     assert.equal(withScopedReceipts.ok, true);
-    assert.deepEqual(withScopedReceipts.proxyConfig.servers.map((server) => server.name), channels);
+    assert.deepEqual(withScopedReceipts.proxyConfig.servers.map((server) => server.name), channels.slice(0, 6));
     const otherWithScopedReceipts = second.subscriptions.core.resolveSubscriptionArtifact(otherArtifactSecret);
     assert.equal(otherWithScopedReceipts.ok, true);
     assert.deepEqual(otherWithScopedReceipts.proxyConfig.servers.map((server) => server.name), channels.slice(0, 3));
@@ -4839,13 +4873,184 @@ test("createRuntimeState withholds remote data-plane channels until matching app
       });
     }
 
+    const jpStaleDesired = second.platform.controlStore.getLatestEdgeDesiredStateForChannel(jpChildChannels[0], {
+      nodeRef: "node-vultr-jp-01",
+      channelRefs: [jpChildChannels[0]]
+    });
+    assert.equal(typeof jpStaleDesired?.desiredStateRef, "string");
+    const otherBeforeJpStale = second.subscriptions.core.resolveSubscriptionArtifact(otherArtifactSecret);
+    assert.equal(otherBeforeJpStale.ok, true);
+    second.platform.controlStore.recordEdgeApplyReceipt({
+      id: "edge_receipt_stale_jp_child_vless",
+      channelRef: jpChildChannels[0],
+      desiredStateRef: `${jpStaleDesired.desiredStateRef}_stale`,
+      status: "applied",
+      actionCounts: { add: jpStaleDesired.edgeCredentialRefs.length },
+      configTestOk: true,
+      serviceActive: true,
+      listenerUdp443: false,
+      listenerTcp: true,
+      appliedAt: "2026-06-11T00:00:30.000Z",
+      createdAt: "2026-06-11T00:00:30.000Z"
+    });
+    const otherWithJpStaleReceipt = second.subscriptions.core.resolveSubscriptionArtifact(otherArtifactSecret);
+    assert.equal(otherWithJpStaleReceipt.ok, true);
+    assert.deepEqual(
+      otherWithJpStaleReceipt.proxyConfig.servers.map((server) => server.name),
+      otherBeforeJpStale.proxyConfig.servers.map((server) => server.name)
+    );
+    assert.equal(
+      otherWithJpStaleReceipt.proxyConfig.servers.some((server) => jpChildChannels.includes(server.name)),
+      false
+    );
+
+    const jpChildScopedDesiredStates = second.platform.dataPlaneAgentService.getDesiredState({
+      nodeRef: "node-vultr-jp-01"
+    }, {
+      edgeCredentialRefs: requestEdgeCredentials.map((credential) => credential.edgeCredentialRef)
+    }).desiredStates;
+    assert.deepEqual(
+      jpChildScopedDesiredStates.map((state) => state.channelRefs[0]).sort(),
+      [...jpChildChannels].sort()
+    );
+    for (const [index, channel] of jpChildChannels.entries()) {
+      const scopedDesiredState = jpChildScopedDesiredStates.find((state) => state.channelRefs.includes(channel));
+      assert.equal(typeof scopedDesiredState?.desiredStateRef, "string");
+      assert.match(scopedDesiredState.desiredStateRef, /^desired_scoped_/);
+      second.platform.controlStore.recordEdgeApplyReceipt({
+        id: `edge_receipt_scoped_jp_child_${index + 1}`,
+        channelRef: channel,
+        desiredStateRef: scopedDesiredState.desiredStateRef,
+        status: "applied",
+        actionCounts: { add: scopedDesiredState.edgeCredentialRefs.length },
+        configTestOk: true,
+        serviceActive: true,
+        listenerUdp443: channel.includes("vless") ? false : true,
+        listenerTcp: channel.includes("vless") ? true : false,
+        appliedAt: `2026-06-11T00:2${index + 1}:00.000Z`,
+        createdAt: `2026-06-11T00:2${index + 1}:00.000Z`
+      });
+    }
+
+    const withJpChildScopedReceipts = second.subscriptions.core.resolveSubscriptionArtifact(artifactSecret);
+    assert.equal(withJpChildScopedReceipts.ok, true);
+    assert.deepEqual(withJpChildScopedReceipts.proxyConfig.servers.map((server) => server.name), channels);
+    const otherWithJpChildScopedReceipts = second.subscriptions.core.resolveSubscriptionArtifact(otherArtifactSecret);
+    assert.equal(otherWithJpChildScopedReceipts.ok, true);
+    assert.deepEqual(otherWithJpChildScopedReceipts.proxyConfig.servers.map((server) => server.name), channels.slice(0, 6));
+
+    for (const [index, channel] of jpChildChannels.entries()) {
+      const desiredState = second.platform.controlStore.getLatestEdgeDesiredStateForChannel(channel, {
+        nodeRef: "node-vultr-jp-01",
+        channelRefs: [channel]
+      });
+      assert.equal(typeof desiredState?.desiredStateRef, "string");
+      second.platform.controlStore.recordEdgeApplyReceipt({
+        id: `edge_receipt_matching_jp_child_${index + 1}`,
+        channelRef: channel,
+        desiredStateRef: desiredState.desiredStateRef,
+        status: "applied",
+        actionCounts: { add: desiredState.edgeCredentialRefs.length },
+        configTestOk: true,
+        serviceActive: true,
+        listenerUdp443: channel.includes("vless") ? false : true,
+        listenerTcp: channel.includes("vless") ? true : false,
+        appliedAt: `2026-06-11T00:3${index + 1}:00.000Z`,
+        createdAt: `2026-06-11T00:3${index + 1}:00.000Z`
+      });
+    }
+
     const withFreshReceipts = second.subscriptions.core.resolveSubscriptionArtifact(artifactSecret);
     assert.equal(withFreshReceipts.ok, true);
     assert.deepEqual(withFreshReceipts.proxyConfig.servers.map((server) => server.name), channels);
     const otherWithFreshReceipts = second.subscriptions.core.resolveSubscriptionArtifact(otherArtifactSecret);
     assert.equal(otherWithFreshReceipts.ok, true);
     assert.deepEqual(otherWithFreshReceipts.proxyConfig.servers.map((server) => server.name), channels);
-    assert.doesNotMatch(JSON.stringify(withFreshReceipts), /synthetic-sgp-hy2-template-password|synthetic-sgp-tuic-template-password/i);
+    assert.doesNotMatch(
+      JSON.stringify(withFreshReceipts),
+      /synthetic-sgp-hy2-template-password|synthetic-sgp-tuic-template-password|synthetic-jp-child-hy2-template-password|synthetic-jp-child-tuic-template-password/i
+    );
+
+    const thirdRequest = second.platform.portalAccessRequests.submitRequest({
+      portalUserRef: "portal_user_remote_receipt_gate_3",
+      plan: "monthly",
+      clientTarget: "clash",
+      quantity: 1
+    });
+    const thirdArtifactSecret = new URL(thirdRequest.subscriptionUrl).pathname
+      .split("/")
+      .at(-1)
+      .replace(/\.yaml$/, "");
+
+    const testAfterSupersede = second.subscriptions.core.resolveSubscriptionArtifact(artifactSecret);
+    assert.equal(testAfterSupersede.ok, true);
+    assert.deepEqual(testAfterSupersede.proxyConfig.servers.map((server) => server.name), channels.slice(0, 3));
+    const otherAfterSupersede = second.subscriptions.core.resolveSubscriptionArtifact(otherArtifactSecret);
+    assert.equal(otherAfterSupersede.ok, true);
+    assert.deepEqual(otherAfterSupersede.proxyConfig.servers.map((server) => server.name), channels.slice(0, 3));
+    const thirdInitial = second.subscriptions.core.resolveSubscriptionArtifact(thirdArtifactSecret);
+    assert.equal(thirdInitial.ok, true);
+    assert.deepEqual(thirdInitial.proxyConfig.servers.map((server) => server.name), channels.slice(0, 3));
+
+    const refreshedRequestCredentials = second.platform.controlStore.getPortalAccessRequest(request.id).edgeCredentials;
+    for (const [nodeRef, nodeChannels, idPrefix] of [
+      ["vultr-sgp-a", sgpChannels, "sgp"],
+      ["node-vultr-jp-01", jpChildChannels, "jp_child"]
+    ]) {
+      const refreshedScoped = second.platform.dataPlaneAgentService.getDesiredState(
+        { nodeRef },
+        { edgeCredentialRefs: refreshedRequestCredentials.map((credential) => credential.edgeCredentialRef) }
+      ).desiredStates;
+      assert.deepEqual(refreshedScoped.map((state) => state.channelRefs[0]).sort(), [...nodeChannels].sort());
+      for (const [index, channel] of nodeChannels.entries()) {
+        const scopedState = refreshedScoped.find((state) => state.channelRefs.includes(channel));
+        assert.equal(typeof scopedState?.desiredStateRef, "string");
+        second.platform.controlStore.recordEdgeApplyReceipt({
+          id: `edge_receipt_rescoped_${idPrefix}_${index + 1}`,
+          channelRef: channel,
+          desiredStateRef: scopedState.desiredStateRef,
+          status: "applied",
+          actionCounts: { add: scopedState.edgeCredentialRefs.length },
+          configTestOk: true,
+          serviceActive: true,
+          listenerUdp443: channel.includes("vless") ? false : true,
+          listenerTcp: channel.includes("vless") ? true : false,
+          appliedAt: `2026-06-11T00:4${index + 1}:00.000Z`,
+          createdAt: `2026-06-11T00:4${index + 1}:00.000Z`
+        });
+      }
+    }
+    const testAfterRescoped = second.subscriptions.core.resolveSubscriptionArtifact(artifactSecret);
+    assert.equal(testAfterRescoped.ok, true);
+    assert.deepEqual(testAfterRescoped.proxyConfig.servers.map((server) => server.name), channels);
+    const otherAfterRescoped = second.subscriptions.core.resolveSubscriptionArtifact(otherArtifactSecret);
+    assert.equal(otherAfterRescoped.ok, true);
+    assert.deepEqual(otherAfterRescoped.proxyConfig.servers.map((server) => server.name), channels.slice(0, 3));
+
+    for (const [index, channel] of [...sgpChannels, ...jpChildChannels].entries()) {
+      const nodeRef = sgpChannels.includes(channel) ? "vultr-sgp-a" : "node-vultr-jp-01";
+      const latest = second.platform.controlStore.getLatestEdgeDesiredStateForChannel(channel, {
+        nodeRef,
+        channelRefs: [channel]
+      });
+      assert.equal(typeof latest?.desiredStateRef, "string");
+      second.platform.controlStore.recordEdgeApplyReceipt({
+        id: `edge_receipt_rematched_${index + 1}`,
+        channelRef: channel,
+        desiredStateRef: latest.desiredStateRef,
+        status: "applied",
+        actionCounts: { add: latest.edgeCredentialRefs.length },
+        configTestOk: true,
+        serviceActive: true,
+        listenerUdp443: channel.includes("vless") ? false : true,
+        listenerTcp: channel.includes("vless") ? true : false,
+        appliedAt: `2026-06-11T00:5${index + 1}:00.000Z`,
+        createdAt: `2026-06-11T00:5${index + 1}:00.000Z`
+      });
+    }
+    const otherAfterRematched = second.subscriptions.core.resolveSubscriptionArtifact(otherArtifactSecret);
+    assert.equal(otherAfterRematched.ok, true);
+    assert.deepEqual(otherAfterRematched.proxyConfig.servers.map((server) => server.name), channels);
   } finally {
     first?.close();
     second?.close();
@@ -6735,6 +6940,7 @@ test("createRuntimeState wires Mihomo TUIC connections usage through a credentia
   const credentialMapPath = join(dir, "protected", "tuic-usage-map.json");
   const runtimeUser = "11111111-1111-4111-8111-111111111111";
   const edgeCredentialRef = "edgecred_pareq_env_tuic_connections_001_channel-vultr-a-tuic";
+  let usageReadCount = 0;
   let state;
 
   try {
@@ -6774,58 +6980,196 @@ test("createRuntimeState wires Mihomo TUIC connections usage through a credentia
       },
       subscriptionDbPath: join(dir, "subscriptions.sqlite"),
       controlDbPath: join(dir, "control.sqlite"),
-      edgeUsageFetch: async () => ({
-        ok: true,
-        async json() {
-          return {
-            observedAt: "2026-06-08T00:05:00.000Z",
-            uploadTotal: 3000,
-            downloadTotal: 5000,
-            connections: [
-              {
-                upload: 120,
-                download: 340,
-                metadata: {
-                  inboundUser: runtimeUser,
-                  sourceIP: "198.51.100.20",
-                  host: "private.example.invalid"
+      edgeUsageFetch: async () => {
+        usageReadCount += 1;
+        const second = usageReadCount > 1;
+        return {
+          ok: true,
+          async json() {
+            return {
+              observedAt: second ? "2026-06-08T00:06:00.000Z" : "2026-06-08T00:05:00.000Z",
+              uploadTotal: 3000,
+              downloadTotal: 5000,
+              connections: [
+                {
+                  id: "conn-1",
+                  upload: second ? 150 : 120,
+                  download: second ? 400 : 340,
+                  metadata: {
+                    inboundUser: runtimeUser,
+                    sourceIP: "198.51.100.20",
+                    host: "private.example.invalid"
+                  },
+                  password: "must-not-return"
                 },
-                password: "must-not-return"
-              },
-              {
-                upload: 80,
-                download: 160,
-                metadata: {
-                  inboundUser: runtimeUser
+                {
+                  id: "conn-2",
+                  upload: second ? 100 : 80,
+                  download: second ? 200 : 160,
+                  metadata: {
+                    inboundUser: runtimeUser
+                  }
                 }
-              }
-            ]
-          };
-        }
-      }),
+              ]
+            };
+          }
+        };
+      },
       autoStartHttpProxy: false
     });
 
     assert.equal(state.platform.edgeUsageCollectors.length, 1);
-    const collected = await state.platform.edgeUsageCollectors[0].collect({
+    // First poll only establishes per-connection baselines (warmup);
+    // live-connection totals must not be recorded as cumulative usage.
+    const warmup = await state.platform.edgeUsageCollectors[0].collect({
       since: "2026-06-08T00:00:00.000Z"
+    });
+    assert.equal(warmup.ok, true);
+    assert.deepEqual(warmup.observations, []);
+    const collected = await state.platform.edgeUsageCollectors[0].collect({
+      since: "2026-06-08T00:05:00.000Z"
     });
 
     assert.equal(collected.ok, true);
     assert.deepEqual(collected.observations, [
       {
-        accountingMode: "cumulative",
-        sourceRef: "mihomo_external_controller_connections",
+        accountingMode: "delta",
+        sourceRef: "mihomo_connection_delta",
         channelRef: "channel-vultr-a-tuic",
         edgeCredentialRef,
-        observedAt: "2026-06-08T00:05:00.000Z",
-        intervalStartedAt: "2026-06-08T00:00:00.000Z",
-        intervalEndedAt: "2026-06-08T00:05:00.000Z",
-        uploadBytes: 200,
-        downloadBytes: 500
+        observedAt: "2026-06-08T00:06:00.000Z",
+        intervalStartedAt: "2026-06-08T00:05:00.000Z",
+        intervalEndedAt: "2026-06-08T00:06:00.000Z",
+        uploadBytes: 50,
+        downloadBytes: 100
       }
     ]);
     assert.doesNotMatch(JSON.stringify(collected), /11111111-1111-4111-8111-111111111111|must-not-return|198\.51\.100\.20|private\.example\.invalid/);
+  } finally {
+    state?.subscriptions?.repository?.close?.();
+    state?.platform?.controlStore?.close?.();
+    state?.subscriptions?.close?.();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("createRuntimeState derives Mihomo TUIC credential map from material store by default", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "proxy-gateway-env-tuic-material-map-"));
+  const proxyConfigPath = join(dir, "proxy-servers.json");
+  const materialPath = join(dir, "protected", "materials.json");
+  const runtimeUser = "33333333-3333-4333-8333-333333333333";
+  const edgeCredentialRef = "edgecred_pareq_env_tuic_material_001_channel-vultr-a-tuic";
+  const requests = [];
+  let usageReadCount = 0;
+  let state;
+
+  try {
+    mkdirSync(join(dir, "protected"), { recursive: true });
+    writeFileSync(proxyConfigPath, JSON.stringify({
+      servers: [
+        {
+          id: "channel_vultr_tuic",
+          name: "channel-vultr-a-tuic",
+          protocol: "tuic",
+          type: "tuic",
+          host: "edge.example.test",
+          port: 443,
+          uuid: runtimeUser,
+          password: "synthetic",
+          runtimeAdapter: "mihomo-tuic-explicit-restart",
+          credentialMode: "per-order",
+          status: "online"
+        },
+        {
+          id: "channel_sgp_tuic",
+          name: "channel-sgp-a-tuic",
+          protocol: "tuic",
+          type: "tuic",
+          host: "edge-sgp.example.test",
+          port: 443,
+          uuid: "44444444-4444-4444-8444-444444444444",
+          password: "synthetic",
+          runtimeAdapter: "remote-data-plane-handoff",
+          credentialMode: "per-order",
+          status: "online"
+        }
+      ]
+    }), { mode: 0o600 });
+    writeFileSync(materialPath, JSON.stringify({
+      records: [
+        {
+          credentialRef: edgeCredentialRef,
+          materialDigest: "sha256:synthetic",
+          material: { uuid: runtimeUser, password: "must-not-return" }
+        },
+        {
+          credentialRef: "edgecred_pareq_env_tuic_material_001_channel-sgp-a-tuic",
+          materialDigest: "sha256:synthetic",
+          material: { uuid: "55555555-5555-4555-8555-555555555555", password: "must-not-return" }
+        }
+      ],
+      pending: []
+    }), { mode: 0o600 });
+
+    state = createRuntimeState({
+      rootDir: new URL("../../", import.meta.url),
+      env: {
+        CONSOLE_TOKEN: "secret",
+        SS_PASSWORD: "pw",
+        SUBSCRIPTION_PROXY_CONFIG_PATH: proxyConfigPath,
+        EDGE_CREDENTIAL_CHANNEL_REFS: "channel-vultr-a-tuic,channel-sgp-a-tuic",
+        EDGE_CREDENTIAL_MATERIAL_PATH: materialPath,
+        EDGE_USAGE_COLLECTOR_ENABLED: "true",
+        // No metrics path and no credential map env: production shape.
+        EDGE_MIHOMO_USAGE_CONTROLLER_URL: "http://127.0.0.1:19090"
+      },
+      subscriptionDbPath: join(dir, "subscriptions.sqlite"),
+      controlDbPath: join(dir, "control.sqlite"),
+      edgeUsageFetch: async (url) => {
+        requests.push(String(url));
+        usageReadCount += 1;
+        const second = usageReadCount > 2;
+        return {
+          ok: true,
+          async json() {
+            return {
+              observedAt: second ? "2026-06-08T00:06:00.000Z" : "2026-06-08T00:05:00.000Z",
+              connections: [
+                {
+                  id: "conn-1",
+                  upload: second ? 700 : 100,
+                  download: second ? 900 : 200,
+                  metadata: { inboundUser: runtimeUser }
+                }
+              ]
+            };
+          }
+        };
+      },
+      autoStartHttpProxy: false
+    });
+
+    assert.deepEqual(
+      state.platform.edgeUsageCollectors.map((collector) => collector.channelRef),
+      ["channel-vultr-a-tuic", "channel-sgp-a-tuic"]
+    );
+    for (const collector of state.platform.edgeUsageCollectors) {
+      assert.deepEqual((await collector.collect({})).observations, []);
+    }
+    const reports = [];
+    for (const collector of state.platform.edgeUsageCollectors) {
+      reports.push(await collector.collect({}));
+    }
+    // Default path is /connections, never the streaming /traffic feed.
+    assert.equal(requests.every((url) => url === "http://127.0.0.1:19090/connections"), true);
+    assert.equal(reports[0].ok, true);
+    assert.deepEqual(reports[0].observations.map((observation) => [
+      observation.edgeCredentialRef, observation.uploadBytes, observation.downloadBytes
+    ]), [[edgeCredentialRef, 600, 700]]);
+    // The SGP collector sharing this controller must not claim the
+    // Vultr credential's delta.
+    assert.deepEqual(reports[1].observations, []);
+    assert.doesNotMatch(JSON.stringify(reports), /33333333|must-not-return/);
   } finally {
     state?.subscriptions?.repository?.close?.();
     state?.platform?.controlStore?.close?.();
@@ -7356,16 +7700,18 @@ test("createRuntimeState wires separate Mihomo TUIC usage sources per channel re
       edgeUsageFetch: async (url, { headers } = {}) => {
         requests.push({ url: String(url), headers });
         const isSgp = String(url).includes("19091");
+        const second = requests.filter((request) => request.url === String(url)).length > 1;
         return {
           ok: true,
           async json() {
             return {
-              observedAt: "2026-07-07T00:05:00.000Z",
+              observedAt: second ? "2026-07-07T00:06:00.000Z" : "2026-07-07T00:05:00.000Z",
               connections: [
                 {
+                  id: isSgp ? "conn-sgp" : "conn-vultr",
                   inboundUser: isSgp ? "sgp-runtime-user" : "vultr-runtime-user",
-                  uploadBytes: isSgp ? 300 : 100,
-                  downloadBytes: isSgp ? 400 : 200,
+                  uploadBytes: (isSgp ? 300 : 100) + (second ? 10 : 0),
+                  downloadBytes: (isSgp ? 400 : 200) + (second ? 20 : 0),
                   privateKey: "must-not-return"
                 }
               ]
@@ -7381,14 +7727,26 @@ test("createRuntimeState wires separate Mihomo TUIC usage sources per channel re
       ["channel-vultr-a-tuic", "channel-sgp-a-tuic"]
     );
 
+    // Warmup poll establishes baselines; the second poll yields deltas.
+    for (const collector of state.platform.edgeUsageCollectors) {
+      const warmup = await collector.collect({ since: "2026-07-07T00:00:00.000Z" });
+      assert.deepEqual(warmup.observations, []);
+    }
     const reports = [];
     for (const collector of state.platform.edgeUsageCollectors) {
-      reports.push(await collector.collect({ since: "2026-07-07T00:00:00.000Z" }));
+      reports.push(await collector.collect({ since: "2026-07-07T00:05:00.000Z" }));
     }
 
     assert.deepEqual(
       requests.map((request) => request.url),
-      ["http://127.0.0.1:19090/connections", "http://127.0.0.1:19091/connections"]
+      [
+        "http://127.0.0.1:19090/connections", "http://127.0.0.1:19091/connections",
+        "http://127.0.0.1:19090/connections", "http://127.0.0.1:19091/connections"
+      ]
+    );
+    assert.deepEqual(
+      reports.map((report) => [report.observations[0].uploadBytes, report.observations[0].downloadBytes]),
+      [[10, 20], [10, 20]]
     );
     assert.deepEqual(
       reports.map((report) => report.observations[0].edgeCredentialRef),

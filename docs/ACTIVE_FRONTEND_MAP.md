@@ -19,6 +19,14 @@ runtime state, provider ownership, or production identity.
 
 Observed source: `master@d5ed20a3310f063cddacc0b5bad4a385da21ccd2`.
 
+> Update (2026-12-10): production serving is no longer unknown — all
+> frontends (company site / mobile / web / portal / sub / Admin) are
+> hosted on Vercel and do not pass through BWH, and the Admin backend is
+> served by the Cloudflare Worker. The classification table below was
+> observed at the 2026-08-28 source cutoff and has not been
+> re-inventoried; treat its `RUNTIME_ONLY_UNKNOWN` serving rows as
+> superseded by this note and its source classifications as dated.
+
 ## Classification invariant
 
 Every listed resource has exactly one classification from Issue #527:

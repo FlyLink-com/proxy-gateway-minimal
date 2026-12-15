@@ -729,17 +729,39 @@ function closeQuiesceDatabase(database) {
   }
 }
 
-function removeQuiescedSourceCompanions(sourcePath) {
-  const [walPath, shmPath] = companionPaths(sourcePath);
+// F-2 (FL-ENGINEERING-CLOSURE-002, E2): snapshot never deletes the
+// source database's WAL/SHM companions.
+//
+// History: the 2026-11-28 L1 freeze round deleted the live companions
+// while the service still held the database open, and production was
+// unreadable for new connections (~6 min) until restart. The old code
+// treated "checkpoint settled the WAL to zero length" as "no holder
+// exists", but that inference is false: a holder with an open
+// connection and no active read transaction does not block
+// wal_checkpoint(TRUNCATE), so the checkpoint succeeds and the old
+// code then unlinked the -wal/-shm under the holder. On Linux the
+// holder keeps writing into the unlinked -shm inode while a fresh
+// connection creates a new one, so the two WAL indexes diverge and
+// fresh readers fail (observed: SQLITE_IOERR_SHORT_READ).
+//
+// The start guard (service inactive + runtime condition block) is a
+// necessary boundary, not proof that no unrelated process holds the
+// database (see docs/CONTROL_PLANE_DB_SNAPSHOT_RESTORE_CONTRACT.md),
+// so no deletion-time re-check can close the race either. The only
+// safe default is to not delete: the snapshot copy already holds all
+// committed data once the checkpoint is complete, and the source
+// companions belong to the service's WAL coordination. Stale
+// zero-length companions beside a stopped source are left in place;
+// removing them is a separate maintenance action, never part of a
+// snapshot. A failed snapshot likewise leaves the source untouched.
+function assertQuiescedSourceCompanionsSettled(sourcePath) {
+  const [walPath] = companionPaths(sourcePath);
   assertSafeCompanionFiles(sourcePath, "database_quiesce_failed");
   try {
     if (existsSync(walPath)) {
       if (statSync(walPath).size !== 0) fail("source_wal_not_quiesced");
-      rmSync(walPath);
     }
-    if (existsSync(shmPath)) rmSync(shmPath);
     fsyncDirectory(dirname(sourcePath), "database_quiesce_failed");
-    assertNoCompanionFiles(sourcePath, "source_wal_not_quiesced");
   } catch (error) {
     if (error instanceof ControlPlaneDatabaseSnapshotGateError) throw error;
     fail("database_quiesce_failed");
@@ -751,7 +773,6 @@ function quiesceAndCopySource({ sourcePath, temporarySnapshotPath }) {
   assertSafeCompanionFiles(sourcePath, "database_boundary_invalid");
   let source;
   let transactionOpen = false;
-  let checkpointComplete = false;
   let sourceClosed = false;
   try {
     source = new Database(sourcePath, { fileMustExist: true });
@@ -764,7 +785,6 @@ function quiesceAndCopySource({ sourcePath, temporarySnapshotPath }) {
     ) {
       fail("database_quiesce_failed");
     }
-    checkpointComplete = true;
     source.exec("BEGIN EXCLUSIVE");
     transactionOpen = true;
     copyFileSync(sourcePath, temporarySnapshotPath, fsConstants.COPYFILE_EXCL);
@@ -775,7 +795,7 @@ function quiesceAndCopySource({ sourcePath, temporarySnapshotPath }) {
     closeQuiesceDatabase(source);
     source = null;
     sourceClosed = true;
-    removeQuiescedSourceCompanions(sourcePath);
+    assertQuiescedSourceCompanionsSettled(sourcePath);
   } catch (error) {
     try {
       if (transactionOpen) source?.exec("ROLLBACK");
@@ -785,14 +805,6 @@ function quiesceAndCopySource({ sourcePath, temporarySnapshotPath }) {
       source = null;
       sourceClosed = true;
     } catch {}
-    if (checkpointComplete && sourceClosed) {
-      try {
-        removeQuiescedSourceCompanions(sourcePath);
-      } catch (cleanupError) {
-        if (cleanupError instanceof ControlPlaneDatabaseSnapshotGateError) throw cleanupError;
-        fail("database_quiesce_failed");
-      }
-    }
     if (error instanceof ControlPlaneDatabaseSnapshotGateError) throw error;
     fail("database_quiesce_failed");
   }

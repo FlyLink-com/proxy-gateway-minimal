@@ -17,7 +17,8 @@ const LEDGER_OPERATIONS = new Set([
   "held_to_available",
   "held_to_consumed",
   "held_to_expired",
-  "available_to_expired"
+  "available_to_expired",
+  "giftcard_purchase_debit"
 ]);
 
 function projectionInvalid() {
@@ -258,6 +259,7 @@ function ledgerDeltas(category, amountUnits) {
     case "held_to_expired":
       return [0, 0, -amountUnits, -amountUnits];
     case "available_to_expired":
+    case "giftcard_purchase_debit":
       return [-amountUnits, 0, 0, -amountUnits];
     default:
       throw projectionInvalid();

@@ -1,5 +1,5 @@
 import { AlertTriangle, CheckCircle2, Clock3, Circle, LoaderCircle } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { ModalFrame } from "../../../shared/public/modal-frame";
 
@@ -23,6 +23,7 @@ function statusMeta(
   status: NonNullable<PortalRechargeModel["activeOrder"]>["status"],
   zh: boolean,
   paidCoinUnits: number,
+  paymentMethod?: string,
 ): RechargeStatusMeta {
   const labels: Record<
     NonNullable<PortalRechargeModel["activeOrder"]>["status"],
@@ -35,9 +36,9 @@ function statusMeta(
     },
     entry_ready: {
       title: zh ? "等待付款" : "Waiting for payment",
-      description: zh
-        ? "即将跳转支付页面"
-        : "You will be redirected to the payment page",
+      description: paymentMethod === "alipay"
+        ? zh ? "请扫码付款，或点下方按钮继续" : "Scan the QR code to pay, or use the button below"
+        : zh ? "即将跳转支付页面" : "You will be redirected to the payment page",
       tone: "neutral",
     },
     pending: {
@@ -85,6 +86,39 @@ function statusIcon(tone: RechargeStatusTone) {
   return Circle;
 }
 
+// The provider entry URL (XSD code_url) is the scannable payment
+// payload itself, same as the legacy BWH flow encoded checkoutUrl
+// into the QR. Render it directly in the dialog so paying never
+// requires leaving for an external page first.
+function PortalRechargeQr({ url, zh }: { url: string; zh: boolean }) {
+  const [dataUri, setDataUri] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    setDataUri(null);
+    import("qrcode")
+      .then(({ default: QRCode }) => QRCode.toDataURL(url, {
+        errorCorrectionLevel: "M",
+        margin: 1,
+        width: 224,
+      }))
+      .then((uri) => { if (!cancelled) setDataUri(uri); })
+      .catch(() => { if (!cancelled) setDataUri(null); });
+    return () => { cancelled = true; };
+  }, [url]);
+  if (!dataUri) return null;
+  return (
+    <figure className="portal-recharge-checkout__qr">
+      <img
+        alt={zh ? "支付宝收款码" : "Alipay payment QR code"}
+        height={224}
+        src={dataUri}
+        width={224}
+      />
+      <figcaption>{zh ? "请用支付宝扫码付款" : "Scan with Alipay to pay"}</figcaption>
+    </figure>
+  );
+}
+
 export function PortalRechargeDialog({
   locale,
   model,
@@ -99,7 +133,7 @@ export function PortalRechargeDialog({
   const [visibleOrderRef, setVisibleOrderRef] = useState<string | null>(null);
   const orderRefVisible = Boolean(order && visibleOrderRef === order.orderRef);
   const canPay = Boolean(order && canContinuePortalRechargeOrder(order));
-  const meta = order ? statusMeta(order.status, zh, order.expectedPaidCoinUnits) : null;
+  const meta = order ? statusMeta(order.status, zh, order.expectedPaidCoinUnits, order.paymentMethod) : null;
   const Icon = meta ? statusIcon(meta.tone) : null;
   const delayed = model.error === "delayed";
   const pending = !delayed
@@ -180,6 +214,9 @@ export function PortalRechargeDialog({
             </button>
             {orderRefVisible ? <p id="portal-recharge-order-reference">{order.orderRef}</p> : null}
           </div>
+          {canPay && order.paymentMethod === "alipay" && order.nextAction ? (
+            <PortalRechargeQr url={order.nextAction.url} zh={zh} />
+          ) : null}
           {canPay ? (
             <button type="button" disabled={model.busy} aria-busy={model.busy ? "true" : undefined}
               aria-label={order.paymentMethod === "alipay"
@@ -192,6 +229,18 @@ export function PortalRechargeDialog({
               {order.paymentMethod === "alipay" ? <img alt="" aria-hidden="true" src={portalAssetPath("payment-alipay-icon.png")} /> : null}
               {order.paymentMethod === "alipay" ? zh ? "支付宝支付" : "Pay with Alipay"
                 : zh ? "继续支付" : "Continue payment"}
+            </button>
+          ) : null}
+          {!canPay && (order.status === "expired"
+            || order.status === "failed_no_charge"
+            || order.status === "entry_ready") ? (
+            // Historical unpaid order with no live payment entry
+            // (entry URLs are transient and never stored): never
+            // wedge the dialog on it; offer a fresh recharge.
+            <button type="button" disabled={model.busy}
+              className="portal-recharge-pay-button portal-recharge-checkout__pay"
+              onClick={model.openDialog}>
+              {zh ? "重新充值" : "Start a new recharge"}
             </button>
           ) : null}
         </section>

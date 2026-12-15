@@ -1,8 +1,9 @@
 import { isIP } from "node:net";
 import { Router } from "express";
 import { ipKeyGenerator, rateLimit } from "express-rate-limit";
-import { normalizeIpAddress, resolveClientIp } from "../services/ip-address.mjs";
+import { normalizeRateLimitSourceIp, resolveClientIp } from "../services/ip-address.mjs";
 import { createAdminPrincipal } from "../services/platform/admin-auth.mjs";
+import { verifyAdminCognitoBearer } from "../services/platform/admin-cognito-verifier.mjs";
 
 const ADMIN_AUTH_ATTEMPT_WINDOW_MS = 60_000;
 const ADMIN_AUTH_ATTEMPT_MAX = 10;
@@ -33,21 +34,6 @@ function sourceIpSafeRef(req) {
   return `ip:${req[ADMIN_AUTH_SOURCE_IP]}`;
 }
 
-function normalizeAdminSourceIp(value) {
-  const ip = typeof value === "string" ? normalizeIpAddress(value) : "";
-  if (!isIP(ip)) return "";
-  if (isIP(ip) !== 6) return ip;
-
-  // URL parsing is local: canonicalize legal IPv6 spellings before recognizing
-  // mapped IPv4. ipKeyGenerator only recognizes mapped dotted-decimal notation.
-  const canonical = new URL(`http://[${ip}]/`).hostname.slice(1, -1);
-  const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(canonical);
-  if (!mapped) return canonical;
-  const high = Number.parseInt(mapped[1], 16);
-  const low = Number.parseInt(mapped[2], 16);
-  return [high >>> 8, high & 255, low >>> 8, low & 255].join(".");
-}
-
 export const ADMIN_AUTH_PUBLIC_PATHS = [
   "/api/admin-auth/session",
   "/api/admin-auth/bootstrap/start",
@@ -64,7 +50,7 @@ export function adminAuthRoutes(state, options = {}) {
   const requireSourceIp = (req, res, next) => {
     let sourceIp;
     try {
-      sourceIp = normalizeAdminSourceIp(resolveClientIpFn(req));
+      sourceIp = normalizeRateLimitSourceIp(resolveClientIpFn(req));
     } catch {
       sourceIp = "";
     }
@@ -96,21 +82,35 @@ export function adminAuthRoutes(state, options = {}) {
   const totpAttemptRateLimit = createAttemptRateLimit();
   const bootstrapAttemptRateLimit = createAttemptRateLimit();
   const enrollmentAttemptRateLimit = createAttemptRateLimit();
+  const sessionProbeRateLimit = createAttemptRateLimit();
 
-  router.get("/api/admin-auth/session", (req, res) => {
+  // Admin login is AWS Cognito (SRP + forced TOTP in the browser);
+  // the session probe only verifies the presented Admin access token.
+  // The legacy BWH password/TOTP login endpoints below are closed.
+  router.get("/api/admin-auth/session", requireSourceIp, sessionProbeRateLimit, async (req, res) => {
+    const session = await verifyAdminCognitoBearer(req.get("authorization"), {
+      env: options.adminCognitoEnv ?? process.env,
+      fetchImpl: options.adminCognitoFetch,
+    });
+    if (session) {
+      res.json({ authenticated: true, session });
+      return;
+    }
+    // No new BWH cookie sessions can be minted (login endpoints are
+    // closed); a pre-cutover cookie is reported until it expires.
     try {
       const status = auth.sessionStatus({ cookieHeader: req.get("cookie") });
-      res.json(state.platform?.adminPublicLoginEnabled === true && status?.authenticated !== true
-        ? { authenticated: false, mode: "portalAccount" }
-        : status);
-    } catch (error) {
-      sendAdminAuthError(res, error);
-    }
+      if (status?.authenticated === true) {
+        res.json(status);
+        return;
+      }
+    } catch { /* fall through to unauthenticated */ }
+    res.json({ authenticated: false, mode: "cognito" });
   });
 
-  router.post("/api/admin-auth/bootstrap/start", requirePrivateSetup, requireSourceIp, bootstrapAttemptRateLimit, (req, res) => {
+  router.post("/api/admin-auth/bootstrap/start", requirePrivateSetup, requireSourceIp, bootstrapAttemptRateLimit, async (req, res) => {
     try {
-      res.status(201).json(auth.startBootstrap({
+      res.status(201).json(await auth.startBootstrap({
         bootstrapToken: req.body?.bootstrapToken
       }));
     } catch (error) {
@@ -118,9 +118,9 @@ export function adminAuthRoutes(state, options = {}) {
     }
   });
 
-  router.post("/api/admin-auth/totp/enrollment/confirm", requirePrivateSetup, requireSourceIp, enrollmentAttemptRateLimit, (req, res) => {
+  router.post("/api/admin-auth/totp/enrollment/confirm", requirePrivateSetup, requireSourceIp, enrollmentAttemptRateLimit, async (req, res) => {
     try {
-      const result = auth.confirmTotpEnrollment({
+      const result = await auth.confirmTotpEnrollment({
         enrollmentRef: req.body?.enrollmentRef,
         code: req.body?.code,
         sourceIpSafeRef: sourceIpSafeRef(req)
@@ -132,30 +132,12 @@ export function adminAuthRoutes(state, options = {}) {
     }
   });
 
-  router.post("/api/admin-auth/login", requireSourceIp, loginAttemptRateLimit, (req, res) => {
-    try {
-      const result = auth.login({
-        operatorRef: req.body?.operatorRef,
-        bootstrapToken: req.body?.bootstrapToken
-      });
-      res.status(202).json({ challenge: result.challenge });
-    } catch (error) {
-      sendAdminAuthError(res, error);
-    }
+  router.post("/api/admin-auth/login", (_req, res) => {
+    res.status(404).json({ error: "not_found" });
   });
 
-  router.post("/api/admin-auth/totp/verify", requireSourceIp, totpAttemptRateLimit, (req, res) => {
-    try {
-      const result = auth.verifyTotp({
-        challengeRef: req.body?.challengeRef,
-        code: req.body?.code,
-        sourceIpSafeRef: sourceIpSafeRef(req)
-      });
-      res.set("Set-Cookie", result.sessionCookie);
-      res.json({ session: result.session });
-    } catch (error) {
-      sendAdminAuthError(res, error);
-    }
+  router.post("/api/admin-auth/totp/verify", (_req, res) => {
+    res.status(404).json({ error: "not_found" });
   });
 
   router.post("/api/admin-auth/logout", (req, res) => {
@@ -171,12 +153,37 @@ export function adminAuthRoutes(state, options = {}) {
   return router;
 }
 
-export function createAdminSessionGatewayMiddleware({ adminAuth, consoleToken, role = "admin" }) {
-  return (req, _res, next) => {
+export function createAdminSessionGatewayMiddleware({
+  adminAuth, consoleToken, role = "admin", adminCognitoEnv, adminCognitoFetch,
+}) {
+  return async (req, _res, next) => {
+    const authorization = req.get("authorization");
     delete req.headers.authorization;
-    const session = adminAuth.authenticateCookie({ cookieHeader: req.get("cookie") });
+    // Cognito Admin Bearer is the login path. A pre-cutover BWH
+    // cookie session is still recognized until it expires, but no
+    // new cookie session can be minted: the BWH login endpoints are
+    // closed (404) above.
+    const cognitoSession = await verifyAdminCognitoBearer(authorization, {
+      env: adminCognitoEnv ?? process.env,
+      fetchImpl: adminCognitoFetch,
+    });
+    const session = cognitoSession
+      ?? adminAuth?.authenticateCookie({ cookieHeader: req.get("cookie") });
     if (session) {
-      req.adminPrincipal = createAdminPrincipal({ session, role });
+      // The Cognito subject allowlist names the administrator(s);
+      // a verified Admin-pool token is a super_admin principal.
+      req.adminPrincipal = createAdminPrincipal({
+        session,
+        role: cognitoSession ? "super_admin" : role,
+      });
+      // Support Center relay (B-05): the Worker re-verifies the
+      // original Cognito Admin Bearer against the Admin pool and the
+      // cognito-admin binding, so the support relay must forward that
+      // token — never the console token substituted below. Keep the
+      // verified original on the request for that one consumer only;
+      // it is never logged or returned, and a cookie-only session
+      // leaves it unset so the relay fails closed.
+      if (cognitoSession) req.adminCognitoAuthorization = authorization;
       req.headers.authorization = `Bearer ${consoleToken}`;
     }
     next();

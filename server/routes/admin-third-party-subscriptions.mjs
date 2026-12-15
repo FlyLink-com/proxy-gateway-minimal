@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { isThirdPartyCountryCode } from "../services/platform/third-party-node-country.mjs";
+import { isThirdPartyCountryCode } from "../../shared/domain/subscription/third-party-node-country.mjs";
 
 const SOURCE_ID_PATTERN = /^tpsrc_[0-9a-f]{32}$/;
 const NODE_ID_PATTERN = /^tpnode_[0-9a-f]{32}$/;

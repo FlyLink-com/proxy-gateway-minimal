@@ -81,8 +81,17 @@ database.
   invoking principal must own the database file, so an operator cannot leave
   root-owned WAL/SHM files beside a service-owned database. Busy, ownership,
   cleanup, or state-readback uncertainty fails closed.
-- The source WAL/SHM companions must be settled and removed before copying the
-  main file. The published snapshot is normalized to `DELETE` journal mode;
+- The source WAL/SHM companions must be settled before copying the
+  main file: a `wal_checkpoint(TRUNCATE)` must leave the WAL
+  zero-length, verified before the copy. Snapshot never removes the
+  source companions: they belong to the service's WAL coordination,
+  and deleting them under a still-open holder breaks the holder's WAL
+  index (2026-11-28 L1 outage: a holder with an open connection and no
+  active read transaction does not block the checkpoint, so "settled"
+  never proves "unheld"). Stale zero-length companions left beside a
+  stopped source are left in place by snapshot; removing them is a
+  separate maintenance action, never part of a snapshot. The published
+  snapshot is normalized to `DELETE` journal mode;
   its temporary, published, verified, and restored paths must contain no
   WAL/SHM companion. Do not copy a live `-wal` or `-shm` sidecar.
 - A snapshot is accepted only after `quick_check` and `foreign_key_check` pass

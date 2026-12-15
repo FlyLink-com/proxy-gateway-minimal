@@ -1,5 +1,13 @@
 import { recordReferralRegistration } from './portal-referral-contract.mjs';
 import { createPortalSubscriptionLinkResetStore, verifyPortalSubscriptionLinkResetLineage } from "./portal-subscription-link-reset-store.mjs";
+import {
+  assertWritable,
+  ensureWriterAuthority,
+  guardedTransaction,
+} from "./single-writer-authority.mjs";
+import { assertAgentScopeAvailable, guardLegacyAgentOperation } from "./c1-agent-startup.mjs";
+import { isMaskedEmailDisplay } from "./email-masking.mjs";
+import { IdentityBindingRepository } from "./d1-identity-binding-repository.mjs";
 import Database from "better-sqlite3";
 import { createHash, randomBytes } from "node:crypto";
 import { types as utilTypes } from "node:util";
@@ -11,7 +19,7 @@ import {
   isLifetimeDataPackBinding,
   lifetimeDataPackQuotaBytesFor,
   DATA_PACK_TECHNICAL_VALID_UNTIL
-} from "./usage-billing-cycle.mjs";
+} from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import {
   createAccountResourceAuthorityStore
 } from "./account-resource-authority.mjs";
@@ -29,6 +37,10 @@ import {
   readScheduledPlanSwitchByRef,
   supersedeScheduledPlanSwitch
 } from "./coin-commerce-plan-switch-runtime.mjs";
+import {
+  coinCommerceSubscriptionFulfillmentMetadataJson,
+  portalAccessEventJson
+} from "./control-json-contracts.mjs";
 
 const UNSAFE_FIELD_PARTS = [
   "email",
@@ -43,6 +55,13 @@ const UNSAFE_FIELD_PARTS = [
   "sspassword"
 ];
 const SAFE_CONTROL_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_:/-]{0,127}$/;
+const SAFE_EDGE_GENERATION_PATTERN = /^(?:gen_[a-f0-9]{24}|gen_scoped_[a-f0-9]{32})$/;
+const PORTAL_SECOND_FACTOR_TYPES = new Set(["totp", "passkey"]);
+// B2-4c (G-10A): identity deletion audit contract. The authorization basis
+// and verification mode are closed sets; the mode is a required per-job
+// parameter and is never silently defaulted.
+const IDENTITY_DELETION_AUTHORIZATION_BASES = new Set(["owner_request", "compliance_order"]);
+const IDENTITY_DELETION_VERIFICATION_MODES = new Set(["physical", "logical"]);
 const SAFE_AUTHORITY_REF_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const AUTHORITY_SECRET_LIKE_PATTERN =
   /^(?:https?:|mailto:|bearer[ .:_-]|sk[-_]|eyj[a-z0-9_-]{10,})/i;
@@ -102,6 +121,15 @@ function platformError(code, message) {
   return error;
 }
 
+// V-04 narrow diagnostics (2026-11-27): count-only log line. Never include
+// an identifier: the strict dangling-tolerance tests assert warning lines
+// carry no refs, and the diagnostic rows themselves carry the markers.
+function logV04Diagnostic(kind, count) {
+  if (count > 0) {
+    console.warn(`v04 unmigrated diagnostic: kind=${kind} count=${count}`);
+  }
+}
+
 function ensureParentDirectory(dbPath) {
   if (dbPath && dbPath !== ":memory:") {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -126,6 +154,25 @@ function safeControlRef(value, field) {
     throw platformError("validation_error", `${field} must be a safe control-plane reference`);
   }
   return normalized;
+}
+
+function safeEdgeGeneration(value) {
+  if (typeof value !== "string" || !SAFE_EDGE_GENERATION_PATTERN.test(value)) {
+    throw platformError("validation_error", "generation must match a supported desired-state generation");
+  }
+  return value;
+}
+
+function portalSecondFactorAllowedFactors(value) {
+  const factors = JSON.parse(jsonArray(value ?? [], "allowedFactors"));
+  if (
+    factors.length === 0
+    || factors.some((factor) => typeof factor !== "string" || !PORTAL_SECOND_FACTOR_TYPES.has(factor))
+    || new Set(factors).size !== factors.length
+  ) {
+    throw platformError("validation_error", "allowedFactors must contain unique supported factors");
+  }
+  return JSON.stringify(factors);
 }
 
 function safeAuthorityRef(value, field) {
@@ -270,7 +317,12 @@ function assertNoUnsafeFields(value, path = []) {
   }
   for (const [key, nested] of Object.entries(value)) {
     const normalizedKey = String(key).toLowerCase();
-    if (UNSAFE_FIELD_PARTS.some((part) => normalizedKey.includes(part))) {
+    // B2-a: "displayEmailMasked" is the one allowlisted account-metadata key
+    // whose name contains "email". Its value is a masked display label, not
+    // an email: the write boundary (accountMetadataJson) enforces the masked
+    // shape, so the name check is skipped for this exact key only.
+    if (normalizedKey !== "displayemailmasked"
+      && UNSAFE_FIELD_PARTS.some((part) => normalizedKey.includes(part))) {
       throw platformError("validation_error", "unsafe field is not allowed in subscription control database input");
     }
     assertNoUnsafeFields(nested, [...path, key]);
@@ -300,6 +352,316 @@ function listenerReadyFlag(input = {}) {
     || input.listenerTcp === true
     || input.listenerPresent === true
   ) ? 1 : 0;
+}
+
+function edgeNodeMetadataJson(value) {
+  const snapshot = snapshotControlJsonObject(value, "edge node metadata");
+  const allowed = new Set([
+    "source",
+    "receiptGateRequired",
+    "imageSafeConfirmed",
+    "artifactHashRecorded",
+    "wireguardPlanRef",
+    "wireguardPublicKeyFingerprint",
+    "agentAuthFingerprint"
+  ]);
+  if (Object.keys(snapshot).some((key) => !allowed.has(key))) {
+    throw platformError("validation_error", "edge node metadata contains an unknown field");
+  }
+  if (
+    snapshot.source !== "node-image-first-boot-packet"
+    || snapshot.receiptGateRequired !== true
+    || typeof snapshot.imageSafeConfirmed !== "boolean"
+    || typeof snapshot.artifactHashRecorded !== "boolean"
+    || typeof snapshot.wireguardPlanRef !== "string"
+    || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(snapshot.wireguardPlanRef)
+    || /https?:|token=|secret|credential|password|private|customer|@|\/sub\/clash\.yaml|(?:\d{1,3}\.){3}\d{1,3}|[a-z0-9-]+\.[a-z]{2,}/i.test(snapshot.wireguardPlanRef)
+  ) {
+    throw platformError("validation_error", "edge node metadata does not match the first-boot contract");
+  }
+
+  const normalized = {
+    source: snapshot.source,
+    receiptGateRequired: snapshot.receiptGateRequired,
+    imageSafeConfirmed: snapshot.imageSafeConfirmed,
+    artifactHashRecorded: snapshot.artifactHashRecorded,
+    wireguardPlanRef: snapshot.wireguardPlanRef
+  };
+  for (const field of ["wireguardPublicKeyFingerprint", "agentAuthFingerprint"]) {
+    if (Object.prototype.hasOwnProperty.call(snapshot, field)) {
+      if (typeof snapshot[field] !== "string" || !/^sha256:[0-9a-f]{64}$/.test(snapshot[field])) {
+        throw platformError("validation_error", "edge node metadata fingerprint is invalid");
+      }
+      normalized[field] = snapshot[field];
+    }
+  }
+  return JSON.stringify(normalized);
+}
+
+const ACCOUNT_METADATA_FIELDS = new Set([
+  "source",
+  "channel",
+  "synthetic",
+  "displayName",
+  "loginRef",
+  "displayRef",
+  "displayEmailMasked",
+  "initialAccount",
+  "requireSecuritySetup",
+  "registrationSource",
+  "singleSubscriptionOnly",
+  "subscriptionLimit",
+  "contactDigest",
+  "loginDigest",
+  "displayDigest",
+  "useCaseDigest",
+  "intentPlan",
+  "requestedDeviceCount",
+  "primaryRegion",
+  "legalAgreementAccepted",
+  "legalAgreementAcceptedAt",
+  "termsVersion",
+  "privacyVersion",
+  "legalAgreementSourceIpDigest",
+  "legalAgreementRequestKeyDigest",
+  "registrationSourceIpDigest",
+  "registrationRequestKeyDigest"
+]);
+const ACCOUNT_METADATA_DIGEST_FIELDS = new Set([
+  "contactDigest",
+  "loginDigest",
+  "displayDigest",
+  "useCaseDigest",
+  "legalAgreementSourceIpDigest",
+  "legalAgreementRequestKeyDigest",
+  "registrationSourceIpDigest",
+  "registrationRequestKeyDigest"
+]);
+
+function accountMetadataJson(value) {
+  const snapshot = value == null ? {} : snapshotControlJsonObject(value, "account metadata");
+  const fields = Object.keys(snapshot);
+  if (fields.some((field) => !ACCOUNT_METADATA_FIELDS.has(field))) {
+    throw platformError("validation_error", "account metadata contains an unknown field");
+  }
+
+  const normalized = {};
+  for (const field of fields) {
+    const entry = snapshot[field];
+    if (ACCOUNT_METADATA_DIGEST_FIELDS.has(field)) {
+      if (entry === null && [
+        "useCaseDigest",
+        "legalAgreementSourceIpDigest",
+        "legalAgreementRequestKeyDigest",
+        "registrationSourceIpDigest",
+        "registrationRequestKeyDigest"
+      ].includes(field)) {
+        normalized[field] = null;
+      } else if (typeof entry !== "string" || !/^[a-f0-9]{64}$/.test(entry)) {
+        throw platformError("validation_error", "account metadata digest is invalid");
+      } else {
+        normalized[field] = entry;
+      }
+      continue;
+    }
+
+    if (["initialAccount", "requireSecuritySetup", "singleSubscriptionOnly", "legalAgreementAccepted", "synthetic"].includes(field)) {
+      if (typeof entry !== "boolean") throw platformError("validation_error", "account metadata boolean is invalid");
+      normalized[field] = entry;
+      continue;
+    }
+
+    if (["subscriptionLimit", "requestedDeviceCount"].includes(field)) {
+      normalized[field] = integer(entry, field, { min: 1 });
+      if (normalized[field] > 20) throw platformError("validation_error", "account metadata integer is out of range");
+      continue;
+    }
+
+    if (field === "registrationSource") {
+      // B2-b B-A4: authority-registered accounts carry their own source so
+      // migration accounting can tell them apart from legacy password
+      // registrations. Additive only; the legacy value is unchanged.
+      if (!["self_service_portal", "authority_portal"].includes(entry)) throw platformError("validation_error", "account metadata registration source is invalid");
+      normalized[field] = entry;
+      continue;
+    }
+
+    if (field === "intentPlan") {
+      if (!["trial", "monthly", "yearly"].includes(entry)) {
+        throw platformError("validation_error", "account metadata plan is invalid");
+      }
+      normalized[field] = entry;
+      continue;
+    }
+
+    if (field === "legalAgreementAcceptedAt") {
+      normalized[field] = isoText(entry, field);
+      continue;
+    }
+
+    if (field === "loginRef") {
+      const loginRef = requiredText(entry, field);
+      if (loginRef.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(loginRef)) {
+        throw platformError("validation_error", "account metadata login reference is invalid");
+      }
+      normalized[field] = loginRef;
+      continue;
+    }
+
+    if (field === "displayRef" || field === "displayName") {
+      const display = requiredText(entry, field);
+      if (display.length > 254 || /[\u0000-\u001f\u007f]/u.test(display)) {
+        throw platformError("validation_error", "account metadata display value is invalid");
+      }
+      normalized[field] = display;
+      continue;
+    }
+
+    if (field === "displayEmailMasked") {
+      // B2-a: the only allowlisted metadata value that may carry an
+      // email-shaped string is the masked display label. A raw email (or any
+      // other non-masked value) is rejected here so the field can never hold
+      // one; the projection gate and the session display readers enforce the
+      // same shape on read.
+      if (typeof entry !== "string" || !isMaskedEmailDisplay(entry)) {
+        throw platformError("validation_error", "account metadata display email is invalid");
+      }
+      normalized[field] = entry;
+      continue;
+    }
+
+    if (field === "termsVersion" || field === "privacyVersion") {
+      const version = requiredText(entry, field);
+      if (version.length > 64 || !/^[A-Za-z0-9._:-]+$/.test(version)) {
+        throw platformError("validation_error", "account metadata legal version is invalid");
+      }
+      normalized[field] = version;
+      continue;
+    }
+
+    if (field === "primaryRegion" || field === "source" || field === "channel") {
+      const token = requiredText(entry, field);
+      if (!/^[a-z][a-z0-9_-]{1,63}$/.test(token)) {
+        throw platformError("validation_error", "account metadata token is invalid");
+      }
+      normalized[field] = token;
+    }
+  }
+
+  // This is a bounded legacy BWH source-writer contract, not the D1 target
+  // projection. Raw login/display refs and unkeyed SHA-256 digests must be
+  // externalized/replaced before any D1 account-metadata load.
+  return JSON.stringify(normalized);
+}
+
+function issuanceMetadataJson(value) {
+  const snapshot = value == null ? {} : snapshotControlJsonObject(value, "issuance metadata");
+  const fields = Object.keys(snapshot);
+  if (fields.length === 0) return "{}";
+
+  if (fields.length === 1 && fields[0] === "cli") {
+    if (snapshot.cli !== "platform:issue-subscription") {
+      throw platformError("validation_error", "issuance metadata CLI source is not allowed");
+    }
+    return JSON.stringify(snapshot);
+  }
+
+  const dataPackFields = [
+    "version",
+    "kind",
+    "commandRef",
+    "orderRef",
+    "offerVersionRef",
+    "quotaBytes",
+    "nodeId",
+    "commercialNeverExpires",
+    "technicalValidUntil"
+  ];
+  if (
+    fields.length === dataPackFields.length
+    && dataPackFields.every((field) => Object.prototype.hasOwnProperty.call(snapshot, field))
+  ) {
+    const commandRef = safeControlRef(snapshot.commandRef, "commandRef");
+    const orderRef = safeControlRef(snapshot.orderRef, "orderRef");
+    const offerVersionRef = safeControlRef(snapshot.offerVersionRef, "offerVersionRef");
+    const nodeId = safeControlRef(snapshot.nodeId, "nodeId");
+    const quotaBytes = integer(snapshot.quotaBytes, "quotaBytes", { min: 1 });
+    const expectedQuotaBytes = lifetimeDataPackQuotaBytesFor({ plan: offerVersionRef });
+    const technicalValidUntil = isoText(snapshot.technicalValidUntil, "technicalValidUntil");
+    if (
+      snapshot.version !== 1
+      || snapshot.kind !== "data_pack"
+      || snapshot.commercialNeverExpires !== true
+      || expectedQuotaBytes === null
+      || quotaBytes !== expectedQuotaBytes
+      || technicalValidUntil !== DATA_PACK_TECHNICAL_VALID_UNTIL
+    ) {
+      throw platformError("validation_error", "issuance metadata does not match the data-pack contract");
+    }
+    return JSON.stringify({
+      version: 1,
+      kind: "data_pack",
+      commandRef,
+      orderRef,
+      offerVersionRef,
+      quotaBytes,
+      nodeId,
+      commercialNeverExpires: true,
+      technicalValidUntil
+    });
+  }
+
+  const chainFields = [
+    "commercialModel",
+    "resourceModel",
+    "resourceModelVersion",
+    "initialTransitionRef",
+    "lastTransitionRef"
+  ];
+  if (
+    fields.length !== chainFields.length
+    || chainFields.some((field) => !Object.prototype.hasOwnProperty.call(snapshot, field))
+    || snapshot.commercialModel !== WALLET_FIRST_RESOURCE_EFFECT_COMMERCIAL_MODEL
+    || snapshot.resourceModel !== WALLET_FIRST_RESOURCE_CHAIN_MODEL
+    || snapshot.resourceModelVersion !== WALLET_FIRST_RESOURCE_EFFECT_VERSION
+  ) {
+    throw platformError("validation_error", "issuance metadata does not match a supported versioned contract");
+  }
+
+  const normalized = {
+    commercialModel: snapshot.commercialModel,
+    resourceModel: snapshot.resourceModel,
+    resourceModelVersion: snapshot.resourceModelVersion,
+    initialTransitionRef: safeControlRef(snapshot.initialTransitionRef, "initialTransitionRef"),
+    lastTransitionRef: safeControlRef(snapshot.lastTransitionRef, "lastTransitionRef")
+  };
+  return JSON.stringify(normalized);
+}
+
+function snapshotControlJsonObject(value, field) {
+  try {
+    if (
+      !value
+      || typeof value !== "object"
+      || Array.isArray(value)
+      || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+    ) {
+      throw new Error("invalid object");
+    }
+    const keys = Reflect.ownKeys(value);
+    if (keys.some((key) => typeof key !== "string")) throw new Error("invalid key");
+    const snapshot = {};
+    for (const key of keys) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) {
+        throw new Error("invalid property");
+      }
+      snapshot[key] = descriptor.value;
+    }
+    return snapshot;
+  } catch {
+    throw platformError("validation_error", field + " must be a plain data object");
+  }
 }
 
 function jsonObject(value, field) {
@@ -919,13 +1281,29 @@ function mapPortalSession(row) {
 export function createSqliteSubscriptionControlStore({
   dbPath,
   database,
-  initializeSchema = true
+  initializeSchema = true,
+  // D1 read client (see d1-read-client.mjs). Null by default: the local
+  // SQLite path stays in effect and no D1 call is made. Pass a client
+  // only when the D1 read path is explicitly configured; this never
+  // activates D1_ACTIVE and never changes the write path.
+  d1ReadClient = null
 } = {}) {
   if (!database && !dbPath) {
     throw new Error("dbPath or database is required");
   }
   if (typeof initializeSchema !== "boolean") {
     throw new Error("initializeSchema must be boolean");
+  }
+  if (
+    d1ReadClient !== null
+    && (
+      typeof d1ReadClient !== "object"
+      || typeof d1ReadClient.query !== "function"
+      || typeof d1ReadClient.queryOne !== "function"
+      || typeof d1ReadClient.queryAllKeyset !== "function"
+    )
+  ) {
+    throw new Error("d1ReadClient must be a D1 read client or null");
   }
 
   if (initializeSchema) ensureParentDirectory(dbPath);
@@ -1450,6 +1828,95 @@ export function createSqliteSubscriptionControlStore({
       on platform_portal_sessions(account_id);
     create index if not exists platform_portal_sessions_status_idx
       on platform_portal_sessions(status);
+
+    -- B2-2 (scope S): server-side mirror of the #864 Worker identity
+    -- bindings slice. Stores only opaque issuer / subject references and
+    -- an opaque account id. Raw email, display name, password, TOTP
+    -- material and email digests are deliberately absent. Production
+    -- target DDL remains gated by T3.
+    create table if not exists platform_identity_bindings (
+      id text primary key,
+      account_id text not null references platform_accounts(id) on delete restrict,
+      issuer_ref text not null check (issuer_ref in ('portal', 'admin')),
+      subject_ref text not null,
+      status text not null check (status in ('active', 'revoked')),
+      created_at_ms integer not null check (created_at_ms >= 0),
+      updated_at_ms integer not null check (updated_at_ms >= created_at_ms),
+      revoked_at_ms integer,
+      check (
+        (status = 'active' and revoked_at_ms is null)
+        or
+        (status = 'revoked' and revoked_at_ms is not null
+          and revoked_at_ms >= created_at_ms and revoked_at_ms <= updated_at_ms)
+      )
+    );
+
+    create unique index if not exists platform_identity_bindings_active_subject_idx
+      on platform_identity_bindings(issuer_ref, subject_ref)
+      where status = 'active';
+
+    create unique index if not exists platform_identity_bindings_active_account_idx
+      on platform_identity_bindings(account_id)
+      where status = 'active';
+
+    create index if not exists platform_identity_bindings_subject_idx
+      on platform_identity_bindings(issuer_ref, subject_ref, status);
+
+    -- B2-4c (G-10A): identity deletion jobs, proofs and tombstones.
+    -- The job, proof and tombstone rows must survive the deletion of the
+    -- account row itself (physical verification mode), so the account
+    -- references here are plain text with no foreign key to
+    -- platform_accounts. The tombstone retains only owner-approved
+    -- financial/audit references; its retention rule is pending the C5
+    -- decision (retention_policy_ref stays 'pending-c5-decision' until
+    -- C5 rules, it is never silently defaulted to a real retention).
+    create table if not exists platform_identity_deletion_jobs (
+      id text primary key,
+      request_id text not null unique,
+      account_id text not null,
+      authorization_basis text not null check (authorization_basis in ('owner_request', 'compliance_order')),
+      verification_mode text not null check (verification_mode in ('physical', 'logical')),
+      scope_json text not null default '[]',
+      status text not null check (status in ('pending', 'in_progress', 'completed', 'failed', 'abandoned')),
+      current_step integer not null default 0 check (current_step >= 0 and current_step <= 8),
+      steps_json text not null default '[]',
+      failure_reason text,
+      retry_count integer not null default 0 check (retry_count >= 0),
+      proof_ref text,
+      actor_ref text not null,
+      created_at text not null,
+      updated_at text not null
+    );
+
+    create index if not exists platform_identity_deletion_jobs_account_id_idx
+      on platform_identity_deletion_jobs(account_id);
+
+    create table if not exists platform_identity_deletion_proofs (
+      id text primary key,
+      request_id text not null,
+      account_ref text not null,
+      verification_mode text not null check (verification_mode in ('physical', 'logical')),
+      scope_json text not null default '[]',
+      verification_json text not null default '[]',
+      deferred_scope_json text not null default '[]',
+      issued_at text not null,
+      created_at text not null
+    );
+
+    create index if not exists platform_identity_deletion_proofs_request_id_idx
+      on platform_identity_deletion_proofs(request_id);
+
+    create table if not exists platform_identity_deletion_tombstones (
+      id text primary key,
+      request_id text not null,
+      account_ref text not null,
+      retained_categories_json text not null default '[]',
+      retention_policy_ref text not null default 'pending-c5-decision',
+      created_at text not null
+    );
+
+    create index if not exists platform_identity_deletion_tombstones_request_id_idx
+      on platform_identity_deletion_tombstones(request_id);
   `);
 
   if (initializeSchema) ensureTableColumns(db, "platform_portal_access_requests", [
@@ -1469,7 +1936,14 @@ export function createSqliteSubscriptionControlStore({
     { name: "event_json", definition: "event_json text not null default '{}'" }
   ]);
 
+  // Install the BWH authority fence on normal startup without changing
+  // existing state. Opening without schema initialization does not install
+  // authority until the first guarded write on an uninstalled legacy database.
+  if (initializeSchema) ensureWriterAuthority(db);
+
   function upsertLead(input, { expiresAt } = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = {
       id: requiredText(input.id, "id"),
       status: requiredText(input.status || "new", "status"),
@@ -1525,11 +1999,15 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function purgeExpiredLeads({ now } = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     return db.prepare("delete from platform_leads where expires_at <= ?")
       .run(isoText(now, "now")).changes;
   }
 
   function createAccount(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       id: requiredText(input.id, "id"),
@@ -1537,16 +2015,31 @@ export function createSqliteSubscriptionControlStore({
       status: requiredText(input.status || "active", "status"),
       createdAt: isoText(input.createdAt, "createdAt"),
       updatedAt: isoText(input.updatedAt, "updatedAt"),
-      metadataJson: jsonObject(input.metadata, "metadata")
+      metadataJson: accountMetadataJson(input.metadata)
     };
-    sqliteRun(db.prepare(`
-      insert into platform_accounts (
-        id, owner_ref, status, created_at, updated_at, metadata_json
-      ) values (
-        @id, @ownerRef, @status, @createdAt, @updatedAt, @metadataJson
-      )
-    `), record);
-    return getAccount(record.id);
+    // U-F13: the insert runs in its own IMMEDIATE transaction whose
+    // FIRST statement re-checks the fence. The outer check above is
+    // defense-in-depth only: a freeze landing between it and the insert
+    // would bypass it. IMMEDIATE (not deferred) matters because the
+    // store runs in WAL mode, where a deferred transaction's reads do
+    // not block a concurrent freeze; the immediate write lock is held
+    // from BEGIN, so no other connection can freeze between the fence
+    // and the insert. Nested callers (runInTransaction) already hold
+    // the outer immediate lock, and the inner transaction then runs as
+    // a savepoint under it.
+    const transaction = db.transaction(() => {
+      // U-F13: phase fence, first statement inside the transaction.
+      assertWritable(db);
+      sqliteRun(db.prepare(`
+        insert into platform_accounts (
+          id, owner_ref, status, created_at, updated_at, metadata_json
+        ) values (
+          @id, @ownerRef, @status, @createdAt, @updatedAt, @metadataJson
+        )
+      `), record);
+      return getAccount(record.id);
+    });
+    return transaction.immediate();
   }
 
   function getAccount(id) {
@@ -1804,6 +2297,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function enqueuePortalRegistrationWelcomeCoinGrant(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = normalizePortalRegistrationWelcomeCoinGrantEnqueue(input);
     const existing = findPortalRegistrationWelcomeCoinGrantsByImmutableUniqueFields(record);
     if (existing.length > 0) {
@@ -1869,6 +2364,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function expireDuePortalRegistrationWelcomeCoinGrants(input) {
+    // U-F8 (W-112): phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["now"],
       name: "welcomeCoinGrantExpiry"
@@ -1879,6 +2376,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function claimNextPortalRegistrationWelcomeCoinGrant(input) {
+    // U-F8 (W-112): phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["now", "leaseMs"],
       name: "welcomeCoinGrantClaim"
@@ -1983,6 +2482,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function completePortalRegistrationWelcomeCoinGrant(input) {
+    // U-F8 (W-112): phase fence, first statement.
+    assertWritable(db);
     const lease = normalizePortalRegistrationWelcomeCoinGrantLease(
       input,
       "welcomeCoinGrantCompletion",
@@ -2009,6 +2510,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function deferPortalRegistrationWelcomeCoinGrant(input) {
+    // U-F8 (W-112): phase fence, first statement.
+    assertWritable(db);
     const lease = normalizePortalRegistrationWelcomeCoinGrantLease(
       input,
       "welcomeCoinGrantDeferral",
@@ -2040,6 +2543,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markPortalRegistrationWelcomeCoinGrantReconciliationRequired(input) {
+    // U-F8 (W-112): phase fence, first statement.
+    assertWritable(db);
     const lease = normalizePortalRegistrationWelcomeCoinGrantLease(
       input,
       "welcomeCoinGrantReconciliation",
@@ -3510,6 +4015,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function claimWalletFirstRuntimeEffectForDeferredTransition(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const requested = walletFirstResourceEffectClaimInput(input);
     return db.transaction(() => {
       walletFirstResourceEffectRequireRuntimeClaimSchema();
@@ -3636,6 +4143,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markWalletFirstRuntimeEffectReconciliationRequiredForDeferredTransition(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: [
         "transitionRef", "flowKind", "successor", "nodeId", "now", "leaseGeneration",
@@ -3650,6 +4159,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordWalletFirstRuntimeReceiptForDeferredTransition(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: [
         "transitionRef", "flowKind", "successor", "tenantId", "artifactId", "nodeId", "now",
@@ -3747,6 +4258,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function walletFirstResourceEffectInsertInitialChain(prepared, runtimeReceipt, now) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const requestMetadata = Object.freeze({
       commercialModel: WALLET_FIRST_RESOURCE_EFFECT_COMMERCIAL_MODEL,
       resourceModel: WALLET_FIRST_RESOURCE_CHAIN_MODEL,
@@ -3788,7 +4301,7 @@ export function createSqliteSubscriptionControlStore({
       nodeId: prepared.nodeId,
       requestedByRef: WALLET_FIRST_RESOURCE_EFFECT_ACTOR_REF,
       now,
-      metadataJson: jsonObject(requestMetadata, "walletFirstResourceChainMetadata")
+      metadataJson: issuanceMetadataJson(requestMetadata)
     });
     sqliteRun(db.prepare(`
       insert into platform_issued_subscription_links (
@@ -3831,7 +4344,7 @@ export function createSqliteSubscriptionControlStore({
       accessGrantRef: prepared.effectRef,
       tenantId: runtimeReceipt.tenantId,
       artifactId: runtimeReceipt.artifactId,
-      eventJson: jsonObject({
+      eventJson: portalAccessEventJson({
         type: "wallet_first_resource_effect_applied",
         transitionRef: prepared.transitionRef,
         effectRef: prepared.effectRef,
@@ -3841,6 +4354,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function walletFirstResourceEffectSwitchCurrentChain(prepared, runtimeReceipt, now) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const current = walletFirstResourceEffectExactChain(prepared.accountId);
     if (
       !current
@@ -3919,8 +4434,8 @@ export function createSqliteSubscriptionControlStore({
       accountId: prepared.accountId,
       entitlementId: current.entitlementId,
       nodeId: prepared.nodeId,
-      metadataJson: jsonObject(nextMetadata, "walletFirstResourceChainMetadata"),
-      previousMetadataJson: jsonObject(previousMetadata, "walletFirstResourceChainMetadata"),
+      metadataJson: issuanceMetadataJson(nextMetadata),
+      previousMetadataJson: issuanceMetadataJson(previousMetadata),
       now
     });
     if (requestUpdate.changes !== 1) {
@@ -3964,7 +4479,7 @@ export function createSqliteSubscriptionControlStore({
       reviewedByRef: WALLET_FIRST_RESOURCE_EFFECT_ACTOR_REF,
       validUntil: prepared.successor.validUntil,
       accessGrantRef: prepared.effectRef,
-      eventJson: jsonObject({
+      eventJson: portalAccessEventJson({
         type: "wallet_first_resource_effect_applied",
         transitionRef: prepared.transitionRef,
         effectRef: prepared.effectRef,
@@ -4475,6 +4990,8 @@ export function createSqliteSubscriptionControlStore({
   // normal runtime path invokes the same helper from effect completion's
   // immediate transaction, so it cannot create a post-settlement gap.
   function createWalletFirstSetupDeliveryHandoff(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["accountId", "handoffRef", "now"],
       name: "walletFirstSetupDeliveryCreate"
@@ -4512,6 +5029,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function claimWalletFirstSetupDeliveryHandoff(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const requested = walletFirstSetupDeliveryClaimInput(input);
     return db.transaction(() => {
       walletFirstSetupDeliveryRequireSchema();
@@ -4675,6 +5194,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function acknowledgeWalletFirstSetupDeliveryHandoff(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["accountId", "handoffRef", "sessionBindingHash", "now"],
       name: "walletFirstSetupDeliveryAcknowledge"
@@ -4733,6 +5254,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markWalletFirstSetupDeliveryHandoffReconciliationRequired(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["accountId", "handoffRef", "sessionBindingHash", "safeCode", "now"],
       name: "walletFirstSetupDeliveryReconciliation"
@@ -4781,6 +5304,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createEntitlement(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       id: requiredText(input.id, "id"),
@@ -5205,6 +5730,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function updateEntitlementTrafficLimit(id, { trafficLimitBytes, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields({ trafficLimitBytes, updatedAt });
     const result = db.prepare(`
       update platform_entitlements
@@ -5274,6 +5801,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function deliverPlanSwitchDowngrade(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const row = {
       switchRef: safeControlRef(input.switchRef, "switchRef"),
@@ -5306,6 +5835,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function completeScheduledPlanSwitch(input = {}) {
+    // U-F8 (W-111): phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     return markScheduledPlanSwitchApplied(db, {
       switchRef: safeControlRef(input.switchRef, "switchRef"),
@@ -5315,6 +5846,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function applyCoinCommerceSubscriptionFulfillment(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     let authority = null;
     if (input.authority !== undefined) {
@@ -5825,6 +6358,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createIssuanceRequest(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       id: requiredText(input.id, "id"),
@@ -5838,7 +6373,7 @@ export function createSqliteSubscriptionControlStore({
       requestedByRef: requiredText(input.requestedByRef, "requestedByRef"),
       createdAt: isoText(input.createdAt, "createdAt"),
       updatedAt: isoText(input.updatedAt, "updatedAt"),
-      metadataJson: jsonObject(input.metadata, "metadata")
+      metadataJson: issuanceMetadataJson(input.metadata)
     };
     sqliteRun(db.prepare(`
       insert into platform_issuance_requests (
@@ -5857,6 +6392,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function setIssuanceRequestStatus(id, { status, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields({ status, updatedAt });
     const result = db.prepare(`
       update platform_issuance_requests
@@ -5870,6 +6407,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function linkIssuedSubscription(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       id: requiredText(input.id, "id"),
@@ -5895,16 +6434,20 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function setIssuedLinkStatus(id, { status, updatedAt }) {
-    assertNoUnsafeFields({ status, updatedAt });
-    const result = db.prepare(`
-      update platform_issued_subscription_links
-      set status = ?, updated_at = ?
-      where id = ?
-    `).run(requiredText(status, "status"), isoText(updatedAt, "updatedAt"), requiredText(id, "id"));
-    if (result.changes !== 1) {
-      throw platformError("not_found", "issued link not found");
-    }
-    return getIssuedLink(id);
+    return db.transaction(() => {
+      // U-F13 (W-073, ex-LATENT): phase fence, first statement.
+      assertWritable(db);
+      assertNoUnsafeFields({ status, updatedAt });
+      const result = db.prepare(`
+        update platform_issued_subscription_links
+        set status = ?, updated_at = ?
+        where id = ?
+      `).run(requiredText(status, "status"), isoText(updatedAt, "updatedAt"), requiredText(id, "id"));
+      if (result.changes !== 1) {
+        throw platformError("not_found", "issued link not found");
+      }
+      return getIssuedLink(id);
+    }).immediate();
   }
 
   function listIssuedSubscriptionBindings(filters = {}) {
@@ -5955,6 +6498,56 @@ export function createSqliteSubscriptionControlStore({
       where ${clauses.join(" and ")}
       order by l.created_at asc, l.id asc
     `).all(...params).map(mapIssuedSubscriptionBinding);
+  }
+
+  // V-04 narrow diagnostic (2026-11-27): read/audit visibility only. Lists
+  // issued links missing their issuance request or entitlement. Keep the
+  // actual request status (including issued) and report the missing edge
+  // separately. listIssuedSubscriptionBindings
+  // and the wallet-first / deferred exact chains keep refusing these rows.
+  function diagnoseDanglingIssuedSubscriptionBindings(filters = {}) {
+    assertNoUnsafeFields(filters);
+    const clauses = ["l.status = 'active'", "(r.id is null or e.id is null)"];
+    const params = [];
+    const tenantRef = optionalText(filters.tenantRef);
+    if (tenantRef) {
+      clauses.push("l.tenant_ref = ?");
+      params.push(tenantRef);
+    }
+    const unmigratedRows = db.prepare(`
+      select
+        l.id as link_id,
+        l.request_id,
+        l.tenant_ref,
+        l.artifact_ref,
+        l.status as link_status,
+        l.created_at as link_created_at,
+        l.updated_at as link_updated_at,
+        r.account_id,
+        r.entitlement_id,
+        r.status as request_status,
+        r.node_id,
+        e.plan,
+        e.status as entitlement_status,
+        e.valid_from,
+        e.valid_until,
+        e.traffic_limit_bytes,
+        case when r.id is null then 'missing_request' else 'missing_entitlement' end
+          as diagnostic_reason
+      from platform_issued_subscription_links l
+      left join platform_issuance_requests r on r.id = l.request_id
+      left join platform_entitlements e on e.id = r.entitlement_id
+      where ${clauses.join(" and ")}
+      order by l.created_at asc, l.id asc
+    `).all(...params).map((row) => ({
+      ...mapIssuedSubscriptionBinding(row),
+      diagnosticReason: row.diagnostic_reason
+    }));
+    logV04Diagnostic("issued-subscription-bindings", unmigratedRows.length);
+    return {
+      unmigratedCount: unmigratedRows.length,
+      unmigratedRows
+    };
   }
 
   function findIssuedSubscriptionBindingByTenantRef(tenantRef) {
@@ -6331,6 +6924,8 @@ export function createSqliteSubscriptionControlStore({
   // references only; runtime identity and handoff material are not created.
   // The order determines both IDs, so replay cannot allocate another quota.
   function reserveCoinCommerceDataPackIssuance(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["commandRef", "orderRef", "accountId", "offerVersionRef",
         "quotaBytes", "nodeId", "now"],
@@ -6409,6 +7004,8 @@ export function createSqliteSubscriptionControlStore({
   // material bindings have been independently verified by the issuer. A
   // partial control write rolls back; replay cannot swap runtime identity.
   function completeCoinCommerceDataPackIssuance(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["commandRef", "orderRef", "accountId", "requestRef",
         "entitlementRef", "nodeId", "tenantRef", "artifactRef", "now"],
@@ -6500,6 +7097,8 @@ export function createSqliteSubscriptionControlStore({
   // effects occur outside SQLite. An interrupted worker may be taken over only
   // after expiry, using the same replayable intent and deterministic artifact.
   function claimCoinCommerceDataPackArtifactRotation(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "leaseRef", "now"],
       required: ["rotationRef", "orderRef", "accountId", "leaseRef", "now"],
       name: "dataPackArtifactRotationClaim" });
@@ -6526,6 +7125,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function releaseCoinCommerceDataPackArtifactRotation(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "leaseRef"],
       required: ["rotationRef", "orderRef", "accountId", "leaseRef"],
       name: "dataPackArtifactRotationRelease" });
@@ -6564,6 +7165,8 @@ export function createSqliteSubscriptionControlStore({
   // protected material capture occur outside this transaction; each stage is
   // replayable and no stage touches usage or the purchased quota.
   function beginCoinCommerceDataPackArtifactRotation(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "now"],
       name: "dataPackArtifactRotation" });
     const rotationRef = safeControlRef(input.rotationRef, "rotationRef");
@@ -6618,6 +7221,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function advanceCoinCommerceDataPackArtifactRotation(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "leaseRef", "stage",
       "replacementArtifactRef", "attempt", "now"], required: ["rotationRef", "orderRef", "accountId",
       "leaseRef", "stage", "now"], name: "dataPackArtifactRotationAdvance" });
@@ -6932,6 +7537,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordCoinCommerceDataPackMeteringResetReceipt(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     meteringResetObject(input, ["proof", "continuation", "now"]);
     const now = meteringResetTime(input.now), { proof, continuation } = input;
     validateMeteringResetProof(proof);
@@ -6961,6 +7568,8 @@ export function createSqliteSubscriptionControlStore({
   // One order-owned intent spans protected staging, the control digest CAS,
   // edge apply and artifact rotation. It never stores material or usage rows.
   function beginCoinCommerceDataPackCredentialReset(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "now"],
       required: ["rotationRef", "orderRef", "accountId", "now"],
       name: "dataPackCredentialReset" });
@@ -7020,6 +7629,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function claimCoinCommerceDataPackCredentialReset(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "leaseRef", "now"],
       required: ["rotationRef", "orderRef", "accountId", "leaseRef", "now"],
       name: "dataPackCredentialResetClaim" });
@@ -7044,6 +7655,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function releaseCoinCommerceDataPackCredentialReset(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "leaseRef"],
       required: ["rotationRef", "orderRef", "accountId", "leaseRef"],
       name: "dataPackCredentialResetRelease" });
@@ -7079,6 +7692,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function advanceCoinCommerceDataPackCredentialReset(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, { allowed: ["rotationRef", "orderRef", "accountId", "leaseRef",
       "stage", "newEdgeMaterialDigest", "now"],
       required: ["rotationRef", "orderRef", "accountId", "leaseRef", "stage", "now"],
@@ -7178,6 +7793,8 @@ export function createSqliteSubscriptionControlStore({
   // may become a metering identity. This is source-only registration; it does
   // not apply a desired runtime state or assert collector convergence.
   function registerCoinCommerceDataPackEdgeCredential(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["requestRef", "entitlementRef", "edgeChannelRef",
         "edgeCredentialRef", "edgeMaterialDigest", "now"],
@@ -7251,6 +7868,8 @@ export function createSqliteSubscriptionControlStore({
   // caller must prepare replacement protected material and later verify an
   // applied edge receipt; this database operation alone revokes no client.
   function rotateCoinCommerceDataPackEdgeCredential(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["requestRef", "entitlementRef", "edgeChannelRef",
         "edgeCredentialRef", "oldEdgeMaterialDigest", "newEdgeMaterialDigest", "now"],
@@ -7325,6 +7944,8 @@ export function createSqliteSubscriptionControlStore({
   // endpoint. The exact captured Order must be checked by the Commerce store
   // before a caller uses this binding for a customer handoff.
   function createDataPackResource(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["orderRef", "commandRef", "accountId", "requestRef", "entitlementRef",
         "offerVersionRef", "quotaBytes", "technicalValidUntil",
@@ -7392,6 +8013,8 @@ export function createSqliteSubscriptionControlStore({
   // separately verified runtime handoff are still required before the Order
   // may be marked delivered or any subscription material may be exposed.
   function applyCoinCommerceDataPackFulfillment(input = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     exactObject(input, {
       allowed: ["orderRef", "commandRef", "accountId", "requestRef",
         "entitlementRef", "issuedLinkRef", "offerVersionRef", "quotaBytes",
@@ -7628,7 +8251,11 @@ export function createSqliteSubscriptionControlStore({
 
   function recordUsageSample(input) {
     const record = usageSampleRecord(input);
-    const inserted = db.transaction(() => insertUsageSampleRecord(record))();
+    const inserted = db.transaction(() => {
+      // U-F8/U-F13: phase fence, first statement.
+      assertWritable(db);
+      return insertUsageSampleRecord(record);
+    }).immediate();
     return {
       inserted,
       sample: getUsageSampleByDigest(record.sampleDigest),
@@ -7656,6 +8283,9 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordCumulativeUsageSample(input) {
+    // U-F8/U-F13: phase fence, first statement.
+    // Early rejection only; recheck under the write lock before touching the cursor.
+    assertWritable(db);
     const current = {
       sourceRef: requiredText(input.sourceRef, "sourceRef"),
       channelRef: requiredText(input.channelRef, "channelRef"),
@@ -7671,6 +8301,8 @@ export function createSqliteSubscriptionControlStore({
     };
 
     return db.transaction(() => {
+      // U-F8/U-F13: phase fence, first statement.
+      assertWritable(db);
       const cursor = getUsageCounterCursor(current);
       if (!cursor) {
         upsertUsageCounterCursor({
@@ -7754,10 +8386,12 @@ export function createSqliteSubscriptionControlStore({
         sample: getUsageSampleByDigest(sampleDigest),
         rollup: getUsageRollupByEdgeCredentialRef(current.edgeCredentialRef)
       };
-    })();
+    }).immediate();
   }
 
   function upsertQuotaCounter(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       accountId: requiredText(input.accountId, "accountId"),
@@ -7785,24 +8419,28 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function bindDevice(input) {
-    assertNoUnsafeFields(input);
-    const record = {
-      id: requiredText(input.id, "id"),
-      accountId: requiredText(input.accountId, "accountId"),
-      artifactRef: requiredText(input.artifactRef, "artifactRef"),
-      deviceRef: requiredText(input.deviceRef, "deviceRef"),
-      status: requiredText(input.status || "active", "status"),
-      firstSeenAt: isoText(input.firstSeenAt, "firstSeenAt"),
-      lastSeenAt: isoText(input.lastSeenAt, "lastSeenAt")
-    };
-    sqliteRun(db.prepare(`
-      insert into platform_device_bindings (
-        id, account_id, artifact_ref, device_ref, status, first_seen_at, last_seen_at
-      ) values (
-        @id, @accountId, @artifactRef, @deviceRef, @status, @firstSeenAt, @lastSeenAt
-      )
-    `), record);
-    return getDeviceBinding(record.id);
+    return db.transaction(() => {
+      // U-F13 (W-076, ex-LATENT): phase fence, first statement.
+      assertWritable(db);
+      assertNoUnsafeFields(input);
+      const record = {
+        id: requiredText(input.id, "id"),
+        accountId: requiredText(input.accountId, "accountId"),
+        artifactRef: requiredText(input.artifactRef, "artifactRef"),
+        deviceRef: requiredText(input.deviceRef, "deviceRef"),
+        status: requiredText(input.status || "active", "status"),
+        firstSeenAt: isoText(input.firstSeenAt, "firstSeenAt"),
+        lastSeenAt: isoText(input.lastSeenAt, "lastSeenAt")
+      };
+      sqliteRun(db.prepare(`
+        insert into platform_device_bindings (
+          id, account_id, artifact_ref, device_ref, status, first_seen_at, last_seen_at
+        ) values (
+          @id, @accountId, @artifactRef, @deviceRef, @status, @firstSeenAt, @lastSeenAt
+        )
+      `), record);
+      return getDeviceBinding(record.id);
+    }).immediate();
   }
 
   function getDeviceBinding(id) {
@@ -7810,6 +8448,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordRevocation(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       id: requiredText(input.id, "id"),
@@ -7837,16 +8477,416 @@ export function createSqliteSubscriptionControlStore({
     return mapRevocationEvent(db.prepare("select * from platform_revocation_events where id = ?").get(requiredText(id, "id")));
   }
 
+  function auditMetadataJson(input) {
+    const entityType = requiredText(input.entityType, "entityType");
+    const action = requiredText(input.action, "action");
+    const metadata = snapshotControlJsonObject(input.metadata, "audit metadata");
+    const entityRef = entityType === "coin_commerce_subscription_fulfillment"
+      && action === "subscription_fulfillment_applied"
+      ? safeAuthorityRef(input.entityRef, "entityRef")
+      : safeControlRef(input.entityRef, "entityRef");
+    const actorRef = safeControlRef(input.actorRef, "actorRef");
+    const id = safeControlRef(input.id, "id");
+    const createdAt = isoText(input.createdAt, "createdAt");
+
+    if (entityType === "issuance_request" && action === "issued") {
+      exactObject(metadata, {
+        allowed: ["source"],
+        required: ["source"],
+        name: "issuanceAuditMetadata"
+      });
+      if (metadata.source !== "platform:issue-subscription") {
+        throw platformError("validation_error", "issuance audit source is not allowed");
+      }
+      return JSON.stringify(metadata);
+    }
+
+    if (entityType === "issuance_request" && action === "issuance_failed_compensated") {
+      exactObject(metadata, {
+        allowed: ["compensation"],
+        required: ["compensation"],
+        name: "issuanceCompensationAuditMetadata"
+      });
+      const compensation = snapshotControlJsonObject(metadata.compensation, "compensation");
+      exactObject(compensation, {
+        allowed: ["artifactRevoked", "tenantDisabled"],
+        required: ["artifactRevoked", "tenantDisabled"],
+        name: "issuanceCompensation"
+      });
+      if (
+        typeof compensation.artifactRevoked !== "boolean"
+        || typeof compensation.tenantDisabled !== "boolean"
+      ) {
+        throw platformError("validation_error", "issuance compensation audit flags are invalid");
+      }
+      return JSON.stringify({ compensation });
+    }
+
+    if (entityType === "entitlement" && action === "traffic_limit_updated") {
+      exactObject(metadata, {
+        allowed: ["requestRef", "reasonCode", "previousTrafficLimitBytes", "trafficLimitBytes"],
+        required: ["requestRef", "reasonCode", "previousTrafficLimitBytes", "trafficLimitBytes"],
+        name: "trafficLimitAuditMetadata"
+      });
+      safeControlRef(metadata.requestRef, "requestRef");
+      if (
+        typeof metadata.reasonCode !== "string"
+        || !/^[A-Za-z0-9][A-Za-z0-9_:-]{0,79}$/.test(metadata.reasonCode)
+        || /https?:|token|secret|credential|password|private|customer|@|\//i.test(metadata.reasonCode)
+      ) {
+        throw platformError("validation_error", "traffic-limit audit reason code is invalid");
+      }
+      if (!Number.isSafeInteger(metadata.previousTrafficLimitBytes) || metadata.previousTrafficLimitBytes < 0
+        || !Number.isSafeInteger(metadata.trafficLimitBytes) || metadata.trafficLimitBytes < 0) {
+        throw platformError("validation_error", "traffic-limit audit byte values are invalid");
+      }
+      return JSON.stringify(metadata);
+    }
+
+    if (entityType === WALLET_FIRST_RESOURCE_EFFECT_AUDIT_ENTITY_TYPE) {
+      const audit = { entityType, action, actorRef, metadata };
+      if (action === "resource_effect_prepared") {
+        const prepared = walletFirstResourceEffectPreparedFromAudit(audit);
+        if (
+          !prepared
+          || entityRef !== prepared.transitionRef
+          || id !== walletFirstResourceEffectPreparationRef(prepared.transitionRef)
+        ) {
+          throw platformError("validation_error", "wallet-first preparation audit binding is invalid");
+        }
+      } else if (action === "resource_runtime_applied") {
+        const runtime = walletFirstResourceEffectRuntimeReceiptFromAudit(audit);
+        if (!runtime || entityRef !== runtime.transitionRef || id !== runtime.runtimeReceiptRef) {
+          throw platformError("validation_error", "wallet-first runtime audit binding is invalid");
+        }
+      } else if (action === "resource_effect_applied") {
+        const receipt = walletFirstResourceEffectReceiptFromAudit(audit);
+        if (!receipt || entityRef !== receipt.transitionRef || id !== receipt.effectRef) {
+          throw platformError("validation_error", "wallet-first receipt audit binding is invalid");
+        }
+      } else {
+        throw platformError("validation_error", "wallet-first audit action is not allowed");
+      }
+      return JSON.stringify(metadata);
+    }
+
+    if (
+      entityType === "coin_commerce_subscription_fulfillment"
+      && action === "subscription_fulfillment_applied"
+    ) {
+      const metadataJson = coinCommerceSubscriptionFulfillmentMetadataJson(metadata);
+      const parsed = parseCoinCommerceFulfillmentEffect({
+        id,
+        entityType,
+        entityRef,
+        action,
+        actorRef,
+        createdAt,
+        metadata
+      }, {
+        accountId: metadata.accountId,
+        entitlementRef: metadata.entitlementRef
+      });
+      if (!parsed) throw platformError("validation_error", "subscription fulfillment audit metadata is invalid");
+      return metadataJson;
+    }
+
+    if (
+      entityType === "coin_commerce_data_pack_fulfillment"
+      && action === "data_pack_fulfillment_applied"
+    ) {
+      const fields = [
+        "version", "kind", "commandRef", "orderRef", "accountId", "requestRef",
+        "entitlementRef", "issuedLinkRef", "offerVersionRef", "quotaBytes",
+        "commercialNeverExpires", "technicalValidUntil"
+      ];
+      exactObject(metadata, {
+        allowed: fields,
+        required: fields,
+        name: "dataPackFulfillmentAuditMetadata"
+      });
+      if (
+        metadata.version !== 1
+        || metadata.kind !== "data_pack"
+        || actorRef !== "coin_commerce_fulfillment"
+        || entityRef !== safeControlRef(metadata.entitlementRef, "entitlementRef")
+        || id !== effectRefForCommand(safeControlRef(metadata.commandRef, "commandRef"))
+        || metadata.commercialNeverExpires !== true
+      ) {
+        throw platformError("validation_error", "data-pack fulfillment audit binding is invalid");
+      }
+      for (const field of [
+        "orderRef", "accountId", "requestRef", "issuedLinkRef", "offerVersionRef"
+      ]) safeControlRef(metadata[field], field);
+      if (!Number.isSafeInteger(metadata.quotaBytes) || metadata.quotaBytes < 1
+        || isoText(metadata.technicalValidUntil, "technicalValidUntil") !== metadata.technicalValidUntil) {
+        throw platformError("validation_error", "data-pack fulfillment audit values are invalid");
+      }
+      return JSON.stringify(metadata);
+    }
+
+    if (entityType === "identity_deletion") {
+      // B2-4c (G-10A): deletion proof audit events. Metadata carries only
+      // references, scope, results and timestamps — never deleted personal
+      // data or credential material. Keys are checked against the unsafe
+      // field list by recordAuditEvent before this runs, so no key here
+      // may contain email / password / secret / token / credential / raw.
+      if (action === "identity_deletion_requested") {
+        exactObject(metadata, {
+          allowed: ["requestRef", "accountRef", "authorizationBasis", "scope", "verificationMode"],
+          required: ["requestRef", "accountRef", "authorizationBasis", "scope", "verificationMode"],
+          name: "identityDeletionRequestedAuditMetadata"
+        });
+        safeControlRef(metadata.requestRef, "requestRef");
+        safeControlRef(metadata.accountRef, "accountRef");
+        if (!IDENTITY_DELETION_AUTHORIZATION_BASES.has(metadata.authorizationBasis)) {
+          throw platformError("validation_error", "identity deletion authorization basis is invalid");
+        }
+        if (!IDENTITY_DELETION_VERIFICATION_MODES.has(metadata.verificationMode)) {
+          throw platformError("validation_error", "identity deletion verification mode is invalid");
+        }
+        if (
+          !Array.isArray(metadata.scope)
+          || metadata.scope.length === 0
+          || metadata.scope.some((category) => typeof category !== "string" || !category)
+        ) {
+          throw platformError("validation_error", "identity deletion scope is invalid");
+        }
+        return JSON.stringify(metadata);
+      }
+
+      if (action === "identity_deletion_step_completed") {
+        exactObject(metadata, {
+          allowed: ["requestRef", "accountRef", "step", "stepName", "result", "completedAt", "counts"],
+          required: ["requestRef", "accountRef", "step", "stepName", "result", "completedAt"],
+          name: "identityDeletionStepCompletedAuditMetadata"
+        });
+        safeControlRef(metadata.requestRef, "requestRef");
+        safeControlRef(metadata.accountRef, "accountRef");
+        if (!Number.isSafeInteger(metadata.step) || metadata.step < 0 || metadata.step > 8) {
+          throw platformError("validation_error", "identity deletion step is invalid");
+        }
+        if (
+          typeof metadata.stepName !== "string"
+          || !/^[a-z][a-z0-9_]{0,63}$/.test(metadata.stepName)
+        ) {
+          throw platformError("validation_error", "identity deletion step name is invalid");
+        }
+        if (!["completed", "skipped"].includes(metadata.result)) {
+          throw platformError("validation_error", "identity deletion step result is invalid");
+        }
+        isoText(metadata.completedAt, "completedAt");
+        if (metadata.counts !== undefined) {
+          const counts = snapshotControlJsonObject(metadata.counts, "counts");
+          for (const [key, value] of Object.entries(counts)) {
+            if (
+              !/^[A-Za-z][A-Za-z0-9]{0,63}$/.test(key)
+              || !Number.isSafeInteger(value)
+              || value < 0
+            ) {
+              throw platformError("validation_error", "identity deletion step counts are invalid");
+            }
+          }
+        }
+        return JSON.stringify(metadata);
+      }
+
+      if (action === "identity_deletion_verified") {
+        exactObject(metadata, {
+          allowed: ["requestRef", "accountRef", "verificationMode", "verifiedAt", "assertions"],
+          required: ["requestRef", "accountRef", "verificationMode", "verifiedAt", "assertions"],
+          name: "identityDeletionVerifiedAuditMetadata"
+        });
+        safeControlRef(metadata.requestRef, "requestRef");
+        safeControlRef(metadata.accountRef, "accountRef");
+        if (!IDENTITY_DELETION_VERIFICATION_MODES.has(metadata.verificationMode)) {
+          throw platformError("validation_error", "identity deletion verification mode is invalid");
+        }
+        isoText(metadata.verifiedAt, "verifiedAt");
+        if (!Array.isArray(metadata.assertions) || metadata.assertions.length === 0) {
+          throw platformError("validation_error", "identity deletion verification assertions are invalid");
+        }
+        for (const assertion of metadata.assertions) {
+          exactObject(assertion, {
+            allowed: ["name", "expected", "actual", "passed"],
+            required: ["name", "expected", "actual", "passed"],
+            name: "identityDeletionVerificationAssertion"
+          });
+          if (
+            typeof assertion.name !== "string"
+            || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(assertion.name)
+            || !["string", "number", "boolean"].includes(typeof assertion.expected)
+            || !["string", "number", "boolean"].includes(typeof assertion.actual)
+            || assertion.passed !== true
+          ) {
+            throw platformError("validation_error", "identity deletion verification assertion is invalid");
+          }
+        }
+        return JSON.stringify(metadata);
+      }
+
+      if (action === "identity_deletion_proof_issued") {
+        exactObject(metadata, {
+          allowed: ["requestRef", "accountRef", "proofRef", "verificationMode", "issuedAt", "verificationEventRef"],
+          required: ["requestRef", "accountRef", "proofRef", "verificationMode", "issuedAt", "verificationEventRef"],
+          name: "identityDeletionProofIssuedAuditMetadata"
+        });
+        safeControlRef(metadata.requestRef, "requestRef");
+        safeControlRef(metadata.accountRef, "accountRef");
+        safeControlRef(metadata.proofRef, "proofRef");
+        safeControlRef(metadata.verificationEventRef, "verificationEventRef");
+        if (!IDENTITY_DELETION_VERIFICATION_MODES.has(metadata.verificationMode)) {
+          throw platformError("validation_error", "identity deletion verification mode is invalid");
+        }
+        isoText(metadata.issuedAt, "issuedAt");
+        return JSON.stringify(metadata);
+      }
+
+      if (action === "identity_deletion_job_abandoned") {
+        // B2-4c fix (P2-2): a failed job may be explicitly abandoned.
+        // The abandonment is terminal and audited; the account is NOT
+        // unfrozen by it (unfreezing is a separate decision).
+        exactObject(metadata, {
+          allowed: ["requestRef", "accountRef", "authorizationBasis", "abandonedAt", "failureReason"],
+          required: ["requestRef", "accountRef", "authorizationBasis", "abandonedAt", "failureReason"],
+          name: "identityDeletionJobAbandonedAuditMetadata"
+        });
+        safeControlRef(metadata.requestRef, "requestRef");
+        safeControlRef(metadata.accountRef, "accountRef");
+        if (!IDENTITY_DELETION_AUTHORIZATION_BASES.has(metadata.authorizationBasis)) {
+          throw platformError("validation_error", "identity deletion authorization basis is invalid");
+        }
+        isoText(metadata.abandonedAt, "abandonedAt");
+        if (typeof metadata.failureReason !== "string" || !metadata.failureReason) {
+          throw platformError("validation_error", "identity deletion abandonment failure reason is invalid");
+        }
+        return JSON.stringify(metadata);
+      }
+
+      throw platformError("validation_error", "identity deletion audit action is not allowed");
+    }
+
+    if (entityType === "totp_enrollment") {
+      // B2-9 (G-08): TOTP enrollment lifecycle proof audit events. Metadata
+      // carries only references, channels, results and timestamps — never
+      // secret material, verification codes or ciphertext. This branch runs
+      // before recordAuditEvent's unsafe-field check, so no key emitted here
+      // may contain email / password / secret / token / credential / raw;
+      // the exactObject whitelist below enforces that. entityRef and
+      // actorRef are both bound to the enrolled account: enrollment is
+      // always self-service for that account (Portal self-enrollment,
+      // Admin self-setup, entry-path enrollment for the entry's account).
+      const enrollmentChannels = new Set(["portal", "admin", "entry"]);
+      const enrollmentFormats = new Set(["v2", "v3", "enc", "unknown"]);
+      if (action === "totp_enrollment_started") {
+        exactObject(metadata, {
+          allowed: ["enrollmentRef", "accountRef", "channel", "issuedAt", "expiresAt"],
+          required: ["enrollmentRef", "accountRef", "channel", "issuedAt", "expiresAt"],
+          name: "totpEnrollmentStartedAuditMetadata"
+        });
+        safeControlRef(metadata.enrollmentRef, "enrollmentRef");
+        safeControlRef(metadata.accountRef, "accountRef");
+        if (!enrollmentChannels.has(metadata.channel) || metadata.channel === "entry") {
+          throw platformError("validation_error", "TOTP enrollment started channel is invalid");
+        }
+        isoText(metadata.issuedAt, "issuedAt");
+        isoText(metadata.expiresAt, "expiresAt");
+        if (new Date(metadata.expiresAt).getTime() <= new Date(metadata.issuedAt).getTime()) {
+          throw platformError("validation_error", "TOTP enrollment expiry must be after issuance");
+        }
+        if (entityRef !== metadata.accountRef || actorRef !== metadata.accountRef) {
+          throw platformError("validation_error", "TOTP enrollment started account binding is invalid");
+        }
+        return JSON.stringify(metadata);
+      }
+
+      if (action === "totp_enrollment_code_verified") {
+        exactObject(metadata, {
+          allowed: ["enrollmentRef", "accountRef", "channel", "result", "verifiedAt"],
+          required: ["enrollmentRef", "accountRef", "channel", "result", "verifiedAt"],
+          name: "totpEnrollmentCodeVerifiedAuditMetadata"
+        });
+        safeControlRef(metadata.enrollmentRef, "enrollmentRef");
+        safeControlRef(metadata.accountRef, "accountRef");
+        if (!enrollmentChannels.has(metadata.channel) || metadata.channel === "entry") {
+          throw platformError("validation_error", "TOTP enrollment code verified channel is invalid");
+        }
+        if (metadata.result !== "verified" && metadata.result !== "failed") {
+          throw platformError("validation_error", "TOTP enrollment code verified result is invalid");
+        }
+        isoText(metadata.verifiedAt, "verifiedAt");
+        if (entityRef !== metadata.accountRef || actorRef !== metadata.accountRef) {
+          throw platformError("validation_error", "TOTP enrollment code verified account binding is invalid");
+        }
+        return JSON.stringify(metadata);
+      }
+
+      if (action === "totp_enrollment_bound") {
+        exactObject(metadata, {
+          allowed: ["enrollmentRef", "entryRef", "totpRef", "accountRef", "channel", "enrolledAt", "envelopeFormat", "accountMatches"],
+          required: ["totpRef", "accountRef", "channel", "enrolledAt", "envelopeFormat", "accountMatches"],
+          name: "totpEnrollmentBoundAuditMetadata"
+        });
+        // Exactly one initiation reference: a live enrollment for the
+        // Portal/Admin confirm paths, or the consumed entry for the
+        // entry path (which has no start step and no code verification).
+        if ((metadata.enrollmentRef === undefined) === (metadata.entryRef === undefined)) {
+          throw platformError("validation_error", "TOTP enrollment bound initiation reference is invalid");
+        }
+        // The initiation reference must match the channel: the entry path
+        // carries entryRef, the Portal/Admin confirm paths carry
+        // enrollmentRef. A crossed pairing is a writer bug, not evidence.
+        if ((metadata.channel === "entry") !== (metadata.entryRef !== undefined)) {
+          throw platformError("validation_error", "TOTP enrollment bound channel and initiation reference do not match");
+        }
+        if (metadata.enrollmentRef !== undefined) {
+          safeControlRef(metadata.enrollmentRef, "enrollmentRef");
+        }
+        if (metadata.entryRef !== undefined) {
+          safeControlRef(metadata.entryRef, "entryRef");
+        }
+        safeControlRef(metadata.totpRef, "totpRef");
+        safeControlRef(metadata.accountRef, "accountRef");
+        if (!enrollmentChannels.has(metadata.channel)) {
+          throw platformError("validation_error", "TOTP enrollment bound channel is invalid");
+        }
+        isoText(metadata.enrolledAt, "enrolledAt");
+        if (!enrollmentFormats.has(metadata.envelopeFormat)) {
+          throw platformError("validation_error", "TOTP enrollment bound envelope format is invalid");
+        }
+        if (metadata.accountMatches !== true) {
+          throw platformError("validation_error", "TOTP enrollment bound consistency check must pass");
+        }
+        if (entityRef !== metadata.accountRef || actorRef !== metadata.accountRef) {
+          throw platformError("validation_error", "TOTP enrollment bound account binding is invalid");
+        }
+        return JSON.stringify(metadata);
+      }
+    }
+
+    throw platformError("validation_error", "audit entity/action JSON contract is not registered");
+  }
+
   function recordAuditEvent(input) {
-    assertNoUnsafeFields(input);
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    const snapshot = snapshotControlJsonObject(input, "audit event");
+    const metadataJson = auditMetadataJson(snapshot);
+    assertNoUnsafeFields({
+      ...snapshot,
+      metadata: JSON.parse(metadataJson)
+    });
     const record = {
-      id: requiredText(input.id, "id"),
-      entityType: requiredText(input.entityType, "entityType"),
-      entityRef: requiredText(input.entityRef, "entityRef"),
-      action: requiredText(input.action, "action"),
-      actorRef: requiredText(input.actorRef, "actorRef"),
-      createdAt: isoText(input.createdAt, "createdAt"),
-      metadataJson: jsonObject(input.metadata, "metadata")
+      id: safeControlRef(snapshot.id, "id"),
+      entityType: requiredText(snapshot.entityType, "entityType"),
+      entityRef: snapshot.entityType === "coin_commerce_subscription_fulfillment"
+        && snapshot.action === "subscription_fulfillment_applied"
+        ? safeAuthorityRef(snapshot.entityRef, "entityRef")
+        : safeControlRef(snapshot.entityRef, "entityRef"),
+      action: requiredText(snapshot.action, "action"),
+      actorRef: safeControlRef(snapshot.actorRef, "actorRef"),
+      createdAt: isoText(snapshot.createdAt, "createdAt"),
+      metadataJson
     };
     sqliteRun(db.prepare(`
       insert into platform_audit_events (
@@ -7862,11 +8902,11 @@ export function createSqliteSubscriptionControlStore({
     return mapAuditEvent(db.prepare("select * from platform_audit_events where id = ?").get(requiredText(id, "id")));
   }
 
-  function upsertEdgeRegisteredNode(input) {
+  function edgeRegisteredNodeRecord(input) {
     assertNoUnsafeFields(input);
     assertNoUnsafeControlValues(input.metadata);
     const now = isoText(input.updatedAt || input.registeredAt, "updatedAt");
-    const record = {
+    return {
       nodeRef: safeControlRef(input.nodeRef, "nodeRef"),
       providerRef: safeControlRef(input.providerRef, "providerRef"),
       regionRef: safeControlRef(input.regionRef, "regionRef"),
@@ -7879,32 +8919,78 @@ export function createSqliteSubscriptionControlStore({
       firstBootPacketRef: safeControlRef(input.firstBootPacketRef, "firstBootPacketRef"),
       registeredAt: isoText(input.registeredAt || now, "registeredAt"),
       updatedAt: now,
-      metadataJson: jsonObject(input.metadata, "metadata")
+      metadataJson: edgeNodeMetadataJson(input.metadata)
     };
-    sqliteRun(db.prepare(`
-      insert into platform_edge_registered_nodes (
-        node_ref, provider_ref, region_ref, role_ref, channel_refs_json,
-        image_manifest_ref, release_ref, lifecycle, status, first_boot_packet_ref,
-        registered_at, updated_at, metadata_json
-      ) values (
-        @nodeRef, @providerRef, @regionRef, @roleRef, @channelRefsJson,
-        @imageManifestRef, @releaseRef, @lifecycle, @status, @firstBootPacketRef,
-        @registeredAt, @updatedAt, @metadataJson
-      )
-      on conflict(node_ref) do update set
-        provider_ref = excluded.provider_ref,
-        region_ref = excluded.region_ref,
-        role_ref = excluded.role_ref,
-        channel_refs_json = excluded.channel_refs_json,
-        image_manifest_ref = excluded.image_manifest_ref,
-        release_ref = excluded.release_ref,
-        lifecycle = excluded.lifecycle,
-        status = excluded.status,
-        first_boot_packet_ref = excluded.first_boot_packet_ref,
-        updated_at = excluded.updated_at,
-        metadata_json = excluded.metadata_json
-    `), record);
-    return getEdgeRegisteredNode(record.nodeRef);
+  }
+
+  // Boundary note: this store's record methods are ungated persistence
+  // primitives. The registration execution gate and the no-overwrite
+  // identity-binding rule live at the registration service layer
+  // (node-registration-ingestion / node-registration-execution);
+  // registration writes must go through that layer and use
+  // insertEdgeRegisteredNodeIfAbsent. This upsert remains for
+  // non-registration callers and test fixtures and must never be used to
+  // overwrite an established registration identity binding.
+  function upsertEdgeRegisteredNode(input) {
+    return db.transaction(() => {
+      // U-F13 (W-095, ex-LATENT): phase fence, first statement.
+      assertWritable(db);
+      const record = edgeRegisteredNodeRecord(input);
+      sqliteRun(db.prepare(`
+        insert into platform_edge_registered_nodes (
+          node_ref, provider_ref, region_ref, role_ref, channel_refs_json,
+          image_manifest_ref, release_ref, lifecycle, status, first_boot_packet_ref,
+          registered_at, updated_at, metadata_json
+        ) values (
+          @nodeRef, @providerRef, @regionRef, @roleRef, @channelRefsJson,
+          @imageManifestRef, @releaseRef, @lifecycle, @status, @firstBootPacketRef,
+          @registeredAt, @updatedAt, @metadataJson
+        )
+        on conflict(node_ref) do update set
+          provider_ref = excluded.provider_ref,
+          region_ref = excluded.region_ref,
+          role_ref = excluded.role_ref,
+          channel_refs_json = excluded.channel_refs_json,
+          image_manifest_ref = excluded.image_manifest_ref,
+          release_ref = excluded.release_ref,
+          lifecycle = excluded.lifecycle,
+          status = excluded.status,
+          first_boot_packet_ref = excluded.first_boot_packet_ref,
+          updated_at = excluded.updated_at,
+          metadata_json = excluded.metadata_json
+      `), record);
+      return getEdgeRegisteredNode(record.nodeRef);
+    }).immediate();
+  }
+
+  // Insert-only counterpart of upsertEdgeRegisteredNode: the single
+  // statement either lands the new row or leaves an existing row for the
+  // same node_ref completely untouched, so race-safe registration flows
+  // can build on it (attempt the insert, then compare the read-back
+  // record) instead of a check-then-upsert sequence that two concurrent
+  // writers could interleave into a silent overwrite.
+  function insertEdgeRegisteredNodeIfAbsent(input) {
+    return db.transaction(() => {
+      // U-F13: phase fence, first statement.
+      assertWritable(db);
+      const record = edgeRegisteredNodeRecord(input);
+      const info = sqliteRun(db.prepare(`
+        insert into platform_edge_registered_nodes (
+          node_ref, provider_ref, region_ref, role_ref, channel_refs_json,
+          image_manifest_ref, release_ref, lifecycle, status, first_boot_packet_ref,
+          registered_at, updated_at, metadata_json
+        ) values (
+          @nodeRef, @providerRef, @regionRef, @roleRef, @channelRefsJson,
+          @imageManifestRef, @releaseRef, @lifecycle, @status, @firstBootPacketRef,
+          @registeredAt, @updatedAt, @metadataJson
+        )
+        on conflict(node_ref) do nothing
+      `), record);
+      return {
+        inserted: info.changes > 0,
+        record: getEdgeRegisteredNode(record.nodeRef)
+      };
+    }).immediate();
   }
 
   function getEdgeRegisteredNode(nodeRef) {
@@ -8029,7 +9115,42 @@ export function createSqliteSubscriptionControlStore({
     };
   }
 
+  // V-04 narrow diagnostic (2026-11-27): read/audit visibility only. Lists
+  // portal edge credentials whose access request never arrived; they are
+  // NOT active credentials and this function never feeds the desired-state
+  // builder. The strict E6 behaviour of getLatestEdgeDesiredStateForChannel
+  // (withhold without the parent row) is unchanged.
+  function diagnoseDanglingEdgeDesiredState(channelRef, filters = {}) {
+    assertNoUnsafeFields(filters);
+    const safeChannelRef = requiredText(channelRef, "channelRef");
+    const rows = db.prepare(`
+      select
+        c.edge_channel_ref,
+        c.edge_credential_ref,
+        c.edge_material_digest
+      from platform_portal_edge_credentials c
+      left join platform_portal_access_requests r on r.id = c.request_id
+      where r.id is null
+        and c.edge_channel_ref = ?
+      order by c.edge_credential_ref asc
+    `).all(safeChannelRef);
+    const unmigratedRows = rows.map((row) => ({
+      edgeChannelRef: row.edge_channel_ref,
+      edgeCredentialRef: row.edge_credential_ref,
+      edgeMaterialDigest: row.edge_material_digest,
+      requestStatus: null
+    }));
+    logV04Diagnostic("edge-desired-state", unmigratedRows.length);
+    return {
+      channelRef: safeChannelRef,
+      unmigratedCount: unmigratedRows.length,
+      unmigratedRows
+    };
+  }
+
   function recordEdgeApplyReceipt(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const actionCounts = input.actionCounts ?? {};
     const record = {
@@ -8080,6 +9201,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function syncEdgeDesiredStateNotificationFromReceipt(record) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const notificationStatus = (
       record.status === "applied"
       && record.configTestOk === 1
@@ -8126,14 +9249,16 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordEdgeDesiredStateNotification(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const now = isoText(input.updatedAt || input.createdAt, "updatedAt");
     const record = {
-      id: requiredText(input.id, "id"),
-      nodeRef: requiredText(input.nodeRef, "nodeRef"),
-      channelRef: requiredText(input.channelRef, "channelRef"),
-      desiredStateRef: requiredText(input.desiredStateRef, "desiredStateRef"),
-      generation: requiredText(input.generation, "generation"),
+      id: safeControlRef(input.id, "id"),
+      nodeRef: safeControlRef(input.nodeRef, "nodeRef"),
+      channelRef: safeControlRef(input.channelRef, "channelRef"),
+      desiredStateRef: safeControlRef(input.desiredStateRef, "desiredStateRef"),
+      generation: safeEdgeGeneration(input.generation),
       reason: requiredText(input.reason, "reason"),
       status: requiredText(input.status || "pending", "status"),
       preserveApplied: input.lifecycleRevisionSafe === false ? 0 : 1,
@@ -8214,6 +9339,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function acquireEdgeAgentLease(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     assertNoUnsafeFields(input);
     const record = {
       leaseRef: requiredText(input.leaseRef, "leaseRef"),
@@ -8337,6 +9464,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function upsertPortalAccessRequest(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = {
       id: requiredText(input.id, "id"),
       portalUserRef: requiredText(input.portalUserRef, "portalUserRef"),
@@ -8364,7 +9493,7 @@ export function createSqliteSubscriptionControlStore({
       edgeCredentialRef: optionalText(input.edgeCredentialRef),
       edgeMaterialDigest: optionalText(input.edgeMaterialDigest),
       edgeLifecycleMutation: input.edgeLifecycleMutation ? 1 : 0,
-      eventJson: jsonObject(input.event, "event")
+      eventJson: portalAccessEventJson(input.event)
     };
     const edgeCredentials = normalizePortalEdgeCredentials(input, record);
     db.transaction(() => {
@@ -8467,6 +9596,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createPortalEntry(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = {
       id: requiredText(input.id, "id"),
       accountId: requiredText(input.accountId, "accountId"),
@@ -8504,6 +9635,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markPortalEntryUsed(id, { usedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const result = db.prepare(`
       update platform_portal_entries
       set status = 'used', use_count = use_count + 1, used_at = ?, updated_at = ?
@@ -8516,6 +9649,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createPortalTotpCredential(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = {
       id: requiredText(input.id, "id"),
       accountId: requiredText(input.accountId, "accountId"),
@@ -8554,6 +9689,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordPortalTotpVerificationFailure(id, { lockedUntil = null, updatedAt } = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const nextLockedUntil = optionalIsoText(lockedUntil, "lockedUntil");
     const result = db.prepare(`
       update platform_portal_totp_credentials
@@ -8573,6 +9710,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markPortalTotpVerified(id, { verifiedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const result = db.prepare(`
       update platform_portal_totp_credentials
       set failure_count = 0, locked_until = null, last_verified_at = ?, updated_at = ?
@@ -8585,6 +9724,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createPortalPasswordCredential(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = {
       id: requiredText(input.id, "id"),
       accountId: requiredText(input.accountId, "accountId"),
@@ -8624,6 +9765,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordPortalPasswordVerificationFailure(id, { updatedAt, lockedUntil } = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const nextLockedUntil = optionalIsoText(lockedUntil, "lockedUntil");
     const result = db.prepare(`
       update platform_portal_password_credentials
@@ -8645,6 +9788,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markPortalPasswordVerified(id, { verifiedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const result = db.prepare(`
       update platform_portal_password_credentials
       set failure_count = 0, status = 'active', locked_until = null,
@@ -8662,32 +9807,36 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createPortalPasskeyCredential(input) {
-    const record = {
-      id: requiredText(input.id, "id"),
-      accountId: requiredText(input.accountId, "accountId"),
-      credentialId: requiredText(input.credentialId, "credentialId"),
-      credentialIdHash: requiredText(input.credentialIdHash, "credentialIdHash"),
-      publicKeyJwkJson: jsonObject(input.publicKeyJwk, "publicKeyJwk"),
-      signCount: integer(input.signCount ?? 0, "signCount", { min: 0 }),
-      transportsJson: jsonArray(input.transports ?? [], "transports"),
-      status: requiredText(input.status || "active", "status"),
-      createdAt: isoText(input.createdAt, "createdAt"),
-      lastVerifiedAt: optionalIsoText(input.lastVerifiedAt, "lastVerifiedAt"),
-      revokedAt: optionalIsoText(input.revokedAt, "revokedAt"),
-      updatedAt: isoText(input.updatedAt, "updatedAt")
-    };
-    sqliteRun(db.prepare(`
-      insert into platform_portal_passkey_credentials (
-        id, account_id, credential_id, credential_id_hash, public_key_jwk_json,
-        sign_count, transports_json, status, created_at, last_verified_at,
-        revoked_at, updated_at
-      ) values (
-        @id, @accountId, @credentialId, @credentialIdHash, @publicKeyJwkJson,
-        @signCount, @transportsJson, @status, @createdAt, @lastVerifiedAt,
-        @revokedAt, @updatedAt
-      )
-    `), record);
-    return getPortalPasskeyCredential(record.id);
+    return db.transaction(() => {
+      // U-F13 (W-012, ex-LATENT): phase fence, first statement.
+      assertWritable(db);
+      const record = {
+        id: requiredText(input.id, "id"),
+        accountId: requiredText(input.accountId, "accountId"),
+        credentialId: requiredText(input.credentialId, "credentialId"),
+        credentialIdHash: requiredText(input.credentialIdHash, "credentialIdHash"),
+        publicKeyJwkJson: jsonObject(input.publicKeyJwk, "publicKeyJwk"),
+        signCount: integer(input.signCount ?? 0, "signCount", { min: 0 }),
+        transportsJson: jsonArray(input.transports ?? [], "transports"),
+        status: requiredText(input.status || "active", "status"),
+        createdAt: isoText(input.createdAt, "createdAt"),
+        lastVerifiedAt: optionalIsoText(input.lastVerifiedAt, "lastVerifiedAt"),
+        revokedAt: optionalIsoText(input.revokedAt, "revokedAt"),
+        updatedAt: isoText(input.updatedAt, "updatedAt")
+      };
+      sqliteRun(db.prepare(`
+        insert into platform_portal_passkey_credentials (
+          id, account_id, credential_id, credential_id_hash, public_key_jwk_json,
+          sign_count, transports_json, status, created_at, last_verified_at,
+          revoked_at, updated_at
+        ) values (
+          @id, @accountId, @credentialId, @credentialIdHash, @publicKeyJwkJson,
+          @signCount, @transportsJson, @status, @createdAt, @lastVerifiedAt,
+          @revokedAt, @updatedAt
+        )
+      `), record);
+      return getPortalPasskeyCredential(record.id);
+    }).immediate();
   }
 
   function getPortalPasskeyCredential(id) {
@@ -8707,27 +9856,33 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markPortalPasskeyVerified(id, { verifiedAt, signCount, updatedAt }) {
-    const result = db.prepare(`
-      update platform_portal_passkey_credentials
-      set sign_count = ?, last_verified_at = ?, updated_at = ?
-      where id = ? and status = 'active'
-    `).run(
-      integer(signCount, "signCount", { min: 0 }),
-      isoText(verifiedAt, "verifiedAt"),
-      isoText(updatedAt, "updatedAt"),
-      requiredText(id, "id")
-    );
-    if (result.changes !== 1) {
-      throw platformError("not_found", "active portal passkey credential not found");
-    }
-    return getPortalPasskeyCredential(id);
+    return db.transaction(() => {
+      // U-F13 (W-013, ex-LATENT): phase fence, first statement.
+      assertWritable(db);
+      const result = db.prepare(`
+        update platform_portal_passkey_credentials
+        set sign_count = ?, last_verified_at = ?, updated_at = ?
+        where id = ? and status = 'active'
+      `).run(
+        integer(signCount, "signCount", { min: 0 }),
+        isoText(verifiedAt, "verifiedAt"),
+        isoText(updatedAt, "updatedAt"),
+        requiredText(id, "id")
+      );
+      if (result.changes !== 1) {
+        throw platformError("not_found", "active portal passkey credential not found");
+      }
+      return getPortalPasskeyCredential(id);
+    }).immediate();
   }
 
   function createPortalSecondFactorChallenge(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     if (input.rememberMe !== undefined && typeof input.rememberMe !== "boolean") {
       throw platformError("validation_error", "rememberMe must be a boolean");
     }
-    const factorsJson = jsonArray(input.allowedFactors ?? [], "allowedFactors");
+    const factorsJson = portalSecondFactorAllowedFactors(input.allowedFactors);
     const record = {
       id: requiredText(input.id, "id"),
       accountId: requiredText(input.accountId, "accountId"),
@@ -8760,6 +9915,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function markPortalSecondFactorChallengeUsed(id, { usedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const result = db.prepare(`
       update platform_portal_second_factor_challenges
       set status = 'used', used_at = ?, updated_at = ?
@@ -8776,6 +9933,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function recordPortalSecondFactorChallengeFailure(id, { locked = false, updatedAt } = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const result = db.prepare(`
       update platform_portal_second_factor_challenges
       set failure_count = failure_count + 1,
@@ -8790,6 +9949,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function createPortalSession(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const record = {
       id: requiredText(input.id, "id"),
       accountId: requiredText(input.accountId, "accountId"),
@@ -8816,6 +9977,8 @@ export function createSqliteSubscriptionControlStore({
   }
 
   function revokePortalSession(id, { revokedAt, updatedAt } = {}) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
     const sessionId = requiredText(id, "id");
     // A repeated logout does not alter the first revocation timestamp. Expired
     // or already-revoked rows cannot be moved back into an active state.
@@ -8833,6 +9996,537 @@ export function createSqliteSubscriptionControlStore({
       where account_id = ?
       order by issued_at asc, id asc
     `).all(requiredText(accountId, "accountId")).map(mapPortalSession);
+  }
+
+  // B2-4c (G-10A): identity deletion jobs, proofs and tombstones.
+  //
+  // The job/proof/tombstone rows must survive the deletion of the account
+  // row itself (physical verification mode), so the account references here
+  // are plain text with no foreign key to platform_accounts. Nothing in
+  // this block reads or writes credential material: revocation and
+  // deletion operate on row ids and status columns only.
+  //
+  // Tables that still reference an account and are NOT part of the
+  // deletion scope (entitlements, issuance requests, data-pack resources
+  // and rotations, quota counters, usage samples/rollups, device bindings,
+  // identity bindings, registration welcome-coin grants) block step 5:
+  // deleting the account row would either cascade-delete them or fail on
+  // their NO ACTION / RESTRICT rules, and their handling is pending the
+  // C5 retention decision. The deletion service fails step 5 closed
+  // with the blocking tables named instead of deleting undecided data.
+  // The welcome-coin grants table is a financial record (10 bonus coins
+  // per grant) whose FK is ON DELETE CASCADE, so without this entry a
+  // physical deletion would silently delete grant rows. It lives in the
+  // separate welcome-bonus migrations, not in this store's schema, so
+  // readIdentityDeletionState counts it as 0 when the table is absent
+  // (no table means no grant rows can exist).
+  const IDENTITY_DELETION_BLOCKING_TABLES = Object.freeze([
+    "platform_entitlements",
+    "platform_issuance_requests",
+    "platform_data_pack_resources",
+    "platform_data_pack_artifact_rotations",
+    "platform_data_pack_credential_resets",
+    "platform_quota_counters",
+    "platform_usage_samples",
+    "platform_usage_rollups",
+    "platform_device_bindings",
+    "platform_identity_bindings",
+    "platform_portal_registration_welcome_coin_grants"
+  ]);
+
+  // B2-4c fix (P1-1): whitelist of platform_accounts.metadata_json keys
+  // that may survive a logical-mode deletion. Everything else is
+  // stripped — the personal originals (loginRef / displayRef /
+  // displayName) and any future unknown key. The list is closed because
+  // production writers of platform_accounts.metadata_json are exactly
+  // four call sites: portal-registration (self-service registration),
+  // portal-initial-account-issuance (displayName only),
+  // subscription-issuance plan/execute (source only), and the redaction
+  // below. The digests are one-way hashes; the remaining keys are
+  // non-personal flags, sources, plans, regions, versions or timestamps
+  // — none of them identifies or contacts a person.
+  const IDENTITY_DELETION_RETAINED_METADATA_KEYS = new Set([
+    // One-way digests.
+    "loginDigest",
+    "contactDigest",
+    "displayDigest",
+    "useCaseDigest",
+    "registrationSourceIpDigest",
+    "legalAgreementSourceIpDigest",
+    "legalAgreementRequestKeyDigest",
+    "registrationRequestKeyDigest",
+    // Non-personal flags, sources, plans, regions, versions, timestamps.
+    "initialAccount",
+    "requireSecuritySetup",
+    "registrationSource",
+    "singleSubscriptionOnly",
+    "subscriptionLimit",
+    "intentPlan",
+    "requestedDeviceCount",
+    "primaryRegion",
+    "legalAgreementAccepted",
+    "legalAgreementAcceptedAt",
+    "termsVersion",
+    "privacyVersion",
+    "source",
+    "channel",
+    "synthetic"
+  ]);
+  // Cross-check: this set is ACCOUNT_METADATA_FIELDS (the creation-time
+  // allowlist in accountMetadataJson) minus the three personal originals
+  // loginRef / displayRef / displayName. No other legitimate key exists.
+
+  function mapIdentityDeletionJob(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      requestId: row.request_id,
+      accountId: row.account_id,
+      authorizationBasis: row.authorization_basis,
+      verificationMode: row.verification_mode,
+      scope: JSON.parse(row.scope_json),
+      status: row.status,
+      currentStep: row.current_step,
+      steps: JSON.parse(row.steps_json),
+      failureReason: row.failure_reason,
+      retryCount: row.retry_count,
+      proofRef: row.proof_ref,
+      actorRef: row.actor_ref,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    };
+  }
+
+  function mapIdentityDeletionProof(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      requestId: row.request_id,
+      accountRef: row.account_ref,
+      verificationMode: row.verification_mode,
+      scope: JSON.parse(row.scope_json),
+      verification: JSON.parse(row.verification_json),
+      deferredScope: JSON.parse(row.deferred_scope_json),
+      issuedAt: row.issued_at,
+      createdAt: row.created_at
+    };
+  }
+
+  function mapIdentityDeletionTombstone(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      requestId: row.request_id,
+      accountRef: row.account_ref,
+      retainedCategories: JSON.parse(row.retained_categories_json),
+      retentionPolicyRef: row.retention_policy_ref,
+      createdAt: row.created_at
+    };
+  }
+
+  function createIdentityDeletionJob(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    assertNoUnsafeFields(input);
+    if (!IDENTITY_DELETION_AUTHORIZATION_BASES.has(input.authorizationBasis)) {
+      throw platformError("validation_error", "identity deletion authorization basis is invalid");
+    }
+    if (!IDENTITY_DELETION_VERIFICATION_MODES.has(input.verificationMode)) {
+      throw platformError("validation_error", "identity deletion verification mode is invalid");
+    }
+    const record = {
+      id: safeControlRef(input.id, "id"),
+      requestId: safeControlRef(input.requestId, "requestId"),
+      accountId: requiredText(input.accountId, "accountId"),
+      authorizationBasis: input.authorizationBasis,
+      verificationMode: input.verificationMode,
+      scopeJson: jsonArray(input.scope, "scope"),
+      status: requiredText(input.status || "pending", "status"),
+      currentStep: integer(input.currentStep ?? 0, "currentStep", { min: 0 }),
+      stepsJson: jsonArray(input.steps ?? [], "steps"),
+      failureReason: optionalText(input.failureReason),
+      retryCount: integer(input.retryCount ?? 0, "retryCount", { min: 0 }),
+      proofRef: optionalText(input.proofRef),
+      actorRef: safeControlRef(input.actorRef, "actorRef"),
+      createdAt: isoText(input.createdAt, "createdAt"),
+      updatedAt: isoText(input.updatedAt, "updatedAt")
+    };
+    sqliteRun(db.prepare(`
+      insert into platform_identity_deletion_jobs (
+        id, request_id, account_id, authorization_basis, verification_mode,
+        scope_json, status, current_step, steps_json, failure_reason,
+        retry_count, proof_ref, actor_ref, created_at, updated_at
+      ) values (
+        @id, @requestId, @accountId, @authorizationBasis, @verificationMode,
+        @scopeJson, @status, @currentStep, @stepsJson, @failureReason,
+        @retryCount, @proofRef, @actorRef, @createdAt, @updatedAt
+      )
+    `), record);
+    return getIdentityDeletionJob(record.id);
+  }
+
+  function getIdentityDeletionJob(id) {
+    return mapIdentityDeletionJob(db.prepare(
+      "select * from platform_identity_deletion_jobs where id = ?"
+    ).get(safeControlRef(id, "id")));
+  }
+
+  function getIdentityDeletionJobByRequestId(requestId) {
+    return mapIdentityDeletionJob(db.prepare(
+      "select * from platform_identity_deletion_jobs where request_id = ?"
+    ).get(safeControlRef(requestId, "requestId")));
+  }
+
+  function getPendingIdentityDeletionJobByAccountId(accountId) {
+    return mapIdentityDeletionJob(db.prepare(`
+      select * from platform_identity_deletion_jobs
+      where account_id = ? and status in ('pending', 'in_progress', 'failed')
+      order by created_at asc, id asc
+      limit 1
+    `).get(requiredText(accountId, "accountId")));
+  }
+
+  function updateIdentityDeletionJob(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    assertNoUnsafeFields(input);
+    const record = {
+      id: safeControlRef(input.id, "id"),
+      status: requiredText(input.status, "status"),
+      currentStep: integer(input.currentStep, "currentStep", { min: 0 }),
+      stepsJson: jsonArray(input.steps, "steps"),
+      failureReason: optionalText(input.failureReason),
+      retryCount: integer(input.retryCount ?? 0, "retryCount", { min: 0 }),
+      proofRef: optionalText(input.proofRef),
+      updatedAt: isoText(input.updatedAt, "updatedAt")
+    };
+    if (!["pending", "in_progress", "completed", "failed", "abandoned"].includes(record.status)) {
+      throw platformError("validation_error", "identity deletion job status is invalid");
+    }
+    if (record.currentStep > 8) {
+      throw platformError("validation_error", "identity deletion job step is invalid");
+    }
+    const result = sqliteRun(db.prepare(`
+      update platform_identity_deletion_jobs
+      set status = @status, current_step = @currentStep, steps_json = @stepsJson,
+        failure_reason = @failureReason, retry_count = @retryCount,
+        proof_ref = @proofRef, updated_at = @updatedAt
+      where id = @id
+    `), record);
+    if (result.changes !== 1) {
+      throw platformError("not_found", "identity deletion job not found");
+    }
+    return getIdentityDeletionJob(record.id);
+  }
+
+  function createIdentityDeletionProof(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    assertNoUnsafeFields(input);
+    if (!IDENTITY_DELETION_VERIFICATION_MODES.has(input.verificationMode)) {
+      throw platformError("validation_error", "identity deletion verification mode is invalid");
+    }
+    const record = {
+      id: safeControlRef(input.id, "id"),
+      requestId: safeControlRef(input.requestId, "requestId"),
+      accountRef: requiredText(input.accountRef, "accountRef"),
+      verificationMode: input.verificationMode,
+      scopeJson: jsonArray(input.scope, "scope"),
+      verificationJson: jsonArray(input.verification, "verification"),
+      deferredScopeJson: jsonArray(input.deferredScope ?? [], "deferredScope"),
+      issuedAt: isoText(input.issuedAt, "issuedAt"),
+      createdAt: isoText(input.createdAt, "createdAt")
+    };
+    sqliteRun(db.prepare(`
+      insert into platform_identity_deletion_proofs (
+        id, request_id, account_ref, verification_mode, scope_json,
+        verification_json, deferred_scope_json, issued_at, created_at
+      ) values (
+        @id, @requestId, @accountRef, @verificationMode, @scopeJson,
+        @verificationJson, @deferredScopeJson, @issuedAt, @createdAt
+      )
+    `), record);
+    return getIdentityDeletionProof(record.id);
+  }
+
+  function getIdentityDeletionProof(id) {
+    return mapIdentityDeletionProof(db.prepare(
+      "select * from platform_identity_deletion_proofs where id = ?"
+    ).get(safeControlRef(id, "id")));
+  }
+
+  function getIdentityDeletionProofByRequestId(requestId) {
+    return mapIdentityDeletionProof(db.prepare(
+      "select * from platform_identity_deletion_proofs where request_id = ?"
+    ).get(safeControlRef(requestId, "requestId")));
+  }
+
+  function createIdentityDeletionTombstone(input) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    assertNoUnsafeFields(input);
+    const record = {
+      id: safeControlRef(input.id, "id"),
+      requestId: safeControlRef(input.requestId, "requestId"),
+      accountRef: requiredText(input.accountRef, "accountRef"),
+      retainedCategoriesJson: jsonArray(input.retainedCategories, "retainedCategories"),
+      retentionPolicyRef: requiredText(
+        input.retentionPolicyRef || "pending-c5-decision", "retentionPolicyRef"
+      ),
+      createdAt: isoText(input.createdAt, "createdAt")
+    };
+    sqliteRun(db.prepare(`
+      insert into platform_identity_deletion_tombstones (
+        id, request_id, account_ref, retained_categories_json,
+        retention_policy_ref, created_at
+      ) values (
+        @id, @requestId, @accountRef, @retainedCategoriesJson,
+        @retentionPolicyRef, @createdAt
+      )
+    `), record);
+    return mapIdentityDeletionTombstone(db.prepare(
+      "select * from platform_identity_deletion_tombstones where id = ?"
+    ).get(record.id));
+  }
+
+  function listIdentityDeletionTombstonesByRequestId(requestId) {
+    return db.prepare(`
+      select * from platform_identity_deletion_tombstones
+      where request_id = ?
+      order by created_at asc, id asc
+    `).all(safeControlRef(requestId, "requestId")).map(mapIdentityDeletionTombstone);
+  }
+
+  function freezeAccountForDeletion({ accountId, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    // Freeze is the persisted, queryable state that blocks new sessions:
+    // the portal and admin login paths already reject any account whose
+    // status is not 'active'. Re-freezing an already frozen account is a
+    // no-op, so the step is idempotent.
+    db.prepare(`
+      update platform_accounts
+      set status = 'suspended', updated_at = ?
+      where id = ? and status = 'active'
+    `).run(isoText(updatedAt, "updatedAt"), requiredText(accountId, "accountId"));
+    return getAccount(accountId);
+  }
+
+  function revokePortalPasswordCredentialsForAccount({ accountId, revokedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    // Locked rows are revoked too: a locked credential is still a live
+    // credential reference, and deletion must neutralize it.
+    const result = db.prepare(`
+      update platform_portal_password_credentials
+      set status = 'revoked', revoked_at = ?, updated_at = ?
+      where account_id = ? and status in ('active', 'locked') and revoked_at is null
+    `).run(
+      isoText(revokedAt, "revokedAt"),
+      isoText(updatedAt, "updatedAt"),
+      requiredText(accountId, "accountId")
+    );
+    return { revokedCount: result.changes };
+  }
+
+  function revokePortalTotpCredentialsForAccount({ accountId, revokedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    const result = db.prepare(`
+      update platform_portal_totp_credentials
+      set status = 'revoked', revoked_at = ?, updated_at = ?
+      where account_id = ? and status in ('active', 'locked') and revoked_at is null
+    `).run(
+      isoText(revokedAt, "revokedAt"),
+      isoText(updatedAt, "updatedAt"),
+      requiredText(accountId, "accountId")
+    );
+    return { revokedCount: result.changes };
+  }
+
+  function revokePortalPasskeyCredentialsForAccount({ accountId, revokedAt, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    const result = db.prepare(`
+      update platform_portal_passkey_credentials
+      set status = 'revoked', revoked_at = ?, updated_at = ?
+      where account_id = ? and status in ('active', 'locked') and revoked_at is null
+    `).run(
+      isoText(revokedAt, "revokedAt"),
+      isoText(updatedAt, "updatedAt"),
+      requiredText(accountId, "accountId")
+    );
+    return { revokedCount: result.changes };
+  }
+
+  function deletePortalCredentialsForAccount({ accountId }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    const account = requiredText(accountId, "accountId");
+    const counts = {};
+    for (const table of [
+      "platform_portal_password_credentials",
+      "platform_portal_totp_credentials",
+      "platform_portal_passkey_credentials"
+    ]) {
+      counts[table] = db.prepare(
+        `delete from ${table} where account_id = ?`
+      ).run(account).changes;
+    }
+    return counts;
+  }
+
+  function deletePortalSessionsForAccount({ accountId }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    return {
+      deletedCount: db.prepare(
+        "delete from platform_portal_sessions where account_id = ?"
+      ).run(requiredText(accountId, "accountId")).changes
+    };
+  }
+
+  function deletePortalSecondFactorChallengesForAccount({ accountId }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    return {
+      deletedCount: db.prepare(
+        "delete from platform_portal_second_factor_challenges where account_id = ?"
+      ).run(requiredText(accountId, "accountId")).changes
+    };
+  }
+
+  function deletePortalEntriesForAccount({ accountId }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    return {
+      deletedCount: db.prepare(
+        "delete from platform_portal_entries where account_id = ?"
+      ).run(requiredText(accountId, "accountId")).changes
+    };
+  }
+
+  function deleteAccountRowForDeletion({ accountId }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    // Only a frozen account row may be deleted through this path: either
+    // 'suspended' (set by the freeze step) or 'disabled' (already frozen
+    // before the request; logins reject both). The caller must have
+    // removed the in-scope personal rows first and verified that no
+    // out-of-scope referencing rows remain (see readIdentityDeletionState):
+    // the remaining cascade would otherwise delete undecided data, and
+    // the NO ACTION / RESTRICT tables would fail the delete.
+    const result = db.prepare(`
+      delete from platform_accounts
+      where id = ? and status in ('suspended', 'disabled')
+    `).run(requiredText(accountId, "accountId"));
+    return { deletedCount: result.changes };
+  }
+
+  function redactAccountMetadataForDeletion({ accountId, updatedAt }) {
+    // U-F13: phase fence, first statement.
+    assertWritable(db);
+    // Logical mode only: strip every metadata key that is not on the
+    // retainable whitelist (see IDENTITY_DELETION_RETAINED_METADATA_KEYS).
+    // The personal originals (loginRef / displayRef / displayName) are
+    // stripped, and so is any future unknown key, so a new personal
+    // field cannot silently survive a deletion. The account row itself
+    // stays, in 'suspended' status.
+    const account = getAccount(accountId);
+    if (!account) {
+      throw platformError("not_found", "account not found");
+    }
+    const metadata = { ...(account.metadata ?? {}) };
+    const strippedKeys = [];
+    for (const key of Object.keys(metadata)) {
+      if (!IDENTITY_DELETION_RETAINED_METADATA_KEYS.has(key)) {
+        delete metadata[key];
+        strippedKeys.push(key);
+      }
+    }
+    db.prepare(`
+      update platform_accounts
+      set metadata_json = ?, updated_at = ?
+      where id = ?
+    `).run(
+      JSON.stringify(metadata),
+      isoText(updatedAt, "updatedAt"),
+      requiredText(accountId, "accountId")
+    );
+    return { strippedKeys };
+  }
+
+  function countCredentialRows(table, accountId) {
+    const row = db.prepare(`
+      select
+        count(*) as total,
+        sum(case when status = 'active' then 1 else 0 end) as active,
+        sum(case when status = 'revoked' then 1 else 0 end) as revoked,
+        sum(case when status = 'locked' then 1 else 0 end) as locked
+      from ${table}
+      where account_id = ?
+    `).get(accountId);
+    return {
+      total: row.total,
+      active: row.active ?? 0,
+      revoked: row.revoked ?? 0,
+      locked: row.locked ?? 0
+    };
+  }
+
+  function readIdentityDeletionState({ accountId }) {
+    const account = getAccount(accountId);
+    const accountRow = db.prepare(
+      "select metadata_json from platform_accounts where id = ?"
+    ).get(requiredText(accountId, "accountId"));
+    const metadata = accountRow ? parseJsonObject(accountRow.metadata_json) : {};
+    const blocking = {};
+    for (const table of IDENTITY_DELETION_BLOCKING_TABLES) {
+      // The welcome-coin grants table is owned by a separate migration
+      // and may be absent on databases where it was never applied; an
+      // absent table cannot hold rows, so it counts as 0 instead of
+      // failing the read. Every other blocking table is created by this
+      // store's own schema and must exist.
+      const exists = db.prepare(
+        "select 1 from sqlite_master where type = 'table' and name = ?"
+      ).pluck().get(table);
+      blocking[table] = exists
+        ? db.prepare(
+          `select count(*) as count from ${table} where account_id = ?`
+        ).get(requiredText(accountId, "accountId")).count
+        : 0;
+    }
+    const sessionRow = db.prepare(`
+      select
+        count(*) as total,
+        sum(case when status = 'active' then 1 else 0 end) as active,
+        sum(case when status = 'revoked' then 1 else 0 end) as revoked,
+        sum(case when status = 'expired' then 1 else 0 end) as expired
+      from platform_portal_sessions
+      where account_id = ?
+    `).get(requiredText(accountId, "accountId"));
+    return {
+      accountExists: account !== null,
+      accountStatus: account ? account.status : null,
+      metadataHasPersonalFields:
+        Object.keys(metadata).some((key) => !IDENTITY_DELETION_RETAINED_METADATA_KEYS.has(key)),
+      password: countCredentialRows("platform_portal_password_credentials", accountId),
+      totp: countCredentialRows("platform_portal_totp_credentials", accountId),
+      passkey: countCredentialRows("platform_portal_passkey_credentials", accountId),
+      sessions: {
+        total: sessionRow.total,
+        active: sessionRow.active ?? 0,
+        revoked: sessionRow.revoked ?? 0,
+        expired: sessionRow.expired ?? 0
+      },
+      challenges: db.prepare(
+        "select count(*) as count from platform_portal_second_factor_challenges where account_id = ?"
+      ).get(requiredText(accountId, "accountId")).count,
+      entries: db.prepare(
+        "select count(*) as count from platform_portal_entries where account_id = ?"
+      ).get(requiredText(accountId, "accountId")).count,
+      blocking
+    };
   }
 
   function getAccountControlSummary(accountId) {
@@ -8916,15 +10610,187 @@ export function createSqliteSubscriptionControlStore({
     }
   }
 
-  function runInTransaction(callback) {
+  // D1 Stage 1B: service-layer write transactions. Every call runs inside
+  // one BEGIN IMMEDIATE business transaction that reads and enforces the
+  // authority before any write. Another connection cannot freeze the
+  // database between the fence and the first business write. The epoch,
+  // when supplied, must come from a durable
+  // coordinator receipt; it is never defaulted or guessed here. Callers
+  // without a receipt get the phase-only fence, which is what stops old
+  // and background processes that hold no epoch.
+  function runInTransaction(callback, options = {}) {
     if (typeof callback !== "function") {
       throw platformError("validation_error", "transaction callback is required");
     }
-    return db.transaction(callback)();
+    return guardedTransaction(db, options.writerEpoch, callback);
+  }
+
+  // D1 control-plane read path (2026-11-26, feat/d1-control-plane-read).
+  // Async variants of the pure-SQL reads. When the store was constructed
+  // with a D1 read client, the SELECT runs against E4 over the D1 HTTP
+  // API with D1-specific read queries. Only those remote reads may see
+  // an incomplete target. When no client is configured, the async
+  // method delegates to the strict local SQLite implementation. This never activates D1_ACTIVE
+  // and never changes the write path.
+  //
+  // Rules for the D1 path:
+  // - reads only: the client refuses any non-SELECT statement;
+  // - list pagination is PK keyset, never OFFSET;
+  // - NEVER call these from inside a better-sqlite3 transaction: a D1
+  //   read cannot see rows the local transaction has just written
+  //   (read-your-write breaks), so in-transaction re-reads
+  //   (recordUsageSample / recordCumulativeUsageSample returns, and the
+  //   confirm/capture re-reads) must keep using the sync local reads.
+  async function listIssuedSubscriptionBindingsAsync(filters = {}) {
+    if (!d1ReadClient) return listIssuedSubscriptionBindings(filters);
+    assertNoUnsafeFields(filters);
+    const clauses = [
+      "l.status = 'active'",
+      "(r.id is null or r.status = 'issued')",
+      "(e.id is null or e.status = 'active')"
+    ];
+    const params = [];
+    const accountId = optionalText(filters.accountId);
+    const nodeId = optionalText(filters.nodeId);
+    const tenantRef = optionalText(filters.tenantRef);
+    if (accountId) {
+      clauses.push("r.account_id = ?");
+      params.push(accountId);
+    }
+    if (nodeId) {
+      clauses.push("r.node_id = ?");
+      params.push(nodeId);
+    }
+    if (tenantRef) {
+      clauses.push("l.tenant_ref = ?");
+      params.push(tenantRef);
+    }
+    const selectList = `
+        l.id as link_id,
+        l.request_id,
+        l.tenant_ref,
+        l.artifact_ref,
+        l.status as link_status,
+        l.created_at as link_created_at,
+        l.updated_at as link_updated_at,
+        r.account_id,
+        r.entitlement_id,
+        r.status as request_status,
+        r.node_id,
+        e.plan,
+        e.status as entitlement_status,
+        e.valid_from,
+        e.valid_until,
+        e.traffic_limit_bytes`;
+    const rows = await d1ReadClient.queryAllKeyset({
+      pageQuery: (cursor) => {
+        const keyset = cursor
+          ? " and (l.created_at > ? or (l.created_at = ? and l.id > ?))"
+          : "";
+        const keysetParams = cursor
+          ? [cursor.createdAt, cursor.createdAt, cursor.id]
+          : [];
+        return {
+          sql: `
+            select ${selectList}
+            from platform_issued_subscription_links l
+            left join platform_issuance_requests r on r.id = l.request_id
+            left join platform_entitlements e on e.id = r.entitlement_id
+            where ${clauses.join(" and ")}${keyset}
+            order by l.created_at asc, l.id asc
+            limit ?`,
+          params: [...params, ...keysetParams],
+        };
+      },
+      keyOf: (row) => ({ createdAt: row.link_created_at, id: row.link_id }),
+    });
+    return rows.map(mapIssuedSubscriptionBinding);
+  }
+
+  async function findUsageBindingByTenantRefAsync(tenantRef, options) {
+    if (!d1ReadClient) return findUsageBindingByTenantRef(tenantRef);
+    const row = await d1ReadClient.queryOne(`
+      select
+        l.id as link_id,
+        l.request_id,
+        l.tenant_ref,
+        l.artifact_ref,
+        l.status as link_status,
+        l.created_at as link_created_at,
+        l.updated_at as link_updated_at,
+        r.account_id,
+        r.entitlement_id,
+        r.status as request_status,
+        r.node_id,
+        e.plan,
+        e.status as entitlement_status,
+        e.valid_from,
+        e.valid_until,
+        e.traffic_limit_bytes,
+        p.edge_credential_ref,
+        p.portal_user_ref
+      from platform_issued_subscription_links l
+      left join platform_issuance_requests r on r.id = l.request_id
+      left join platform_entitlements e on e.id = r.entitlement_id
+      left join platform_portal_access_requests p on p.id = r.id
+      where l.status = 'active'
+        and (r.id is null or r.status = 'issued')
+        and (e.id is null or e.status = 'active')
+        and l.tenant_ref = ?
+      order by l.created_at desc, l.id desc
+      limit 1
+    `, [requiredText(tenantRef, "tenantRef")], options);
+    return mapUsageBinding(row);
+  }
+
+  async function getUsageRollupByEdgeCredentialRefAsync(edgeCredentialRef, options) {
+    if (!d1ReadClient) {
+      return getUsageRollupByEdgeCredentialRef(edgeCredentialRef);
+    }
+    const row = await d1ReadClient.queryOne(`
+      select * from platform_usage_rollups
+      where edge_credential_ref = ?
+    `, [requiredText(edgeCredentialRef, "edgeCredentialRef")], options);
+    return mapUsageRollup(row);
+  }
+
+  async function listPortalEdgeCredentialsAsync(requestId) {
+    if (!d1ReadClient) return listPortalEdgeCredentials(requestId);
+    const rows = await d1ReadClient.query(`
+      select edge_channel_ref, edge_credential_ref, edge_material_digest
+      from platform_portal_edge_credentials
+      where request_id = ?
+      order by ordinal asc, edge_channel_ref asc
+    `, [requiredText(requestId, "requestId")]);
+    return rows.map(mapPortalEdgeCredential);
+  }
+
+  // Partial D1 port (documented): the desired-state and
+  // edge-credential binding reads also consult the data-pack desired
+  // state rows and other local-only helpers (readDataPackDesiredStateRows,
+  // getIssuanceRequest, lifetimeDataPackQuotaBytesFor), which have no
+  // D1 equivalent yet. Until those are ported, the async variants
+  // delegate to the local sync implementations so callers can already
+  // await a stable async shape. The D1 SQL port for these two is
+  // remaining work, not a silent local fallback at cutover: a store
+  // constructed with a D1 client still serves these two locally.
+  async function getLatestEdgeDesiredStateForChannelAsync(channelRef, filters = {}) {
+    return getLatestEdgeDesiredStateForChannel(channelRef, filters);
+  }
+
+  async function findIssuedSubscriptionBindingByEdgeCredentialRefAsync(edgeCredentialRef) {
+    return findIssuedSubscriptionBindingByEdgeCredentialRef(edgeCredentialRef);
   }
 
   return {
-    recordPortalReferralRegistration(input) { return recordReferralRegistration(db, input); },
+    d1SubscriptionUsageReadAvailable: Boolean(d1ReadClient),
+    recordPortalReferralRegistration(input) {
+      // U-F13 (W-019): phase fence, first statement. The write itself
+      // happens in portal-referral-contract.recordReferralRegistration;
+      // fencing this definition covers every callsite through the store.
+      assertWritable(db);
+      return recordReferralRegistration(db, input);
+    },
     getPortalSubscriptionLinkResetStore(options = {}) {
       return createPortalSubscriptionLinkResetStore({ database: db, nowFn: options.nowFn });
     },
@@ -8951,6 +10817,7 @@ export function createSqliteSubscriptionControlStore({
     expireDuePortalRegistrationWelcomeCoinGrants,
     nextPortalRegistrationWelcomeCoinGrantWakeAt,
     resolvePortalLoginAccount,
+    identityBindingRepository() { return new IdentityBindingRepository(db); },
     getWalletFirstAccountForDeferredTransition,
     resolveExactWalletFirstResourceChainForDeferredTransition,
     readWalletFirstCurrentResourceProjection,
@@ -8994,14 +10861,19 @@ export function createSqliteSubscriptionControlStore({
     getIssuedLink,
     setIssuedLinkStatus,
     listIssuedSubscriptionBindings,
+    diagnoseDanglingIssuedSubscriptionBindings,
+    listIssuedSubscriptionBindingsAsync,
     findIssuedSubscriptionBindingByTenantRef,
     findIssuedSubscriptionBindingByEdgeCredentialRef,
+    findIssuedSubscriptionBindingByEdgeCredentialRefAsync,
     findUsageBindingByTenantRef,
+    findUsageBindingByTenantRefAsync,
     getThirdPartySubscriptionEligibilityByTenantRefs,
     recordUsageSample,
     recordCumulativeUsageSample,
     getUsageSampleByDigest,
     getUsageRollupByEdgeCredentialRef,
+    getUsageRollupByEdgeCredentialRefAsync,
     getUsageCounterCursor,
     listUsageRollupsByRequestId,
     listUsageSamples,
@@ -9032,10 +10904,37 @@ export function createSqliteSubscriptionControlStore({
     getRevocationEvent,
     recordAuditEvent,
     getAuditEvent,
+    createIdentityDeletionJob,
+    getIdentityDeletionJob,
+    getIdentityDeletionJobByRequestId,
+    getPendingIdentityDeletionJobByAccountId,
+    updateIdentityDeletionJob,
+    createIdentityDeletionProof,
+    getIdentityDeletionProof,
+    getIdentityDeletionProofByRequestId,
+    createIdentityDeletionTombstone,
+    listIdentityDeletionTombstonesByRequestId,
+    freezeAccountForDeletion,
+    revokePortalPasswordCredentialsForAccount,
+    revokePortalTotpCredentialsForAccount,
+    revokePortalPasskeyCredentialsForAccount,
+    deletePortalCredentialsForAccount,
+    deletePortalSessionsForAccount,
+    deletePortalSecondFactorChallengesForAccount,
+    deletePortalEntriesForAccount,
+    deleteAccountRowForDeletion,
+    redactAccountMetadataForDeletion,
+    readIdentityDeletionState,
     upsertEdgeRegisteredNode,
+    insertEdgeRegisteredNodeIfAbsent,
     getEdgeRegisteredNode,
     listEdgeRegisteredNodes,
     getLatestEdgeDesiredStateForChannel,
+    diagnoseDanglingEdgeDesiredState,
+    getLatestEdgeDesiredStateForChannelAsync,
+    listPortalEdgeCredentialsAsync,
+    verifyLegacyAgentFenceAtStartup(mode) { return assertAgentScopeAvailable(db, { mode }); },
+    runLegacyAgentOperation(mode, callback) { return guardLegacyAgentOperation(db, mode, callback); },
     recordEdgeApplyReceipt,
     getEdgeApplyReceipt,
     listEdgeApplyReceipts,
@@ -9078,6 +10977,16 @@ export function createSqliteSubscriptionControlStore({
     revokePortalSession,
     listPortalSessions,
     getAccountControlSummary,
+    // Freeze executor (D1 Stage 2, D6 harness): the raw better-sqlite3
+    // handle the store already owns. The freeze coordinator and its
+    // receipts need db.prepare / db.transaction on this same
+    // connection; exposing the handle reuses the existing connection
+    // instead of opening a second one.
+    // D1 read client this store was constructed with (null when the
+    // local SQLite path is in effect). Read-only: it never activates
+    // D1_ACTIVE and never changes the write path.
+    d1ReadClient: d1ReadClient ?? null,
+    database: db,
     close
   };
 }

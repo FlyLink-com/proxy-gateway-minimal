@@ -9,7 +9,7 @@ import {
   findUsageBindingForTenant,
   resolveThirdPartyPlanId
 } from "../services/platform/third-party-subscription-tier.mjs";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 import {
   REQUIRED_THIRD_PARTY_SUBSCRIPTION_DDL_CHECKSUM,
   REQUIRED_THIRD_PARTY_SUBSCRIPTION_MIGRATION_ID,
@@ -20,7 +20,7 @@ import { subscriptionRoutes } from "../routes/subscription.mjs";
 import { createSubscriptionCore } from "../services/subscriptions/core.mjs";
 import { createSubscriptionRepository } from "../services/subscriptions/repository.mjs";
 import { hashSubscriptionToken } from "../services/subscriptions/tokens.mjs";
-import { generateSubscriptionExpiryNotice } from "../services/subscription-expiry-notice.mjs";
+import { generateSubscriptionExpiryNotice } from "../../shared/domain/subscription/subscription-expiry-notice.mjs";
 import { listen } from "./helpers/listen.mjs";
 
 const GIB = 1024 ** 3;

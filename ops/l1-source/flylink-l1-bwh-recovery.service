@@ -1,0 +1,18 @@
+[Unit]
+Description=FlyLink L1 BWH same-round recovery
+# Intentionally no PartOf/BindsTo, and no Install section or automatic restart.
+
+[Service]
+Type=notify
+NotifyAccess=all
+User=proxy-gateway
+Group=proxy-gateway
+WorkingDirectory=/opt/proxy-gateway-minimal-candidate/current
+ExecStart=/usr/bin/node ops/l1-source/l1-bwh-recovery-service.mjs
+Restart=no
+TimeoutStartSec=30s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX

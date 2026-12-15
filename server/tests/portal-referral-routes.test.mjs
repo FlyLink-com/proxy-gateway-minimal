@@ -9,7 +9,7 @@ import {
 } from "../routes/portal-referral.mjs";
 import { listen } from "./helpers/listen.mjs";
 const ORIGIN = "https://portal.example.test",
-  LANDING = "https://gccwebos.com/#new-user",
+  LANDING = "https://flinkvpn.com/#new-user",
   CODE = "A".repeat(32),
   TOKEN = "B".repeat(32);
 async function fixture(t) {

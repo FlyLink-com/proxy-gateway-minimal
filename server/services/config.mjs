@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { validateProxyDisplayNames } from "./proxy-display-name.mjs";
+import { validateProxyDisplayNames } from "../../shared/domain/subscription/proxy-display-name.mjs";
 
 function pathFrom(input) {
   return input instanceof URL ? fileURLToPath(input) : input;

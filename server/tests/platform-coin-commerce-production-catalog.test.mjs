@@ -6,10 +6,10 @@ import {
   COIN_COMMERCE_PRODUCTION_FULFILLMENT_OFFER_VERSIONS,
   COIN_COMMERCE_PRODUCTION_PUBLISHED_OFFERS,
   COIN_COMMERCE_PRODUCTION_OFFERS
-} from "../services/platform/coin-commerce-production-catalog.mjs";
+} from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import {
   normalizeCoinCommerceOffer
-} from "../services/platform/coin-commerce-domain.mjs";
+} from "../../shared/domain/commerce/coin-commerce-domain.mjs";
 
 const ACCEPTED_COIN_TYPES = [
   "bonus_coins",

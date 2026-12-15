@@ -11,7 +11,7 @@ import { createCoinCommerceDataPackMaterialEscrow } from "../../server/services/
 import { createCoinCommerceDataPackArtifactRotation } from "../../server/services/platform/coin-commerce-data-pack-artifact-rotation.mjs";
 import { createCoinCommerceDataPackOrderDelivery } from "../../server/services/platform/coin-commerce-data-pack-order-delivery.mjs";
 import { createCoinCommerceDataPackCredentialReset } from "../../server/services/platform/coin-commerce-data-pack-credential-reset.mjs";
-import { createFileBackedEdgeCredentialMaterialStore } from "../../server/services/edge/credential-material-store.mjs";
+import { createFileBackedEdgeCredentialMaterialStore } from "../../shared/edge-node/credential-material-store.mjs";
 import { createHysteria2UsageCollector } from "../../server/services/edge/hysteria2-usage-collector.mjs";
 import { createTrafficAccountingService } from "../../server/services/platform/traffic-accounting.mjs";
 import { createDataPlaneDesiredStateNotifier } from "../../server/services/edge/data-plane-desired-state-notifier.mjs";

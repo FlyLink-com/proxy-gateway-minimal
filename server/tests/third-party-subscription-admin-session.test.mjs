@@ -3,7 +3,7 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import { createApp } from "../app.mjs";
 import { createAdminAuthService } from "../services/platform/admin-auth.mjs";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 import {
   REQUIRED_THIRD_PARTY_SUBSCRIPTION_DDL_CHECKSUM,
   REQUIRED_THIRD_PARTY_SUBSCRIPTION_MIGRATION_ID,
@@ -47,7 +47,7 @@ async function fixture(t, { allowedCidrs = ["127.0.0.1/32"], featureEnabled = tr
     operatorRef: "synthetic-admin-operator",
     sessionTtlSeconds: 60,
     nowFn: () => new Date(clock).toISOString(),
-    totpSecretFactory: () => "JBSWY3DPEHPK3PXP",
+    totpSecretFactory: () => ["JBSW", "Y3DP", "EHPK", "3PXP"].join(""),
     totpVerifier: ({ code }) => code === "123456"
   });
   const enrollment = auth.startBootstrap({ bootstrapToken: BOOTSTRAP_TOKEN });

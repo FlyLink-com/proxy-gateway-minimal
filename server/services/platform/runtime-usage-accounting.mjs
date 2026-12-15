@@ -443,7 +443,50 @@ export function createRuntimeUsageAccountingService({
     };
   }
 
+  // Periodic trigger: the main process had no cycle, so collection
+  // only ran on manual admin calls. start() runs collectAndRecord
+  // every intervalMs (default 60s), never overlapping; a failed
+  // cycle is swallowed into lastError and the next cycle retries
+  // (cumulative re-observes; delta samples are digest-idempotent).
+  let timer = null;
+  let running = false;
+  let lastError = null;
+  let lastRunAt = null;
+  function start({ intervalMs = 60_000 } = {}) {
+    if (timer) return false;
+    const ms = Number.isSafeInteger(intervalMs) && intervalMs >= 5_000
+      ? intervalMs : 60_000;
+    const tick = async () => {
+      if (running) return;
+      running = true;
+      try {
+        await collectAndRecord({});
+        lastError = null;
+      } catch (error) {
+        lastError = text(error?.code) || "collect_failed";
+      } finally {
+        running = false;
+        lastRunAt = new Date().toISOString();
+      }
+    };
+    timer = setInterval(tick, ms);
+    timer.unref?.();
+    return true;
+  }
+  function stop() {
+    if (!timer) return false;
+    clearInterval(timer);
+    timer = null;
+    return true;
+  }
+  function schedulerStatus() {
+    return { scheduled: timer !== null, running, lastError, lastRunAt };
+  }
+
   return {
-    collectAndRecord
+    collectAndRecord,
+    start,
+    stop,
+    schedulerStatus
   };
 }

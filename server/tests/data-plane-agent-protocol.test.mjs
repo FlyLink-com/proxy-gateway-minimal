@@ -7,7 +7,7 @@ import {
   validateDataPlaneDesiredState,
   validateDataPlaneMaterialRequest,
   validateDataPlaneMaterialResponse
-} from "../services/edge/data-plane-agent-protocol.mjs";
+} from "../../shared/edge-node/data-plane-agent-protocol.mjs";
 
 const VALID_UNTIL = "2026-07-10T00:00:00.000Z";
 const APPLIED_AT = "2026-06-10T00:00:00.000Z";

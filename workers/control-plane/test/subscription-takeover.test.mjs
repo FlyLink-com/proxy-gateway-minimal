@@ -1,0 +1,375 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash, webcrypto } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { fixture } from "./fixtures/checkout-fixture.mjs";
+import { splitMigrationStatements } from "./helpers.mjs";
+import {
+  handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptionToken,
+} from "../src/subscription-runtime-routes.mjs";
+import { distributeSubscriptionIsolated } from "../src/commerce/subscription-metering-isolated.mjs";
+
+globalThis.crypto ??= webcrypto;
+
+// Subscription takeover batch: runtime rendering from D1 tenants/
+// artifacts, 0010 runtime+third-party DDL, and production gateMode
+// for distribution. Synthetic fixture D1 only; no real node config,
+// token, or account data.
+
+const sha256 = (v) => createHash("sha256").update(v).digest("hex");
+const PROXY_CONFIG = JSON.stringify({
+  servers: [{
+    name: "node-a", id: "node-a", displayName: "Node A", host: "node-a.example.com",
+    port: 443, protocol: "hysteria2", type: "hysteria2", password: "synthetic-pass",
+    sni: "node-a.example.com", status: "online", lifecycle: "active",
+    channelPool: "stable", subscriptionBundleRef: "bundle-a",
+  }],
+});
+
+async function setup(t) {
+  const f = await fixture(t);
+  for (const name of ["0003_agent_protocol_slice.sql",
+    "0009_subscription_metering_slice.sql",
+    "0010_subscription_runtime_distribution.sql",
+    "0013_usage_rollup_cycle_baseline.sql"]) {
+    const sql = await readFile(new URL("../migrations/" + name, import.meta.url), "utf8");
+    await f.db.batch(splitMigrationStatements(sql).map((s) => f.db.prepare(s)));
+  }
+  const now = new Date().toISOString();
+  const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
+  const past = new Date(Date.now() - 86_400_000).toISOString();
+  await f.db.batch([
+    f.db.prepare(`INSERT INTO subscription_tenants VALUES
+      ('tenant1','Tenant One','active',?,'','node-a','shared-node',?,'pgsub_synth',NULL,?,?)`)
+      .bind(future, sha256("pgsub_synthetic-token"), now, now),
+    f.db.prepare(`INSERT INTO subscription_tenants VALUES
+      ('tenant2','Tenant Two','active',?,'','node-a','shared-node',?,'pgsub_synth',NULL,?,?)`)
+      .bind(past, sha256("pgsub_expired-token"), now, now),
+    f.db.prepare(`INSERT INTO subscription_artifacts
+      (id,tenant_id,artifact_hash,artifact_prefix,status,refresh_count,created_at,updated_at)
+      VALUES ('art1','tenant1',?,'synth-art','active',0,?,?)`)
+      .bind(sha256("synthetic-artifact-secret"), now, now),
+    f.db.prepare(`INSERT INTO subscription_artifacts
+      (id,tenant_id,artifact_hash,artifact_prefix,status,refresh_count,created_at,updated_at)
+      VALUES ('art2','tenant2',?,'synth-art','active',0,?,?)`)
+      .bind(sha256("expired-artifact-secret"), now, now),
+    f.db.prepare(`INSERT INTO subscription_artifacts
+      (id,tenant_id,artifact_hash,artifact_prefix,status,refresh_count,created_at,updated_at)
+      VALUES ('art3','tenant1',?,'synth-art','revoked',0,?,?)`)
+      .bind(sha256("revoked-artifact-secret"), now, now),
+  ]);
+  const env = {
+    CONTROL_DB: f.db,
+    BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+    SUBSCRIPTION_PROXY_CONFIG_JSON: PROXY_CONFIG,
+  };
+  return { ...f, env };
+}
+
+const get = (path) => new Request("https://worker.test" + path);
+
+test("0010 creates runtime and third-party tables", async (t) => {
+  const { db } = await setup(t);
+  const rows = await db.prepare(
+    `SELECT name FROM sqlite_master WHERE type='table' AND name IN
+     ('subscription_tenants','subscription_artifacts','subscription_temp_links',
+      'subscription_audit_events','platform_third_party_sources',
+      'platform_third_party_source_tiers','platform_third_party_nodes',
+      'platform_subscription_distribution_policy',
+      'platform_subscription_distribution_routes',
+      'platform_subscription_distribution_owned')`).all();
+  assert.equal(rows.results.length, 10);
+});
+
+test("artifact rendering: active yaml, expired notice, revoked 410, unknown 404", async (t) => {
+  const { env } = await setup(t);
+  const ok = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env, "synthetic-artifact-secret", "full");
+  assert.equal(ok.status, 200, await ok.clone().text());
+  const yaml = await ok.text();
+  assert.match(yaml, /proxies:/);
+  assert.match(ok.headers.get("subscription-userinfo") || "", /expire=\d+/);
+  assert.equal(ok.headers.get("profile-title"), "FLINK VPN");
+  assert.match(ok.headers.get("content-disposition") || "",
+    /attachment; filename="FLINK VPN\.yaml"/);
+
+  const provider = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret/provider.yaml"), env,
+    "synthetic-artifact-secret", "provider");
+  assert.equal(provider.status, 200);
+  assert.match(await provider.text(), /\nproxies:/);
+
+  const expired = await handleSubscriptionArtifact(
+    get("/sub/a/expired-artifact-secret"), env, "expired-artifact-secret", "full");
+  assert.equal(expired.status, 403);
+  assert.equal(expired.headers.get("x-subscription-status"), "expired");
+  assert.equal(expired.headers.get("profile-title"), "FLINK VPN");
+  assert.match(expired.headers.get("content-disposition") || "",
+    /attachment; filename="FLINK VPN\.yaml"/);
+  assert.doesNotMatch(await expired.text(), /node-a\.example\.com/);
+
+  const revoked = await handleSubscriptionArtifact(
+    get("/sub/a/revoked-artifact-secret"), env, "revoked-artifact-secret", "full");
+  assert.equal(revoked.status, 410);
+
+  const unknown = await handleSubscriptionArtifact(
+    get("/sub/a/nope"), env, "nope", "full");
+  assert.equal(unknown.status, 404);
+});
+
+test("subscription-userinfo carries cycle usage and quota via safe tenant ref", async (t) => {
+  const { db, env } = await setup(t);
+  const now = new Date().toISOString();
+  const past = new Date(Date.now() - 10 * 86_400_000).toISOString();
+  const future = new Date(Date.now() + 355 * 86_400_000).toISOString();
+  const safeRef = "tenantref_" + sha256("tenant1").slice(0, 16);
+  await db.batch([
+    db.prepare(`CREATE TABLE platform_entitlements (
+      id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT NOT NULL,
+      status TEXT NOT NULL, valid_from TEXT NOT NULL, valid_until TEXT NOT NULL,
+      traffic_limit_bytes INTEGER NOT NULL DEFAULT 0)`),
+    db.prepare(`CREATE TABLE platform_portal_access_requests (
+      id TEXT PRIMARY KEY, status TEXT, tenant_id TEXT,
+      edge_credential_ref TEXT)`),
+  ]);
+  await db.batch([
+    db.prepare(`INSERT INTO platform_entitlements VALUES
+      ('ent-ui','acct','offerv_plan_365d_200gb_monthly_v1','active',?,?,?)`)
+      .bind(past, future, 200 * 1024 ** 3),
+    db.prepare(`INSERT INTO platform_issuance_requests
+      (id,account_id,entitlement_id,approval_ref,status,quantity,node_id,purpose,requested_by_ref,created_at,updated_at)
+      VALUES ('req-ui','acct','ent-ui','appr','issued',1,'node-a','subscription','fixture',?,?)`)
+      .bind(now, now),
+    // Production links carry the safe alias form, never the raw tenant id.
+    db.prepare(`INSERT INTO platform_issued_subscription_links
+      (id,request_id,tenant_ref,artifact_ref,status,created_at,updated_at)
+      VALUES ('link-ui','req-ui',?,'art1','active',?,?)`).bind(safeRef, now, now),
+    db.prepare(`INSERT INTO platform_portal_access_requests VALUES
+      ('req-ui','delivered','tenant1','cred-ui')`),
+    db.prepare(`INSERT INTO platform_usage_samples
+      (id,source_ref,channel_ref,edge_credential_ref,account_id,entitlement_id,
+       request_id,observed_at,interval_started_at,interval_ended_at,
+       upload_bytes,download_bytes,total_bytes,sample_digest,created_at)
+      VALUES ('s-ui','src','chan','cred-ui','acct','ent-ui','req-ui',?,?,?,111,222,333,'digest-ui',?)`)
+      .bind(now, now, now, now),
+    db.prepare(`INSERT INTO platform_usage_rollups
+      (edge_credential_ref,account_id,entitlement_id,request_id,channel_ref,
+       upload_bytes,download_bytes,total_bytes,last_observed_at,updated_at)
+      VALUES ('cred-ui','acct','ent-ui','req-ui','chan',1000,2000,3000,?,?)`)
+      .bind(now, now),
+  ]);
+  const ok = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env, "synthetic-artifact-secret", "full");
+  assert.equal(ok.status, 200, await ok.clone().text());
+  assert.match(ok.headers.get("subscription-userinfo") || "",
+    new RegExp(`^upload=1000; download=2000; total=${200 * 1024 ** 3}; expire=\\d+$`));
+});
+
+test("token rendering and status; closed switch and missing config fail closed", async (t) => {
+  const { env } = await setup(t);
+  const ok = await handleSubscriptionToken(
+    get("/sub/clash.yaml?token=pgsub_synthetic-token"), env);
+  assert.equal(ok.status, 200, await ok.clone().text());
+  const bad = await handleSubscriptionToken(get("/sub/clash.yaml?token=wrong"), env);
+  assert.equal(bad.status, 401);
+  const status = await handleSubscriptionStatus(get("/api/subscription/status"), env);
+  assert.equal(status.status, 200);
+
+  const closed = {
+    ...env, BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true",
+    SUBSCRIPTION_WRITE_PRODUCTION_ENABLED: "false",
+  };
+  assert.equal((await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), closed,
+    "synthetic-artifact-secret", "full")).status, 503);
+  const noConfig = { ...env, SUBSCRIPTION_PROXY_CONFIG_JSON: "" };
+  assert.equal((await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), noConfig,
+    "synthetic-artifact-secret", "full")).status, 503);
+});
+
+test("distribution production gateMode writes without synthetic marker", async (t) => {
+  const { db } = await setup(t);
+  const now = new Date().toISOString();
+  const validUntil = new Date(Date.now() + 86_400_000).toISOString();
+  await db.batch([
+    db.prepare(`CREATE TABLE platform_entitlements (
+      id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT NOT NULL,
+      status TEXT NOT NULL, valid_from TEXT NOT NULL, valid_until TEXT NOT NULL,
+      max_artifacts INTEGER NOT NULL DEFAULT 1, max_devices INTEGER NOT NULL DEFAULT 1,
+      traffic_limit_bytes INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`),
+  ]);
+  await db.batch([
+    db.prepare(`INSERT INTO platform_entitlements VALUES
+      ('ent1','acct','data_pack','active','2026-01-01T00:00:00.000Z',?,1,1,1000,?,?)`)
+      .bind(validUntil, now, now),
+    db.prepare(`INSERT INTO platform_edge_registered_nodes VALUES
+      ('node1','provider1','region1','edge','["chan1"]','image1','release1',
+       'active','active','packet1',?,?,'{}')`).bind(now, now),
+  ]);
+  // Production D1 carries no synthetic marker table content for this
+  // path: drop the fixture marker so production mode is the only way.
+  await db.prepare("DELETE FROM checkout_candidate_marker").run().catch(() => {});
+  const result = await distributeSubscriptionIsolated({
+    db, epoch: 21, gateMode: "production", accountId: "acct", entitlementId: "ent1",
+    nodeRef: "node1", channelRef: "chan1", edgeCredentialRef: "cred1",
+    materialDigest: sha256("synthetic-material"),
+    idempotencyKey: "distribute-prod-key-0001",
+  });
+  assert.equal(result.notificationStatus, "pending");
+  assert.equal(result.replayed, false);
+  // Synthetic mode must now refuse (marker gone).
+  await assert.rejects(() => distributeSubscriptionIsolated({
+    db, epoch: 21, gateMode: "synthetic", accountId: "acct", entitlementId: "ent1",
+    nodeRef: "node1", channelRef: "chan1", edgeCredentialRef: "cred1",
+    materialDigest: sha256("synthetic-material"),
+    idempotencyKey: "distribute-synth-key-0002",
+  }), /checkout_isolation_required/);
+});
+
+test("third-party blob decrypts and appends for bound plan; missing secret fails closed", async (t) => {
+  const { db, env } = await setup(t);
+  const { createPortalTotpSecretProtector } = await import(
+    "../../../shared/domain/security/portal-totp-verifier.mjs");
+  const key = "ab".repeat(32);
+  const protector = createPortalTotpSecretProtector({ key });
+  const now = new Date().toISOString();
+  const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
+  const past = new Date(Date.now() - 86_400_000).toISOString();
+  await db.batch([
+    db.prepare(`CREATE TABLE platform_entitlements (
+      id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT NOT NULL,
+      status TEXT NOT NULL, valid_from TEXT NOT NULL, valid_until TEXT NOT NULL,
+      traffic_limit_bytes INTEGER NOT NULL DEFAULT 0)`),
+    db.prepare(`CREATE TABLE platform_portal_access_requests (
+      id TEXT PRIMARY KEY, status TEXT, tenant_id TEXT)`),
+  ]);
+  const nodeConfig = JSON.stringify({
+    name: "tp-one", displayName: "TP One", host: "tp.example.com", port: 443,
+    protocol: "hysteria2", type: "hysteria2", password: "synthetic-tp-pass",
+    sni: "tp.example.com",
+  });
+  await db.batch([
+    db.prepare(`INSERT INTO platform_entitlements VALUES
+      ('ent-tp','acct','offerv_plan_30d_50gb_monthly_v1','active',?,?,?)`)
+      .bind(past, future, 50 * 1024 ** 3),
+    db.prepare(`INSERT INTO platform_issuance_requests
+      (id,account_id,entitlement_id,approval_ref,status,quantity,node_id,purpose,requested_by_ref,created_at,updated_at)
+      VALUES ('req-tp','acct','ent-tp','appr','issued',1,'node-a','subscription','fixture',?,?)`)
+      .bind(now, now),
+    db.prepare(`INSERT INTO platform_issued_subscription_links
+      (id,request_id,tenant_ref,artifact_ref,status,created_at,updated_at)
+      VALUES ('link-tp','req-tp','tenant1','art1','active',?,?)`).bind(now, now),
+    db.prepare(`INSERT INTO platform_third_party_sources
+      (id,name,protected_url,enabled,status,created_at,updated_at)
+      VALUES ('src1','Source One','v2:synthetic',1,'ready',?,?)`).bind(now, now),
+    db.prepare(`INSERT INTO platform_third_party_source_tiers VALUES ('src1','monthly_basic')`),
+    db.prepare(`INSERT INTO platform_third_party_nodes
+      (id,source_id,fingerprint,display_name,country_code,region,protocol,protected_config,last_seen_at,active)
+      VALUES ('tpnode_00000000000000000000000000000001','src1','fp1','TP One','JP','JP','hysteria2',?,?,1)`)
+      .bind(protector.protect(nodeConfig), now),
+  ]);
+  const withSecret = { ...env, THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: key,
+    SUBSCRIPTION_PUBLIC_BASE_URL: "https://sub.example.com" };
+  const ok = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), withSecret, "synthetic-artifact-secret", "full");
+  assert.equal(ok.status, 200, await ok.clone().text());
+  const yaml = await ok.text();
+  assert.match(yaml, /tp\.example\.com/);
+  assert.match(yaml, /\[3P\] JP 1/);
+  const profile = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret/profile.yaml"), withSecret,
+    "synthetic-artifact-secret", "profile");
+  assert.equal(profile.status, 200);
+  assert.match(await profile.text(), /tp\.example\.com/);
+  const noSecret = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env, "synthetic-artifact-secret", "full");
+  assert.equal(noSecret.status, 503);
+});
+
+test("per-order node renders with tenant material from D1, 403 without", async (t) => {
+  const { db, env } = await setup(t);
+  const sql = await readFile(new URL(
+    "../migrations/0012_subscription_credential_materials.sql", import.meta.url), "utf8");
+  await db.batch(splitMigrationStatements(sql).map((s) => db.prepare(s)));
+  const { createPortalTotpSecretProtector } = await import(
+    "../../../shared/domain/security/portal-totp-verifier.mjs");
+  const key = "cd".repeat(32);
+  const protector = createPortalTotpSecretProtector({ key });
+  const now = new Date().toISOString();
+  await db.batch([
+    db.prepare(`CREATE TABLE platform_portal_edge_credentials (
+      request_id TEXT, edge_channel_ref TEXT, edge_credential_ref TEXT,
+      edge_material_digest TEXT, ordinal INTEGER)`),
+    db.prepare(`CREATE TABLE platform_portal_access_requests (
+      id TEXT PRIMARY KEY, tenant_id TEXT)`),
+    db.prepare(`INSERT INTO platform_portal_access_requests VALUES ('req1','tenant1')`),
+    db.prepare(`INSERT INTO platform_portal_edge_credentials
+      VALUES ('req1','node-a','cred1','sha256:x',0)`),
+    db.prepare(`INSERT INTO subscription_credential_materials VALUES (?,?,?,?,?)`)
+      .bind("cred1", "sha256:x", protector.protect(JSON.stringify(
+        { uuid: "11111111-2222-3333-4444-555555555555", password: "synthetic-material-pass" })),
+        now, now),
+  ]);
+  const perOrder = JSON.stringify({ servers: [{
+    name: "node-a", id: "node-a", displayName: "Node A", host: "node-a.example.com",
+    port: 443, protocol: "hysteria2", type: "hysteria2", password: "shared-pass",
+    sni: "node-a.example.com", status: "online", lifecycle: "active",
+    channelPool: "stable", subscriptionBundleRef: "bundle-a",
+    credentialMode: "per-order",
+  }] });
+  const withMaterial = { ...env, SUBSCRIPTION_PROXY_CONFIG_JSON: perOrder,
+    THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: key };
+  const ok = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), withMaterial, "synthetic-artifact-secret", "full");
+  assert.equal(ok.status, 200, await ok.clone().text());
+  assert.match(await ok.text(), /cred1:synthetic-material-pass/);
+  const noMaterial = { ...env, SUBSCRIPTION_PROXY_CONFIG_JSON: perOrder };
+  const denied = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), noMaterial, "synthetic-artifact-secret", "full");
+  assert.equal(denied.status, 403);
+});
+
+test("unresolved placeholder REALITY key node dropped, valid key renders", async (t) => {
+  const { env } = await setup(t);
+  const base = {
+    port: 443, protocol: "vless", type: "vless",
+    uuid: "11111111-2222-3333-4444-555555555555", tls: true,
+    serverName: "node.example.com", status: "online", lifecycle: "active",
+    channelPool: "stable", subscriptionBundleRef: "bundle-a",
+  };
+  const placeholder = JSON.stringify({ servers: [
+    { ...base, name: "node-a", id: "node-a", displayName: "Node A",
+      host: "node-a.example.com",
+      realityOpts: { publicKey: "${VULTR_VLESS_REALITY_PUBLIC_KEY}",
+        shortId: "${VULTR_VLESS_REALITY_SHORT_ID}" } },
+    { name: "node-b", id: "node-b", displayName: "Node B",
+      host: "node-b.example.com", port: 443, protocol: "hysteria2",
+      type: "hysteria2", password: "synthetic-pass", sni: "node-b.example.com",
+      status: "online", lifecycle: "active", channelPool: "stable",
+      subscriptionBundleRef: "bundle-a" },
+  ] });
+  const dropped = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"),
+    { ...env, SUBSCRIPTION_PROXY_CONFIG_JSON: placeholder },
+    "synthetic-artifact-secret", "full");
+  assert.equal(dropped.status, 200, await dropped.clone().text());
+  const droppedYaml = await dropped.text();
+  assert.doesNotMatch(droppedYaml, /\$\{/);
+  assert.doesNotMatch(droppedYaml, /reality-opts/);
+  assert.match(droppedYaml, /node-b\.example\.com/);
+
+  const valid = JSON.stringify({ servers: [
+    { ...base, name: "node-a", id: "node-a", displayName: "Node A",
+      host: "node-a.example.com",
+      realityOpts: { publicKey: "A".repeat(43), shortId: "0123abcd" } },
+  ] });
+  const ok = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"),
+    { ...env, SUBSCRIPTION_PROXY_CONFIG_JSON: valid },
+    "synthetic-artifact-secret", "full");
+  assert.equal(ok.status, 200, await ok.clone().text());
+  assert.match(await ok.text(), /public-key: "?A{43}"?/);
+});

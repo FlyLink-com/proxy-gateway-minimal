@@ -4,6 +4,8 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import * as recharge from "../features/user-portal/recharge";
 import type { PortalRechargeModel, PortalRechargeOrder } from "../features/user-portal/recharge";
 
+vi.mock("qrcode", () => ({ default: { toDataURL: vi.fn(async () => "data:image/png;base64,cXJjb2Rl") } }));
+
 afterEach(cleanup);
 
 function model(order: PortalRechargeOrder | null = null): PortalRechargeModel {
@@ -90,7 +92,7 @@ describe("compact recharge checkout", () => {
     render(<recharge.PortalRechargeDialog locale="zh" model={current} />);
     expect(screen.getByText("CNY 30.00")).toHaveClass("portal-recharge-checkout__amount");
     expect(screen.getByText("30 Coins")).toBeVisible();
-    expect(screen.getByText("即将跳转支付页面")).toBeVisible();
+    expect(screen.getByText("请扫码付款，或点下方按钮继续")).toBeVisible();
     expect(screen.queryByText(/第三方收银台/)).toBeNull();
     expect(screen.queryByText(active.orderRef)).toBeNull();
     const reveal = screen.getByRole("button", { name: "查看订单号" });
@@ -99,6 +101,15 @@ describe("compact recharge checkout", () => {
     expect(screen.getByText(active.orderRef)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "收起订单号" }));
     expect(screen.queryByText(active.orderRef)).toBeNull();
+  });
+  test("shows the payment QR code directly in the dialog with the button as fallback", async () => {
+    const active = order(); const current = model(active);
+    render(<recharge.PortalRechargeDialog locale="zh" model={current} />);
+    const qr = await screen.findByRole("img", { name: "支付宝收款码" });
+    expect(qr).toHaveAttribute("src", "data:image/png;base64,cXJjb2Rl");
+    expect(screen.getByText("请用支付宝扫码付款")).toBeVisible();
+    expect(screen.getByRole("button", { name: "支付宝支付，继续本次充值" })).toBeVisible();
+    expect(current.continueOrderPayment).not.toHaveBeenCalled();
   });
   test("continues the exact existing Alipay order without creating or settling an order", () => {
     const active = order(); const current = model(active);

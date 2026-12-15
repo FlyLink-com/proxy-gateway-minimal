@@ -29,6 +29,7 @@ import {
   createCoinCommerceDataPackProductionFulfillment
 } from "./services/platform/coin-commerce-data-pack-production-binding.mjs";
 import { createSqliteCoinCommerceStore } from "./services/platform/coin-commerce-store.mjs";
+import { createSqliteAdsConsentStore } from "./services/platform/ads-consent-store.mjs";
 import { assertPlanSwitchStartupFlags } from "./services/platform/coin-commerce-plan-switch-policy.mjs";
 import { validatePlanSwitchSchema } from "./services/platform/coin-commerce-plan-switch-migrations.mjs";
 import {
@@ -44,8 +45,13 @@ import { createPayPalSandboxRuntime } from "./services/platform/paypal-payment-r
 import { createXsdPaymentRuntime } from "./services/platform/xsd-payment-runtime.mjs";
 import { createChaoJiPayPaymentRuntime } from "./services/platform/chaojipay-payment-runtime.mjs";
 import { createProductionCnyPaymentRechargeOffers } from "./services/platform/production-cny-payment-recharge-price-book.mjs";
+import { parseAgentAuthorityMode, wireLegacyAgentFence } from "./services/platform/c1-agent-startup.mjs";
 import { createSqliteSubscriptionControlStore } from "./services/platform/subscription-control-db.mjs";
+import { createD1ReadClientFromEnv } from "./services/platform/d1-read-client.mjs";
 import { createAdminUsageLedgerReader } from "./services/platform/admin-usage-ledger-reader.mjs";
+import { createAdminUserCommerceService } from "./services/platform/admin-user-commerce.mjs";
+import { createAdminOrderStatusSummaryService } from "./services/platform/admin-order-status-summary.mjs";
+import { createAdminRechargeConfirmationGrossService } from "./services/platform/admin-recharge-confirmation-gross.mjs";
 import { createPlatformLeadReviewQueue } from "./services/platform/lead-review-queue.mjs";
 import { createPlatformSubscriptionAccessShell } from "./services/platform/subscription-access-shell.mjs";
 import { createPortalAccessRequestService } from "./services/platform/portal-access-requests.mjs";
@@ -72,7 +78,13 @@ import {
 import {
   createWalletFirstSetupDeliveryEscrow
 } from "./services/platform/wallet-first-setup-delivery-escrow.mjs";
-import { createPortalTotpSecretProtector, createPortalTotpVerifier } from "./services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector, createVersionedTotpVerifier } from "../shared/domain/security/portal-totp-verifier.mjs";
+import {
+  assertDistinctKeyRings,
+  createD1TotpSecretProtector,
+  destroyD1KeyRing,
+  parseD1KeyRingSecret
+} from "../shared/domain/security/d1-t2-security-primitives.mjs";
 import { createSqliteThirdPartySubscriptionStore } from "./services/platform/third-party-subscription-store.mjs";
 import { createSqliteSubscriptionDistributionStore } from "./services/platform/subscription-distribution-store.mjs";
 import { createBwhSupplyService } from "./services/platform/bwh-supply-service.mjs";
@@ -82,14 +94,19 @@ import { createPortalAccountAdminAuthService } from "./services/platform/admin-a
 import { createHysteria2UsageCollector } from "./services/edge/hysteria2-usage-collector.mjs";
 import { createMihomoTuicUsageCollector } from "./services/edge/mihomo-tuic-usage-collector.mjs";
 import { createMihomoExternalControllerUsageSnapshotReader } from "./services/edge/mihomo-external-controller-usage-reader.mjs";
+import {
+  createInMemoryMihomoConnectionDeltaStateStore,
+  createMihomoConnectionDeltaUsageReader
+} from "./services/edge/mihomo-connection-delta-usage-reader.mjs";
 import { createXrayVlessUsageCollector } from "./services/edge/xray-vless-usage-collector.mjs";
 import { createXrayStatsCliUsageSnapshotReader } from "./services/edge/xray-stats-cli-usage-reader.mjs";
 import { createRuntimeUsageAccountingService, normalizeTrafficUsageCollectionScope } from "./services/platform/runtime-usage-accounting.mjs";
 import { createTrafficAccountingService } from "./services/platform/traffic-accounting.mjs";
+import { meteringWorkerRecorderFromEnv } from "./services/platform/metering-worker-client.mjs";
 import { createFileTrafficCollectorStatusStore } from "./services/platform/traffic-collector-admin-projection.mjs";
 import { createJapanTuicRepairObservationStore } from "./services/platform/japan-tuic-repair-observation.mjs";
 import { createOrderUsageQuotaLifecycleGate } from "./services/platform/order-usage-quota-lifecycle-gate.mjs";
-import { createFileBackedEdgeCredentialMaterialStore } from "./services/edge/credential-material-store.mjs";
+import { createFileBackedEdgeCredentialMaterialStore } from "../shared/edge-node/credential-material-store.mjs";
 import {
   createOrderEdgeCredentialIssuer,
   edgeCredentialRefForOrderChannel
@@ -98,10 +115,10 @@ import {
   createOrderCredentialLifecycleFanoutService,
   createOrderCredentialLifecycleService
 } from "./services/edge/order-credential-lifecycle.mjs";
-import { createMihomoTuicHostRuntimeAdapter } from "./services/edge/mihomo-tuic-host-runtime-adapter.mjs";
+import { createMihomoTuicHostRuntimeAdapter } from "../shared/edge-node/mihomo-tuic-host-runtime-adapter.mjs";
 import { createSingBoxSsHostRuntimeAdapter } from "./services/edge/sing-box-ss-runtime-adapter.mjs";
-import { createXrayVlessRealityHostRuntimeAdapter } from "./services/edge/xray-vless-reality-runtime-adapter.mjs";
-import { createHysteria2HostRuntimeAdapter } from "./services/edge/hysteria2-runtime-adapter.mjs";
+import { createXrayVlessRealityHostRuntimeAdapter } from "../shared/edge-node/xray-vless-reality-runtime-adapter.mjs";
+import { createHysteria2HostRuntimeAdapter } from "../shared/edge-node/hysteria2-runtime-adapter.mjs";
 import { createDataPlaneHandoffRuntimeAdapter } from "./services/edge/data-plane-handoff-runtime-adapter.mjs";
 import { createDataPlaneHandoffQueue } from "./services/edge/data-plane-handoff-queue.mjs";
 import { createDataPlaneDesiredStateNotifier } from "./services/edge/data-plane-desired-state-notifier.mjs";
@@ -127,6 +144,7 @@ const COIN_COMMERCE_STORE_FIELDS = Object.freeze([
   "listOrders",
   "claimDueCaptures",
   "captureClaimedOrder",
+  "diagnoseDanglingOrderHolds",
   "recoverNonTerminalOrders",
   "claimNextFulfillmentCommand",
   "completeFulfillmentCommand",
@@ -702,6 +720,24 @@ function createOptionalPortalTotpSecretProtector(value) {
   }
 }
 
+// M3-a (S-01/S-06): a v3 TOTP key ring is required, never optional. The
+// ring JSON is `{ activeKeyId, keys, readKeyIds }` with 32-byte base64url
+// keys (parseD1KeyRingSecret shape); Key IDs follow the M3 naming proposal
+// `<family>-<yyyy>-<nn>` (e.g. `portal-totp-aes-2026-01`). A missing or
+// malformed ring fails startup for that surface instead of silently
+// sharing the other surface's ring or falling back to the legacy key.
+function createRequiredTotpV3KeyRing(secretText, { family, envName }) {
+  const text = optionalEnvText(secretText);
+  if (!text) {
+    throw runtimeValidationError(`${envName} is required`);
+  }
+  try {
+    return parseD1KeyRingSecret(text, { family });
+  } catch (error) {
+    throw runtimeValidationError(`${envName} ${error.message}`);
+  }
+}
+
 function createOptionalThirdPartySecretProtector(value) {
   const key = optionalEnvText(value);
   if (!key) {
@@ -853,6 +889,43 @@ function createMihomoUsageCredentialMap(env = {}, source = {}) {
   };
 }
 
+// Mihomo reports TUIC usage per connection keyed by the runtime user
+// (the credential UUID), never by edge credential ref. The protected
+// credential material store on this host already maps each credential
+// ref to its material, so derive the runtime-user map from it instead
+// of requiring a separately maintained env map (which production never
+// had, leaving TUIC usage unmetered). Only refs for this channel are
+// included; material values never leave this process. A missing or
+// unreadable store yields an empty map (collector reports unresolved)
+// rather than failing runtime startup.
+function mihomoMaterialCredentialMap(env = {}, channelRef = "") {
+  const materialPath = optionalEnvText(
+    env.EDGE_CREDENTIAL_MATERIAL_PATH || env.USER_PORTAL_EDGE_MATERIAL_PATH
+  );
+  if (!materialPath || !channelRef) {
+    return {};
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(materialPath, "utf8"));
+  } catch {
+    return {};
+  }
+  const records = Array.isArray(parsed)
+    ? parsed
+    : (Array.isArray(parsed?.records) ? parsed.records : []);
+  const suffix = `_${channelRef}`;
+  const map = {};
+  for (const record of records) {
+    const credentialRef = optionalEnvText(record?.credentialRef);
+    const runtimeUser = optionalEnvText(record?.material?.uuid);
+    if (credentialRef.endsWith(suffix) && runtimeUser) {
+      map[runtimeUser] = credentialRef;
+    }
+  }
+  return map;
+}
+
 function parseUsageSourceArray(value, field) {
   return parseJsonArrayEnv(value, field).map((source, index) => {
     if (!source || typeof source !== "object" || Array.isArray(source)) {
@@ -987,7 +1060,7 @@ function createHysteria2TrafficStatsReader({
     }
     let response;
     try {
-      response = await fetchFn(url, { headers });
+      response = await fetchFn(url, { headers, signal: AbortSignal.timeout(10_000) });
     } catch {
       throw runtimeUsageError("runtime_fetch_failed", "Hysteria2 traffic stats API request failed");
     }
@@ -1180,25 +1253,58 @@ function createEnvEdgeUsageCollectors({
         && (allowedChannelRefs.size === 0 || allowedChannelRefs.has(channelRef))
         && (allowedMihomoUsageChannelRefs.size === 0 || allowedMihomoUsageChannelRefs.has(channelRef))
       );
-    const snapshotReader = createMihomoExternalControllerUsageSnapshotReader({
-      controllerUrl: mihomoUsageSource.controllerUrl,
-      metricsPath: mihomoUsageSource.metricsPath,
-      sourceRef: mihomoUsageSource.sourceRef || undefined,
-      controllerSecret: mihomoUsageSource.controllerSecret,
-      credentialRefByRuntimeUser: createMihomoUsageCredentialMap(env, mihomoUsageSource),
-      fetchFn,
-      nowFn
-    });
-
-    collectors.push(...[...new Set(tuicChannelRefs)].map((channelRef) => ({
-      channelRef,
-      ...createMihomoTuicUsageCollector({
+    const envCredentialMap = createMihomoUsageCredentialMap(env, mihomoUsageSource);
+    // The Mihomo controller's default metrics path (/traffic) is a
+    // streaming rate feed, not per-credential usage, and /connections
+    // totals are live-connection sums that shrink as connections
+    // close, so neither can be read as a cumulative counter. Default
+    // (and explicit /connections) sources therefore use the
+    // connection-delta reader: per-connection byte deltas between
+    // polls, recorded as delta observations. A custom metrics path
+    // keeps the legacy cumulative snapshot reader for sources that
+    // genuinely emit cumulative per-credential entries.
+    const metricsPath = optionalEnvText(mihomoUsageSource.metricsPath);
+    const useConnectionDelta = !metricsPath || metricsPath === "/connections";
+    collectors.push(...[...new Set(tuicChannelRefs)].map((channelRef) => {
+      // Each channel gets its own reader/state: channels sharing one
+      // controller must not consume each other's connection deltas.
+      const deltaStateStore = createInMemoryMihomoConnectionDeltaStateStore();
+      const snapshotReader = useConnectionDelta
+        ? (args) => createMihomoConnectionDeltaUsageReader({
+          controllerUrl: mihomoUsageSource.controllerUrl,
+          metricsPath: "/connections",
+          sourceRef: mihomoUsageSource.sourceRef || undefined,
+          controllerSecret: mihomoUsageSource.controllerSecret,
+          // Rebuilt per poll so newly issued credentials resolve
+          // without a restart; an explicit env map wins over the
+          // material-derived map.
+          credentialRefByRuntimeUser: {
+            ...mihomoMaterialCredentialMap(env, channelRef),
+            ...envCredentialMap
+          },
+          stateStore: deltaStateStore,
+          fetchFn,
+          nowFn
+        })(args)
+        : createMihomoExternalControllerUsageSnapshotReader({
+          controllerUrl: mihomoUsageSource.controllerUrl,
+          metricsPath,
+          sourceRef: mihomoUsageSource.sourceRef || undefined,
+          controllerSecret: mihomoUsageSource.controllerSecret,
+          credentialRefByRuntimeUser: envCredentialMap,
+          fetchFn,
+          nowFn
+        });
+      return {
         channelRef,
-        sourceRef: mihomoUsageSource.sourceRef || undefined,
-        snapshotReader,
-        nowFn
-      })
-    })));
+        ...createMihomoTuicUsageCollector({
+          channelRef,
+          sourceRef: mihomoUsageSource.sourceRef || undefined,
+          snapshotReader,
+          nowFn
+        })
+      };
+    }));
   }
 
   for (const xrayUsageSource of scopedVlessUsageSources || createXrayUsageSourceConfigs(env)) {
@@ -1300,7 +1406,12 @@ function durableEdgeCredentialOrders({ controlStore, materialStore, nodeId } = {
         validUntil: binding.validUntil,
         edgeChannelRef: nodeId || binding.nodeId,
         edgeCredentialRef: materialSummary.credentialRef,
-        edgeMaterialDigest: materialSummary.materialDigest
+        edgeMaterialDigest: materialSummary.materialDigest,
+        // V-04 narrow (2026-11-27): visibility marker only. This order is
+        // produced by the legacy path because no portal access request
+        // exists for the binding; the marker does not change dedup,
+        // priority, or lifecycle handling (those read only known fields).
+        requestStatus: null
       };
     })
     .filter(Boolean);
@@ -1529,6 +1640,7 @@ export function createRuntimeState(options = {}) {
   const trafficUsageCollectionScope = normalizeTrafficUsageCollectionScope(options.trafficUsageCollectionScope);
   const rootDir = rootPathFrom(options.rootDir || new URL("..", import.meta.url));
   const env = options.env || process.env;
+  const c1AgentAuthorityMode = parseAgentAuthorityMode(env.C1_AGENT_AUTHORITY_MODE);
   const releaseIdentity = loadControlPlaneReleaseIdentity({
     path: env.CONTROL_PLANE_RELEASE_IDENTITY_PATH
   });
@@ -1579,11 +1691,20 @@ export function createRuntimeState(options = {}) {
     env
   });
   const userPortalRoutesEnabled = envFlag(env.USER_PORTAL_ROUTES_ENABLED);
+  // Registration A (identity cutover): unset/false keeps self-service
+  // registration exactly as before. When true, Portal self-service
+  // registration is refused before any account/session/referral/
+  // welcome-coin write; administrator account creation is unaffected.
+  const portalRegistrationDisabled = envFlag(env.USER_PORTAL_REGISTRATION_DISABLED);
   const adminAuthRoutesEnabled = envFlag(env.ADMIN_AUTH_ROUTES_ENABLED || env.ADMIN_PROTECTED_ROUTE_AUTH_ENABLED);
   const adminPublicLoginEnabled = envFlag(env.ADMIN_PUBLIC_LOGIN_ENABLED);
   const adminBrowserOrigin = env.ADMIN_BROWSER_ORIGIN || undefined;
   validateAdminPublicLogin({ enabled: adminPublicLoginEnabled, authEnabled: adminAuthRoutesEnabled, origin: adminBrowserOrigin });
   const adminAuthorizationEnabled = envFlag(env.ADMIN_AUTHORIZATION_ENABLED);
+  // Dedicated local key for the loopback freeze entries. Unset/short
+  // means those entries refuse every request (default closed); the
+  // value itself is never logged or returned.
+  const freezeLocalKey = optionalEnvText(env.FREEZE_LOCAL_KEY);
   const coinsWalletEnabled = envFlag(env.COINS_WALLET_ENABLED);
   const coinsCommerceEnabled = envFlag(env.COINS_COMMERCE_ENABLED);
   const dataPackRuntimeEnabled = envFlag(env.COINS_COMMERCE_DATA_PACK_RUNTIME_ENABLED);
@@ -1925,7 +2046,27 @@ export function createRuntimeState(options = {}) {
     ownsSubscriptionStore ? createSqliteSubscriptionStore({ dbPath: subscriptionDbPath }) : null
   );
   const ownsControlStore = !options.platformControlStore;
-  const platformControlStore = options.platformControlStore || createSqliteSubscriptionControlStore({ dbPath: controlDbPath });
+  // D1 control-plane read path (2026-11-26): the client is built only
+  // when the process environment carries all three values
+  // (CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
+  // CLOUDFLARE_D1_DATABASE_ID/D1_DATABASE_ID). Otherwise null, and the
+  // control store keeps serving from local SQLite. Constructing the
+  // client does not activate D1_ACTIVE, does not change the write path,
+  // and does not change subscription delivery: the sync reads stay the
+  // serving path until callers switch to the Async methods.
+  const d1ReadClient = options.d1ReadClient
+    ?? createD1ReadClientFromEnv(env);
+  const platformControlStore = options.platformControlStore || createSqliteSubscriptionControlStore({
+    dbPath: controlDbPath,
+    d1ReadClient,
+  });
+  try {
+    wireLegacyAgentFence(null, platformControlStore, c1AgentAuthorityMode);
+  } catch (error) {
+    if (ownsControlStore) platformControlStore.close?.();
+    if (ownsSubscriptionStore) subscriptionStore?.close?.();
+    throw error;
+  }
   if (coinsCommercePlanSwitchEnabled) {
     let planSwitchSchemaReady = false;
     try {
@@ -2447,16 +2588,58 @@ export function createRuntimeState(options = {}) {
       nowFn: options.userPortalNowFn
     }) : null
   );
+  // M3-a (S-01/S-06): the shared v2 protector is now the legacy-read leg
+  // only. Each surface gets its own v3 key ring and protector; the two
+  // rings are asserted distinct at startup (M-01) and owned rings are
+  // destroyed on close. A surface with an injected verifier owns its own
+  // verification contract, so no ring is constructed for it; otherwise a
+  // missing ring fails startup for that surface instead of silently
+  // sharing the other surface's ring.
   const platformPortalTotpSecretProtector = options.userPortalTotpSecretProtector
     || createOptionalPortalTotpSecretProtector(env.USER_PORTAL_TOTP_SECRET_KEY);
-  const platformPortalTotpVerifier = options.userPortalTotpVerifier || createPortalTotpVerifier({
-    nowFn: options.userPortalNowFn,
-    secretProtector: platformPortalTotpSecretProtector
-  });
-  const platformAdminTotpVerifier = options.adminAuthTotpVerifier || createPortalTotpVerifier({
-    nowFn: options.adminAuthNowFn,
-    secretProtector: platformPortalTotpSecretProtector
-  });
+  const ownsPortalTotpV3KeyRing = userPortalRoutesEnabled
+    && !options.userPortalTotpVerifier && !options.userPortalTotpV3Protector
+    && !options.userPortalTotpV3KeyRing;
+  const platformPortalTotpV3KeyRing = options.userPortalTotpV3KeyRing
+    || (userPortalRoutesEnabled && !options.userPortalTotpVerifier && !options.userPortalTotpV3Protector
+      ? createRequiredTotpV3KeyRing(env.PORTAL_TOTP_AES_KEYRING_JSON, { family: "portal-totp-aes", envName: "PORTAL_TOTP_AES_KEYRING_JSON" })
+      : null);
+  const platformPortalTotpV3Protector = options.userPortalTotpV3Protector
+    || (platformPortalTotpV3KeyRing
+      ? createD1TotpSecretProtector({ keyRing: platformPortalTotpV3KeyRing, scope: "portal" })
+      : null);
+  const platformPortalTotpVerifier = options.userPortalTotpVerifier || (userPortalRoutesEnabled
+    ? createVersionedTotpVerifier({
+      nowFn: options.userPortalNowFn,
+      v2Protector: platformPortalTotpSecretProtector,
+      v3Protector: platformPortalTotpV3Protector
+    })
+    : null);
+  const ownsAdminTotpV3KeyRing = adminAuthRoutesEnabled
+    && !options.adminAuthTotpVerifier && !options.adminTotpV3Protector
+    && !options.adminTotpV3KeyRing;
+  const platformAdminTotpV3KeyRing = options.adminTotpV3KeyRing
+    || (adminAuthRoutesEnabled && !options.adminAuthTotpVerifier && !options.adminTotpV3Protector
+      ? createRequiredTotpV3KeyRing(env.ADMIN_TOTP_AES_KEYRING_JSON, { family: "admin-totp-aes", envName: "ADMIN_TOTP_AES_KEYRING_JSON" })
+      : null);
+  const platformAdminTotpV3Protector = options.adminTotpV3Protector
+    || (platformAdminTotpV3KeyRing
+      ? createD1TotpSecretProtector({ keyRing: platformAdminTotpV3KeyRing, scope: "admin" })
+      : null);
+  const platformAdminTotpVerifier = options.adminAuthTotpVerifier || (adminAuthRoutesEnabled
+    ? createVersionedTotpVerifier({
+      nowFn: options.adminAuthNowFn,
+      v2Protector: platformPortalTotpSecretProtector,
+      v3Protector: platformAdminTotpV3Protector
+    })
+    : null);
+  if (platformPortalTotpV3KeyRing && platformAdminTotpV3KeyRing) {
+    try {
+      assertDistinctKeyRings(platformPortalTotpV3KeyRing, platformAdminTotpV3KeyRing);
+    } catch (error) {
+      throw runtimeValidationError(`Portal/Admin TOTP key rings must not share key material (${error.message})`);
+    }
+  }
   const platformAdminAuth = options.platformAdminAuth || (
     adminAuthRoutesEnabled
       ? createPortalAccountAdminAuthService({
@@ -2466,6 +2649,7 @@ export function createRuntimeState(options = {}) {
         sessionSecret: env.ADMIN_AUTH_SESSION_SECRET,
         accountId: adminAuthPortalAccountId,
         totpVerifier: platformAdminTotpVerifier,
+        totpSecretProtector: platformAdminTotpV3Protector,
         totpSecretFactory: options.adminAuthTotpSecretFactory,
         enrollmentRefFactory: options.adminAuthEnrollmentRefFactory,
         credentialRefFactory: options.adminAuthCredentialRefFactory,
@@ -2483,8 +2667,12 @@ export function createRuntimeState(options = {}) {
       controlStore: platformControlStore,
       nowFn: options.userPortalNowFn,
       totpVerifier: platformPortalTotpVerifier,
-      totpSecretProtector: platformPortalTotpSecretProtector,
+      totpSecretProtector: platformPortalTotpV3Protector,
       passwordCredentialService: platformPortalPasswordCredentialService,
+      // B2-b (path A): optional authority verifier, injected by the caller
+      // once a tenant is configured. Null by default: the authority login
+      // entry fails closed and no tenant value is read here.
+      authorityTokenVerifier: options.platformPortalAuthorityTokenVerifier || null,
       allowPasswordOnlySessionForSetup: envFlag(env.USER_PORTAL_ALLOW_PASSWORD_ONLY_SETUP_SESSION)
     })
   ) : null;
@@ -2497,6 +2685,7 @@ export function createRuntimeState(options = {}) {
       portalAccessRequests: platformPortalAccessRequests,
       nowFn: options.userPortalNowFn,
       registrationWelcomeCoinsEnabled,
+      registrationDisabled: portalRegistrationDisabled,
       referralsEnabled: portalReferralsEnabled,
       ...(registrationWelcomeCoinsEnabled
         ? { registrationWelcomeCoinsCanaryEmailEligibilityReader }
@@ -2505,7 +2694,12 @@ export function createRuntimeState(options = {}) {
   );
   const platformTrafficAccounting = options.platformTrafficAccounting || createTrafficAccountingService({
     controlStore: platformControlStore,
-    nowFn: options.trafficAccountingNowFn
+    nowFn: options.trafficAccountingNowFn,
+    // Metering takeover: default null (local). When BWH env sets
+    // PLATFORM_METERING_WORKER_ORIGIN + _WRITE_TOKEN, cumulative
+    // observations record only on the Worker/D1, no dual write.
+    remoteCumulativeRecorder: options.remoteCumulativeRecorder
+      ?? meteringWorkerRecorderFromEnv(env, options.meteringWorkerFetch)
   });
   const orderUsageQuotaLifecycleGate = options.orderUsageQuotaLifecycleGate || (
     platformPortalAccessRequests
@@ -2538,6 +2732,16 @@ export function createRuntimeState(options = {}) {
       })
       : null
   );
+  // Periodic usage collection (metering): only when collectors are
+  // configured (EDGE_USAGE_COLLECTOR_ENABLED) and not opted out.
+  if (edgeUsageAccounting && typeof edgeUsageAccounting.start === "function"
+      && !envFlag(env.EDGE_USAGE_COLLECT_SCHEDULE_DISABLED)) {
+    const intervalMs = Number(env.EDGE_USAGE_COLLECT_INTERVAL_MS);
+    edgeUsageAccounting.start({
+      intervalMs: Number.isSafeInteger(intervalMs) && intervalMs >= 5_000
+        ? intervalMs : 60_000
+    });
+  }
   const trafficCollectorStatusStore = options.trafficCollectorStatusStore || (
     trafficCollectorStatusPath
       ? createFileTrafficCollectorStatusStore({
@@ -2577,7 +2781,7 @@ export function createRuntimeState(options = {}) {
       tokenSha256: optionalEnvText(env.EDGE_DATA_PLANE_AGENT_TOKEN_SHA256 || env.EDGE_DATA_PLANE_AGENT_TOKEN_HASH)
     }] : [])
   ];
-  const dataPlaneAgentService = options.dataPlaneAgentService || (
+  const unguardedDataPlaneAgentService = options.dataPlaneAgentService || (
     dataPlaneAgentRoutesEnabled
       ? createDataPlaneAgentService({
         controlStore: platformControlStore,
@@ -2586,7 +2790,10 @@ export function createRuntimeState(options = {}) {
       })
       : null
   );
+  const dataPlaneAgentService = wireLegacyAgentFence(unguardedDataPlaneAgentService, platformControlStore, c1AgentAuthorityMode);
   let coinCommerceStore = null;
+  let adsConsentStore = options.adsConsentStore || null;
+  let ownsAdsConsentStore = false;
   let coinCommerceCoordinator = null;
   let coinCommerceDataPackOrderDelivery = null;
   let coinCommerceDataPackArtifactRotation = null;
@@ -2779,6 +2986,18 @@ export function createRuntimeState(options = {}) {
         });
         ownsCoinCommerceStore = true;
       }
+      if (
+        !adsConsentStore
+        && (env.ADS_CLICK_BINDING_ENABLED === "true" || env.ADS_CLICK_BINDING_ENABLED === true)
+        && !configuredCoinCommerceStore
+        && controlDbPath !== ":memory:"
+      ) {
+        adsConsentStore = createSqliteAdsConsentStore({
+          dbPath: controlDbPath,
+          env
+        });
+        ownsAdsConsentStore = true;
+      }
       const exactStore = exactInjectedCoinCommerceStore(coinCommerceStore);
       if (
         configuredCoinCommerceWalletStore
@@ -2967,6 +3186,11 @@ export function createRuntimeState(options = {}) {
         }
       }
     } catch (error) {
+      if (ownsAdsConsentStore && adsConsentStore) {
+        try { adsConsentStore.close(); }
+        catch { /* preserve composition failure */ }
+        adsConsentStore = null;
+      }
       if (ownedCoinCommerceDataPackMaterialEscrow) {
         try { ownedCoinCommerceDataPackMaterialEscrow.close(); }
         catch { /* preserve composition failure */ }
@@ -3205,15 +3429,49 @@ export function createRuntimeState(options = {}) {
     dbPath: ownsControlStore && controlDbPath !== ":memory:" ? resolve(controlDbPath) : null,
     nowFn: options.nowFn
   });
+  const adminUserCommerceEnabled = envFlag(env.ADMIN_USER_COMMERCE_ENABLED);
+  const adminUserCommerce = adminUserCommerceEnabled
+    ? createAdminUserCommerceService({
+      dbPath: ownsControlStore && controlDbPath !== ":memory:" ? resolve(controlDbPath) : null,
+      nowFn: options.userPortalNowFn || options.nowFn
+    })
+    : null;
+  const adminOrderStatusSummary = createAdminOrderStatusSummaryService({
+    dbPath: ownsControlStore && controlDbPath !== ":memory:" ? resolve(controlDbPath) : null,
+    nowFn: options.userPortalNowFn || options.nowFn
+  });
+  const adminRechargeConfirmationGross = createAdminRechargeConfirmationGrossService({
+    dbPath: ownsControlStore && controlDbPath !== ":memory:" ? resolve(controlDbPath) : null,
+    nowFn: options.userPortalNowFn || options.nowFn
+  });
 
   if (portalReferralRewardsEnabled) portalReferrals?.start();
 
   function close() {
+    // M3-a (S-06): zero the key material of env-constructed (owned) v3
+    // TOTP rings at shutdown. Injected rings belong to their caller and
+    // are never destroyed here. Returns the first destruction error, if any.
+    function destroyOwnedTotpV3KeyRings() {
+      let firstError;
+      for (const [owned, ring] of [
+        [ownsPortalTotpV3KeyRing, platformPortalTotpV3KeyRing],
+        [ownsAdminTotpV3KeyRing, platformAdminTotpV3KeyRing]
+      ]) {
+        if (!owned || !ring) continue;
+        try {
+          destroyD1KeyRing(ring);
+        } catch (error) {
+          firstError ||= error;
+        }
+      }
+      return firstError;
+    }
     if (!coinsCommerceEnabled) {
       if (closed) return;
       closed = true;
       let firstError;
       try { adminUsageLedger.close(); } catch (error) { firstError ||= error; }
+      try { edgeUsageAccounting?.stop?.(); } catch (error) { firstError ||= error; }
       try { portalReferrals?.close(); } catch (error) { firstError ||= error; }
       if (ownsPaymentStore && paymentStore) {
         try { paymentStore.close(); } catch (error) { firstError ||= error; }
@@ -3233,6 +3491,7 @@ export function createRuntimeState(options = {}) {
           firstError ||= error;
         }
       }
+      firstError ||= destroyOwnedTotpV3KeyRings();
       if (firstError) throw firstError;
       return;
     }
@@ -3302,6 +3561,13 @@ export function createRuntimeState(options = {}) {
         try { ownedCoinCommerceDataPackMaterialEscrow.close(); }
         catch (error) { firstError ||= error; }
       }
+      if (ownsAdsConsentStore && adsConsentStore) {
+        try {
+          adsConsentStore.close();
+        } catch (error) {
+          firstError ||= error;
+        }
+      }
       if (coordinatorStopped && ownsCoinCommerceStore) {
         try {
           await coinCommerceStore.close();
@@ -3323,6 +3589,7 @@ export function createRuntimeState(options = {}) {
           firstError ||= error;
         }
       }
+      firstError ||= destroyOwnedTotpV3KeyRings();
       if (firstError) throw firstError;
     })();
     return closePromise;
@@ -3375,6 +3642,7 @@ export function createRuntimeState(options = {}) {
       registrationWelcomeCoinsWorkerEnabled,
       walletFirstSetupDeliveryEnabled,
       coinCommerceStore,
+      adsConsentStore,
       coinCommerceCoordinator,
       coinCommerceDataPackOrderDelivery,
       coinCommerceDataPackArtifactRotation,
@@ -3403,8 +3671,10 @@ export function createRuntimeState(options = {}) {
       adminPublicLoginEnabled,
       adminBrowserOrigin,
       adminAuthorizationEnabled,
+      freezeLocalKey,
       adminAuth: platformAdminAuth,
       userPortalRoutesEnabled,
+      portalRegistrationDisabled,
       // Explicit Portal origin only; do not infer from subscription delivery.
       portalBrowserOrigin: env.PLATFORM_PORTAL_BROWSER_ORIGIN || undefined,
       userPortalAuth: platformUserPortalAuth,
@@ -3417,6 +3687,9 @@ export function createRuntimeState(options = {}) {
       portalSupportRequests: platformPortalSupportRequests,
       controlStore: platformControlStore,
       adminUsageLedger,
+      adminUserCommerce,
+      adminOrderStatusSummary,
+      adminRechargeConfirmationGross,
       edgeCredentialMaterialStore,
       edgeCredentialIssuer,
       edgeLifecycleService,

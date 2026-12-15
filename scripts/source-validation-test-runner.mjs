@@ -24,18 +24,12 @@ const SOURCE_VALIDATION_SYNTHETIC_ENVIRONMENT = Object.freeze({
   VULTR_HY2_HOST: "hy2.example.test",
   VULTR_HY2_PASSWORD: "synthetic-hy2-password",
   VULTR_HY2_SNI: "hy2.example.test",
-  SGP_TUIC_STATIC_UUID: "33333333-3333-4333-8333-333333333333",
-  SGP_TUIC_STATIC_PASSWORD: "synthetic-sgp-tuic-password",
-  SGP_TUIC_HOST: "sgp.example.test",
-  SGP_TUIC_SNI: "sgp.example.test",
-  SGP_VLESS_REALITY_HOST: "sgp.example.test",
-  SGP_VLESS_STATIC_UUID: "44444444-4444-4444-8444-444444444444",
-  SGP_XRAY_VLESS_REALITY_PUBLIC_KEY: "synthetic-sgp-public-key",
-  SGP_XRAY_VLESS_REALITY_SHORT_ID: "synthetic-short-id",
-  SGP_HY2_HOST: "sgp.example.test",
-  SGP_HY2_SNI: "sgp.example.test",
-  SGP_HY2_STATIC_PASSWORD: "synthetic-sgp-hy2-password",
-  SS_PASSWORD: "synthetic-source-validation-password"
+  SS_PASSWORD: "synthetic-source-validation-password",
+  // M3-a (S-01): synthetic v3 TOTP key rings for the Portal and Admin
+  // surfaces. Test-only key material (never production keys); the two
+  // rings are independent and must never share key material.
+  PORTAL_TOTP_AES_KEYRING_JSON: "{\"activeKeyId\":\"portal-totp-aes-2026-01\",\"keys\":{\"portal-totp-aes-2026-01\":\"FVILbmjdQDbe5cq59trYrcIYWtt3PuESqwS9fv9xiOM\"},\"readKeyIds\":[\"portal-totp-aes-2026-01\"]}",
+  ADMIN_TOTP_AES_KEYRING_JSON: "{\"activeKeyId\":\"admin-totp-aes-2026-01\",\"keys\":{\"admin-totp-aes-2026-01\":\"4fnvXfxS9LQ2N8Ds5EqxzkWRWacxQj1bs7IiNMDqNQU\"},\"readKeyIds\":[\"admin-totp-aes-2026-01\"]}"
 });
 
 function environmentValue(environment, expectedKey) {
@@ -225,6 +219,38 @@ export function listSourceValidationTestFiles({
     .map((name) => join("server", "tests", name));
 }
 
+// Keep every spawned command comfortably below the Windows CreateProcess
+// limit (32,767 characters), including room for a longer runtime path and
+// caller-supplied test-runner arguments. The inventory is split into
+// sequential batches instead of weakening that bound as tests are added.
+const SOURCE_VALIDATION_COMMAND_CHARACTER_LIMIT = 24_000;
+
+function sourceValidationTestBatches(files, argv) {
+  const prefix = [process.execPath, "--test", "--test-concurrency=4", ...argv];
+  const prefixCharacters = prefix.reduce(
+    (total, value) => total + value.length + 1,
+    0
+  );
+  const batches = [];
+  let batch = [];
+  let batchCharacters = prefixCharacters;
+  for (const file of files) {
+    const fileCharacters = file.length + 1;
+    if (
+      batch.length > 0
+      && batchCharacters + fileCharacters >= SOURCE_VALIDATION_COMMAND_CHARACTER_LIMIT
+    ) {
+      batches.push(batch);
+      batch = [];
+      batchCharacters = prefixCharacters;
+    }
+    batch.push(file);
+    batchCharacters += fileCharacters;
+  }
+  if (batch.length > 0) batches.push(batch);
+  return batches;
+}
+
 export function runSourceValidationTests({
   argv = process.argv.slice(2),
   repositoryRoot = resolve(MODULE_DIRECTORY, ".."),
@@ -248,25 +274,35 @@ export function runSourceValidationTests({
     return 1;
   }
   let temporaryDirectory;
-  let result;
+  let firstNonzeroStatus = 0;
   try {
     const temporaryParent = sourceValidationTemporaryParent(repositoryRoot);
     temporaryDirectory = mkdtempSync(join(temporaryParent.path, "gccgw-source-validation-"));
-    result = spawn(process.execPath, [
-      "--test",
-      "--test-concurrency=4",
-      ...argv,
-      ...files
-    ], {
-      cwd: repositoryRoot,
-      env: buildSourceValidationTestEnvironment(environment, {
-        repositoryRoot,
-        temporaryDirectory,
-        ...(temporaryParent.secure ? { secureTemporaryDirectory: temporaryDirectory } : {})
-      }),
-      stdio: "inherit",
-      windowsHide: true
+    const childEnvironment = buildSourceValidationTestEnvironment(environment, {
+      repositoryRoot,
+      temporaryDirectory,
+      ...(temporaryParent.secure ? { secureTemporaryDirectory: temporaryDirectory } : {})
     });
+    for (const batch of sourceValidationTestBatches(files, argv)) {
+      const result = spawn(process.execPath, [
+        "--test",
+        "--test-concurrency=4",
+        ...argv,
+        ...batch
+      ], {
+        cwd: repositoryRoot,
+        env: childEnvironment,
+        stdio: "inherit",
+        windowsHide: true
+      });
+      if (result.error || !Number.isInteger(result.status)) {
+        stderr.write("source_validation_test_runner_failed\n");
+        return 1;
+      }
+      if (firstNonzeroStatus === 0 && result.status !== 0) {
+        firstNonzeroStatus = result.status;
+      }
+    }
   } catch {
     stderr.write("source_validation_test_runner_failed\n");
     return 1;
@@ -275,11 +311,7 @@ export function runSourceValidationTests({
       rmSync(temporaryDirectory, { recursive: true, force: true });
     }
   }
-  if (result.error || !Number.isInteger(result.status)) {
-    stderr.write("source_validation_test_runner_failed\n");
-    return 1;
-  }
-  return result.status;
+  return firstNonzeroStatus;
 }
 
 function isDirectExecution() {

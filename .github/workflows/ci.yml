@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - master
   push:
@@ -21,7 +21,8 @@ jobs:
   governance-evidence:
     name: Governance evidence
     if: github.event_name != 'workflow_dispatch' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
@@ -67,7 +68,8 @@ jobs:
   governance-snapshot:
     name: Governance snapshot
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
@@ -89,6 +91,7 @@ jobs:
       run_full: ${{ steps.changes.outputs.run_full }}
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -207,6 +210,14 @@ jobs:
         if: steps.changes.outputs.run_full != '0'
         run: npm test
 
+      - name: Run crypto worker tests
+        if: steps.changes.outputs.run_full != '0'
+        run: node --test workers/crypto/test/d1-t2-crypto-worker.test.mjs
+
+      - name: Run V-03 reconciler regression
+        if: steps.changes.outputs.run_full != '0'
+        run: bash ops/v03-reconcile/run_tests.sh
+
       - name: Run admin tests
         if: steps.changes.outputs.run_full != '0'
         run: npm run admin:test
@@ -230,6 +241,7 @@ jobs:
     needs: [governance-evidence, governance-snapshot, source-checks, foundation-inventory]
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Require every applicable prerequisite to succeed
         shell: bash
@@ -266,6 +278,7 @@ jobs:
     needs: [checks-passed, source-checks]
     if: (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && !cancelled() && needs.checks-passed.result == 'success' && needs.source-checks.result == 'success'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -342,6 +355,7 @@ jobs:
     needs: [checks-passed, build-assets, dependency-artifact]
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Require checks and final builds to succeed
         shell: bash

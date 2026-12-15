@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { parse } from "yaml";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 import {
   REQUIRED_THIRD_PARTY_SUBSCRIPTION_DDL_CHECKSUM,
   REQUIRED_THIRD_PARTY_SUBSCRIPTION_MIGRATION_ID,
@@ -10,7 +10,7 @@ import {
 } from "../services/platform/third-party-subscription-migrations.mjs";
 import { createSqliteThirdPartySubscriptionStore } from "../services/platform/third-party-subscription-store.mjs";
 import { decorateThirdPartyServers, THIRD_PARTY_NAME_INDEX } from "../services/platform/third-party-subscription-render.mjs";
-import { validateProxyDisplayNames } from "../services/proxy-display-name.mjs";
+import { validateProxyDisplayNames } from "../../shared/domain/subscription/proxy-display-name.mjs";
 import { generateClashSubscription } from "../services/clash-subscription.mjs";
 
 const node = (alias) => ({

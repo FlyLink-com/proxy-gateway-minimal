@@ -112,22 +112,31 @@ export function resolveThirdPartyPlanIdForTenant(controlStore, tenant, { at = ne
       [id, safeRef("tenant", id)], { at }
     );
     if (evidence?.state !== "bound" || !evidence.binding) return null;
-    const binding = evidence.binding;
-    const offerPlan = resolveThirdPartyPlanId({ ...binding, tenantStatus });
-    if (offerPlan) return offerPlan;
-    // Do not coerce null/strings or approximate custom quotas into paid tiers.
-    // Approved legacy numeric-zero compatibility selects a distribution tier
-    // only after bound ownership/history evidence. It does not grant unlimited
-    // traffic, rewrite the stored quota, or apply to formal offers/other plans.
-    if (!Number.isSafeInteger(binding.trafficLimitBytes)) return null;
-    if (binding.plan === "monthly") {
-      if (binding.trafficLimitBytes === 0 || binding.trafficLimitBytes === 50 * GIB) return "monthly_basic";
-      if (binding.trafficLimitBytes === 100 * GIB) return "monthly_plus";
-    }
-    if (binding.plan === "yearly" && (binding.trafficLimitBytes === 0 || binding.trafficLimitBytes === 200 * GIB)) return "yearly";
-    return null;
+    return resolveThirdPartyPlanIdFromBinding(evidence.binding, tenantStatus);
   } catch {
     // An unreadable store is not evidence that a tenant has no binding.
     return null;
   }
+}
+
+// Binding-level plan resolution shared with the Worker D1 reader,
+// which performs the same bound-ownership/history eligibility query
+// asynchronously. Callers must only pass a binding that already
+// passed that evidence check; this helper never admits on its own.
+export function resolveThirdPartyPlanIdFromBinding(binding, tenantStatus) {
+  const status = text(tenantStatus);
+  if (!["active", "expiring"].includes(status) || !binding) return null;
+  const offerPlan = resolveThirdPartyPlanId({ ...binding, tenantStatus: status });
+  if (offerPlan) return offerPlan;
+  // Do not coerce null/strings or approximate custom quotas into paid tiers.
+  // Approved legacy numeric-zero compatibility selects a distribution tier
+  // only after bound ownership/history evidence. It does not grant unlimited
+  // traffic, rewrite the stored quota, or apply to formal offers/other plans.
+  if (!Number.isSafeInteger(binding.trafficLimitBytes)) return null;
+  if (binding.plan === "monthly") {
+    if (binding.trafficLimitBytes === 0 || binding.trafficLimitBytes === 50 * GIB) return "monthly_basic";
+    if (binding.trafficLimitBytes === 100 * GIB) return "monthly_plus";
+  }
+  if (binding.plan === "yearly" && (binding.trafficLimitBytes === 0 || binding.trafficLimitBytes === 200 * GIB)) return "yearly";
+  return null;
 }

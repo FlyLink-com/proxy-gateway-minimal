@@ -7,6 +7,10 @@ import type {
   PortalWalletFirstCommerceClient
 } from "./commerce";
 import type { PortalWalletClient } from "./wallet";
+import type { PortalAdsConsentClient } from "../ads-attribution-contract";
+export type {
+  PortalAdsConsentClient, PortalAdsConsentDecision, PortalAdsConsentState
+} from "../ads-attribution-contract";
 import type { PortalReferralClient } from "./referrals/referral-client";
 import type {
   PortalRechargeClient,
@@ -196,6 +200,7 @@ export type PortalRegistrationInput = {
 
 export type PortalRegistrationEmailVerificationInput = {
   email: string;
+  password?: string;
 };
 
 export type PortalRegistrationEmailVerificationProof = {
@@ -418,6 +423,14 @@ export type PortalAccountEntitlement = {
   quota?: {
     trafficGb?: number;
   };
+  // Worker rollup aggregate for this entitlement (Cognito read surface);
+  // absent on the legacy BWH path, where usage rides subscription requests.
+  usage?: {
+    uploadBytes: number;
+    downloadBytes: number;
+    usedBytes: number;
+    updatedAt?: string;
+  };
 };
 
 /**
@@ -547,6 +560,7 @@ export type UserPortalClient = {
   wallet?: PortalWalletClient;
   referral?: PortalReferralClient;
   recharge?: PortalRechargeClient;
+  adsConsent?: PortalAdsConsentClient;
   issueHumanChallenge(input?: PortalHumanChallengeRequestInput): Promise<PortalHumanVerificationChallenge>;
   requestEmailCode(input: PortalEmailCodeRequestInput): Promise<PortalEmailCodeChallenge>;
   requestRegistrationEmailVerification(
@@ -599,4 +613,17 @@ export type HttpUserPortalClientOptions = {
   now?: () => Date;
   rechargeTrustedActionOriginsJson?: string;
   rechargeTrustedActionOriginsByAdapter?: PortalRechargeTrustedActionOriginsByAdapter;
+  // Identity sync-cut wiring. Undefined = build-time flag
+  // VITE_PORTAL_COGNITO_LOGIN_ENABLED (default off = BWH login).
+  // Injectable seams exist for synthetic tests only.
+  cognitoLoginEnabled?: boolean;
+  cognitoLogin?: (email: string, password: string) => Promise<{ accessToken: string; expiresAtMs: number }>;
+  cognitoRefresh?: (email: string) => Promise<{ accessToken: string; expiresAtMs: number }>;
+  cognitoReadFetch?: (path: string, accessToken: string) => Promise<Response>;
+  cognitoWriteFetch?: (path: string, accessToken: string, idempotencyKey: string, body: Record<string, string>) => Promise<Response>;
+  cognitoSignUp?: (email: string, password: string) => Promise<void>;
+  cognitoConfirmSignUp?: (email: string, code: string) => Promise<void>;
+  cognitoResendCode?: (email: string) => Promise<void>;
+  cognitoStoredEmail?: () => string | null;
+  cognitoClearSession?: () => void;
 };

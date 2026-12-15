@@ -3,7 +3,7 @@ import { types as utilTypes } from "node:util";
 import {
   applyCoinDiscount,
   normalizeCoinCommerceOffer
-} from "./coin-commerce-domain.mjs";
+} from "../../../shared/domain/commerce/coin-commerce-domain.mjs";
 import {
   planRank,
   WALLET_FIRST_COMMERCIAL_MODEL

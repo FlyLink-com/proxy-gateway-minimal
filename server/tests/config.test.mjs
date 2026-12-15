@@ -47,10 +47,7 @@ test("tracked Vultr multi-channel template is the source validation fixture", ()
   assert.deepEqual(config.servers.map((server) => server.name), [
     "channel-vultr-a-vless-reality-tcp",
     "channel-vultr-a-hy2",
-    "channel-vultr-a-tuic",
-    "channel-sgp-a-vless-reality-tcp",
-    "channel-sgp-a-hy2",
-    "channel-sgp-a-tuic"
+    "channel-vultr-a-tuic"
   ]);
   assert.equal(config.servers.some((server) => server.name === "prod-edge-a"), false);
   assert.equal(config.servers.some((server) => server.protocol === "ss"), false);
@@ -78,10 +75,7 @@ test("protected proxy config remains the Vultr multi-channel production fallback
   assert.deepEqual(config.servers.map((server) => server.name), [
     "channel-vultr-a-vless-reality-tcp",
     "channel-vultr-a-hy2",
-    "channel-vultr-a-tuic",
-    "channel-sgp-a-vless-reality-tcp",
-    "channel-sgp-a-hy2",
-    "channel-sgp-a-tuic"
+    "channel-vultr-a-tuic"
   ]);
   assert.equal(config.servers.some((server) => server.name === "prod-edge-a"), false);
   assert.equal(config.servers.some((server) => server.protocol === "ss"), false);

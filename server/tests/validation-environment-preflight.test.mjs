@@ -680,22 +680,18 @@ test("source test environment removes host injection and binds the tracked synth
     resolve("/reviewed/source", SOURCE_VALIDATION_EMPTY_ENV_RELATIVE_PATH)
   );
   assert.equal(environment.GIT_CONFIG_GLOBAL, environment.DOTENV_CONFIG_PATH);
-  assert.equal(environment.SGP_TUIC_HOST, "sgp.example.test");
-  assert.equal(environment.SGP_TUIC_SNI, "sgp.example.test");
-  assert.equal(environment.SGP_VLESS_REALITY_HOST, "sgp.example.test");
-  assert.equal(environment.SGP_HY2_HOST, "sgp.example.test");
-  assert.equal(environment.SGP_HY2_SNI, "sgp.example.test");
+  assert.equal(environment.SGP_TUIC_HOST, undefined); // SGP destroyed
 });
 
 test("source test runner uses a bounded relative inventory, isolated temp, and nonzero status passthrough", () => {
   const files = listSourceValidationTestFiles({ repositoryRoot: REPOSITORY_ROOT });
   assert.ok(files.length > 0);
   assert.equal(files.every((file) => !isAbsolute(file)), true);
-  const commandCharacters = [process.execPath, "--test", "--test-concurrency=4", ...files]
-    .reduce((total, value) => total + value.length + 1, 0);
-  assert.ok(commandCharacters < 28_000, commandCharacters);
-
-  let invocation;
+  // Every spawned `node --test` command line must stay safely under the
+  // tightest OS limit (Windows CreateProcess: 32,767 characters). The
+  // runner splits the growing inventory into sequential batches; 31,000
+  // leaves 1,767 characters of margin for each batch.
+  const invocations = [];
   let stderr = "";
   const status = runSourceValidationTests({
     argv: [],
@@ -706,7 +702,7 @@ test("source test runner uses a bounded relative inventory, isolated temp, and n
       SUBSCRIPTION_CONTROL_DB_PATH: "/private/production.sqlite"
     },
     spawn(command, args, options) {
-      invocation = { command, args, options };
+      invocations.push({ command, args, options });
       return { status: 9 };
     },
     stderr: { write(value) { stderr += value; } }
@@ -714,15 +710,24 @@ test("source test runner uses a bounded relative inventory, isolated temp, and n
 
   assert.equal(status, 9);
   assert.equal(stderr, "");
-  assert.equal(invocation.command, process.execPath);
-  assert.deepEqual(invocation.args.slice(0, 2), ["--test", "--test-concurrency=4"]);
-  assert.deepEqual(invocation.args.slice(2), files);
-  assert.equal(invocation.options.cwd, REPOSITORY_ROOT);
-  assert.equal(invocation.options.env.PROVIDER_TOKEN, undefined);
-  assert.equal(invocation.options.env.SUBSCRIPTION_CONTROL_DB_PATH, undefined);
-  assert.equal(invocation.options.env.PATH.includes("/host/poison-bin"), false);
-  assert.equal(isAbsolute(invocation.options.env.TMPDIR), true);
-  assert.equal(existsSync(invocation.options.env.TMPDIR), false, "runner temp is cleaned");
+  assert.ok(invocations.length > 0);
+  assert.deepEqual(
+    invocations.flatMap((invocation) => invocation.args.slice(2)),
+    files
+  );
+  for (const invocation of invocations) {
+    const commandCharacters = [invocation.command, ...invocation.args]
+      .reduce((total, value) => total + value.length + 1, 0);
+    assert.ok(commandCharacters < 31_000, commandCharacters);
+    assert.equal(invocation.command, process.execPath);
+    assert.deepEqual(invocation.args.slice(0, 2), ["--test", "--test-concurrency=4"]);
+    assert.equal(invocation.options.cwd, REPOSITORY_ROOT);
+    assert.equal(invocation.options.env.PROVIDER_TOKEN, undefined);
+    assert.equal(invocation.options.env.SUBSCRIPTION_CONTROL_DB_PATH, undefined);
+    assert.equal(invocation.options.env.PATH.includes("/host/poison-bin"), false);
+    assert.equal(isAbsolute(invocation.options.env.TMPDIR), true);
+    assert.equal(existsSync(invocation.options.env.TMPDIR), false, "runner temp is cleaned");
+  }
 });
 
 test("preflight and source-test runner modules are import-only and do not execute on import", () => {
@@ -760,7 +765,7 @@ test("package and workflow contracts invoke each explicit profile without weaken
   );
   assert.equal(
     packageJson.scripts["test:server"],
-    "node scripts/source-validation-test-runner.mjs"
+    "node scripts/source-validation-test-runner.mjs && npm run test:c2-worker-config-policy && npm run test:c1-pre-deploy-check"
   );
 
   const ci = readFileSync(resolve(REPOSITORY_ROOT, ".github/workflows/ci.yml"), "utf8");

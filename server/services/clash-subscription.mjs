@@ -1,5 +1,5 @@
-import { proxyDisplayName, validateProxyDisplayNames } from "./proxy-display-name.mjs";
-import { DISTRIBUTION_CLIENT_ROUTING } from "./subscription-distribution-routing.mjs";
+import { proxyDisplayName, validateProxyDisplayNames } from "../../shared/domain/subscription/proxy-display-name.mjs";
+import { DISTRIBUTION_CLIENT_ROUTING } from "../../shared/domain/subscription/subscription-distribution-routing.mjs";
 
 function yamlQuote(value) {
   return JSON.stringify(String(value ?? ""));

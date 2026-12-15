@@ -169,74 +169,26 @@ test("runtime opt-in requires admin auth and exact configured origin without cha
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("public fixed-account HTTP flow requires password then TOTP, enforces same-origin writes and revokes logout", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "admin-public-http-"));
-  const store = createSqliteSubscriptionControlStore({ dbPath: join(dir, "synthetic.sqlite") });
-  const now = "2026-10-13T00:00:00.000Z";
-  let clock = now;
-  let server;
+test("public Admin login is Cognito; legacy BWH login endpoints are closed", async () => {
+  const { state } = fixture();
+  const listener = await listen(createApp(state));
   try {
-    store.createAccount({ id: "synthetic-admin", ownerRef: "synthetic-owner", status: "active", createdAt: now, updatedAt: now });
-    const passwords = createPortalPasswordCredentialService({ controlStore: store, nowFn: () => clock });
-    passwords.issueInitialPasswordCredential({ accountId: "synthetic-admin", plainPassword: "synthetic-strong-password",
-      issuedByRef: "synthetic-issuer", approvalRef: "synthetic-approval" });
-    store.createPortalTotpCredential({ id: "synthetic-totp", accountId: "synthetic-admin", encryptedTotpSecret: "synthetic-protected",
-      status: "active", failureCount: 0, enrolledAt: now, updatedAt: now });
-    const { state, calls } = fixture();
-    state.platform.adminAuth = createPortalAccountAdminAuthService({ controlStore: store, passwordCredentialService: passwords,
-      nowFn: () => clock, accountId: "synthetic-admin", sessionSecret: "synthetic-session-only",
-      totpVerifier: ({ code }) => code === "654321" });
-    const listener = await listen(createApp(state));
-    server = listener.server;
-    const request = (path, body, cookie) => fetch(`${listener.baseUrl}${path}`, {
+    const request = (path, body) => fetch(`${listener.baseUrl}${path}`, {
       method: body === undefined ? "GET" : "POST",
-      headers: { Origin: ORIGIN, "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.37",
-        ...(cookie ? { Cookie: cookie } : {}) }, body: body === undefined ? undefined : JSON.stringify(body)
+      headers: { Origin: ORIGIN, "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.37" },
+      body: body === undefined ? undefined : JSON.stringify(body)
     });
     const session = await request("/api/admin-auth/session");
-    assert.deepEqual(await session.json(), { authenticated: false, mode: "portalAccount" });
-    for (const path of ["/api/admin-auth/bootstrap/start", "/api/admin-auth/totp/enrollment/confirm"]) {
-      assert.equal((await request(path, {})).status, 404);
+    assert.equal(session.status, 200);
+    assert.deepEqual(await session.json(), { authenticated: false, mode: "cognito" });
+    for (const path of [
+      "/api/admin-auth/bootstrap/start",
+      "/api/admin-auth/totp/enrollment/confirm",
+      "/api/admin-auth/login",
+      "/api/admin-auth/totp/verify"
+    ]) {
+      assert.equal((await request(path, {})).status, 404, path);
     }
-    assert.equal((await request("/api/admin-auth/login", { bootstrapToken: "wrong" })).status, 401);
-    async function signIn() {
-      const login = await request("/api/admin-auth/login", { bootstrapToken: "synthetic-strong-password" });
-      assert.equal(login.status, 202);
-      assert.equal(login.headers.get("set-cookie"), null);
-      assert.equal((await request("/api/admin/subscriptions")).status, 401);
-      const { challenge } = await login.json();
-      assert.equal((await request("/api/admin-auth/totp/verify", { challengeRef: challenge.challengeRef, code: "000000" })).status, 401);
-      const verified = await request("/api/admin-auth/totp/verify", { challengeRef: challenge.challengeRef, code: "654321" });
-      assert.equal(verified.status, 200);
-      const setCookie = verified.headers.get("set-cookie");
-      assert.match(setCookie, /HttpOnly/);
-      assert.match(setCookie, /Secure/);
-      assert.match(setCookie, /SameSite=Strict/);
-      return setCookie.split(";")[0];
-    }
-    const cookie = await signIn();
-    assert.equal((await request("/api/admin/subscriptions", undefined, cookie)).status, 200);
-    for (const malformed of ["unrelated=%", "gcc_admin_session=%", "gcc_admin_session=%E0%A4%A", `${cookie}; unrelated=%`, `${cookie}; ${cookie}`]) {
-      const rejected = await request("/api/admin/subscriptions", undefined, malformed);
-      assert.equal(rejected.status, 401);
-      assert.match(rejected.headers.get("content-type"), /application\/json/);
-      const anonymous = await request("/api/admin-auth/session", undefined, malformed);
-      assert.equal(anonymous.status, 200);
-      assert.deepEqual(await anonymous.json(), { authenticated: false, mode: "portalAccount" });
-    }
-    assert.equal((await request("/api/admin/subscriptions", undefined, cookie)).status, 200);
-    assert.equal((await request("/api/status", undefined, cookie)).status, 401);
-    const crossSite = await fetch(`${listener.baseUrl}/api/admin/subscriptions/synthetic/disable`, {
-      method: "POST", headers: { Cookie: cookie, Origin: "https://portal.example.test" }
-    });
-    assert.equal(crossSite.status, 403);
-    assert.equal(calls.writes, 0);
-    assert.equal((await request("/api/admin/subscriptions/synthetic/disable", {}, cookie)).status, 200);
-    assert.equal(calls.writes, 1);
-    assert.equal((await request("/api/admin-auth/logout", {}, cookie)).status, 200);
-    assert.equal((await request("/api/admin/subscriptions", undefined, cookie)).status, 401);
-    const expiredCookie = await signIn();
-    clock = "2026-10-14T00:00:00.000Z";
-    assert.equal((await request("/api/admin/subscriptions", undefined, expiredCookie)).status, 401);
-  } finally { server?.close(); store.close(); rmSync(dir, { recursive: true, force: true }); }
+    assert.equal((await request("/api/admin/subscriptions")).status, 401);
+  } finally { listener.server.close(); }
 });

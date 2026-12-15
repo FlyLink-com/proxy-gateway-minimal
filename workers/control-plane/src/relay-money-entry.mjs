@@ -1,0 +1,497 @@
+// Relay money-entry contract (money batch remaining prep).
+// The relay (Vercel project flylink-agent-control-relay) is the only
+// public entry that may reach the Worker money surface: it checks
+// x-flylink-ingress-key on user writes (the provider callback
+// cannot carry it; the Worker verifies the XSD signature instead),
+// injects Cloudflare Access credentials and
+// forwards an exact whitelist. This module is the in-repo contract
+// the relay deployment must implement verbatim; it is not itself
+// deployed here and business writes stay closed until Yi switches.
+//
+// Metering cumulative (BWH collector -> Worker/D1) rides the same
+// ingress-checked write entry: kind metering_write forwards only
+// Authorization (Worker write token) + Idempotency-Key, like a
+// user write; the Worker metering production gate still applies.
+// Public subscription rendering also rides the relay after the
+// /sub/* cutover: GET /sub/a/:artifact[/profile.yaml|/provider.yaml]
+// and GET /sub/clash.yaml?token= forward to the Worker with no
+// ingress key (the artifact/token hash lookup is the auth, exactly
+// as on BWH); only user-agent/accept forward and only the YAML
+// lifecycle response headers pass back.
+// Rules: exact path whitelist only (the referral touch code is the
+// one pattern segment, exactly 32 code characters), the route's
+// own method only, no query string except the subscription token,
+// Authorization/Idempotency-Key
+// forwarded only on user writes, the Admin session cookie + Origin
+// forwarded only on Admin money writes (the Worker verifies the
+// session, fresh MFA and wallet.write scope), callback carries no
+// Authorization (provider signature instead), ingress/Access
+// credentials never forwarded to the browser and never logged.
+// Anything else is 404 at the relay.
+//
+// Giftcard (batch 2/3/4 follow-up): user redeem is a user_write
+// (POST /api/write/v1/me/giftcard/redeem -> Worker
+// /v1/me/giftcard/redeem), and gift-email is the same kind
+// (POST /api/write/v1/me/giftcard/gift-email -> Worker
+// /v1/me/giftcard/gift-email; body carries the held code + the
+// recipient address, forwarded verbatim, never logged); the four Admin giftcard write/export
+// entries are an independent kind "giftcard_write" (never
+// "admin_write"): POST /api/write/v1/admin/giftcards[/:ref/publish|
+// revoke] and GET /api/write/v1/admin/giftcards/:ref/export.csv,
+// rewritten to Worker /v1/admin/giftcards*. Both forward only
+// Authorization (+ Idempotency-Key when present; the Admin client
+// sends none) — no session cookie, no Origin — because the Worker
+// verifies the Cognito Bearer, giftcard capability, fresh MFA and
+// the default-off giftcard write gate itself. No query string.
+// Admin reads (list/detail) ride the relay Admin handler instead
+// (/api/admin/giftcards[/:ref] -> /v1/admin/giftcards[/:ref]).
+// Face-value preview is kind "giftcard_preview"
+// (POST /api/write/v1/giftcard/preview -> Worker
+// /v1/giftcard/preview): unauthenticated at the browser, but the
+// relay still requires the BFF ingress key, forwards only
+// content-type + the BFF-set x-flylink-client-ip (for the Worker
+// per-IP limiter), and the Worker applies its default-off
+// giftcard gate + generic-failure surface itself.
+//
+// Support Center (FL-SUPPORT-CENTER-002, B-05): independent kind
+// "support_write" (never "admin_write") for the three Admin write
+// entries, and kind "support_read" for the Admin read entries
+// (ticket list/detail/events plus the eligible-assignee list).
+// Both forward only Authorization (+ Idempotency-Key on writes) —
+// no Admin session cookie, no Origin — because the Worker verifies
+// the Cognito Admin Bearer and re-checks the six support.*
+// capabilities itself. Support reads are the ONLY routes that may
+// carry a query string: allowlisted keys only (list: status,
+// assignee, category, urgency, platform, q, limit, cursor;
+// detail/events: limit, cursor),
+// validated here and rebuilt in canonical order onto workerPath.
+// The relay handler passes workerPath verbatim to new URL(), so the
+// rebuilt query reaches the Worker unchanged. User support reads ride
+// the same kind "support_read": /api/read/v1/me/support-requests[/:id]
+// (BFF entry) and /api/me/support-requests[/:id] (portal proxy entry)
+// both map to Worker /v1/me/support-requests[/:id]; the list allows
+// status/category/q/limit/cursor, the detail limit/cursor only.
+
+const SUPPORT_WRITE_PATH =
+  /^\/api\/write\/v1\/admin\/support\/tickets\/([A-Za-z0-9._:-]{1,128})\/(messages|status|assignment)$/;
+const SUPPORT_READ_LIST_PATH = /^\/api\/read\/v1\/admin\/support\/tickets$/;
+const SUPPORT_READ_ASSIGNEES_PATH = /^\/api\/read\/v1\/admin\/support\/assignees$/;
+const SUPPORT_READ_TICKET_PATH =
+  /^\/api\/read\/v1\/admin\/support\/tickets\/([A-Za-z0-9._:-]{1,128})$/;
+const SUPPORT_READ_EVENTS_PATH =
+  /^\/api\/read\/v1\/admin\/support\/tickets\/([A-Za-z0-9._:-]{1,128})\/events$/;
+const SUPPORT_USER_READ_LIST_PATH =
+  /^\/(?:api\/read\/v1|api)\/me\/support-requests$/;
+const SUPPORT_USER_READ_TICKET_PATH =
+  /^\/(?:api\/read\/v1|api)\/me\/support-requests\/([A-Za-z0-9._:-]{1,128})$/;
+// AI support assistant (2026-12-14): independent kind "assistant_chat"
+// (never a payment/support write). Exact POST path only, no query,
+// forwards only Authorization — no Idempotency-Key (chat is not a
+// business write), no cookie, no Origin. The Worker verifies the
+// Cognito Bearer + binding and its own default-off assistant switch.
+// The response is an SSE stream: the relay deployment must pass the
+// body through unbuffered with content-type text/event-stream.
+const ASSISTANT_CHAT_PATH =
+  /^\/(?:api\/write\/v1|api)\/me\/support-assistant\/respond$/;
+
+export function resolveRelayAssistantRoute(pathname, search = "") {
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  if (search !== "") return null;
+  if (!ASSISTANT_CHAT_PATH.test(pathname)) return null;
+  return Object.freeze({
+    workerPath: "/v1/me/support-assistant/respond",
+    kind: "assistant_chat",
+    method: "POST",
+  });
+}
+const SUPPORT_STATUSES = new Set(["OPEN", "IN_PROGRESS", "WAITING_USER", "RESOLVED", "CLOSED"]);
+const SUPPORT_CATEGORIES = new Set(["subscription", "client_import", "account_security", "other"]);
+const SUPPORT_PLATFORMS = new Set(["windows", "macos", "android", "ios", "other"]);
+const SUPPORT_URGENCIES = new Set(["general", "urgent", "critical"]);
+
+// Validate a support_read query string and rebuild it in canonical
+// order; returns the rebuilt "?..." string, "" for no query, or null
+// when any key/value is outside the allowlist.
+function supportReadQuery(pathname, search) {
+  if (search === "") return "";
+  const params = new URLSearchParams(search);
+  const keys = [...params.keys()];
+  const allowed = SUPPORT_READ_LIST_PATH.test(pathname)
+    ? ["status", "assignee", "category", "urgency", "platform", "q", "limit", "cursor"]
+    : SUPPORT_USER_READ_LIST_PATH.test(pathname)
+      ? ["status", "category", "q", "limit", "cursor"]
+      : ["limit", "cursor"];
+  if (keys.length === 0) return null;
+  for (const key of keys) {
+    if (!allowed.includes(key) || params.getAll(key).length !== 1) return null;
+  }
+  const out = new URLSearchParams();
+  const status = params.get("status");
+  if (status !== null && !SUPPORT_STATUSES.has(status)) return null;
+  if (status !== null) out.set("status", status);
+  const assignee = params.get("assignee");
+  if (assignee !== null && (assignee.length < 1 || assignee.length > 128)) return null;
+  if (assignee !== null) out.set("assignee", assignee);
+  const category = params.get("category");
+  if (category !== null && !SUPPORT_CATEGORIES.has(category)) return null;
+  if (category !== null) out.set("category", category);
+  const urgency = params.get("urgency");
+  if (urgency !== null && !SUPPORT_URGENCIES.has(urgency)) return null;
+  if (urgency !== null) out.set("urgency", urgency);
+  const platform = params.get("platform");
+  if (platform !== null && !SUPPORT_PLATFORMS.has(platform)) return null;
+  if (platform !== null) out.set("platform", platform);
+  const q = params.get("q");
+  if (q !== null && (q.trim().length < 1 || [...q.trim()].length > 100
+      || /[\u0000-\u001f\u007f]/.test(q))) return null;
+  if (q !== null) out.set("q", q.trim());
+  const limit = params.get("limit");
+  if (limit !== null && !/^[1-9][0-9]{0,2}$/.test(limit)) return null;
+  if (limit !== null && Number(limit) > 100) return null;
+  if (limit !== null) out.set("limit", limit);
+  const cursor = params.get("cursor");
+  if (cursor !== null && !/^[A-Za-z0-9_-]{1,512}$/.test(cursor)) return null;
+  if (cursor !== null) out.set("cursor", cursor);
+  const rebuilt = out.toString();
+  return rebuilt === "" ? "" : `?${rebuilt}`;
+}
+
+export function resolveRelaySupportRoute(pathname, search = "") {
+  // Callers may pass the query string embedded in the first argument
+  // ("/api/read/...?status=OPEN&limit=20"); the handler passes it
+  // split (pathname, search). Accept both, split here only, so no other
+  // route's behaviour changes.
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  const write = SUPPORT_WRITE_PATH.exec(pathname);
+  if (write) {
+    if (search !== "") return null;
+    const segment = write[2];
+    return Object.freeze({
+      workerPath: `/v1/admin/support/tickets/${write[1]}/${segment}`,
+      kind: "support_write",
+      method: segment === "assignment" ? "PATCH" : "POST",
+    });
+  }
+  if (SUPPORT_READ_ASSIGNEES_PATH.test(pathname)) {
+    if (search !== "") return null;
+    return Object.freeze({
+      workerPath: "/v1/admin/support/assignees",
+      kind: "support_read",
+      method: "GET",
+    });
+  }
+  if (SUPPORT_READ_LIST_PATH.test(pathname)) {
+    const query = supportReadQuery(pathname, search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/admin/support/tickets${query}`,
+      kind: "support_read",
+      method: "GET",
+    });
+  }
+  const ticket = SUPPORT_READ_TICKET_PATH.exec(pathname);
+  if (ticket) {
+    const query = supportReadQuery(pathname, search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/admin/support/tickets/${ticket[1]}${query}`,
+      kind: "support_read",
+      method: "GET",
+    });
+  }
+  const events = SUPPORT_READ_EVENTS_PATH.exec(pathname);
+  if (events) {
+    const query = supportReadQuery(pathname, search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/admin/support/tickets/${events[1]}/events${query}`,
+      kind: "support_read",
+      method: "GET",
+    });
+  }
+  if (SUPPORT_USER_READ_LIST_PATH.test(pathname)) {
+    const query = supportReadQuery(pathname, search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/me/support-requests${query}`,
+      kind: "support_read",
+      method: "GET",
+    });
+  }
+  const userTicket = SUPPORT_USER_READ_TICKET_PATH.exec(pathname);
+  if (userTicket) {
+    const query = supportReadQuery(pathname, search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/me/support-requests/${userTicket[1]}${query}`,
+      kind: "support_read",
+      method: "GET",
+    });
+  }
+  return null;
+}
+
+const GIFTCARD_WRITE_PATH =
+  /^\/api\/write\/v1\/admin\/giftcards(?:\/(gft_[a-f0-9]{32})\/(publish|revoke|export\.csv))?$/;
+
+export function resolveRelayGiftcardRoute(pathname, search = "") {
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  if (search !== "") return null;
+  const match = GIFTCARD_WRITE_PATH.exec(pathname);
+  if (!match) return null;
+  if (match[2] === undefined) {
+    return Object.freeze({
+      workerPath: "/v1/admin/giftcards", kind: "giftcard_write", method: "POST",
+    });
+  }
+  return Object.freeze({
+    workerPath: `/v1/admin/giftcards/${match[1]}/${match[2]}`,
+    kind: "giftcard_write",
+    method: match[2] === "export.csv" ? "GET" : "POST",
+  });
+}
+
+export const RELAY_MONEY_ROUTES = Object.freeze({
+  "/api/write/v1/me/checkout/quote": Object.freeze({
+    workerPath: "/v1/me/checkout/quote", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/checkout/confirm": Object.freeze({
+    workerPath: "/v1/me/checkout/confirm", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/checkout/cancel": Object.freeze({
+    workerPath: "/v1/me/checkout/cancel", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/recharge/orders": Object.freeze({
+    workerPath: "/v1/me/recharge/orders", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/checkout/refund": Object.freeze({
+    workerPath: "/v1/me/checkout/refund", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/referral/link": Object.freeze({
+    workerPath: "/v1/me/referral/link", kind: "user_write", method: "POST",
+  }),
+  // Ads consent decision write (2026-12-14 audit P1-2): body is
+  // exactly { decision }; the Worker resolves the account from the
+  // Cognito binding and re-validates the enum.
+  "/api/write/v1/me/ads-consent": Object.freeze({
+    workerPath: "/v1/me/ads-consent", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/registration/provision": Object.freeze({
+    workerPath: "/v1/me/registration/provision", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/subscription/generate": Object.freeze({
+    workerPath: "/v1/me/subscription/generate", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/subscription/reveal": Object.freeze({
+    workerPath: "/v1/me/subscription/reveal", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/subscription/reset": Object.freeze({
+    workerPath: "/v1/me/subscription/reset", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/giftcard/redeem": Object.freeze({
+    workerPath: "/v1/me/giftcard/redeem", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/giftcard/gift-email": Object.freeze({
+    workerPath: "/v1/me/giftcard/gift-email", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/giftcard/purchase": Object.freeze({
+    workerPath: "/v1/me/giftcard/purchase", kind: "user_write", method: "POST",
+  }),
+  "/api/write/v1/me/giftcard/my-gifts": Object.freeze({
+    workerPath: "/v1/me/giftcard/my-gifts", kind: "user_write", method: "GET",
+  }),
+  "/api/write/v1/giftcard/preview": Object.freeze({
+    workerPath: "/v1/giftcard/preview", kind: "giftcard_preview", method: "POST",
+  }),
+  "/api/write/v1/admin/user-commerce/settlement-rate": Object.freeze({
+    workerPath: "/v1/admin/user-commerce/settlement-rate",
+    kind: "admin_write", method: "PUT",
+  }),
+  "/api/write/v1/admin/user-commerce/reward-clawbacks": Object.freeze({
+    workerPath: "/v1/admin/user-commerce/reward-clawbacks",
+    kind: "admin_write", method: "POST",
+  }),
+  "/api/write/v1/internal/metering/cumulative": Object.freeze({
+    workerPath: "/v1/internal/metering/cumulative",
+    kind: "metering_write", method: "POST",
+  }),
+  "/api/write/v1/internal/metering/delta": Object.freeze({
+    workerPath: "/v1/internal/metering/delta",
+    kind: "metering_write", method: "POST",
+  }),
+  "/api/write/v1/internal/subscription/credential-materials": Object.freeze({
+    workerPath: "/v1/internal/subscription/credential-materials",
+    kind: "metering_write", method: "POST",
+  }),
+  "/api/callback/v1/recharge/xsd": Object.freeze({
+    workerPath: "/v1/internal/recharge/callback/xsd",
+    kind: "provider_callback", method: "POST",
+  }),
+  // Telegram webhook (2026-12-14): Telegram cannot carry the BFF
+  // ingress key; authenticity is the secret_token header the
+  // Worker verifies against TELEGRAM_WEBHOOK_SECRET. Relay
+  // forwards only content-type + that header, nothing else.
+  "/api/telegram/webhook": Object.freeze({
+    workerPath: "/v1/internal/telegram/webhook",
+    kind: "telegram_webhook", method: "POST",
+  }),
+});
+
+const REFERRAL_TOUCH_PATH = /^\/api\/write\/v1\/referral\/touch\/([A-Za-z0-9_-]{32})$/;
+const SUB_ARTIFACT_PATH =
+  /^\/sub\/a\/([A-Za-z0-9_-]{1,512}(?:\.yaml)?)(\/(?:profile|provider)\.yaml)?$/;
+
+export function resolveRelayMoneyRoute(pathname, search = "") {
+  const subArtifact = SUB_ARTIFACT_PATH.exec(pathname);
+  if (subArtifact) {
+    if (search !== "") return null;
+    return Object.freeze({
+      workerPath: pathname, kind: "subscription_public", method: "GET",
+    });
+  }
+  if (pathname === "/sub/clash.yaml") {
+    const params = new URLSearchParams(search);
+    const tokens = params.getAll("token");
+    if ([...params.keys()].length !== 1 || tokens.length !== 1
+        || !/^[A-Za-z0-9_-]{1,512}$/.test(tokens[0])) return null;
+    return Object.freeze({
+      workerPath: `/sub/clash.yaml?token=${encodeURIComponent(tokens[0])}`,
+      kind: "subscription_public", method: "GET",
+    });
+  }
+  // Support Center reads are the only routes that may carry a query
+  // string (allowlisted keys, validated in resolveRelaySupportRoute),
+  // so they are resolved before the no-query guard below.
+  const support = resolveRelaySupportRoute(pathname, search);
+  if (support) return support;
+  const assistant = resolveRelayAssistantRoute(pathname, search);
+  if (assistant) return assistant;
+  const giftcard = resolveRelayGiftcardRoute(pathname, search);
+  if (giftcard) return giftcard;
+  if (search !== "") return null;
+  if (Object.hasOwn(RELAY_MONEY_ROUTES, pathname)) {
+    return RELAY_MONEY_ROUTES[pathname];
+  }
+  const reissue = /^\/api\/write\/v1\/me\/giftcard\/my-gifts\/(gfp_[a-f0-9]{32})\/reissue$/.exec(pathname);
+  if (reissue) {
+    return Object.freeze({
+      workerPath: `/v1/me/giftcard/my-gifts/${reissue[1]}/reissue`,
+      kind: "user_write", method: "POST",
+    });
+  }
+  const touch = REFERRAL_TOUCH_PATH.exec(pathname);
+  if (touch) {
+    return Object.freeze({
+      workerPath: `/r/${touch[1]}`, kind: "referral_touch", method: "GET",
+    });
+  }
+  return null;
+}
+
+// Headers the relay may forward to the Worker per route kind.
+// Everything else (cookies on user writes, ingress key, Access
+// secrets are added by the relay itself) is stripped. Admin money
+// writes forward only the session cookie and Origin the Worker
+// session check requires; referral touch forwards only the
+// prefetch hints so scanners create no attribution state.
+export function relayForwardHeaders(kind, headers = {}) {
+  const get = (name) => headers[name] ?? headers[name.toLowerCase()] ?? null;
+  if (kind === "provider_callback") {
+    return { "content-type": "application/x-www-form-urlencoded" };
+  }
+  if (kind === "telegram_webhook") {
+    const out = { "content-type": "application/json" };
+    const secret = get("x-telegram-bot-api-secret-token");
+    if (typeof secret === "string" && secret) {
+      out["x-telegram-bot-api-secret-token"] = secret;
+    }
+    return out;
+  }
+  if (kind === "subscription_public") {
+    const out = {};
+    const userAgent = get("user-agent");
+    const accept = get("accept");
+    if (typeof userAgent === "string" && userAgent) out["user-agent"] = userAgent.slice(0, 512);
+    if (typeof accept === "string" && accept) out.accept = accept.slice(0, 256);
+    return out;
+  }
+  if (kind === "referral_touch") {
+    const out = {};
+    const purpose = get("purpose");
+    const secPurpose = get("sec-purpose");
+    if (typeof purpose === "string" && purpose) out.purpose = purpose;
+    if (typeof secPurpose === "string" && secPurpose) out["sec-purpose"] = secPurpose;
+    return out;
+  }
+  const out = { "content-type": "application/json" };
+  if (kind === "admin_write") {
+    const cookie = get("cookie");
+    const origin = get("origin");
+    if (typeof cookie === "string" && cookie) out.cookie = cookie;
+    if (typeof origin === "string" && origin) out.origin = origin;
+    return out;
+  }
+  if (kind === "giftcard_preview") {
+    const clientIp = get("x-flylink-client-ip");
+    if (typeof clientIp === "string" && clientIp.length > 0
+        && clientIp.length <= 45 && !/\s/.test(clientIp)) {
+      out["x-flylink-client-ip"] = clientIp;
+    }
+    return out;
+  }
+  if (kind === "giftcard_write") {
+    // Giftcard Admin traffic: only the Cognito Admin Bearer
+    // (+ Idempotency-Key when the caller sent one). No session
+    // cookie, no Origin, no referral token — the Worker re-checks
+    // capability, fresh MFA and the write gate itself.
+    const authorization = get("authorization");
+    const idempotencyKey = get("idempotency-key");
+    if (typeof authorization === "string" && authorization) out.authorization = authorization;
+    if (typeof idempotencyKey === "string" && idempotencyKey) {
+      out["idempotency-key"] = idempotencyKey;
+    }
+    return out;
+  }
+  if (kind === "assistant_chat") {
+    // AI assistant chat: only the Cognito Bearer. No Idempotency-Key
+    // (not a business write), no session cookie, no Origin — the
+    // Worker re-checks identity, binding and its assistant switch.
+    const authorization = get("authorization");
+    if (typeof authorization === "string" && authorization) out.authorization = authorization;
+    return out;
+  }
+  if (kind === "support_write" || kind === "support_read") {
+    // Support Admin traffic: only the Cognito Admin Bearer (+ the
+    // Idempotency-Key on writes). No session cookie, no Origin, no
+    // referral token — the Worker re-checks capabilities itself.
+    const authorization = get("authorization");
+    const idempotencyKey = get("idempotency-key");
+    if (typeof authorization === "string" && authorization) out.authorization = authorization;
+    if (kind === "support_write"
+        && typeof idempotencyKey === "string" && idempotencyKey) {
+      out["idempotency-key"] = idempotencyKey;
+    }
+    return out;
+  }
+  const authorization = get("authorization");
+  const idempotencyKey = get("idempotency-key");
+  if (typeof authorization === "string" && authorization) out.authorization = authorization;
+  if (typeof idempotencyKey === "string" && idempotencyKey) out["idempotency-key"] = idempotencyKey;
+  const referralToken = get("x-referral-token");
+  if (typeof referralToken === "string" && /^[A-Za-z0-9_-]{32}$/.test(referralToken)) {
+    out["x-referral-token"] = referralToken;
+  }
+  return out;
+}

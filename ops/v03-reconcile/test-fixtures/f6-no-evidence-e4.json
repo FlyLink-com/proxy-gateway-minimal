@@ -1,0 +1,21 @@
+{
+  "cutoff": "2026-11-27T00:00:00.000Z",
+  "tables": [
+    {
+      "table": "platform_accounts",
+      "rows": [
+        {
+          "pk": {
+            "id": "SYNTH-ID"
+          },
+          "fields": {
+            "owner_ref": "SYNTH-OWNER_REF",
+            "status": "SYNTH-STATUS",
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -693,6 +693,19 @@ export function mapAccountEntitlement(record: Record<string, unknown>): PortalAc
     : typeof record.entitlementRef === "string"
       ? record.entitlementRef
       : undefined;
+  const rawUsage = record.usage && typeof record.usage === "object"
+    ? record.usage as Record<string, unknown>
+    : undefined;
+  const usage = rawUsage
+    ? {
+        uploadBytes: Math.max(0, Math.trunc(finiteNumber(rawUsage.uploadBytes))),
+        downloadBytes: Math.max(0, Math.trunc(finiteNumber(rawUsage.downloadBytes))),
+        usedBytes: Math.max(0, Math.trunc(finiteNumber(rawUsage.usedBytes))),
+        ...(typeof rawUsage.updatedAt === "string" && rawUsage.updatedAt.trim()
+          ? { updatedAt: rawUsage.updatedAt }
+          : {})
+      }
+    : undefined;
   return {
     entitlementRef: requiredText(entitlementRef, "账户权益无效。"),
     ...(accountId ? { accountId } : {}),
@@ -702,7 +715,8 @@ export function mapAccountEntitlement(record: Record<string, unknown>): PortalAc
     ...(validUntil ? { validUntil } : {}),
     quota: {
       trafficGb: Number.isFinite(trafficGb) ? Math.max(0, trafficGb) : 0
-    }
+    },
+    ...(usage ? { usage } : {})
   };
 }
 

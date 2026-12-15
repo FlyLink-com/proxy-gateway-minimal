@@ -9,7 +9,7 @@ import {
   hashDataPlaneAgentToken,
   scopedDesiredStateFrom
 } from "../services/edge/data-plane-agent-service.mjs";
-import { createEdgeCredentialMaterialStore } from "../services/edge/credential-material-store.mjs";
+import { createEdgeCredentialMaterialStore } from "../../shared/edge-node/credential-material-store.mjs";
 import { createSqliteSubscriptionControlStore } from "../services/platform/subscription-control-db.mjs";
 
 const VALID_UNTIL = "2099-07-10T00:00:00.000Z";

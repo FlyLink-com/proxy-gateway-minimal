@@ -1,4 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
+import { isMaskedEmailDisplay, maskEmail } from "./email-masking.mjs";
+import {
+  IDENTITY_ACTOR_CONTEXT_AUDIENCE,
+  parseTrustedIdentityActorContext
+} from "./d1-t2-identity-boundary.mjs";
 
 function portalAuthError(code, message) {
   const error = new Error(message);
@@ -267,6 +272,11 @@ export function createUserPortalAuthService({
   totpVerifier,
   totpSecretProtector = null,
   passwordCredentialService,
+  // B2-b (path A): optional authority token verifier. Null (the default)
+  // means no identity authority is configured: the authority login entry
+  // fails closed and the password login path is untouched.
+  authorityTokenVerifier = null,
+  authorityAllowedIssuers = ["portal"],
   allowPasswordOnlySessionForSetup = false,
   totpMaxFailures = 5,
   totpLockSeconds = 900,
@@ -296,10 +306,10 @@ export function createUserPortalAuthService({
     }
   }
 
-  function createSession({ accountId, entryId = null, authMethod, issuedAt, expiresAt, rememberMe = false }) {
+  function createSession({ accountId, entryId = null, authMethod, issuedAt, expiresAt, rememberMe = false, sessionRef = null }) {
     const remembered = rememberPreference(rememberMe);
     const session = controlStore.createPortalSession({
-      id: legacySessionReference(requiredText(sessionRefFactory(), "sessionRef")),
+      id: legacySessionReference(requiredText(sessionRef ?? sessionRefFactory(), "sessionRef")),
       accountId,
       entryId,
       authMethod,
@@ -348,7 +358,16 @@ export function createUserPortalAuthService({
 
   function publicBrowserSession({ session, account }) {
     const metadata = account.metadata && typeof account.metadata === "object" ? account.metadata : {};
-    const userRef = normalizeEmailLogin(metadata.loginRef) || "user_account";
+    // Display only: the session summary carries the masked email, never the
+    // raw login reference. Login resolution keeps using the raw email inside
+    // the server (G-02); the masked value is not an identifier.
+    // B2-a: prefer the masked display value written at registration; fall
+    // back to deriving it from the stored raw login reference (legacy
+    // accounts without a stored masked value), then to the fallback.
+    const storedMaskedDisplay = metadata.displayEmailMasked;
+    const userRef = isMaskedEmailDisplay(storedMaskedDisplay)
+      ? storedMaskedDisplay
+      : maskEmail(normalizeEmailLogin(metadata.loginRef));
     return {
       sessionRef: browserSessionContext(session.sessionRef),
       transport: "cookie",
@@ -443,46 +462,106 @@ export function createUserPortalAuthService({
     };
   }
 
-  function protectTotpSecret(secret) {
+  // M3-a (S-02): new writes go through the v3 TOTP protector (async,
+  // WebCrypto). The protector requires the credential row id as
+  // credentialRef: callers mint it before protecting (scheme A, §2.4) so
+  // the envelope is bound to its row from initiation. A synchronous test
+  // double keeps working: await is transparent for a sync return value.
+  async function protectTotpSecret(secret, { credentialRef } = {}) {
     if (!totpSecretProtector || typeof totpSecretProtector.protect !== "function") {
       throw portalAuthError("validation_error", "portal TOTP secret protector is required");
     }
-    return requiredText(totpSecretProtector.protect(secret), "encryptedTotpSecret");
+    return requiredText(await totpSecretProtector.protect(secret, { credentialRef }), "encryptedTotpSecret");
   }
 
-  function protectIncomingTotpSecret(value) {
+  async function protectIncomingTotpSecret(value, { credentialRef } = {}) {
     const encryptedTotpSecret = requiredText(value, "encryptedTotpSecret");
     if (!encryptedTotpSecret.startsWith("enc:")) {
       throw portalAuthError("validation_error", "portal TOTP enrollment secret must use enc format before server-side protection");
     }
-    return protectTotpSecret(requiredText(encryptedTotpSecret.slice(4), "totpSecret"));
+    return protectTotpSecret(requiredText(encryptedTotpSecret.slice(4), "totpSecret"), { credentialRef });
   }
 
-  function startTotpEnrollment(input) {
+  function totpEnrollmentAuditId() {
+    return defaultRef("totpaudit");
+  }
+
+  function totpEnrollmentEnvelopeFormat(encryptedTotpSecret) {
+    if (encryptedTotpSecret.startsWith("v3:")) return "v3";
+    if (encryptedTotpSecret.startsWith("v2:")) return "v2";
+    if (encryptedTotpSecret.startsWith("enc:")) return "enc";
+    // B2-9 (G-08): the bound event is evidence, not a second gate. The
+    // production Portal protector always yields a v2 envelope, but an
+    // injected protector may return a value with neither prefix (an
+    // existing browser-session test does exactly this). Failing the
+    // enrollment here would turn evidence into a behavior change, so an
+    // unrecognized envelope is recorded as "unknown" instead of throwing.
+    return "unknown";
+  }
+
+  function recordTotpEnrollmentAuditEvent(input) {
+    // B2-9 (G-08): TOTP enrollment lifecycle proof. The production control
+    // store always exposes recordAuditEvent; minimal test doubles may not.
+    // In that case no persistent evidence is recorded for the enrollment,
+    // which the B2-9 specification records. The event carries only
+    // references, channels, results and timestamps — never secret material,
+    // verification codes or ciphertext.
+    if (!controlStore || typeof controlStore.recordAuditEvent !== "function") return null;
+    return controlStore.recordAuditEvent(input);
+  }
+
+  async function startTotpEnrollment(input) {
     const { account, checkedAt } = getActiveSessionContext(input?.sessionRef);
     const enrollmentRef = requiredText(input?.enrollmentRef || totpEnrollmentRefFactory(), "enrollmentRef");
+    // M3-a scheme A (§2.4): mint the credential row id at initiation and
+    // bind the v3 envelope to it. The same id must be used for the row at
+    // confirm time; a caller-supplied id that differs fails closed there.
+    const credentialRef = requiredText(credentialRefFactory(), "credentialRef");
     const secret = requiredText(totpSecretFactory(), "totpSecret");
     const expiresAt = addSeconds(checkedAt, 300);
     const issuer = requiredText(input?.issuer || totpIssuer, "issuer");
     const accountLabel = requiredText(input?.accountLabel || account.id, "accountLabel");
     const enrollment = {
       enrollmentRef,
+      credentialRef,
       accountId: account.id,
       issuer,
       accountLabel,
       secret,
-      encryptedTotpSecret: protectTotpSecret(secret),
+      encryptedTotpSecret: await protectTotpSecret(secret, { credentialRef }),
       otpauthUri: createTotpUri({ issuer, accountLabel, secret }),
       issuedAt: checkedAt,
       expiresAt
     };
     pendingTotpEnrollments.set(enrollmentRef, enrollment);
+    try {
+      recordTotpEnrollmentAuditEvent({
+        id: totpEnrollmentAuditId(),
+        entityType: "totp_enrollment",
+        entityRef: account.id,
+        action: "totp_enrollment_started",
+        actorRef: account.id,
+        createdAt: checkedAt,
+        metadata: {
+          enrollmentRef,
+          accountRef: account.id,
+          channel: "portal",
+          issuedAt: checkedAt,
+          expiresAt
+        }
+      });
+    } catch (error) {
+      // Fail closed: an enrollment without its initiation evidence must not
+      // stay pending.
+      pendingTotpEnrollments.delete(enrollmentRef);
+      throw error;
+    }
     return {
       enrollment: safeTotpEnrollment(enrollment)
     };
   }
 
-  function confirmTotpEnrollment(input) {
+  async function confirmTotpEnrollment(input) {
     const { account, checkedAt } = getActiveSessionContext(input?.sessionRef);
     const enrollmentRef = requiredText(input?.enrollmentRef, "enrollmentRef");
     const enrollment = pendingTotpEnrollments.get(enrollmentRef);
@@ -493,18 +572,55 @@ export function createUserPortalAuthService({
       pendingTotpEnrollments.delete(enrollmentRef);
       throw portalAuthError("validation_error", "portal TOTP enrollment is expired");
     }
-    const verified = totpVerifier({
+    // M3-a scheme A (§2.4): the credential row id was minted at initiation
+    // and bound into the v3 envelope. A caller-supplied id must match it;
+    // a mismatch fails closed instead of creating a row the envelope was
+    // never bound to.
+    const credentialRef = input?.credentialRef
+      ? requiredText(input.credentialRef, "credentialRef")
+      : enrollment.credentialRef;
+    if (credentialRef !== enrollment.credentialRef) {
+      throw portalAuthError("validation_error", "portal TOTP credentialRef does not match the enrollment");
+    }
+    const verified = await totpVerifier({
       encryptedTotpSecret: enrollment.encryptedTotpSecret,
       code: requiredText(input?.code, "code"),
       accountId: account.id,
-      credentialRef: enrollmentRef
+      credentialRef: enrollment.credentialRef
     });
     if (!verified) {
+      // B2-9 (G-08): a failed confirmation code is itself lifecycle
+      // evidence — recorded without the code value. The enrollment stays
+      // pending so the user may retry within its validity window. The
+      // failed event is best-effort evidence: if its write fails, the
+      // original verification error is preserved instead of being masked
+      // by an audit error, so the caller can retry with a correct code.
+      // (Success-path evidence stays fail-closed — see below.)
+      try {
+        recordTotpEnrollmentAuditEvent({
+          id: totpEnrollmentAuditId(),
+          entityType: "totp_enrollment",
+          entityRef: account.id,
+          action: "totp_enrollment_code_verified",
+          actorRef: account.id,
+          createdAt: checkedAt,
+          metadata: {
+            enrollmentRef,
+            accountRef: account.id,
+            channel: "portal",
+            result: "failed",
+            verifiedAt: checkedAt
+          }
+        });
+      } catch {
+        // The failed attempt's evidence is lost, but the enrollment stays
+        // pending and the retry's verified event still records the outcome.
+      }
       throw portalAuthError("validation_error", "TOTP verification failed");
     }
     return controlStore.runInTransaction(() => {
       const credential = controlStore.createPortalTotpCredential({
-        id: requiredText(input?.credentialRef || credentialRefFactory(), "credentialRef"),
+        id: credentialRef,
         accountId: account.id,
         encryptedTotpSecret: enrollment.encryptedTotpSecret,
         status: "active",
@@ -518,6 +634,43 @@ export function createUserPortalAuthService({
           updatedAt: checkedAt
         });
       }
+      // B2-9 (G-08): the verification and binding evidence is written in
+      // the same transaction as the credential row, so a bound credential
+      // never exists without its proof. The pending enrollment is deleted
+      // only after the evidence is recorded, so an audit failure leaves the
+      // enrollment retryable and the transaction rolls back.
+      recordTotpEnrollmentAuditEvent({
+        id: totpEnrollmentAuditId(),
+        entityType: "totp_enrollment",
+        entityRef: account.id,
+        action: "totp_enrollment_code_verified",
+        actorRef: account.id,
+        createdAt: checkedAt,
+        metadata: {
+          enrollmentRef,
+          accountRef: account.id,
+          channel: "portal",
+          result: "verified",
+          verifiedAt: checkedAt
+        }
+      });
+      recordTotpEnrollmentAuditEvent({
+        id: totpEnrollmentAuditId(),
+        entityType: "totp_enrollment",
+        entityRef: account.id,
+        action: "totp_enrollment_bound",
+        actorRef: account.id,
+        createdAt: checkedAt,
+        metadata: {
+          enrollmentRef,
+          totpRef: credential.id,
+          accountRef: account.id,
+          channel: "portal",
+          enrolledAt: checkedAt,
+          envelopeFormat: totpEnrollmentEnvelopeFormat(enrollment.encryptedTotpSecret),
+          accountMatches: credential.accountId === account.id
+        }
+      });
       pendingTotpEnrollments.delete(enrollmentRef);
       return {
         binding: {
@@ -571,16 +724,19 @@ export function createUserPortalAuthService({
     };
   }
 
-  function enrollTotpCredential(input) {
+  async function enrollTotpCredential(input) {
     const enrolledAt = now();
     const entryToken = requiredText(input?.entryToken, "entryToken");
-    const encryptedTotpSecret = protectIncomingTotpSecret(input?.encryptedTotpSecret);
+    // M3-a scheme A (§2.4): mint the credential row id before protecting,
+    // so the v3 envelope is bound to the row it will be stored under.
+    const credentialRef = requiredText(input?.credentialRef || credentialRefFactory(), "credentialRef");
+    const encryptedTotpSecret = await protectIncomingTotpSecret(input?.encryptedTotpSecret, { credentialRef });
     const entry = controlStore.findPortalEntryByTokenHash(hashEntryToken(entryToken));
     assertUsableEntry(entry, enrolledAt);
 
     return controlStore.runInTransaction(() => {
       const credential = controlStore.createPortalTotpCredential({
-        id: requiredText(input?.credentialRef || credentialRefFactory(), "credentialRef"),
+        id: credentialRef,
         accountId: entry.accountId,
         encryptedTotpSecret,
         status: "active",
@@ -592,17 +748,49 @@ export function createUserPortalAuthService({
         usedAt: enrolledAt,
         updatedAt: enrolledAt
       });
+      // B2-9 (G-08): the entry path has no start step and performs no code
+      // verification — it trusts the entry token itself. Its lifecycle
+      // evidence is the binding event alone, carrying the consumed entry
+      // reference and the account-consistency result.
+      recordTotpEnrollmentAuditEvent({
+        id: totpEnrollmentAuditId(),
+        entityType: "totp_enrollment",
+        entityRef: entry.accountId,
+        action: "totp_enrollment_bound",
+        actorRef: entry.accountId,
+        createdAt: enrolledAt,
+        metadata: {
+          entryRef: entry.id,
+          totpRef: credential.id,
+          accountRef: entry.accountId,
+          channel: "entry",
+          enrolledAt,
+          envelopeFormat: totpEnrollmentEnvelopeFormat(encryptedTotpSecret),
+          accountMatches: credential.accountId === entry.accountId
+        }
+      });
       return {
         summary: safeEnrollmentSummary(credential)
       };
     });
   }
 
-  function verifyTotpAndCreateSession(input) {
+  async function verifyTotpAndCreateSession(input) {
     const verifiedAt = now();
     const rememberMe = rememberPreference(input?.rememberMe);
     const accountId = requiredText(input?.accountId, "accountId");
     const code = requiredText(input?.code, "code");
+    // Re-check account status before verifying the code (same source and
+    // same fail-closed error as the password-login check): the deletion
+    // freeze writes status='suspended' to the account row, and a frozen
+    // account must not complete the second factor even while its TOTP
+    // credential is still active (steps 1-3 window). Checked before any
+    // credential work so a frozen account neither verifies a code nor
+    // burns a failure count.
+    const account = controlStore.getAccount(accountId);
+    if (!account || account.status !== "active") {
+      throw portalAuthError("invalid_login", "invalid_login");
+    }
     const credential = controlStore.getActivePortalTotpCredential(accountId);
     if (!credential) {
       throw portalAuthError("not_found", "active portal TOTP credential not found");
@@ -611,7 +799,7 @@ export function createUserPortalAuthService({
       throw portalAuthError("validation_error", "portal TOTP credential is locked");
     }
 
-    const verified = totpVerifier({
+    const verified = await totpVerifier({
       encryptedTotpSecret: credential.encryptedTotpSecret,
       code,
       accountId,
@@ -690,7 +878,7 @@ export function createUserPortalAuthService({
     });
   }
 
-  function completeSecondFactor(input) {
+  async function completeSecondFactor(input) {
     const verifiedAt = now();
     const challengeRef = requiredText(input?.challengeRef, "challengeRef");
     const factor = requiredText(input?.factor, "factor");
@@ -712,6 +900,16 @@ export function createUserPortalAuthService({
       throw portalAuthError("validation_error", "passkey second factor is not configured");
     }
 
+    // Same account-status re-check as verifyTotpAndCreateSession: a
+    // challenge issued before the freeze must not complete once the
+    // account is suspended. Checked before any credential work; the
+    // challenge is left active (it expires on its own TTL) and no
+    // session is created. Fail closed.
+    const account = controlStore.getAccount(challenge.accountId);
+    if (!account || account.status !== "active") {
+      throw portalAuthError("invalid_login", "invalid_login");
+    }
+
     const credential = controlStore.getActivePortalTotpCredential(challenge.accountId);
     if (!credential) {
       throw portalAuthError("not_found", "active portal TOTP credential not found");
@@ -720,7 +918,7 @@ export function createUserPortalAuthService({
       throw portalAuthError("validation_error", "portal TOTP credential is locked");
     }
 
-    const verified = totpVerifier({
+    const verified = await totpVerifier({
       encryptedTotpSecret: credential.encryptedTotpSecret,
       code: requiredText(input?.code, "code"),
       accountId: challenge.accountId,
@@ -761,11 +959,145 @@ export function createUserPortalAuthService({
     });
   }
 
+  // B2-b (path A, B-A2): authority-first login. The caller presents an
+  // authority Access Token; the password is verified by the authority, never
+  // by this service. This entry is additive and config-gated: without an
+  // authorityTokenVerifier it fails closed, and the password login entry
+  // (verifyPasswordAndMaybeChallenge) is untouched until the Q4 transition
+  // decision.
+  //
+  // The resolver cannot be called with an "already verified" context here
+  // because the account is exactly what resolution must find: the context
+  // requires an accountRef. So this entry follows the Worker pattern
+  // (workers/control-plane/src/portal-auth.mjs:100-140): exact
+  // (issuer, subject) binding lookup first, then the boundary parser runs
+  // over the context built from the resolved account to enforce the time
+  // window, audience and shape. The sessionRef is issued before parsing
+  // (B2 design §5.1) and is the same one createSession persists; on any
+  // failure it is discarded — never stored, never reused.
+  //
+  // Factor evidence: a valid token proves the password factor only because
+  // the Portal client is database-connection-only (tenant configuration
+  // constraint, confirmed in C1-IDP proof). totp is proven only by a valid
+  // namespaced MFA claim in the token (Admin Action pattern); otherwise
+  // the account's enrolled second factor is challenged through the
+  // existing flow. Access Token validity is never equated with MFA
+  // completion. The required-factors policy itself is enforced by the
+  // mfaProven branch below (challenge unless totp is proven); the boundary
+  // parse additionally enforces time, audience and shape.
+  async function verifyAuthorityLoginAndMaybeChallenge(input) {
+    const verifiedAt = now();
+    const verifiedAtMs = Date.parse(verifiedAt);
+    const rememberMe = rememberPreference(input?.rememberMe);
+    if (!authorityTokenVerifier
+      || typeof authorityTokenVerifier.verifyAccessToken !== "function") {
+      throw portalAuthError("identity_authority_unavailable", "identity authority is not configured");
+    }
+    let verified;
+    try {
+      verified = await authorityTokenVerifier.verifyAccessToken(
+        requiredText(input?.accessToken, "accessToken")
+      );
+    } catch (error) {
+      if (error && error.code === "authority_jwks_unavailable") {
+        throw portalAuthError("identity_authority_unavailable", "identity authority is unavailable");
+      }
+      // Token failures are uniformly invalid_login: no detail leaks whether
+      // the token was expired, mis-issued, or forged.
+      throw portalAuthError("invalid_login", "invalid_login");
+    }
+    if (!authorityAllowedIssuers.includes("portal")) {
+      throw portalAuthError("invalid_login", "invalid_login");
+    }
+    const sessionRef = sessionRefFactory();
+    const mfaProven = verified.mfaProven === true;
+    const factors = mfaProven ? ["password", "totp"] : ["password"];
+    let account;
+    try {
+      if (typeof controlStore.identityBindingRepository !== "function") {
+        throw portalAuthError("validation_error", "identity binding repository is not configured");
+      }
+      const repository = controlStore.identityBindingRepository();
+      const resolved = repository.resolve({ issuerRef: "portal", subjectRef: verified.subject });
+      if (!resolved || resolved.outcome !== "resolved") {
+        throw portalAuthError("invalid_login", "invalid_login");
+      }
+      account = controlStore.getAccount(resolved.accountRef);
+      if (!account || account.status !== "active") {
+        throw portalAuthError("invalid_login", "invalid_login");
+      }
+      // Enforce the boundary contract (time window, audience, shape,
+      // factors) over the context built from the resolved account. The
+      // context is short-lived by construction: it expires at the token's
+      // expiry or 300 seconds from now, whichever is sooner.
+      parseTrustedIdentityActorContext({
+        accountRef: account.id,
+        audience: IDENTITY_ACTOR_CONTEXT_AUDIENCE,
+        authTimeMs: verified.authTimeMs ?? null,
+        expiresAtMs: Math.min(verified.expiresAt * 1000, verifiedAtMs + 300_000),
+        factors,
+        issuedAtMs: verifiedAtMs,
+        issuerRef: "portal",
+        sessionRef,
+        subjectRef: verified.subject
+      }, {
+        allowedIssuers: authorityAllowedIssuers,
+        nowMs: verifiedAtMs,
+        requiredFactors: [...factors]
+      });
+    } catch (error) {
+      // Identity errors (boundary / resolver / binding) fail closed as
+      // invalid_login so no authority detail leaks. Anything else —
+      // database, storage, programming errors — is infrastructure and
+      // must surface as a 500, not masquerade as a bad login.
+      if (error && (error.code === "invalid_login" || error.code === "validation_error")) throw error;
+      if (error && typeof error.code === "string" && error.code.startsWith("identity_")) {
+        throw portalAuthError("invalid_login", "invalid_login");
+      }
+      throw error;
+    }
+    const accountId = account.id;
+    const availableFactors = enabledSecondFactors(accountId);
+    if (availableFactors.length > 0 && !mfaProven) {
+      const expiresAt = addSeconds(verifiedAt, 300);
+      const challenge = controlStore.createPortalSecondFactorChallenge({
+        id: requiredText(secondFactorChallengeRefFactory(), "challengeRef"),
+        accountId,
+        challengeHash: `portalmfahash_${createHash("sha256").update(`${accountId}|${verifiedAt}|${availableFactors.join(",")}`).digest("hex")}`,
+        allowedFactors: availableFactors,
+        rememberMe,
+        status: "active",
+        expiresAt,
+        createdAt: verifiedAt,
+        updatedAt: verifiedAt
+      });
+      return {
+        result: safeSecondFactorChallenge(challenge)
+      };
+    }
+
+    // An MFA-proven login already satisfied the second factor, so the
+    // password-only restriction must not block it. Only a login with no
+    // proven second factor is password-only and stays restricted.
+    if (!mfaProven && !allowPasswordOnlySessionForSetup) {
+      throw portalAuthError("validation_error", "second factor is required");
+    }
+    return createSession({
+      accountId,
+      authMethod: "authority",
+      issuedAt: verifiedAt,
+      expiresAt: input?.expiresAt,
+      rememberMe,
+      sessionRef
+    });
+  }
+
   return {
     issueDynamicEntry,
     enrollTotpCredential,
     verifyTotpAndCreateSession,
     verifyPasswordAndMaybeChallenge,
+    verifyAuthorityLoginAndMaybeChallenge,
     createPasswordSetupSession(input = {}) {
       const issuedAt = now();
       const accountId = requiredText(input.accountId, "accountId");
@@ -773,7 +1105,13 @@ export function createUserPortalAuthService({
       if (!account || account.status !== "active") {
         throw portalAuthError("invalid_login", "invalid_login");
       }
-      const publicRef = normalizeEmailLogin(input.loginRef) || "user_account";
+      // B2-a: prefer the masked display value stored on the account; fall
+      // back to deriving it from the caller-supplied login reference.
+      const accountMetadata = account.metadata && typeof account.metadata === "object" ? account.metadata : {};
+      const storedMaskedDisplay = accountMetadata.displayEmailMasked;
+      const publicRef = isMaskedEmailDisplay(storedMaskedDisplay)
+        ? storedMaskedDisplay
+        : maskEmail(normalizeEmailLogin(input.loginRef));
       const { session } = createSession({
         accountId,
         authMethod: "password",

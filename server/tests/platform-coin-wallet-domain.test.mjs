@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import * as coinWalletDomain from "../services/platform/coin-wallet-domain.mjs";
+import * as coinWalletDomain from "../../shared/domain/commerce/coin-wallet-domain.mjs";
 import {
   COIN_ALLOCATION_PRIORITY,
   COIN_TYPES,
@@ -10,7 +10,7 @@ import {
   normalizeAcceptedCoinTypes,
   normalizeCoinType,
   projectCoinWalletBalance
-} from "../services/platform/coin-wallet-domain.mjs";
+} from "../../shared/domain/commerce/coin-wallet-domain.mjs";
 
 const { assertPositiveCoinUnits } = coinWalletDomain;
 const NOW = "2026-07-23T12:00:00.000Z";

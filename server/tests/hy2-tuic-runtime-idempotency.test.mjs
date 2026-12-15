@@ -3,10 +3,10 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import test from "node:test";
-import { createHysteria2ExplicitRestartAdapter, createHysteria2HostRuntimeAdapter } from "../services/edge/hysteria2-runtime-adapter.mjs";
-import { createMihomoTuicExplicitRestartAdapter } from "../services/edge/mihomo-tuic-runtime-adapter.mjs";
-import { createMihomoTuicHostRuntimeAdapter } from "../services/edge/mihomo-tuic-host-runtime-adapter.mjs";
-import { readActiveConfigFile, validateRunningConfigFile } from "../services/edge/runtime-config-readonly-proof.mjs";
+import { createHysteria2ExplicitRestartAdapter, createHysteria2HostRuntimeAdapter } from "../../shared/edge-node/hysteria2-runtime-adapter.mjs";
+import { createMihomoTuicExplicitRestartAdapter } from "../../shared/edge-node/mihomo-tuic-runtime-adapter.mjs";
+import { createMihomoTuicHostRuntimeAdapter } from "../../shared/edge-node/mihomo-tuic-host-runtime-adapter.mjs";
+import { readActiveConfigFile, validateRunningConfigFile } from "../../shared/edge-node/runtime-config-readonly-proof.mjs";
 
 const payload = (kind) => ({runtime:kind,activationSurface:"explicit-restart",channelRef:"channel-synthetic",desiredStateRef:"synthetic-generation",actions:[{action:"unchanged",credentialRef:"edgecred_synthetic"}]});
 const listener = () => ({name:"synthetic-listener",listen:"127.0.0.1:18443",port:18443,certificate:"synthetic-cert",privateKey:"synthetic-key",validationAttempts:1,validationRetryDelayMs:0});

@@ -1,0 +1,116 @@
+{
+  "cutoff": "2026-11-27T00:00:00.000Z",
+  "tables": [
+    {
+      "table": "platform_edge_apply_receipts",
+      "rows": [
+        {
+          "pk": {
+            "id": "SYNTH-RCPT-001"
+          },
+          "fields": {
+            "channel_ref": "SYNTH-CH-001",
+            "desired_state_ref": "SYNTH-DS-001",
+            "status": "applied",
+            "add_count": 2,
+            "revoke_count": 0,
+            "rotate_count": 1,
+            "unchanged_count": 0,
+            "config_test_ok": 1,
+            "service_active": 1,
+            "listener_udp443": 1,
+            "backup_ref": "SYNTH-BKP-001",
+            "rollback_ref": null,
+            "applied_at": "2026-11-27T00:00:00.000Z",
+            "created_at": "2026-11-27T00:00:00.000Z"
+          }
+        },
+        {
+          "pk": {
+            "id": "SYNTH-RCPT-002"
+          },
+          "fields": {
+            "channel_ref": "SYNTH-CH-001",
+            "desired_state_ref": "SYNTH-DS-001",
+            "status": "applied",
+            "add_count": 5,
+            "revoke_count": 0,
+            "rotate_count": 1,
+            "unchanged_count": 0,
+            "config_test_ok": 1,
+            "service_active": 1,
+            "listener_udp443": 1,
+            "backup_ref": "SYNTH-BKP-001",
+            "rollback_ref": null,
+            "applied_at": "2026-11-27T00:00:00.000Z",
+            "created_at": "2026-11-27T00:00:00.000Z"
+          }
+        },
+        {
+          "pk": {
+            "id": "SYNTH-RCPT-005"
+          },
+          "fields": {
+            "channel_ref": "SYNTH-CH-001",
+            "desired_state_ref": "SYNTH-DS-001",
+            "status": "applied",
+            "add_count": 2,
+            "revoke_count": 0,
+            "rotate_count": 1,
+            "unchanged_count": 0,
+            "config_test_ok": 1,
+            "service_active": 1,
+            "listener_udp443": 1,
+            "backup_ref": "SYNTH-BKP-001",
+            "rollback_ref": null,
+            "applied_at": "2026-11-27T00:00:00.000Z",
+            "created_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_accounts",
+      "rows": [
+        {
+          "pk": {
+            "id": "SYNTH-ACCT-001"
+          },
+          "fields": {
+            "owner_ref": "SYNTH-OWNER-001",
+            "status": "active",
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_portal_edge_credentials",
+      "rows": [
+        {
+          "pk": {
+            "request_id": "SYNTH-REQ-001",
+            "edge_channel_ref": "SYNTH-CH-001"
+          },
+          "fields": {
+            "edge_credential_ref": "SYNTH-CRED-001",
+            "edge_material_digest": "synthetic-digest-value",
+            "ordinal": 0
+          }
+        },
+        {
+          "pk": {
+            "request_id": "SYNTH-REQ-002",
+            "edge_channel_ref": "SYNTH-CH-002"
+          },
+          "fields": {
+            "edge_credential_ref": "SYNTH-CRED-001",
+            "edge_material_digest": "synthetic-digest-value",
+            "ordinal": 0
+          }
+        }
+      ]
+    }
+  ]
+}

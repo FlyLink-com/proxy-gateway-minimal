@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { COIN_COMMERCE_PRODUCTION_PUBLISHED_OFFERS } from "../services/platform/coin-commerce-production-catalog.mjs";
+import { COIN_COMMERCE_PRODUCTION_PUBLISHED_OFFERS } from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import {
   PLAN_SWITCH_ERROR,
   PLAN_SWITCH_KINDS,

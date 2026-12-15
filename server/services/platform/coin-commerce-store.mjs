@@ -3,6 +3,12 @@ import { isAbsolute } from "node:path";
 import Database from "better-sqlite3";
 
 import {
+  adsBindingEnabled,
+  safeCaptureAdsClickForOrder,
+  safeEnqueueAdsConversion,
+  safeMaterializeAdsClickForOrder
+} from "./ads-conversion-store.mjs";
+import {
   DEFAULT_COIN_COMMERCE_HOLD_RECOVERY_GRACE_MS,
   applyCoinDiscount,
   canonicalCommerceRequestDigest,
@@ -11,7 +17,7 @@ import {
   normalizeCheckoutQuoteRequest,
   normalizeCoinCommerceOffer,
   normalizeConfirmOrderRequest
-} from "./coin-commerce-domain.mjs";
+} from "../../../shared/domain/commerce/coin-commerce-domain.mjs";
 import {
   validateCoinCommerceSchema
 } from "./coin-commerce-migrations.mjs";
@@ -32,7 +38,7 @@ import { createPlanSwitchCaptureParticipant } from "./coin-commerce-plan-switch-
 import {
   validateCoinWalletSchema
 } from "./coin-wallet-migrations.mjs";
-import { canonicalWalletRequestDigest } from "./coin-wallet-domain.mjs";
+import { canonicalWalletRequestDigest } from "../../../shared/domain/commerce/coin-wallet-domain.mjs";
 import {
   createCoinWalletTransactionParticipant,
   createSqliteCoinWalletStore
@@ -46,7 +52,8 @@ import {
 import {
   validateAccountResourceAuthorityCommerceSchema
 } from "./account-resource-authority-commerce-migrations.mjs";
-import { DATA_PACK_TECHNICAL_VALID_UNTIL } from "./usage-billing-cycle.mjs";
+import { DATA_PACK_TECHNICAL_VALID_UNTIL } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
+import { assertWritable, isWriterAuthorityError, readWriterAuthority, WRITER_PHASES } from "./single-writer-authority.mjs";
 
 const BUSY_TIMEOUT_MS = 2_000;
 const DEFAULT_CANCEL_WINDOW_MS = 3_000;
@@ -90,6 +97,7 @@ const STORE_METHODS = [
   "listOrders",
   "claimDueCaptures",
   "captureClaimedOrder",
+  "diagnoseDanglingOrderHolds",
   "recoverNonTerminalOrders",
   "claimNextFulfillmentCommand",
   "completeFulfillmentCommand",
@@ -139,6 +147,14 @@ function commerceError(code) {
   return error;
 }
 
+// V-04 narrow diagnostics (2026-11-27): count-only log line. Never include
+// an identifier; the diagnostic rows themselves carry the markers.
+function logV04Diagnostic(kind, count) {
+  if (count > 0) {
+    console.warn(`v04 unmigrated diagnostic: kind=${kind} count=${count}`);
+  }
+}
+
 function isCommerceError(error) {
   return (
     KNOWN_CODES.has(error?.code)
@@ -148,6 +164,11 @@ function isCommerceError(error) {
 
 function normalizeError(error) {
   if (isCommerceError(error)) return error;
+  // D1 Stage 1B: a writer-fence rejection keeps its own code so callers
+  // (and the migration coordinator) can tell a frozen / D1-active
+  // database apart from an infrastructure failure. Any other
+  // non-commerce error still maps to commerce_infrastructure_error.
+  if (isWriterAuthorityError(error)) return error;
   if (error?.code === "wallet_not_active") {
     return commerceError("wallet_not_active");
   }
@@ -237,6 +258,17 @@ function isStrictIsoTimestamp(value) {
     && !Number.isNaN(Date.parse(value))
     && new Date(value).toISOString() === value
   );
+}
+
+// Consent decisions are compared against the committed order timestamp in
+// milliseconds. Commerce exposes that same timestamp as canonical UTC ISO
+// text. An invalid timestamp must never become implicit authorization.
+function adsAuthorizedAtMilliseconds(timestamp) {
+  if (!isStrictIsoTimestamp(timestamp)) return null;
+  const milliseconds = Date.parse(timestamp);
+  return Number.isSafeInteger(milliseconds) && milliseconds >= 0
+    ? milliseconds
+    : null;
 }
 
 function addMilliseconds(timestamp, milliseconds) {
@@ -526,12 +558,119 @@ export function createSqliteCoinCommerceStore(options = {}) {
   let recoveryAuditCursor = null;
   let recoveryAuditDue = false;
 
+  // Ads measurement post-commit work queued by the initial-confirmation
+  // participant. That participant runs inside a caller's transaction, so
+  // it must not write measurement rows itself; it only queues the order
+  // reference here (memory only). flushAdsRecoveryEnqueues() runs outside
+  // any transaction, re-reads the committed fulfillment state, and records
+  // the outbox row only for orders that really are delivered — a caller
+  // rollback therefore produces no outbox row. The initial-confirmation
+  // executor flushes its own batch explicitly once its transaction has
+  // committed (and discards the batch when the transaction fails), so a
+  // completed recovery never has to wait for an unrelated store
+  // operation; execute() also flushes whatever is queued as a backstop.
+  // Entries are dropped once examined; if the process exits first, the
+  // enqueue is lost (measurement only, never purchase impact).
+  const pendingAdsRecoveryEnqueues = new Set();
+
+  function queueAdsRecoveryEnqueue(orderRef) {
+    if (typeof orderRef === "string" && orderRef.length > 0) {
+      pendingAdsRecoveryEnqueues.add(orderRef);
+    }
+  }
+
+  // Resolves which queued references a flush/discard call is responsible
+  // for: an explicit batch (one recovery operation's orders) or, when the
+  // argument is omitted, the whole queue.
+  function adsRecoveryBatch(orderRefs) {
+    if (orderRefs === undefined) return [...pendingAdsRecoveryEnqueues];
+    const refs = [];
+    for (const orderRef of orderRefs ?? []) {
+      if (pendingAdsRecoveryEnqueues.has(orderRef)) refs.push(orderRef);
+    }
+    return refs;
+  }
+
+  // Drops queued recovery enqueues without writing anything. Used when
+  // the transaction that queued them has failed: those orders must never
+  // be flushed later against state the transaction did not commit.
+  // Returns the number of enqueues dropped (U-F11 J2: the freeze drain
+  // records the discarded count in its receipt).
+  function discardAdsRecoveryEnqueues(orderRefs) {
+    let discarded = 0;
+    for (const orderRef of adsRecoveryBatch(orderRefs)) {
+      if (pendingAdsRecoveryEnqueues.delete(orderRef)) discarded += 1;
+    }
+    return discarded;
+  }
+
+  // U-F11 J2: the freeze drain reads the queue length before discarding
+  // it, so the drain receipt can prove discarded == queued-before.
+  function pendingAdsRecoveryEnqueueCount() {
+    return pendingAdsRecoveryEnqueues.size;
+  }
+
+  function flushAdsRecoveryEnqueues(orderRefs) {
+    const refs = adsRecoveryBatch(orderRefs);
+    if (refs.length === 0) return;
+    // U-F11 J1: phase gate. Measurement flush writes real rows into
+    // the frozen database (platform_ads_conversion_outbox), so it must
+    // stop while the writer is not BWH_ACTIVE: FROZEN, D1_ACTIVE and
+    // RECOVERY all discard the batch without writing. A missing or
+    // unreadable authority record fails closed the same way
+    // (measurement only: never throws a business error). Only
+    // BWH_ACTIVE proceeds. The check is read-only and never installs
+    // authority. It runs before the ads-binding check and before the
+    // in-transaction self-guard, so a frozen flush discards even when
+    // the binding is on.
+    let current = null;
+    try {
+      current = readWriterAuthority(db);
+    } catch {
+      current = null;
+    }
+    if (current?.phase !== WRITER_PHASES.BWH_ACTIVE) {
+      discardAdsRecoveryEnqueues(refs);
+      return;
+    }
+    if (!adsBindingEnabled()) {
+      discardAdsRecoveryEnqueues(refs);
+      return;
+    }
+    if (db.inTransaction) return;
+    for (const orderRef of refs) {
+      pendingAdsRecoveryEnqueues.delete(orderRef);
+      try {
+        const delivered = db.prepare(`
+          select o.amount_units as amount_units,
+                 c.updated_at as delivered_at
+            from platform_coin_commerce_orders o
+            join platform_coin_commerce_fulfillment_commands c
+              on c.order_ref = o.order_ref
+           where o.order_ref = ? and c.status = 'delivered'
+        `).get(orderRef);
+        if (delivered) {
+          safeEnqueueAdsConversion(db, {
+            orderRef,
+            model: "legacy",
+            valueUnits: delivered.amount_units,
+            terminalAt: Date.parse(delivered.delivered_at)
+          });
+        }
+      } catch {
+        // Measurement only: a flush failure drops the queued entry and
+        // never affects the store operation that triggered the flush.
+      }
+    }
+  }
+
   function assertOpen() {
     if (closed) throw commerceError("commerce_store_closed");
   }
 
   function execute(action) {
     assertOpen();
+    flushAdsRecoveryEnqueues();
     try {
       return action();
     } catch (error) {
@@ -620,6 +759,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   function insertPublishedOffer(normalizedOffer, occurredAt) {
+    const safeOffer = normalizeStoredOffer(normalizedOffer);
     const inserted = db.prepare(`
       insert into platform_coin_commerce_offer_versions (
         offer_version_ref, offer_ref, version, status, category,
@@ -634,26 +774,26 @@ export function createSqliteCoinCommerceStore(options = {}) {
         ?, ?, null
       )
     `).run(
-      normalizedOffer.offerVersionRef,
-      normalizedOffer.offerRef,
-      normalizedOffer.version,
-      normalizedOffer.category,
-      normalizedOffer.title.zh,
-      normalizedOffer.title.en,
-      normalizedOffer.summary.zh,
-      normalizedOffer.summary.en,
-      JSON.stringify(normalizedOffer.importantNotices.zh),
-      JSON.stringify(normalizedOffer.importantNotices.en),
-      normalizedOffer.baseCoinUnits,
-      normalizedOffer.referencePrice.currency,
-      normalizedOffer.referencePrice.amountMinor,
-      JSON.stringify(normalizedOffer.acceptedCoinTypes),
-      normalizedOffer.delivery.kind,
-      normalizedOffer.delivery.durationDays,
-      normalizedOffer.delivery.monthlyTrafficGb,
-      normalizedOffer.delivery.trafficGb,
-      normalizedOffer.delivery.neverExpires ? 1 : 0,
-      normalizedOffer.delivery.discountBasisPoints,
+      safeOffer.offerVersionRef,
+      safeOffer.offerRef,
+      safeOffer.version,
+      safeOffer.category,
+      safeOffer.title.zh,
+      safeOffer.title.en,
+      safeOffer.summary.zh,
+      safeOffer.summary.en,
+      JSON.stringify(safeOffer.importantNotices.zh),
+      JSON.stringify(safeOffer.importantNotices.en),
+      safeOffer.baseCoinUnits,
+      safeOffer.referencePrice.currency,
+      safeOffer.referencePrice.amountMinor,
+      JSON.stringify(safeOffer.acceptedCoinTypes),
+      safeOffer.delivery.kind,
+      safeOffer.delivery.durationDays,
+      safeOffer.delivery.monthlyTrafficGb,
+      safeOffer.delivery.trafficGb,
+      safeOffer.delivery.neverExpires ? 1 : 0,
+      safeOffer.delivery.discountBasisPoints,
       occurredAt,
       occurredAt
     );
@@ -867,7 +1007,21 @@ export function createSqliteCoinCommerceStore(options = {}) {
     );
   }
 
+  // D1 Stage 1B: phase-only writer fence for the commerce connection.
+  // Every named write transaction below calls this as its first
+  // statement, inside the same BEGIN IMMEDIATE transaction as the
+  // business writes. The fence installs authority for an uninstalled legacy
+  // database on first use and enforces the existing state thereafter. A frozen
+  // / D1-active database rejects the write before any ledger, order, or
+  // receipt effect. Internal writers hold no coordinator receipt, so no
+  // epoch is matched here; epoch matching stays with the
+  // coordinator-guarded path.
+  function assertCommerceWritable() {
+    assertWritable(db);
+  }
+
   const publishTransaction = db.transaction((normalizedOffer) => {
+    assertCommerceWritable();
     const existing = findOfferVersion(normalizedOffer.offerVersionRef);
     if (existing) {
       const projected = offerFromRow(existing);
@@ -911,7 +1065,60 @@ export function createSqliteCoinCommerceStore(options = {}) {
     });
   }
 
+  // FROZEN cold-start read: a bootstrap whose catalog is already published
+  // verbatim performs no write, so it must not take the writer fence.
+  // The fence guards writes; a satisfied bootstrap writes nothing and
+  // returns the already-published rows. Anything else (missing, drifted,
+  // or extra published offers) returns false and falls through to the
+  // original path, which fences first exactly as before. This is a pure
+  // read-only check: it never throws offer_unavailable and never writes.
+  function bootstrapAlreadySatisfied(normalizedOffers) {
+    const expectedPublished = new Map(normalizedOffers.map(
+      (normalizedOffer) => [
+        normalizedOffer.offerVersionRef,
+        normalizedOffer.offerRef
+      ]
+    ));
+    for (const normalizedOffer of normalizedOffers) {
+      const existing = findOfferVersion(normalizedOffer.offerVersionRef);
+      if (!existing) return false;
+      if (
+        existing.status !== "published"
+        || !offersEquivalent(offerFromRow(existing), normalizedOffer)
+      ) {
+        return false;
+      }
+      const published = findPublishedOffer(normalizedOffer.offerRef);
+      if (published?.offer_version_ref !== normalizedOffer.offerVersionRef) {
+        return false;
+      }
+    }
+    const publishedRows = db.prepare(`
+      select offer_version_ref, offer_ref
+        from platform_coin_commerce_offer_versions
+       where status = 'published'
+    `).all();
+    return publishedRows.length === expectedPublished.size
+      && publishedRows.every((row) => (
+        expectedPublished.get(row.offer_version_ref) === row.offer_ref
+      ));
+  }
+
+  // FROZEN cold-start probe (S1B-WIRE-8 literal fence-first): the
+  // satisfied check runs in a deferred read transaction, outside the
+  // write transaction, so the fence stays the write transaction's first
+  // statement. One consistent snapshot; no write lock, no fence. The
+  // probe result never enters the write transaction as an input:
+  // bootstrapTransaction re-derives everything after the fence.
+  const bootstrapProbeTransaction = db.transaction((normalizedOffers) => {
+    if (!bootstrapAlreadySatisfied(normalizedOffers)) return null;
+    return normalizedOffers.map((normalizedOffer) => (
+      offerFromRow(findOfferVersion(normalizedOffer.offerVersionRef))
+    ));
+  });
+
   const bootstrapTransaction = db.transaction((normalizedOffers) => {
+    assertCommerceWritable();
     const pending = [];
     for (const normalizedOffer of normalizedOffers) {
       const existing = findOfferVersion(normalizedOffer.offerVersionRef);
@@ -1028,11 +1235,14 @@ export function createSqliteCoinCommerceStore(options = {}) {
         if (isCommerceError(error)) throw error;
         throw commerceError("invalid_store_contract");
       }
+      const probed = bootstrapProbeTransaction(normalizedOffers);
+      if (probed !== null) return probed;
       return bootstrapTransaction.immediate(normalizedOffers);
     });
   }
 
   const retireTransaction = db.transaction(({ offerRef, offerVersionRef }) => {
+    assertCommerceWritable();
     const row = db.prepare(`
       select * from platform_coin_commerce_offer_versions
        where offer_ref = ? and offer_version_ref = ?
@@ -1105,6 +1315,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const createQuoteTransaction = db.transaction((request) => {
+    assertCommerceWritable();
     requireAccount(request.accountId);
     const authority = authorityEnabled
       ? resolveCurrentAuthority(request.accountId)
@@ -1812,18 +2023,26 @@ export function createSqliteCoinCommerceStore(options = {}) {
     }
     const hold = db.prepare(`
       select h.*,
+             w.wallet_ref as joined_wallet_ref,
              w.account_id as wallet_account_id,
              w.status as wallet_status,
              w.version as wallet_version,
              w.created_at as wallet_created_at,
              w.updated_at as wallet_updated_at
         from platform_coin_holds h
-        join platform_coin_wallets w on w.wallet_ref = h.wallet_ref
+        left join platform_coin_wallets w on w.wallet_ref = h.wallet_ref
        where h.hold_ref = ?
     `).get(order.hold_ref);
+    // A missing hold and a present hold whose wallet is missing are
+    // distinct diagnostic states. Both remain invalid.
+    if (!hold) {
+      return { valid: false, hold: null, holdMissing: true };
+    }
+    if (hold.joined_wallet_ref === null) {
+      return { valid: false, hold: null, walletMissing: true };
+    }
     if (
-      !hold
-      || !isSafeWalletReference(hold.hold_ref)
+      !isSafeWalletReference(hold.hold_ref)
       || !isSafeWalletReference(hold.wallet_ref)
       || hold.wallet_account_id !== order.account_id
       || !["active", "frozen", "closed"].includes(hold.wallet_status)
@@ -2148,6 +2367,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const confirmTransaction = db.transaction((request) => {
+    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     const replay = resolveReceiptReplay({
       operationType: "confirm_order",
@@ -2156,7 +2376,12 @@ export function createSqliteCoinCommerceStore(options = {}) {
       accountId: request.accountId,
       quoteRef: request.quoteRef
     });
-    if (replay) return replay;
+    if (replay) {
+      // Internal signal for confirmOrder's post-commit Ads step: a replay
+      // may only materialize the first request's stored click claim.
+      request.adsOutcome = { replay: true, orderRef: replay.orderRef };
+      return replay;
+    }
 
     const quoteRow = db.prepare(`
       select * from platform_coin_commerce_quotes
@@ -2325,14 +2550,21 @@ export function createSqliteCoinCommerceStore(options = {}) {
     ) {
       throw commerceError("quote_stale");
     }
+    // Internal signal for confirmOrder's post-commit Ads step (see the
+    // replay branch above): this was the first request for the order.
+    request.adsOutcome = { replay: false, orderRef, authorizedAt: occurredAt };
     return projected;
   });
 
   function confirmOrder(confirmInput) {
     return execute(() => {
       const value = assertPlainObject(confirmInput);
-      const fields = new Set(["accountId", "quoteRef", "operation"]);
-      assertExactDataFields(value, fields);
+      const fields = new Set(["accountId", "quoteRef", "operation", "adsClick"]);
+      assertExactDataFields(
+        value,
+        fields,
+        new Set(["accountId", "quoteRef", "operation"])
+      );
       let business;
       try {
         business = normalizeConfirmOrderRequest({
@@ -2347,15 +2579,38 @@ export function createSqliteCoinCommerceStore(options = {}) {
         "confirm_order",
         business
       );
-      return confirmTransaction.immediate({
+      const transactionRequest = {
         ...business,
         operation,
-        requestDigest
-      });
+        requestDigest,
+        adsClick: value.adsClick,
+        adsOutcome: null
+      };
+      const result = confirmTransaction.immediate(transactionRequest);
+      // Post-commit Ads measurement step (never affects the purchase
+      // result; the safe wrappers swallow every failure). The descriptor
+      // is measurement metadata only and stays out of the request digest.
+      // A first request records its click claim; a replay may only
+      // materialize the claim the first request stored.
+      if (transactionRequest.adsOutcome?.replay === false) {
+        safeCaptureAdsClickForOrder(db, {
+          orderRef: transactionRequest.adsOutcome.orderRef,
+          accountRef: business.accountId,
+          model: "legacy",
+          adsClick: value.adsClick,
+          authorizedAt: adsAuthorizedAtMilliseconds(transactionRequest.adsOutcome.authorizedAt)
+        });
+      } else if (transactionRequest.adsOutcome?.replay === true) {
+        safeMaterializeAdsClickForOrder(db, {
+          orderRef: transactionRequest.adsOutcome.orderRef
+        });
+      }
+      return result;
     });
   }
 
   const cancelTransaction = db.transaction((request) => {
+    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     const replay = resolveReceiptReplay({
       operationType: "cancel_order",
@@ -2745,15 +3000,30 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   const planSwitchCapture = planSwitchEnabled ? createPlanSwitchCaptureParticipant(db) : null;
-  const claimCapturesTransaction = db.transaction((limit) => {
-    const occurredAt = readDatabaseUtc(db);
-    const rows = db.prepare(`
+  function selectDueCaptureRows(occurredAt, limit) {
+    return db.prepare(`
       select order_ref
         from platform_coin_commerce_orders
        where payment_status = 'held' and cancel_until <= ?
        order by cancel_until, order_ref
        limit ?
     `).all(occurredAt, limit);
+  }
+
+  // FROZEN cold-start probe (S1B-WIRE-8 literal fence-first): the due
+  // scan runs in a deferred read transaction, outside the write
+  // transaction, so the fence stays the write transaction's first
+  // statement. Only emptiness is used by the caller; the write
+  // transaction re-selects after the fence.
+  const dueCapturesProbeTransaction = db.transaction((limit) => {
+    const occurredAt = readDatabaseUtc(db);
+    return selectDueCaptureRows(occurredAt, limit);
+  });
+
+  const claimCapturesTransaction = db.transaction((limit) => {
+    assertCommerceWritable();
+    const occurredAt = readDatabaseUtc(db);
+    const rows = selectDueCaptureRows(occurredAt, limit);
     const claimed = [];
     for (const row of rows) {
       const annual = planSwitchCapture?.inspect(row.order_ref, occurredAt);
@@ -2795,7 +3065,9 @@ export function createSqliteCoinCommerceStore(options = {}) {
       const value = assertPlainObject(claimInput);
       const fields = new Set(["limit"]);
       assertExactDataFields(value, fields);
-      return claimCapturesTransaction.immediate(normalizeLimit(value.limit));
+      const limit = normalizeLimit(value.limit);
+      if (dueCapturesProbeTransaction(limit).length === 0) return [];
+      return claimCapturesTransaction.immediate(limit);
     });
   }
 
@@ -3218,6 +3490,11 @@ export function createSqliteCoinCommerceStore(options = {}) {
     },
     complete(input) {
       return initialConfirmationAction(() => {
+        // U-F8/U-F13 (W-063): phase fence, first statement. This
+        // participant runs inside a caller's transaction; the fence is
+        // the first statement of this callback, before any of the
+        // receipt/command/order writes below.
+        assertCommerceWritable();
         const value = assertPlainObject(input);
         assertExactDataFields(value, new Set(["confirmationRef"]));
         const row = initialConfirmationRow("confirmation", normalizeReference(value.confirmationRef));
@@ -3230,6 +3507,10 @@ export function createSqliteCoinCommerceStore(options = {}) {
           if (events.length !== 1 || events[0].event_ref !== eventRef || events[0].safe_code !== null
             || events[0].actor_type !== "commerce_system" || events[0].actor_ref !== "coin_commerce_initial_confirmation"
             || events[0].occurred_at !== row.confirmed_at) throw commerceError("reconciliation_required");
+          // Already delivered: make sure the Ads outbox enqueue is queued
+          // for the post-commit flush (memory only; this participant runs
+          // inside a caller's transaction and must not write here).
+          queueAdsRecoveryEnqueue(row.order_ref);
           return { status: "delivered" };
         }
         db.prepare(`insert into platform_coin_commerce_fulfillment_receipts
@@ -3246,6 +3527,11 @@ export function createSqliteCoinCommerceStore(options = {}) {
         ).run(row.confirmed_at, row.order_ref, row.account_id, before.order.updated_at);
         if (command.changes !== 1 || order.changes !== 1) throw commerceError("reconciliation_required");
         appendOrderEvent({ orderRef: row.order_ref, eventRef, eventType: "fulfillment_delivered", actorType: "commerce_system", actorRef: "coin_commerce_initial_confirmation", occurredAt: row.confirmed_at });
+        // Same terminal state as completeFulfillmentCommand, but this
+        // recovery path runs inside a caller's transaction: queue the Ads
+        // outbox enqueue for the post-commit flush instead of writing it
+        // here, so a measurement failure can never roll back the recovery.
+        queueAdsRecoveryEnqueue(row.order_ref);
         const after = inspectInitialConfirmation({ accountId: row.account_id, orderRef: row.order_ref });
         if (after.command.status !== "delivered" || after.events.length !== before.events.length + 1
           || JSON.stringify(after.ledger) !== JSON.stringify(before.ledger)
@@ -3416,6 +3702,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   }
 
   function captureOrderBody(orderRef, { recovery = false, occurredAtOverride } = {}) {
+    assertCommerceWritable();
     const occurredAt = occurredAtOverride ?? readDatabaseUtc(db);
     const order = findOrder(orderRef);
     if (!order) throw commerceError("commerce_not_found");
@@ -3669,8 +3956,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
     return { rows: select(null), wrapped: true };
   }
 
-  const recoverTransaction = db.transaction((request) => {
-    const occurredAt = readDatabaseUtc(db);
+  function selectRecoveryRows(request, occurredAt) {
     let auditRows = [];
     let actionRows = [];
     let wrapped = false;
@@ -3701,7 +3987,47 @@ export function createSqliteCoinCommerceStore(options = {}) {
         wrapped = audit.wrapped;
       }
     }
-    const rows = [...actionRows, ...auditRows];
+    return { rows: [...actionRows, ...auditRows], auditRows, actionRows, wrapped };
+  }
+
+  function emptyRecoveryResult() {
+    return {
+      scanned: 0,
+      readyForCapture: 0,
+      captureRecovered: 0,
+      outboxRecovered: 0,
+      expiredHoldReleased: 0,
+      expiredLeaseObserved: 0,
+      reconciliationRequired: 0,
+      unchanged: 0
+    };
+  }
+
+  // FROZEN cold-start probe (S1B-WIRE-8 literal fence-first): the
+  // recovery scan runs in a deferred read transaction, outside the write
+  // transaction, so the fence stays the write transaction's first
+  // statement. Only emptiness is used by the caller; the write
+  // transaction re-selects after the fence.
+  const recoveryProbeTransaction = db.transaction((request) => {
+    const occurredAt = readDatabaseUtc(db);
+    return selectRecoveryRows(request, occurredAt);
+  });
+
+  const recoverTransaction = db.transaction((request) => {
+    assertCommerceWritable();
+    const occurredAt = readDatabaseUtc(db);
+    const { rows, auditRows, actionRows, wrapped } = selectRecoveryRows(request, occurredAt);
+    // An empty scan writes nothing; the empty return matches the
+    // original formulas for the empty set (cursor unchanged, audit not
+    // due: limit is always >= 1).
+    if (rows.length === 0) {
+      return {
+        result: emptyRecoveryResult(),
+        nextCursor: request.auditCursor,
+        nextAuditDue: false,
+        wrapped
+      };
+    }
     const result = {
       scanned: rows.length,
       readyForCapture: 0,
@@ -3836,6 +4162,43 @@ export function createSqliteCoinCommerceStore(options = {}) {
     };
   });
 
+  // V-04 narrow diagnostic (2026-11-27): read/audit visibility only.
+  // Reports a missing hold separately from a present hold missing its wallet.
+  // Keep this query separate from selectAuditRecoveryRows, which feeds
+  // recoverTransaction. Both missing edges stay fail-closed.
+  function diagnoseDanglingOrderHolds(diagnoseInput = {}) {
+    return execute(() => {
+      const value = assertPlainObject(diagnoseInput);
+      assertExactDataFields(value, new Set(["limit"]), new Set());
+      const limit = value.limit === undefined ? 100 : normalizeLimit(value.limit);
+      const rows = db.prepare(`
+        select o.order_ref, o.account_id, o.amount_units, o.payment_status,
+               o.hold_ref, o.updated_at,
+               h.hold_ref as joined_hold_ref
+          from platform_coin_commerce_orders o
+          left join platform_coin_holds h on h.hold_ref = o.hold_ref
+          left join platform_coin_wallets w on w.wallet_ref = h.wallet_ref
+         where o.payment_status in ('held', 'capture_pending', 'captured', 'capture_failed')
+           and (h.hold_ref is null or w.wallet_ref is null)
+         order by o.updated_at, o.order_ref
+         limit ?
+      `).all(limit);
+      const unmigratedRows = rows.map((row) => ({
+        orderRef: row.order_ref,
+        accountId: row.account_id,
+        amountUnits: row.amount_units,
+        paymentStatus: row.payment_status,
+        holdRef: row.hold_ref,
+        ...(row.joined_hold_ref === null ? { holdMissing: true } : { walletMissing: true })
+      }));
+      logV04Diagnostic("order-holds", unmigratedRows.length);
+      return {
+        unmigratedCount: unmigratedRows.length,
+        unmigratedRows
+      };
+    });
+  }
+
   function recoverNonTerminalOrders(recoverInput) {
     return execute(() => {
       const value = assertPlainObject(recoverInput);
@@ -3856,11 +4219,17 @@ export function createSqliteCoinCommerceStore(options = {}) {
           }
         }
       }
-      const recovered = recoverTransaction.immediate({
+      const request = {
         limit: normalizeLimit(value.limit),
         auditCursor: recoveryAuditCursor,
         auditDue: recoveryAuditDue
-      });
+      };
+      const probed = recoveryProbeTransaction(request);
+      if (probed.rows.length === 0) {
+        recoveryAuditDue = false;
+        return emptyRecoveryResult();
+      }
+      const recovered = recoverTransaction.immediate(request);
       recoveryAuditCursor = recovered.nextCursor;
       recoveryAuditDue = recovered.nextAuditDue;
       return recovered.result;
@@ -3880,9 +4249,8 @@ export function createSqliteCoinCommerceStore(options = {}) {
     return token;
   }
 
-  const claimCommandTransaction = db.transaction((leaseMs) => {
-    const occurredAt = readDatabaseUtc(db);
-    const command = db.prepare(`
+  function selectClaimableCommand(occurredAt) {
+    return db.prepare(`
       select c.*
         from platform_coin_commerce_fulfillment_commands c
         join platform_coin_commerce_orders o on o.order_ref = c.order_ref
@@ -3910,6 +4278,22 @@ export function createSqliteCoinCommerceStore(options = {}) {
          c.command_ref
        limit 1
     `).get(occurredAt);
+  }
+
+  // FROZEN cold-start probe (S1B-WIRE-8 literal fence-first): the
+  // claimable-command scan runs in a deferred read transaction, outside
+  // the write transaction, so the fence stays the write transaction's
+  // first statement. Only emptiness is used by the caller; the write
+  // transaction re-selects after the fence.
+  const claimableCommandProbeTransaction = db.transaction(() => {
+    const occurredAt = readDatabaseUtc(db);
+    return selectClaimableCommand(occurredAt) ?? null;
+  });
+
+  const claimCommandTransaction = db.transaction((leaseMs) => {
+    assertCommerceWritable();
+    const occurredAt = readDatabaseUtc(db);
+    const command = selectClaimableCommand(occurredAt);
     if (!command) return null;
     const { order, payload: commandPayload } = validateCommandAndReceipt(command);
     if (!isOrderAuthorityActionable(order, commandPayload)) {
@@ -4013,11 +4397,13 @@ export function createSqliteCoinCommerceStore(options = {}) {
       const fields = new Set(["leaseMs"]);
       assertExactDataFields(value, fields);
       const leaseMs = normalizeInterval(value.leaseMs);
+      if (claimableCommandProbeTransaction() === null) return null;
       return claimCommandTransaction.immediate(leaseMs);
     });
   }
 
   const completeCommandTransaction = db.transaction((request) => {
+    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     const command = db.prepare(`
       select * from platform_coin_commerce_fulfillment_commands
@@ -4092,6 +4478,35 @@ export function createSqliteCoinCommerceStore(options = {}) {
     return { status: "delivered" };
   });
 
+  // Post-commit Ads outbox step for a delivered fulfillment command.
+  // Runs only after completeCommandTransaction has committed; re-reads the
+  // committed delivered state and records the outbox row through the safe
+  // wrapper. Any failure here is measurement-only and must never change
+  // the fulfillment result, so the whole step is failure-swallowing.
+  function enqueueAdsForDeliveredCommand(commandRef) {
+    try {
+      const delivered = db.prepare(`
+        select o.order_ref as order_ref,
+               o.amount_units as amount_units,
+               c.updated_at as delivered_at
+          from platform_coin_commerce_fulfillment_commands c
+          join platform_coin_commerce_orders o
+            on o.order_ref = c.order_ref
+         where c.command_ref = ? and c.status = 'delivered'
+      `).get(commandRef);
+      if (delivered) {
+        safeEnqueueAdsConversion(db, {
+          orderRef: delivered.order_ref,
+          model: "legacy",
+          valueUnits: delivered.amount_units,
+          terminalAt: Date.parse(delivered.delivered_at)
+        });
+      }
+    } catch {
+      // Measurement only.
+    }
+  }
+
   function completeFulfillmentCommand(completeInput) {
     return execute(() => {
       const value = assertPlainObject(completeInput);
@@ -4121,6 +4536,10 @@ export function createSqliteCoinCommerceStore(options = {}) {
       if (result === FULFILLMENT_LEASE_LOST) {
         throw commerceError("commerce_fulfillment_lease_lost");
       }
+      // The transaction has committed and the command is delivered (the
+      // legacy terminal state; captured alone never enqueues). Record the
+      // Ads outbox row now, outside the financial transaction.
+      enqueueAdsForDeliveredCommand(normalizeReference(value.commandRef));
       return result;
     });
   }
@@ -4133,6 +4552,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
   ]);
 
   const failCommandTransaction = db.transaction((request) => {
+    assertCommerceWritable();
     const occurredAt = readDatabaseUtc(db);
     const command = db.prepare(`
       select * from platform_coin_commerce_fulfillment_commands
@@ -4221,7 +4641,10 @@ export function createSqliteCoinCommerceStore(options = {}) {
     });
   }
 
-  const nextWakeTransaction = db.transaction(() => {
+  // Read-only wake-time computation, shared by the fenced transaction and
+  // the FROZEN probe below: every statement is a SELECT
+  // (validateCommandAndReceipt / readOrderHoldInvariant are pure reads).
+  function computeNextWakeAt() {
     const occurredAt = readDatabaseUtc(db);
     const candidates = [];
     for (const command of db.prepare(`
@@ -4311,10 +4734,31 @@ export function createSqliteCoinCommerceStore(options = {}) {
     }
     candidates.sort();
     return candidates[0];
+  }
+
+  const nextWakeTransaction = db.transaction(() => {
+    assertCommerceWritable();
+    return computeNextWakeAt();
   });
 
+  // FROZEN cold-start probe (S1B-WIRE-8 literal fence-first): the same
+  // read-only computation in a deferred read transaction, outside the
+  // fenced transaction. nextWakeAt picks this probe when the writer
+  // phase forbids writes; otherwise the fenced transaction runs exactly
+  // as before. The phase read is the same read-only pattern as the
+  // U-F11 J1 ads-flush gate; a missing authority record (legacy
+  // database) takes the fenced path, which installs authority on first
+  // use, and a malformed record throws here exactly as the fence would.
+  const nextWakeReadTransaction = db.transaction(() => computeNextWakeAt());
+
   function nextWakeAt() {
-    return execute(() => nextWakeTransaction.immediate());
+    return execute(() => {
+      const current = readWriterAuthority(db);
+      if (current && current.phase !== WRITER_PHASES.BWH_ACTIVE) {
+        return nextWakeReadTransaction();
+      }
+      return nextWakeTransaction.immediate();
+    });
   }
 
   function validateStoredCommerceState() {
@@ -4370,6 +4814,7 @@ export function createSqliteCoinCommerceStore(options = {}) {
     listOrders,
     claimDueCaptures,
     captureClaimedOrder,
+    diagnoseDanglingOrderHolds,
     recoverNonTerminalOrders,
     claimNextFulfillmentCommand,
     completeFulfillmentCommand,
@@ -4380,7 +4825,13 @@ export function createSqliteCoinCommerceStore(options = {}) {
   if (JSON.stringify(Reflect.ownKeys(store)) !== JSON.stringify(STORE_METHODS)) {
     throw commerceError("commerce_infrastructure_error");
   }
-  INITIAL_CONFIRMATION_PARTICIPANTS.set(store, { database: db, participant: initialConfirmationParticipant });
+  INITIAL_CONFIRMATION_PARTICIPANTS.set(store, {
+    database: db,
+    participant: initialConfirmationParticipant,
+    flushAdsRecoveryEnqueues,
+    discardAdsRecoveryEnqueues,
+    pendingAdsRecoveryEnqueueCount
+  });
   return store;
 }
 
@@ -4390,4 +4841,23 @@ export function createCoinCommerceInitialConfirmationParticipant(input) {
   const binding = INITIAL_CONFIRMATION_PARTICIPANTS.get(value.store);
   if (!binding || binding.database !== value.database) throw commerceError("invalid_store_contract");
   return binding.participant;
+}
+
+// Post-commit controls for the Ads recovery enqueues queued by the
+// initial-confirmation participant. Exposed as a module-level factory
+// (like the participant itself) rather than as store methods, so the
+// store's pinned public shape does not change: the executor that drives
+// the participant calls flush once its own transaction has committed,
+// and discard when that transaction fails, passing the batch of order
+// references that the transaction queued.
+export function createCoinCommerceAdsRecoveryControls(input) {
+  const value = assertPlainObject(input);
+  assertExactDataFields(value, new Set(["store", "database"]));
+  const binding = INITIAL_CONFIRMATION_PARTICIPANTS.get(value.store);
+  if (!binding || binding.database !== value.database) throw commerceError("invalid_store_contract");
+  return Object.freeze({
+    flushAdsRecoveryEnqueues: binding.flushAdsRecoveryEnqueues,
+    discardAdsRecoveryEnqueues: binding.discardAdsRecoveryEnqueues,
+    pendingAdsRecoveryEnqueueCount: binding.pendingAdsRecoveryEnqueueCount
+  });
 }

@@ -1,0 +1,37 @@
+[Unit]
+Description=FlyLink C1 one-shot cutover runner (%i)
+# One-shot only: no PartOf/BindsTo, no Install section, no timer, no
+# automatic restart. Started manually by Yi or a named operator:
+#   systemctl start flylink-c1-cutover@<run-id>
+# The run-id names the handoff and record files under the protected dir.
+# This unit is NOT installed by the PR that adds it; installation is a
+# separate, authorised deployment step (design §9 checklist).
+#
+# Deployment values marked <...> MUST be filled in at install time from
+# the BWH host and verified there; they are not defaults and must not be
+# guessed. In particular:
+#   - <BWH-SOURCE-DB>: the production BWH source SQLite path.
+#   - <D1-ACCOUNT> / <D1-DATABASE>: the target D1 account and database.
+#   - <SIGNER-PUBKEY-FILE>: the source-signer public key file on BWH.
+#   - LoadCredential source: the host path of the existing `source-signer`
+#     credential, confirmed against the other one-shot services.
+#   - EnvironmentFile: the file that sets CLOUDFLARE_API_TOKEN (read token
+#     only; the value never appears in this unit).
+#   - ReadWritePaths: add the source DB's directory at install if it is
+#     outside the protected dir — the source factory opens the DB
+#     read-write (CREATE TABLE IF NOT EXISTS on c1_scoped_signed_basis).
+
+[Service]
+Type=oneshot
+User=proxy-gateway
+Group=proxy-gateway
+WorkingDirectory=/opt/proxy-gateway-minimal-candidate/current
+ExecStart=/usr/bin/node tools/c1-cutover-runner.mjs run --handoff /opt/proxy-gateway-minimal-candidate/protected/c1-cutover-handoff-%i.json --out /opt/proxy-gateway-minimal-candidate/protected/c1-cutover-run-%i.json --source-db <BWH-SOURCE-DB> --d1-account <D1-ACCOUNT> --d1-database <D1-DATABASE> --signer-public-key-file <SIGNER-PUBKEY-FILE> --yes
+LoadCredential=source-signer:<HOST-CREDENTIAL-SOURCE>
+EnvironmentFile=/etc/flylink/c1/cutover.env
+Restart=no
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/proxy-gateway-minimal-candidate/protected

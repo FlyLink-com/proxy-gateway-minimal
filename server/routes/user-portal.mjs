@@ -1,6 +1,9 @@
 import { readReferralCookie } from './portal-referral.mjs';
 import { Router } from "express";
+import { isIP } from "node:net";
 import { types as utilTypes } from "node:util";
+import { ipKeyGenerator, rateLimit } from "express-rate-limit";
+import { normalizeRateLimitSourceIp, resolveClientIp } from "../services/ip-address.mjs";
 import { createPortalBrowserSessionTransport } from "../services/platform/portal-browser-session-transport.mjs";
 import { snapshotPortalCurrentResourceService } from "../services/platform/portal-current-resource.mjs";
 import {
@@ -9,6 +12,15 @@ import {
 import {
   snapshotWalletFirstCurrentResourceSetupDelivery
 } from "../services/platform/wallet-first-current-resource-setup-delivery.mjs";
+
+// B2-b P2: attempt limiting for the authority session entry. Thresholds reuse
+// the established admin-auth values (ADMIN_AUTH_ATTEMPT_* in
+// server/routes/admin-auth.mjs) — the admin-auth established values, not
+// numbers invented for this route.
+const PORTAL_AUTHORITY_ATTEMPT_WINDOW_MS = 60_000;
+const PORTAL_AUTHORITY_ATTEMPT_MAX = 10;
+const PORTAL_AUTHORITY_IPV6_SUBNET = 56;
+const PORTAL_AUTHORITY_SOURCE_IP = Symbol("portalAuthoritySourceIp");
 
 function sendPortalError(res, error) {
   if (["subscription_link_reset_conflict", "subscription_link_reset_state_changed"].includes(error.code)) {
@@ -50,8 +62,16 @@ function sendPortalError(res, error) {
     res.status(503).json({ error: "email_verification_unavailable" });
     return;
   }
+  if (error.code === "identity_authority_unavailable") {
+    res.status(503).json({ error: "identity_authority_unavailable" });
+    return;
+  }
   if (error.code === "email_verification_rate_limited") {
     res.status(429).json({ error: "email_verification_rate_limited" });
+    return;
+  }
+  if (error.code === "registration_disabled") {
+    res.status(403).json({ error: "registration_disabled" });
     return;
   }
   if (error.code === "registration_rate_limited") {
@@ -102,6 +122,16 @@ function sendPortalError(res, error) {
     res.status(400).json({ error: "validation_error" });
     return;
   }
+  if (error.code === "ads_consent_invalid") {
+    // Preserve the established Portal response contract rather than
+    // returning an internal consent-store validation code to clients.
+    res.status(400).json({ error: "validation_error" });
+    return;
+  }
+  if (error.code === "ads_consent_unavailable") {
+    res.status(503).json({ error: "ads_consent_unavailable" });
+    return;
+  }
   if (error.code === "not_found") {
     res.status(404).json({ error: "not_found" });
     return;
@@ -109,13 +139,60 @@ function sendPortalError(res, error) {
   res.status(500).json({ error: "internal_error" });
 }
 
+// Attempt limits for the Portal authorization routes, copied from the
+// established Admin values in server/routes/admin-auth.mjs (60_000 ms window,
+// 10 attempts, IPv6 /56). The numbers are owned by the Issue #854 owner
+// decision; do not tune them here.
+const PORTAL_AUTH_ATTEMPT_WINDOW_MS = 60_000;
+const PORTAL_AUTH_ATTEMPT_MAX = 10;
+const PORTAL_AUTH_IPV6_SUBNET = 56;
+const PORTAL_AUTH_SOURCE_IP = Symbol("portalAuthSourceIp");
+
+// Source-IP canonicalization for the limiters uses the shared helper
+// normalizeRateLimitSourceIp (server/services/ip-address.mjs); its logic is
+// identical to the local copy #885 carried here, so the copy is removed and
+// both the Portal and authority limiters share one helper.
 export function userPortalRoutes(state, options = {}) {
   const router = Router();
   const auth = options.userPortalAuth || state.platform?.userPortalAuth;
+  const resolveClientIpFn = options.resolveClientIpFn || resolveClientIp;
+  const requireSourceIp = (req, res, next) => {
+    let sourceIp;
+    try {
+      sourceIp = normalizeRateLimitSourceIp(resolveClientIpFn(req));
+    } catch {
+      sourceIp = "";
+    }
+    if (!isIP(sourceIp)) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    req[PORTAL_AUTH_SOURCE_IP] = sourceIp;
+    req[PORTAL_AUTHORITY_SOURCE_IP] = sourceIp;
+    next();
+  };
+  const createAttemptRateLimit = () => rateLimit({
+    windowMs: PORTAL_AUTH_ATTEMPT_WINDOW_MS,
+    limit: PORTAL_AUTH_ATTEMPT_MAX,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    // Only the validated application resolver establishes the source address.
+    // Express trust-proxy settings and untrusted XFF never select this key.
+    keyGenerator: (req) => ipKeyGenerator(req[PORTAL_AUTH_SOURCE_IP], PORTAL_AUTH_IPV6_SUBNET),
+    message: { error: "Too Many Requests" }
+  });
+  const secondFactorAttemptRateLimit = createAttemptRateLimit();
+  const totpEnrollmentAttemptRateLimit = createAttemptRateLimit();
+  const totpEnrollmentConfirmAttemptRateLimit = createAttemptRateLimit();
+  const entryEnrollAttemptRateLimit = createAttemptRateLimit();
+  const sessionAttemptRateLimit = createAttemptRateLimit();
+  const adsConsentStore = options.adsConsentStore || state.platform?.adsConsentStore;
   const browserSessions = options.browserSessions || createPortalBrowserSessionTransport({auth});
   router.use(browserSessions.middleware);
   const accessRequests = options.portalAccessRequests || state.platform?.portalAccessRequests;
   const registrations = options.portalRegistrations || state.platform?.portalRegistrations;
+  const portalRegistrationDisabled = options.portalRegistrationDisabled
+    ?? (state.platform?.portalRegistrationDisabled === true);
   const registrationEmailVerifications = options.portalRegistrationEmailVerifications
     || state.platform?.portalRegistrationEmailVerifications;
   const supportRequests = options.portalSupportRequests || state.platform?.portalSupportRequests;
@@ -125,6 +202,17 @@ export function userPortalRoutes(state, options = {}) {
   const currentResourceSetupDelivery = options.walletFirstCurrentResourceSetupDelivery
     || state.platform?.walletFirstCurrentResourceSetupDelivery;
   const currentResourceService = options.portalCurrentResourceService || state.platform?.portalCurrentResourceService;
+  const createAuthorityAttemptRateLimit = () => rateLimit({
+    windowMs: PORTAL_AUTHORITY_ATTEMPT_WINDOW_MS,
+    limit: PORTAL_AUTHORITY_ATTEMPT_MAX,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    // Only the validated application resolver establishes the source address.
+    // Express trust-proxy settings and untrusted XFF never select this key.
+    keyGenerator: (req) => ipKeyGenerator(req[PORTAL_AUTHORITY_SOURCE_IP], PORTAL_AUTHORITY_IPV6_SUBNET),
+    message: { error: "Too Many Requests" }
+  });
+  const authorityAttemptRateLimit = createAuthorityAttemptRateLimit();
   const resourceReader = () => currentResourceService
     ? snapshotPortalCurrentResourceService(currentResourceService)
     : snapshotWalletFirstCurrentResourceProjection(currentResourceProjection);
@@ -254,6 +342,22 @@ export function userPortalRoutes(state, options = {}) {
     };
   }
 
+  // Like requirePortalSession, but returns null instead of throwing when
+  // no portal session can be resolved. Only for routes that do not
+  // require a session (see POST /api/portal/support-requests below).
+  // Only session-resolution failures (invalid_session) degrade to
+  // anonymous; configuration and programming errors (e.g. validation_error
+  // when the auth service is not configured) still throw, so a missing
+  // auth service is never silently treated as an anonymous submission.
+  function optionalPortalSession(req) {
+    try {
+      return requirePortalSession(req);
+    } catch (error) {
+      if (error?.code === "invalid_session") return null;
+      throw error;
+    }
+  }
+
   router.get("/api/portal/browser-session", (req, res) => {
     try {
       if (!browserSessions) { res.status(503).json({error:"portal_browser_unavailable"}); return; }
@@ -312,17 +416,103 @@ export function userPortalRoutes(state, options = {}) {
     }
   });
 
-  router.post("/api/portal/password/second-factor", (req, res) => {
+  // B2-b (path A, B-A2): authority-first login. Accepts an authority
+  // Access Token only — never a plain password. Additive and config-gated:
+  // without an authority verifier the service answers
+  // identity_authority_unavailable (503); the password entry above is
+  // untouched until the Q4 transition decision. The full Authorization
+  // Code + PKCE browser flow (redirect/callback) is a separate step that
+  // needs a tenant; this route accepts a token the caller already holds.
+  // Attempt-limited like the admin-auth login entries (P2, CodeQL #100):
+  // every call does RS256 verification, so the entry is throttled per
+  // verified source IP before any token work happens.
+  router.post("/api/portal/authority/session", requireSourceIp, authorityAttemptRateLimit, async (req, res) => {
+    try {
+      requireAuthService();
+      verifyHumanChallenge(req, "portal_login", { required: true });
+      if (typeof auth.verifyAuthorityLoginAndMaybeChallenge !== "function") {
+        const error = new Error("identity authority login is not configured");
+        error.code = "validation_error";
+        throw error;
+      }
+      const result = await auth.verifyAuthorityLoginAndMaybeChallenge({
+        accessToken: req.body?.accessToken,
+        rememberMe: req.body?.rememberMe ?? false,
+        requestContext: requestContext(req)
+      });
+      if (result.session) {
+        res.json({ session: completedSession(req, res, result.session, result.rememberMe === true) });
+        return;
+      }
+      if (result.result?.status === "second_factor_required") {
+        res.status(202).json({ challenge: result.result });
+        return;
+      }
+      res.json(result);
+    } catch (error) {
+      sendPortalError(res, error);
+    }
+  });
+
+  router.post("/api/portal/password/second-factor", requireSourceIp, secondFactorAttemptRateLimit, async (req, res) => {
     try {
       requireAuthService();
       const factor = req.body?.factor === "authenticator" ? "totp" : req.body?.factor;
-      const result = auth.completeSecondFactor({
+      const result = await auth.completeSecondFactor({
         challengeRef: req.body?.challengeRef,
         factor,
         code: req.body?.code ?? req.body?.totpCode,
         passkeyProof: req.body?.passkeyProof
       });
       res.json({ session: completedSession(req, res, result.session, result.rememberMe === true) });
+    } catch (error) {
+      sendPortalError(res, error);
+    }
+  });
+
+  router.get("/api/portal/ads-consent", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.set("Referrer-Policy", "no-referrer");
+    try {
+      const session = requirePortalSession(req);
+      requireNoQuery(req);
+      if (!adsConsentStore || typeof adsConsentStore.getConsent !== "function") {
+        res.status(503).json({ error: "ads_consent_unavailable" });
+        return;
+      }
+      res.json({
+        consent: adsConsentStore.getConsent({ accountRef: session.accountId })
+      });
+    } catch (error) {
+      sendPortalError(res, error);
+    }
+  });
+
+  router.post("/api/portal/ads-consent", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.set("Referrer-Policy", "no-referrer");
+    try {
+      const session = requirePortalSession(req);
+      requireNoQuery(req);
+      const body = requireExactBody(req, ["adUserData"]);
+      if (typeof body.adUserData !== "boolean") {
+        const error = new Error("adUserData must be a boolean");
+        error.code = "ads_consent_invalid";
+        throw error;
+      }
+      if (!adsConsentStore || typeof adsConsentStore.recordConsent !== "function") {
+        res.status(503).json({ error: "ads_consent_unavailable" });
+        return;
+      }
+      const consent = adsConsentStore.recordConsent({
+        accountRef: session.accountId,
+        adUserData: body.adUserData
+      });
+      if (!consent) {
+        res.status(503).json({ error: "ads_consent_unavailable" });
+        return;
+      }
+      res.json({ consent });
     } catch (error) {
       sendPortalError(res, error);
     }
@@ -339,10 +529,10 @@ export function userPortalRoutes(state, options = {}) {
     }
   });
 
-  router.post("/api/portal/security/totp/enrollment", (req, res) => {
+  router.post("/api/portal/security/totp/enrollment", requireSourceIp, totpEnrollmentAttemptRateLimit, async (req, res) => {
     try {
       requireAuthService();
-      res.status(201).json(auth.startTotpEnrollment({
+      res.status(201).json(await auth.startTotpEnrollment({
         sessionRef: requirePortalSession(req).sessionRef
       }));
     } catch (error) {
@@ -350,10 +540,10 @@ export function userPortalRoutes(state, options = {}) {
     }
   });
 
-  router.post("/api/portal/security/totp/enrollment/confirm", (req, res) => {
+  router.post("/api/portal/security/totp/enrollment/confirm", requireSourceIp, totpEnrollmentConfirmAttemptRateLimit, async (req, res) => {
     try {
       requireAuthService();
-      res.json(auth.confirmTotpEnrollment({
+      res.json(await auth.confirmTotpEnrollment({
         sessionRef: requirePortalSession(req).sessionRef,
         enrollmentRef: req.body?.enrollmentRef,
         code: req.body?.code
@@ -363,11 +553,11 @@ export function userPortalRoutes(state, options = {}) {
     }
   });
 
-  router.post("/api/portal/entry/enroll", (req, res) => {
+  router.post("/api/portal/entry/enroll", requireSourceIp, entryEnrollAttemptRateLimit, async (req, res) => {
     try {
       requireAuthService();
       verifyHumanChallenge(req);
-      const enrollment = auth.enrollTotpCredential({
+      const enrollment = await auth.enrollTotpCredential({
         entryToken: req.body?.entryToken,
         encryptedTotpSecret: req.body?.encryptedTotpSecret
       });
@@ -379,6 +569,11 @@ export function userPortalRoutes(state, options = {}) {
 
   router.post("/api/portal/registration/email-verification", async (req, res) => {
     try {
+      if (portalRegistrationDisabled) {
+        const error = new Error("registration is disabled");
+        error.code = "registration_disabled";
+        throw error;
+      }
       if (
         !registrationEmailVerifications
         || typeof registrationEmailVerifications.issueVerification !== "function"
@@ -400,6 +595,11 @@ export function userPortalRoutes(state, options = {}) {
 
   router.post("/api/portal/registration", (req, res) => {
     try {
+      if (portalRegistrationDisabled) {
+        const error = new Error("registration is disabled");
+        error.code = "registration_disabled";
+        throw error;
+      }
       if (!registrations || typeof registrations.submitRegistration !== "function") {
         const error = new Error("portal registration service is not configured");
         error.code = "validation_error";
@@ -431,11 +631,11 @@ export function userPortalRoutes(state, options = {}) {
     }
   });
 
-  router.post("/api/portal/session", (req, res) => {
+  router.post("/api/portal/session", requireSourceIp, sessionAttemptRateLimit, async (req, res) => {
     try {
       requireAuthService();
       verifyHumanChallenge(req);
-      const session = auth.verifyTotpAndCreateSession({
+      const session = await auth.verifyTotpAndCreateSession({
         accountId: req.body?.accountId,
         code: req.body?.code
       });
@@ -626,8 +826,18 @@ export function userPortalRoutes(state, options = {}) {
         error.code = "validation_error";
         throw error;
       }
+      // B2-6 P2-2: when a portal session exists, bind the request to the
+      // session account id, so a masked display value sent back by the
+      // client can never become the persisted owner ref (same rule as
+      // sessionScopedBody). This route does not require a session, so
+      // without one the submitted portalUserRef is kept as-is; that
+      // residual is a client-supplied display label, not an account link.
+      const session = optionalPortalSession(req);
+      const body = session
+        ? { ...(req.body ?? {}), portalUserRef: session.accountId }
+        : (req.body ?? {});
       res.status(201).json({
-        request: supportRequests.submitRequest(req.body ?? {})
+        request: supportRequests.submitRequest(body)
       });
     } catch (error) {
       sendPortalError(res, error);

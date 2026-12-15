@@ -4,7 +4,7 @@ import { parse } from "yaml";
 import {
   DISTRIBUTION_CLIENT_ROUTING,
   rotateSubscriptionDistributionServers
-} from "../services/subscription-distribution-routing.mjs";
+} from "../../shared/domain/subscription/subscription-distribution-routing.mjs";
 import {
   generateClashSubscription,
   generateClashProviderSubscription,

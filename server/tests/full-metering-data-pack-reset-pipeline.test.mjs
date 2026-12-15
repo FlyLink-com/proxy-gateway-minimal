@@ -10,7 +10,7 @@ import { FULL_METERING_CHANNELS, runFullMeteringCollection } from "../../scripts
 import { createFullMeteringSourceDriver, fullMeteringRuntimeFingerprint } from "../../scripts/lib/full-metering-source-driver.mjs";
 import { createFullMeteringSampleWriter } from "../../scripts/lib/full-metering-sample-writer.mjs";
 import { fullMeteringDigest, readFullMeteringJournal } from "../../scripts/lib/full-metering-journal.mjs";
-import { createFileBackedEdgeCredentialMaterialStore } from "../services/edge/credential-material-store.mjs";
+import { createFileBackedEdgeCredentialMaterialStore } from "../../shared/edge-node/credential-material-store.mjs";
 import { createDataPlaneDesiredStateNotifier } from "../services/edge/data-plane-desired-state-notifier.mjs";
 import { createCoinCommerceDataPackCredentialReset } from "../services/platform/coin-commerce-data-pack-credential-reset.mjs";
 

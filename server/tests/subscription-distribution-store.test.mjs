@@ -8,7 +8,7 @@ import { createSqliteSubscriptionDistributionStore } from "../services/platform/
 import { applySubscriptionDistributionMigrations, REQUIRED_SUBSCRIPTION_DISTRIBUTION_MIGRATION_ID, REQUIRED_SUBSCRIPTION_DISTRIBUTION_DDL_CHECKSUM } from "../services/platform/subscription-distribution-migrations.mjs";
 import { applyThirdPartySubscriptionMigrations, REQUIRED_THIRD_PARTY_SUBSCRIPTION_MIGRATION_ID, REQUIRED_THIRD_PARTY_SUBSCRIPTION_DDL_CHECKSUM } from "../services/platform/third-party-subscription-migrations.mjs";
 import { createSqliteThirdPartySubscriptionStore } from "../services/platform/third-party-subscription-store.mjs";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 
 const NOW = new Date("2026-10-19T00:00:00.000Z");
 const TIERS = ["monthly_basic", "monthly_plus", "yearly"];

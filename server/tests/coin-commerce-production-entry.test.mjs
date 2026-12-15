@@ -34,7 +34,7 @@ import {
 } from "../services/platform/coin-commerce-migrations.mjs";
 import {
   COIN_COMMERCE_PRODUCTION_OFFERS
-} from "../services/platform/coin-commerce-production-catalog.mjs";
+} from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import {
   applyCoinWalletMigrations,
   COIN_WALLET_MIGRATIONS,
@@ -155,6 +155,7 @@ function productionRuntimeOptions(
       CONSOLE_TOKEN: "secret",
       CONSOLE_PORT: String(consolePort),
       USER_PORTAL_ROUTES_ENABLED: "true",
+      PORTAL_TOTP_AES_KEYRING_JSON: "{\"activeKeyId\":\"portal-totp-aes-2026-01\",\"keys\":{\"portal-totp-aes-2026-01\":\"FVILbmjdQDbe5cq59trYrcIYWtt3PuESqwS9fv9xiOM\"},\"readKeyIds\":[\"portal-totp-aes-2026-01\"]}",
       COINS_WALLET_ENABLED: "true",
       COINS_COMMERCE_ENABLED: "true",
       COINS_COMMERCE_CANARY_ACCOUNT_HASHES: canaryAccountHashes
@@ -200,6 +201,7 @@ test("production entry rejects a Proxy that hides and then injects state", async
       CONSOLE_TOKEN: "secret",
       CONSOLE_PORT: String(consolePort),
       USER_PORTAL_ROUTES_ENABLED: "true",
+      PORTAL_TOTP_AES_KEYRING_JSON: "{\"activeKeyId\":\"portal-totp-aes-2026-01\",\"keys\":{\"portal-totp-aes-2026-01\":\"FVILbmjdQDbe5cq59trYrcIYWtt3PuESqwS9fv9xiOM\"},\"readKeyIds\":[\"portal-totp-aes-2026-01\"]}",
       COINS_WALLET_ENABLED: "false",
       COINS_COMMERCE_ENABLED: "false"
     },

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { Router } from "express";
+import { rateLimit } from "express-rate-limit";
 import { buildChannelLabTargetDecision } from "../services/channel-lab-target-decision.mjs";
 import { buildChannelRuntimeExecutionHandoff } from "../services/channel-runtime-execution-handoff.mjs";
 import { buildChannelRuntimeEvidenceBridge } from "../services/channel-runtime-evidence-bridge.mjs";
@@ -14,8 +15,12 @@ import { buildChannelSystemDecisionFlow } from "../services/channel-system-decis
 import { buildCleanEdgeReadinessSummary } from "../services/clean-edge-readiness-summary.mjs";
 import { createCleanStartControlPlanePackage } from "../services/platform/clean-start-control-plane.mjs";
 import { createPlatformControlSummary } from "../services/platform/control-plane-contract.mjs";
+import { isMaskedEmailDisplay, maskEmail, maskEmailOrKeep } from "../services/platform/email-masking.mjs";
 import { buildProvisioningFormPackage } from "../services/platform/provisioning-form.mjs";
 import { createPartnerAttributionAdminReport } from "../services/platform/partner-attribution-admin-report.mjs";
+import { createPortalWriteProxyHandler } from "./portal-write-proxy.mjs";
+import { createPortalReadProxyHandler } from "./portal-read-proxy.mjs";
+import { requireAdminCapability } from "../middleware/admin-authorization.mjs";
 import { trafficLimitBytesForPlan } from "../services/platform/subscription-package-policy.mjs";
 import { previewSubscriptionIssuance, planSubscriptionIssuance } from "../services/platform/subscription-issuance.mjs";
 import { buildSubscriptionUsageMonitor } from "../services/platform/subscription-usage-monitor.mjs";
@@ -103,13 +108,26 @@ function summaryMatchesSearch(summary, context) {
   if (!context.text) {
     return true;
   }
-  return [
+  if ([
     summary.id,
     summary.email,
     summary.displayName,
     summary.organization,
     summary.status
-  ].some((value) => optionalAdminText(value).toLowerCase().includes(context.text));
+  ].some((value) => optionalAdminText(value).toLowerCase().includes(context.text))) {
+    return true;
+  }
+  // A full-email search still finds the account after masking: the stored
+  // summaries carry the masked email, so compare against the masked form of
+  // the searched email instead of the raw text. The digest match in
+  // summaryForControlStoreAccount is what authorizes the hit; this check
+  // only keeps the hit visible through the text filter.
+  if (context.email) {
+    const maskedEmail = maskEmail(context.email);
+    return [summary.email, summary.displayName]
+      .some((value) => optionalAdminText(value).toLowerCase() === maskedEmail);
+  }
+  return false;
 }
 
 function finiteNumber(value) {
@@ -305,11 +323,19 @@ function summaryForControlStoreAccount(controlStore, account, now, { search } = 
   const matchedLoginRef = metadataDigestMatchesEmailSearch(metadata, search) ? search.email : "";
   const loginRef = optionalAdminText(metadata.loginRef) || matchedLoginRef;
   const displayRef = optionalAdminText(metadata.displayRef);
-  const displayName = displayRef
+  // Display only: the admin list shows masked emails. A digest search hit
+  // echoes the searched email masked, never raw. A display label that is not
+  // an email (user-managed label, account id) passes through unchanged.
+  // B2-a: prefer the masked display value written at registration when it
+  // passes the masked-shape check; otherwise fall back to the legacy chain
+  // (which masks the raw display/login reference at display time).
+  const storedMaskedDisplay = optionalAdminText(metadata.displayEmailMasked);
+  const maskedDisplay = isMaskedEmailDisplay(storedMaskedDisplay) ? storedMaskedDisplay : null;
+  const displayName = maskedDisplay || maskEmailOrKeep(displayRef
     || optionalAdminText(metadata.displayName)
     || loginRef
     || optionalAdminText(account.ownerRef)
-    || account.id;
+    || account.id);
 
   return {
     id: account.id,
@@ -317,7 +343,7 @@ function summaryForControlStoreAccount(controlStore, account, now, { search } = 
     leadId: optionalAdminText(metadata.leadId) || null,
     status: account.status,
     organization: optionalAdminText(metadata.organization) || null,
-    email: loginRef || null,
+    email: maskedDisplay || (loginRef ? maskEmail(loginRef) : null),
     displayName,
     entitlementCount: entitlements.length,
     usableEntitlementCount: entitlements.filter((entitlement) => entitlement.usable).length,
@@ -457,8 +483,98 @@ function cleanEdgeReadinessSummaryValidationError() {
   return error;
 }
 
-export function adminPlatformRoutes(state) {
+export function adminPlatformRoutes(state, options = {}) {
   const router = Router();
+  // Support Center Admin relay (FL-SUPPORT-CENTER-002, B-05): the
+  // Admin frontend calls BWH same-origin /api/admin/platform/support/*;
+  // these routes only gate on the six ruling capabilities and delegate
+  // to the portal read/write proxies, which forward to the relay and
+  // on to Worker /v1/admin/support/tickets/*. BFF only forwards — it
+  // does not convert identity, grant roles, or store tickets; the
+  // Worker re-checks capabilities. Error bodies pass through
+  // unchanged (no bareError rewrite, no 409/429 downgrade).
+  const portalProxyEnv = options.portalProxyEnv ?? process.env;
+  const portalProxyFetch = options.portalProxyFetch ?? fetch;
+  const supportWriteProxy = createPortalWriteProxyHandler({
+    env: portalProxyEnv,
+    fetchImpl: portalProxyFetch,
+  });
+  const supportReadProxy = createPortalReadProxyHandler({
+    env: portalProxyEnv,
+    fetchImpl: portalProxyFetch,
+  });
+  // The support relay routes are capability-gated AND rate-limited
+  // (30/min, matching the repo's sub rate-limit default): without
+  // this CodeQL flags js/missing-rate-limiting, and a bare capability
+  // gate does not blunt a flood of relayed writes. The Worker
+  // re-checks capabilities and applies its own per-account/IP
+  // limits downstream; this limiter protects the BFF itself.
+  const supportRelayRateLimit = rateLimit({
+    windowMs: 60_000,
+    limit: 30,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    message: { error: "Too Many Requests" },
+  });
+  function supportRelay(req, res, proxy, originPrefix) {
+    // Forward the original Cognito Admin Bearer the gateway verified
+    // (req.adminCognitoAuthorization), never req.headers.authorization:
+    // by this point the gateway has replaced that header with the BWH
+    // console token, which the Worker cannot verify against the Admin
+    // pool / cognito-admin binding. A cookie-only session has no
+    // Cognito Bearer to forward, so it fails closed here instead of
+    // relaying a token the Worker must reject.
+    const cognitoAuthorization = req.adminCognitoAuthorization;
+    if (typeof cognitoAuthorization !== "string"
+        || !/^Bearer [A-Za-z0-9._-]+$/.test(cognitoAuthorization)) {
+      res.status(401).json({ error: "admin_cognito_bearer_required" });
+      return undefined;
+    }
+    const targetPath = req.path.replace(
+      /^\/api\/admin\/platform\/support\//,
+      `${originPrefix}/admin/support/`,
+    );
+    const query = req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : "";
+    const headers = { ...(req.headers ?? {}), authorization: cognitoAuthorization };
+    delete headers.cookie;
+    const proxyReq = {
+      url: originPrefix.startsWith("/api/write") ? targetPath : `${targetPath}${query}`,
+      method: req.method,
+      headers,
+      body: req.body ?? {},
+    };
+    return proxy(proxyReq, res);
+  }
+  function requireSupportMessageCapability(req, res, next) {
+    const capability = req.body?.visibility === "internal"
+      ? "support.internal_notes.write"
+      : "support.tickets.reply";
+    return requireAdminCapability(capability)(req, res, next);
+  }
+  router.get("/api/admin/platform/support/tickets",
+    supportRelayRateLimit,
+    requireAdminCapability("support.tickets.read"),
+    (req, res) => supportRelay(req, res, supportReadProxy, "/api/read/v1"));
+  router.get("/api/admin/platform/support/tickets/:ticketId",
+    supportRelayRateLimit,
+    requireAdminCapability("support.tickets.read"),
+    (req, res) => supportRelay(req, res, supportReadProxy, "/api/read/v1"));
+  router.get("/api/admin/platform/support/tickets/:ticketId/events",
+    supportRelayRateLimit,
+    requireAdminCapability("support.tickets.read"),
+    (req, res) => supportRelay(req, res, supportReadProxy, "/api/read/v1"));
+  router.patch("/api/admin/platform/support/tickets/:ticketId/assignment",
+    supportRelayRateLimit,
+    requireAdminCapability("support.tickets.assign"),
+    (req, res) => supportRelay(req, res, supportWriteProxy, "/api/write/v1"));
+  router.post("/api/admin/platform/support/tickets/:ticketId/messages",
+    supportRelayRateLimit,
+    requireSupportMessageCapability,
+    (req, res) => supportRelay(req, res, supportWriteProxy, "/api/write/v1"));
+  router.post("/api/admin/platform/support/tickets/:ticketId/status",
+    supportRelayRateLimit,
+    requireAdminCapability("support.tickets.status.write"),
+    (req, res) => supportRelay(req, res, supportWriteProxy, "/api/write/v1"));
   const leadQueue = state.platform?.leadQueue;
   const accountShell = state.platform?.accountShell;
   const accessShell = state.platform?.accessShell;

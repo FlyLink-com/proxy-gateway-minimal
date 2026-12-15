@@ -1,0 +1,8 @@
+{
+  "cutoff": "2026-11-27T00:00:00.000Z",
+  "cutoff_evidence": {
+    "kind": "snapshot",
+    "snapshot_id": "s2s-d1-freeze-20261127-r1"
+  },
+  "tables": []
+}

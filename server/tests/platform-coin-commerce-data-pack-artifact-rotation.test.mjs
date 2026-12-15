@@ -11,7 +11,7 @@ import { createCoinCommerceDataPackOrderDelivery } from "../services/platform/co
 import { createCoinCommerceDataPackArtifactRotation } from "../services/platform/coin-commerce-data-pack-artifact-rotation.mjs";
 import { createCoinCommerceDataPackCredentialReset } from "../services/platform/coin-commerce-data-pack-credential-reset.mjs";
 import { syntheticMeteringContinuation } from "./platform-coin-commerce-data-pack-metering-reset.fixture.mjs";
-import { createFileBackedEdgeCredentialMaterialStore } from "../services/edge/credential-material-store.mjs";
+import { createFileBackedEdgeCredentialMaterialStore } from "../../shared/edge-node/credential-material-store.mjs";
 import { createDataPlaneDesiredStateNotifier } from "../services/edge/data-plane-desired-state-notifier.mjs";
 import { createSubscriptionCore } from "../services/subscriptions/core.mjs";
 import { createSqliteSubscriptionStore } from "../services/subscriptions/repository.mjs";

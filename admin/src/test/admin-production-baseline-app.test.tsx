@@ -94,7 +94,7 @@ describe("admin production baseline App isolation", () => {
     });
     expect(await screen.findByLabelText("密码")).not.toBeNull();
     expect(loadAdminSession).not.toHaveBeenCalled();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
     expect(screen.queryByRole("heading", { name: "Connect Admin API" })).toBeNull();
     expect(screen.queryByLabelText("Admin production baseline preview status")).toBeNull();
   });
@@ -112,6 +112,6 @@ describe("admin production baseline App isolation", () => {
     expect(screen.queryByLabelText("Admin production baseline preview status")).toBeNull();
     expect(screen.queryByRole("heading", { name: "Connect Admin API" })).toBeNull();
     expect(loadAdminSession).not.toHaveBeenCalled();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

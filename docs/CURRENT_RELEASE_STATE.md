@@ -6,21 +6,90 @@ document_metadata:
   lifecycle: active
   authority_scope: current_release_state
   superseded_by: null
-  last_verified_at: 2026-10-12
+  last_verified_at: 2026-12-10
   production_authority: false
 ```
 
 > Status:
 > - Type: Dated documented source, validation and deployment snapshot
-> - Git source cutoff: `master@483f535ee6d90fe222b866591ade19a7776b1d47`,
->   observed 2026-10-11 UTC; not a permanent current-head claim
+> - Git source cutoff: `master@eadefd98357a6bb616c5dd54c984ec265695acad`,
+>   observed 2026-10-23 UTC; not a permanent current-head claim
 > - Latest deployment records read: #764 reset/collector, preserved #767
->   containment and #769 desktop Portal, layered on the earlier BWH composition
+>   containment and #769 desktop Portal, layered on the earlier BWH composition,
+>   plus the 2026-10-12 metering closeout (#773-#778) and the later merged
+>   deploy notes for #785/#786: the #786 note, preserved in
+>   docs/DATA_PACK_RELEASE_READINESS_2026_10_15.md, records the BWH
+>   application `control-plane-pr786-c7b094592662-mixed` layered on the
+>   #785 three-module overlay. Those notes are recorded deployment
+>   evidence, not a fresh host read
 > - Source, build, deployment and runtime identities are distinct; the BWH
 >   application is a documented composition, not the current whole `master`
 > - This reconciliation read GitHub records only. No provider, host, account,
 >   database or live runtime readback was performed
 > - Execution authority: None
+
+## Current Production State (2026-12-10)
+
+Risk C documentation update recording the production state reported and
+verified through 2026-12-10. This section supersedes the top-level status
+below; the dated snapshots that follow retain their original cutoffs and
+are not refreshed or promoted by it. Execution authority: none.
+
+- Source cutoff: `master@9e033a4a` (#1071, Admin frontend API origin at
+  Worker relay), observed 2026-12-10.
+- Frontends: company site, mobile, web, portal, sub, and Admin are all
+  hosted on Vercel and no longer pass through BWH.
+- Backend: Cloudflare Worker + D1 is the production control plane,
+  including the Admin backend (routes merged in #1069, deployed with
+  migration 0014 and the Admin write switch bound; Admin frontend
+  switched to the Worker relay in #1071).
+- BWH remains only as a child node plus a few legacy endpoints; it no
+  longer serves Admin API or formal frontend traffic.
+- Metering: the Agent reports metering to Worker/D1 every 60 seconds;
+  BWH local metering writes have stopped.
+- Checkout: purchase-status popup removed (mobile #42, main #1070);
+  new-account quoting fixed (#1066). Monthly-card-after-annual-card
+  queueing is in progress in a separate checkout, not yet merged or
+  deployed, and must not be described as live.
+
+## Source Reconciliation (2026-10-23)
+
+Risk C documentation reconciliation from native GitHub records read
+2026-10-23 UTC. This scoped update supersedes the earlier top-level source
+status only; the dated deployment and runtime facts below retain their
+original cutoffs and are not refreshed or promoted by it. No provider, host,
+account, database or live runtime readback was performed by this task; the
+deployment records it carries forward, including the #785/#786 deploy
+notes, are repository records, not new readback. Execution authority: none.
+
+- Source cutoff is now `master@eadefd98357a6bb616c5dd54c984ec265695acad`
+  (merge of #799, 2026-10-22). 28 PRs merged between the 2026-10-11 source
+  cutoff (`483f535`) and this cutoff, including the prior reconciliation
+  line itself: #765 (the 2026-10-11 source-and-deployment reconciliation),
+  #766 (CI: Draft PRs skip automatic validation; compile only after prerequisite checks pass) and
+  #772 (monthly card plan switch for renewal / upgrade / downgrade, default-off).
+- Third-party subscription distribution landed as source: #762 distribution
+  stages and #771 restricted inline YAML import (2026-10-13), the #779-#784
+  and #788 Admin third-party node workspace series, and #785/#786 admission
+  of evidenced legacy subscribers.
+- #753 independent lifetime data packs merged 2026-10-15, still default-off.
+  The Admin usage-ledger line landed as #789 with follow-up fixes #790,
+  #791, #792 and #794 (2026-10-18 - 2026-10-19). Distribution routing and
+  BWH supply control landed as #796 (2026-10-19). #799 added the
+  default-off Admin user commerce console and API (2026-10-22).
+- Issue #795 is closed in the native tracker as of this read (closed
+  2026-10-22). That closure is a tracker state, not production evidence:
+  the #796/#798 PR records state the production cutover was not executed
+  by those PRs, and this reconciliation does not widen the closure into a
+  deployment or runtime claim.
+- Open native surface at this read: 18 open issues and six open Draft PRs -
+  #798 (BWH shared-bandwidth policy), #797 (protocol traffic rating),
+  #793 (Admin ledger row-budget probe), #787 (US residential relay pack,
+  default-off), #770 (sessionless public offer catalog) and #755 (rotating
+  native session renewal). Each Draft body states its own gate; none is
+  approved for Ready, merge or deployment by this reconciliation.
+- #768 remains open for real-account browser confirmation of the reset
+  display fix, unchanged from the 2026-10-11 reconciliation.
 
 ## Scoped Metering Closeout (2026-10-12)
 
@@ -316,7 +385,7 @@ promoter. 2026-09-14 workflow and variable readback:
 | `control-plane-dependency-artifact.yml` | `master` push and pull_request still run the Linux dependency-artifact job | Short-lived build evidence, not a promotion |
 | `deploy-cloudflare-site.yml` | `master` path pushes run build, verify, and Wrangler dry-run | The deploy job is skipped unless `CLOUDFLARE_SITE_AUTO_DEPLOY` is exactly `true`. Repository variable readback was not `true`. Run `34736294179` for PR #729 completed validate and skipped “Deploy public site” |
 | `production-deploy-dry-run.yml` | Manual `workflow_dispatch` with confirmation text | Dry-run only: no SSH, symlink, systemd, Nginx, DNS, or SQLite mutation |
-| `control-plane-artifact-ingress.yml` / v2 | Manual `workflow_dispatch` plus the `control-plane-artifact-ingress` environment | Not triggered by `master` push; packet delivery is not control-plane promotion |
+| `control-plane-artifact-ingress-v2.yml` | Manual `workflow_dispatch` plus the `control-plane-artifact-ingress` environment | Not triggered by `master` push; packet delivery is not control-plane promotion |
 | `japan-runtime-config-additive-repair.yml` | Manual `workflow_dispatch`. The merged-PR `approval_pr` contract is reusable source admission only | Not automatic on `master` push. A dispatch that passes preflight can run `execute` on `vultr-japan-production`, stream the frozen artifact over SSH, and succeed only when `productionResult === "applied_validated"`. That execution can apply the map and remains a separate Risk A gate |
 | `control-plane-app` live promotion | Last recorded event is the 2026-08-26 operator-gated A3 promotion | No GitHub workflow auto-promotes Japan control plane on merge |
 | Vercel company-site / Portal / Admin static | Historical staged-candidate / `deployed_unreconciled` or `unknown` evidence | No GitHub workflow in this repository auto-promotes those release units |

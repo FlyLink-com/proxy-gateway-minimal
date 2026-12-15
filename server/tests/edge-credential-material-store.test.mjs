@@ -7,7 +7,7 @@ import test from "node:test";
 import {
   createEdgeCredentialMaterialStore,
   createFileBackedEdgeCredentialMaterialStore
-} from "../services/edge/credential-material-store.mjs";
+} from "../../shared/edge-node/credential-material-store.mjs";
 
 test("edge credential material store resolves protected material while summaries stay redacted", () => {
   const store = createEdgeCredentialMaterialStore();

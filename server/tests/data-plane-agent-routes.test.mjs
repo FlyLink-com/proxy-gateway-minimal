@@ -9,7 +9,7 @@ import {
   createDataPlaneAgentService,
   hashDataPlaneAgentToken
 } from "../services/edge/data-plane-agent-service.mjs";
-import { createEdgeCredentialMaterialStore } from "../services/edge/credential-material-store.mjs";
+import { createEdgeCredentialMaterialStore } from "../../shared/edge-node/credential-material-store.mjs";
 import { createPortalHumanChallengeService } from "../services/platform/portal-human-challenge.mjs";
 import { listen } from "./helpers/listen.mjs";
 

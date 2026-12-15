@@ -1,0 +1,53 @@
+// Recharge offer projection (money batch remaining prep).
+// Recharge offers are config-derived (BWH price book), not D1 rows,
+// so the Worker must never fabricate them. The catalog is injected
+// as env RECHARGE_OFFER_CATALOG_JSON at switch time; absent or
+// malformed catalog fails closed 503. Only safe display fields are
+// projected: no provider credentials, no checkout URLs.
+
+const OFFER_REF = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+export function projectRechargeOffers(rawCatalog) {
+  if (typeof rawCatalog !== "string" || !rawCatalog) return null;
+  let parsed;
+  try { parsed = JSON.parse(rawCatalog); } catch { return null; }
+  if (!Array.isArray(parsed) || parsed.length < 1 || parsed.length > 50) return null;
+  const offers = [];
+  const seen = new Set();
+  for (const item of parsed) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const { offerRef, coinUnits, currency, amountMinor, provider } = item;
+    if (typeof offerRef !== "string" || !OFFER_REF.test(offerRef) || seen.has(offerRef)) return null;
+    if (!Number.isSafeInteger(coinUnits) || coinUnits <= 0) return null;
+    if (currency !== "CNY") return null;
+    if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0) return null;
+    if (provider !== "xsd") return null;
+    seen.add(offerRef);
+    offers.push({
+      offerRef, coinUnits, currency, amountMinor, provider,
+      // Portal client contract fields (quoteVersion/currencyExponent are
+      // the production recharge constants used at order creation; XSD
+      // production payment method is alipay).
+      quoteVersion: 1, paidCoinUnits: coinUnits, currencyExponent: 2,
+      paymentMethods: ["alipay"],
+    });
+  }
+  return offers;
+}
+
+export function handleRechargeOffers(request, env) {
+  if (request.method !== "GET") {
+    return Response.json(
+      { error: { code: "method_not_allowed", message: "method not allowed" } },
+      { status: 405, headers: { "cache-control": "no-store" } },
+    );
+  }
+  const offers = projectRechargeOffers(env?.RECHARGE_OFFER_CATALOG_JSON);
+  if (!offers) {
+    return Response.json(
+      { error: { code: "recharge_catalog_unavailable", message: "recharge catalog is not configured" } },
+      { status: 503, headers: { "cache-control": "no-store" } },
+    );
+  }
+  return Response.json({ offers }, { headers: { "cache-control": "no-store" } });
+}

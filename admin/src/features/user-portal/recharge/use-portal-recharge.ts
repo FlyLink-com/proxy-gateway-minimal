@@ -115,6 +115,21 @@ function nonTerminal(order: PortalRechargeOrder) {
     || order.status === "payment_verified";
 }
 
+// Defense in depth with the Worker projection: a historical unpaid
+// order past expiresAt is expired, never a live blocker. Reads carry
+// nextAction=null, so an entry_ready row without this derivation
+// shows "waiting for payment" with no pay button and no way to
+// start a fresh recharge.
+function withDerivedExpiry(order: PortalRechargeOrder): PortalRechargeOrder {
+  if (
+    (order.status === "created" || order.status === "entry_ready" || order.status === "pending")
+    && Date.parse(order.expiresAt) <= Date.now()
+  ) {
+    return { ...order, status: "expired", nextAction: null };
+  }
+  return order;
+}
+
 function returnResolved(order: PortalRechargeOrder) {
   return !nonTerminal(order);
 }
@@ -250,8 +265,12 @@ export function usePortalRecharge({
     return result;
   }, [client, sessionRef, sessionGeneration]);
 
+  // Alipay stays in the dialog: it renders the payment QR code
+  // from the entry URL, and leaving for the provider page is only
+  // the explicit button action. Other methods keep auto-handoff.
   const redirectOrderToPayment = useCallback((order: PortalRechargeOrder) => {
-    if (redirectedOrderRefsRef.current.has(order.orderRef)) return "not_applicable";
+    if (order.paymentMethod === "alipay") return "not_applicable" as const;
+    if (redirectedOrderRefsRef.current.has(order.orderRef)) return "not_applicable" as const;
     return handoffOrder(order);
   }, [handoffOrder]);
 
@@ -302,7 +321,8 @@ export function usePortalRecharge({
       setOffersState(nextOffers.length > 0 ? { status: "ready" } : { status: "empty" });
       initialReadComplete = true;
       const returnedOrder = returnIntent
-        ? orders.find((order) => order.orderRef === returnIntent.orderRef) ?? null
+        ? orders.map(withDerivedExpiry)
+          .find((order) => order.orderRef === returnIntent.orderRef) ?? null
         : null;
       const nextActiveOrder = returnedOrder;
       setActiveOrder(nextActiveOrder);
@@ -315,6 +335,13 @@ export function usePortalRecharge({
         )
       ) trackedSettlementOrderRefsRef.current.add(nextActiveOrder.orderRef);
       if (!returnedOrder || !returnIntent) return;
+      // A historical unpaid order that has expired must not reopen
+      // the dialog and block a fresh recharge; clear and stay closed.
+      if (returnedOrder.status === "expired") {
+        setActiveOrder(null);
+        clearPortalRechargeReturn();
+        return;
+      }
       setDialogOpen(true);
       if (returnResolved(returnedOrder)) {
         notifyWalletIfCredited(returnedOrder);
@@ -333,7 +360,7 @@ export function usePortalRecharge({
           return;
         }
         try {
-          capturedOrder = await withSettlementDeadline(
+          capturedOrder = withDerivedExpiry(await withSettlementDeadline(
             captureOrderOnce(
               client,
               sessionRef,
@@ -341,7 +368,7 @@ export function usePortalRecharge({
               returnIntent.captureIdempotencyKey,
             ),
             captureStartedAt,
-          );
+          ));
           break;
         } catch (caught) {
           if (requestRef.current !== requestId) return;
@@ -433,7 +460,21 @@ export function usePortalRecharge({
   }, []);
 
   const applyCreditedOrder = useCallback((order: PortalRechargeOrder) => {
-    setActiveOrder(order);
+    // Read projections never carry the transient payment entry URL
+    // (it is returned once at creation and not stored), so a poll
+    // readback of the same entry_ready order arrives with
+    // nextAction=null. Keep the entry captured at creation or the
+    // in-dialog QR code vanishes on the first 2s poll. Terminal
+    // statuses still replace it, so the QR clears on credit/expiry.
+    setActiveOrder((previous) => (
+      previous
+      && previous.orderRef === order.orderRef
+      && order.status === "entry_ready"
+      && order.nextAction === null
+      && previous.nextAction !== null
+        ? { ...order, nextAction: previous.nextAction }
+        : order
+    ));
     notifyWalletIfCredited(order);
   }, [notifyWalletIfCredited]);
 
@@ -494,13 +535,13 @@ export function usePortalRecharge({
         return;
       }
       try {
-        const order = await withSettlementDeadline(
+        const order = withDerivedExpiry(await withSettlementDeadline(
           capturedClient.getOrder({
             sessionRef: capturedSessionRef,
             orderRef,
           }),
           pollStartedAt,
-        );
+        ));
         if (!stillCurrent()) return;
         applyCreditedOrder(order);
         const readbackOnly = readbackOnlyOrderRefsRef.current.has(orderRef);
@@ -588,17 +629,17 @@ export function usePortalRecharge({
     setBusy(true);
     setError(null);
     try {
-      const order = await withCreateDeadline(capturedClient.createOrder({
+      const order = withDerivedExpiry(await withCreateDeadline(capturedClient.createOrder({
         sessionRef: capturedSessionRef,
         offerRef,
         idempotencyKey: intent.idempotencyKey,
         signal: controller.signal,
-      }), controller);
+      }), controller));
       if (!operationIsCurrent(operationId, capturedClient, capturedSessionRef, capturedGeneration)) return;
       createIntentRef.current = null;
       setUnresolvedCreateOfferRef(null);
       setActiveOrder(order);
-      if (order.status === "created" && order.nextAction === null) {
+      if (nonTerminal(order)) {
         trackedSettlementOrderRefsRef.current.add(order.orderRef);
       }
       redirectOrderToPayment(order);

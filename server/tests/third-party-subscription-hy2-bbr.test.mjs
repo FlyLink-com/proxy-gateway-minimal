@@ -7,7 +7,7 @@ import Database from "better-sqlite3";
 import { parse, stringify } from "yaml";
 
 import { generateClashSubscription } from "../services/clash-subscription.mjs";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 import {
   REQUIRED_THIRD_PARTY_SUBSCRIPTION_DDL_CHECKSUM,
   REQUIRED_THIRD_PARTY_SUBSCRIPTION_MIGRATION_ID,

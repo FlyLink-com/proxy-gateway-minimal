@@ -1,0 +1,618 @@
+{
+  "cutoff": "2026-11-27T00:00:00.000Z",
+  "cutoff_evidence": {
+    "kind": "snapshot",
+    "snapshot_id": "s2s-d1-freeze-20261127-r1"
+  },
+  "tables": [
+    {
+      "table": "platform_accounts",
+      "rows": [
+        {
+          "pk": {
+            "id": "SYNTH-ID"
+          },
+          "fields": {
+            "owner_ref": "SYNTH-OWNER_REF",
+            "status": "SYNTH-STATUS",
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_audit_events",
+      "rows": [
+        {
+          "pk": {
+            "id": "SYNTH-ID"
+          },
+          "fields": {
+            "entity_type": "SYNTH-ENTITY_TYPE",
+            "entity_ref": "SYNTH-ENTITY_REF",
+            "action": "SYNTH-ACTION",
+            "actor_ref": "SYNTH-ACTOR_REF",
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "metadata_json": "{\"a\":1}"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_coin_commerce_fulfillment_receipts",
+      "rows": [
+        {
+          "pk": {
+            "receipt_ref": "SYNTH-RECEIPT_REF"
+          },
+          "fields": {
+            "command_ref": "SYNTH-COMMAND_REF",
+            "effect_ref": "SYNTH-EFFECT_REF",
+            "status": "SYNTH-STATUS",
+            "safe_code": "SYNTH-SAFE_CODE",
+            "recorded_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_coin_commerce_offer_versions",
+      "rows": [
+        {
+          "pk": {
+            "offer_version_ref": "SYNTH-OFFER_VERSION_REF"
+          },
+          "fields": {
+            "offer_ref": "SYNTH-OFFER_REF",
+            "version": 2,
+            "status": "SYNTH-STATUS",
+            "category": "SYNTH-CATEGORY",
+            "title_zh": "SYNTH-TITLE_ZH",
+            "title_en": "SYNTH-TITLE_EN",
+            "summary_zh": "SYNTH-SUMMARY_ZH",
+            "summary_en": "SYNTH-SUMMARY_EN",
+            "important_notices_zh_json": "{\"a\":1}",
+            "important_notices_en_json": "{\"a\":1}",
+            "base_coin_units": 2,
+            "reference_currency": "SYNTH-REFERENCE_CURRENCY",
+            "reference_amount_minor": "SYNTH-REFERENCE_AMOUNT_MINOR",
+            "accepted_coin_types_json": "{\"a\":1}",
+            "delivery_kind": "SYNTH-DELIVERY_KIND",
+            "duration_days": 2,
+            "monthly_traffic_gb": 2,
+            "traffic_gb": 2,
+            "never_expires": 1,
+            "discount_basis_points": 2,
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "published_at": null,
+            "retired_at": null
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_coin_commerce_order_events",
+      "rows": [
+        {
+          "pk": {
+            "event_ref": "SYNTH-EVENT_REF"
+          },
+          "fields": {
+            "order_ref": "SYNTH-ORDER_REF",
+            "event_type": "SYNTH-EVENT_TYPE",
+            "safe_code": "SYNTH-SAFE_CODE",
+            "actor_type": "SYNTH-ACTOR_TYPE",
+            "actor_ref": "SYNTH-ACTOR_REF",
+            "occurred_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_coin_commerce_orders",
+      "rows": [
+        {
+          "pk": {
+            "order_ref": "SYNTH-ORDER_REF"
+          },
+          "fields": {
+            "account_id": "SYNTH-ACCOUNT_ID",
+            "quote_ref": "SYNTH-QUOTE_REF",
+            "offer_version_ref": "SYNTH-OFFER_VERSION_REF",
+            "hold_ref": "SYNTH-HOLD_REF",
+            "amount_units": 2,
+            "offer_snapshot_json": "{\"a\":1}",
+            "allocation_snapshot_json": "{\"a\":1}",
+            "payment_status": "SYNTH-PAYMENT_STATUS",
+            "cancel_until": null,
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_coin_commerce_plan_switch_quotes",
+      "rows": [
+        {
+          "pk": {
+            "quote_ref": "SYNTH-QUOTE_REF"
+          },
+          "fields": {
+            "account_id": "SYNTH-ACCOUNT_ID",
+            "entitlement_id": "SYNTH-ENTITLEMENT_ID",
+            "kind": "SYNTH-KIND",
+            "from_offer_version_ref": "SYNTH-FROM_OFFER_VERSION_REF",
+            "to_offer_version_ref": "SYNTH-TO_OFFER_VERSION_REF",
+            "snapshot_valid_from": "SYNTH-SNAPSHOT_VALID_FROM",
+            "snapshot_valid_until": "SYNTH-SNAPSHOT_VALID_UNTIL",
+            "list_price_units": 2,
+            "credit_units": 2,
+            "pending_credit_units": 2,
+            "charge_units": 2,
+            "cancels_switch_ref": "SYNTH-CANCELS_SWITCH_REF",
+            "effective_at": "2026-11-27T00:00:00.000Z",
+            "created_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_coin_commerce_quotes",
+      "rows": [
+        {
+          "pk": {
+            "quote_ref": "SYNTH-QUOTE_REF"
+          },
+          "fields": {
+            "account_id": "SYNTH-ACCOUNT_ID",
+            "offer_version_ref": "SYNTH-OFFER_VERSION_REF",
+            "wallet_version": 2,
+            "amount_units": 2,
+            "applied_discount_basis_points": 2,
+            "purchase_availability": "SYNTH-PURCHASE_AVAILABILITY",
+            "shortfall_units": 2,
+            "allocation_json": "{\"a\":1}",
+            "before_balance_json": "{\"a\":1}",
+            "after_balance_json": "{\"a\":1}",
+            "status": "SYNTH-STATUS",
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "expires_at": "2026-11-27T00:00:00.000Z",
+            "consumed_at": null
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_coin_credit_origins",
+      "rows": [
+        {
+          "pk": {
+            "credit_origin_ref": "SYNTH-CREDIT_ORIGIN_REF"
+          },
+          "fields": {
+            "wallet_ref": "SYNTH-WALLET_REF",
+            "coin_type": "SYNTH-COIN_TYPE",
+            "source_type": "SYNTH-SOURCE_TYPE",
+            "source_ref": "SYNTH-SOURCE_REF",
+            "source_digest": "SYNTH-SOURCE_DIGEST",
+            "operation_ref": "SYNTH-OPERATION_REF",
+            "lot_ref": "SYNTH-LOT_REF",
+            "created_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_coin_hold_allocations",
+      "rows": [
+        {
+          "pk": {
+            "allocation_ref": "SYNTH-ALLOCATION_REF"
+          },
+          "fields": {
+            "hold_ref": "SYNTH-HOLD_REF",
+            "lot_ref": "SYNTH-LOT_REF",
+            "allocation_sequence": 2,
+            "allocated_units": 2,
+            "created_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_coin_lots",
+      "rows": [
+        {
+          "pk": {
+            "lot_ref": "SYNTH-LOT_REF"
+          },
+          "fields": {
+            "wallet_ref": "SYNTH-WALLET_REF",
+            "coin_type": "SYNTH-COIN_TYPE",
+            "credit_origin_ref": "SYNTH-CREDIT_ORIGIN_REF",
+            "issued_units": 2,
+            "pending_units": 2,
+            "available_units": 2,
+            "held_units": 2,
+            "consumed_units": 2,
+            "reversed_units": 2,
+            "expired_units": 2,
+            "source_type": "SYNTH-SOURCE_TYPE",
+            "source_ref": "SYNTH-SOURCE_REF",
+            "policy_ref": "SYNTH-POLICY_REF",
+            "policy_version": 2,
+            "expires_at": "2026-11-27T00:00:00.000Z",
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_coin_wallets",
+      "rows": [
+        {
+          "pk": {
+            "wallet_ref": "SYNTH-WALLET_REF"
+          },
+          "fields": {
+            "account_id": "SYNTH-ACCOUNT_ID",
+            "status": "SYNTH-STATUS",
+            "version": 2,
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_edge_agent_leases",
+      "rows": [
+        {
+          "pk": {
+            "lease_ref": "SYNTH-LEASE_REF"
+          },
+          "fields": {
+            "agent_ref": "SYNTH-AGENT_REF",
+            "node_ref": "SYNTH-NODE_REF",
+            "channel_ref": "SYNTH-CHANNEL_REF",
+            "desired_state_ref": "SYNTH-DESIRED_STATE_REF",
+            "status": "SYNTH-STATUS",
+            "acquired_at": "2026-11-27T00:00:00.000Z",
+            "renewed_at": "2026-11-27T00:00:00.000Z",
+            "expires_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_edge_apply_receipts",
+      "rows": [
+        {
+          "pk": {
+            "id": "SYNTH-ID"
+          },
+          "fields": {
+            "channel_ref": "SYNTH-CHANNEL_REF",
+            "desired_state_ref": "SYNTH-DESIRED_STATE_REF",
+            "status": "SYNTH-STATUS",
+            "add_count": 2,
+            "revoke_count": 2,
+            "rotate_count": 2,
+            "unchanged_count": 2,
+            "config_test_ok": 1,
+            "service_active": 1,
+            "listener_udp443": 1,
+            "backup_ref": "SYNTH-BACKUP_REF",
+            "rollback_ref": null,
+            "applied_at": null,
+            "created_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_edge_registered_nodes",
+      "rows": [
+        {
+          "pk": {
+            "node_ref": "SYNTH-NODE_REF"
+          },
+          "fields": {
+            "provider_ref": "SYNTH-PROVIDER_REF",
+            "region_ref": "SYNTH-REGION_REF",
+            "role_ref": "SYNTH-ROLE_REF",
+            "channel_refs_json": "{\"a\":1}",
+            "image_manifest_ref": "SYNTH-IMAGE_MANIFEST_REF",
+            "release_ref": "SYNTH-RELEASE_REF",
+            "lifecycle": "SYNTH-LIFECYCLE",
+            "status": "SYNTH-STATUS",
+            "first_boot_packet_ref": "SYNTH-FIRST_BOOT_PACKET_REF",
+            "registered_at": "2026-11-27T00:00:00.000Z",
+            "updated_at": "2026-11-27T00:00:00.000Z",
+            "metadata_json": "{\"a\":1}"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_entitlements",
+      "rows": [
+        {
+          "pk": {
+            "id": "SYNTH-ID"
+          },
+          "fields": {
+            "account_id": "SYNTH-ACCOUNT_ID",
+            "plan": "SYNTH-PLAN",
+            "status": "SYNTH-STATUS",
+            "valid_from": "SYNTH-VALID_FROM",
+            "valid_until": "SYNTH-VALID_UNTIL",
+            "max_artifacts": "SYNTH-MAX_ARTIFACTS",
+            "max_devices": "SYNTH-MAX_DEVICES",
+            "traffic_limit_bytes": 2,
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_issued_subscription_links",
+      "rows": [
+        {
+          "pk": {
+            "id": "SYNTH-ID"
+          },
+          "fields": {
+            "request_id": "SYNTH-REQUEST_ID",
+            "tenant_ref": "SYNTH-TENANT_REF",
+            "artifact_ref": "SYNTH-ARTIFACT_REF",
+            "status": "SYNTH-STATUS",
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_portal_edge_credentials",
+      "rows": [
+        {
+          "pk": {
+            "request_id": "SYNTH-REQUEST_ID",
+            "edge_channel_ref": "SYNTH-EDGE_CHANNEL_REF"
+          },
+          "fields": {
+            "edge_credential_ref": "SYNTH-EDGE_CREDENTIAL_REF",
+            "edge_material_digest": "SYNTH-EDGE_MATERIAL_DIGEST",
+            "ordinal": 2
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_portal_second_factor_challenges",
+      "rows": [
+        {
+          "pk": {
+            "id": "SYNTH-ID"
+          },
+          "fields": {
+            "account_id": "SYNTH-ACCOUNT_ID",
+            "challenge_hash": "SYNTH-CHALLENGE_HASH",
+            "allowed_factors_json": "{\"a\":1}",
+            "status": "SYNTH-STATUS",
+            "failure_count": 2,
+            "expires_at": "2026-11-27T00:00:00.000Z",
+            "used_at": null,
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_portal_sessions",
+      "rows": [
+        {
+          "pk": {
+            "id": "SYNTH-ID"
+          },
+          "fields": {
+            "account_id": "SYNTH-ACCOUNT_ID",
+            "entry_id": "SYNTH-ENTRY_ID",
+            "auth_method": "SYNTH-AUTH_METHOD",
+            "status": "SYNTH-STATUS",
+            "issued_at": "2026-11-27T00:00:00.000Z",
+            "expires_at": "2026-11-27T00:00:00.000Z",
+            "revoked_at": null,
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_quota_counters",
+      "rows": [
+        {
+          "pk": {
+            "account_id": "SYNTH-ACCOUNT_ID",
+            "entitlement_id": "SYNTH-ENTITLEMENT_ID",
+            "metric": "SYNTH-METRIC",
+            "period": "SYNTH-PERIOD"
+          },
+          "fields": {
+            "amount": 2,
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_referral_accruals",
+      "rows": [
+        {
+          "pk": {
+            "account_id": "SYNTH-ACCOUNT_ID"
+          },
+          "fields": {
+            "reward_units": 2,
+            "reward_lot_ref": "SYNTH-REWARD_LOT_REF",
+            "confirmation_at": "2026-11-27T00:00:00.000Z",
+            "risk_approved": 1,
+            "refunded_paid_units": 2,
+            "reversed_units": 2,
+            "status": "SYNTH-STATUS",
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_referral_bindings",
+      "rows": [
+        {
+          "pk": {
+            "account_id": "SYNTH-ACCOUNT_ID"
+          },
+          "fields": {
+            "referrer_id": "SYNTH-REFERRER_ID",
+            "touch_digest": "SYNTH-TOUCH_DIGEST",
+            "registered_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_referral_events",
+      "rows": [
+        {
+          "pk": {
+            "event_ref": "SYNTH-EVENT_REF"
+          },
+          "fields": {
+            "account_id": "SYNTH-ACCOUNT_ID",
+            "kind": "SYNTH-KIND",
+            "digest": "SYNTH-DIGEST",
+            "occurred_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_referral_origins",
+      "rows": [
+        {
+          "pk": {
+            "account_id": "SYNTH-ACCOUNT_ID"
+          },
+          "fields": {
+            "lot_ref": "SYNTH-LOT_REF",
+            "payment_order_ref": "SYNTH-PAYMENT_ORDER_REF",
+            "referrer_id": "SYNTH-REFERRER_ID",
+            "paid_units": 2,
+            "credited_at": "2026-11-27T00:00:00.000Z",
+            "policy_json": "{\"a\":1}",
+            "created_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_referral_policies",
+      "rows": [
+        {
+          "pk": {
+            "policy_ref": "SYNTH-POLICY_REF",
+            "version": 2
+          },
+          "fields": {
+            "effective_at": "2026-11-27T00:00:00.000Z",
+            "policy_json": "{\"a\":1}",
+            "digest": "SYNTH-DIGEST"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_referral_touches",
+      "rows": [
+        {
+          "pk": {
+            "token_digest": "SYNTH-TOKEN_DIGEST"
+          },
+          "fields": {
+            "referrer_id": "SYNTH-REFERRER_ID",
+            "observed_at": "2026-11-27T00:00:00.000Z",
+            "expires_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_scheduled_plan_switches",
+      "rows": [
+        {
+          "pk": {
+            "switch_ref": "SYNTH-SWITCH_REF"
+          },
+          "fields": {
+            "account_id": "SYNTH-ACCOUNT_ID",
+            "entitlement_id": "SYNTH-ENTITLEMENT_ID",
+            "from_offer_version_ref": "SYNTH-FROM_OFFER_VERSION_REF",
+            "to_offer_version_ref": "SYNTH-TO_OFFER_VERSION_REF",
+            "effective_at": "2026-11-27T00:00:00.000Z",
+            "paid_units": 2,
+            "status": "SYNTH-STATUS",
+            "created_at": "2026-11-27T00:00:00.000Z",
+            "resolved_at": null,
+            "superseded_by_order_ref": null
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_usage_counter_cursors",
+      "rows": [
+        {
+          "pk": {
+            "source_ref": "SYNTH-SOURCE_REF",
+            "channel_ref": "SYNTH-CHANNEL_REF",
+            "edge_credential_ref": "SYNTH-EDGE_CREDENTIAL_REF"
+          },
+          "fields": {
+            "upload_bytes": 2,
+            "download_bytes": 2,
+            "observed_at": "2026-11-27T00:00:00.000Z",
+            "epoch": 2,
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    },
+    {
+      "table": "platform_usage_rollups",
+      "rows": [
+        {
+          "pk": {
+            "edge_credential_ref": "SYNTH-EDGE_CREDENTIAL_REF"
+          },
+          "fields": {
+            "account_id": "SYNTH-ACCOUNT_ID",
+            "entitlement_id": "SYNTH-ENTITLEMENT_ID",
+            "request_id": "SYNTH-REQUEST_ID",
+            "channel_ref": "SYNTH-CHANNEL_REF",
+            "upload_bytes": 2,
+            "download_bytes": 2,
+            "total_bytes": 2,
+            "last_observed_at": "2026-11-27T00:00:00.000Z",
+            "updated_at": "2026-11-27T00:00:00.000Z"
+          }
+        }
+      ]
+    }
+  ]
+}

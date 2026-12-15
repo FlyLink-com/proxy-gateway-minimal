@@ -6,7 +6,7 @@ import express from "express";
 import { subscriptionRoutes } from "../routes/subscription.mjs";
 import { createSqliteSubscriptionControlStore } from "../services/platform/subscription-control-db.mjs";
 import { createSqliteThirdPartySubscriptionStore } from "../services/platform/third-party-subscription-store.mjs";
-import { createPortalTotpSecretProtector } from "../services/platform/portal-totp-verifier.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
 import {
   applyThirdPartySubscriptionMigrations,
   REQUIRED_THIRD_PARTY_SUBSCRIPTION_DDL_CHECKSUM,
@@ -15,7 +15,7 @@ import {
 import { createSubscriptionCore } from "../services/subscriptions/core.mjs";
 import { createSubscriptionRepository } from "../services/subscriptions/repository.mjs";
 import { hashSubscriptionToken } from "../services/subscriptions/tokens.mjs";
-import { generateSubscriptionExpiryNotice } from "../services/subscription-expiry-notice.mjs";
+import { generateSubscriptionExpiryNotice } from "../../shared/domain/subscription/subscription-expiry-notice.mjs";
 import { listen } from "./helpers/listen.mjs";
 
 const GIB = 1024 ** 3;

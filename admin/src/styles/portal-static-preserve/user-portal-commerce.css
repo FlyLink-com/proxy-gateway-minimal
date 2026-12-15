@@ -1164,6 +1164,29 @@
   font-size: 16px;
 }
 
+.portal-v2-shell .portal-recharge-checkout__qr {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  margin: 0;
+}
+
+.portal-v2-shell .portal-recharge-checkout__qr img {
+  width: 224px;
+  height: 224px;
+  max-width: 100%;
+  padding: 8px;
+  box-sizing: border-box;
+  background: #ffffff;
+  border: 1px solid var(--portal-wallet-border);
+  border-radius: 12px;
+}
+
+.portal-v2-shell .portal-recharge-checkout__qr figcaption {
+  color: var(--portal-wallet-muted);
+  font-size: 13px;
+}
+
 .portal-v2-shell .portal-recharge-order,
 .portal-v2-shell .portal-recharge-order dl {
   display: grid;

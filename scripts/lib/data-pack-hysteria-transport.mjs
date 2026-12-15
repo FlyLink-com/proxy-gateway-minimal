@@ -7,7 +7,7 @@ import { networkInterfaces } from "node:os";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer, request } from "node:http";
-import { createHysteria2ExplicitRestartAdapter } from "../../server/services/edge/hysteria2-runtime-adapter.mjs";
+import { createHysteria2ExplicitRestartAdapter } from "../../shared/edge-node/hysteria2-runtime-adapter.mjs";
 import { createFullMeteringHy2SnapshotReader } from "../../server/services/edge/full-metering-source-readers.mjs";
 import { inspectFullMeteringRuntimeConfig } from "./full-metering-local-source.mjs";
 

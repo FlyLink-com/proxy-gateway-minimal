@@ -1,0 +1,48 @@
+{
+  "result": {
+    "placement": {},
+    "compatibility_date": "2025-06-01",
+    "compatibility_flags": [],
+    "usage_model": "standard",
+    "tags": [],
+    "tail_consumers": [],
+    "logpush": false,
+    "annotations": {
+      "workers/tag": "c1-l1-final-zero-traffic-20261130",
+      "workers/triggered_by": "version_upload"
+    },
+    "bindings": [
+      {
+        "name": "C1_SOURCE_AUTHORITY",
+        "service_id": "01a22b6f-4bd5-7fa2-82de-593eede31620",
+        "type": "vpc_service"
+      },
+      {
+        "name": "C1_SOURCE_TRANSPORT_KEY",
+        "type": "secret_text"
+      },
+      {
+        "name": "C1_WORKER_VERSION",
+        "type": "version_metadata"
+      },
+      {
+        "name": "C1_WRITER_POLICY",
+        "text": "{\"intent\":\"c1-l1-final-zero-traffic-20261130\",\"nodeRef\":\"node-bwh-us-a\",\"source\":\"bwh-us\",\"sourcePublicKey\":\"MCowBQYDK2VwAyEA0l0lMMxYkKHjkP1N3W9GOx_vS-JG3yuKUleFG_PU_GA\",\"channelRef\":\"channel-bwh-us-a-hy2\"}",
+        "type": "plain_text"
+      },
+      {
+        "name": "C1_WRITER_PRIVATE_KEY",
+        "type": "secret_text"
+      },
+      {
+        "database_id": "df4416ab-a22e-4d8c-a9e0-875155c3f0d3",
+        "id": "df4416ab-a22e-4d8c-a9e0-875155c3f0d3",
+        "name": "CONTROL_DB",
+        "type": "d1"
+      }
+    ]
+  },
+  "success": true,
+  "errors": [],
+  "messages": []
+}

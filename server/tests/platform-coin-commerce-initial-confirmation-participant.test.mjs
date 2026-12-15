@@ -7,7 +7,7 @@ import * as schema from "../services/platform/coin-commerce-migrations.mjs";
 import { createSqliteSubscriptionControlStore } from "../services/platform/subscription-control-db.mjs";
 import { applyCoinCommerceMigrations, COIN_COMMERCE_MIGRATIONS, REQUIRED_COIN_COMMERCE_MIGRATION_ID } from "../services/platform/coin-commerce-migrations.mjs";
 import { applyCoinWalletMigrations, COIN_WALLET_MIGRATIONS, REQUIRED_COIN_WALLET_MIGRATION_ID } from "../services/platform/coin-wallet-migrations.mjs";
-import { COIN_COMMERCE_PRODUCTION_OFFERS } from "../services/platform/coin-commerce-production-catalog.mjs";
+import { COIN_COMMERCE_PRODUCTION_OFFERS } from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 
 const NOW = "2026-07-30T00:00:00.000Z";
 const ACCOUNT = "acct_initial_confirmation";
@@ -98,9 +98,19 @@ function confirmationFixture(state) {
     failed_updated_at: NOW, attempt_count: command.attempt_count, lease_generation: command.lease_generation,
     confirmed_at: confirmed, operator_ref: "operator_synthetic" };
   function insert({ metadataOverride = {}, rowOverride = {} } = {}) {
-    state.control.recordAuditEvent({ id: effect, entityType: "coin_commerce_subscription_fulfillment",
-      entityRef: entitlement, action: "subscription_fulfillment_applied", actorRef: "coin_commerce_fulfillment",
-      createdAt: confirmed, metadata: { ...metadata, ...metadataOverride } });
+    state.database.prepare(`
+      insert into platform_audit_events (
+        id, entity_type, entity_ref, action, actor_ref, created_at, metadata_json
+      ) values (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      effect,
+      "coin_commerce_subscription_fulfillment",
+      entitlement,
+      "subscription_fulfillment_applied",
+      "coin_commerce_fulfillment",
+      confirmed,
+      JSON.stringify({ ...metadata, ...metadataOverride })
+    );
     const rawAudit = state.database.prepare("select * from platform_audit_events where id=?").get(effect);
     const canonicalAudit = Object.fromEntries(Object.keys(rawAudit).sort().map((key) => [key, rawAudit[key]]));
     const row = { ...values, effect_sha256: sha(JSON.stringify(canonicalAudit)), ...rowOverride };

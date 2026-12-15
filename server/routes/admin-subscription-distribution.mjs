@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { isThirdPartyCountryCode } from "../services/platform/third-party-node-country.mjs";
+import { isThirdPartyCountryCode } from "../../shared/domain/subscription/third-party-node-country.mjs";
 
 const ROOT = "/api/admin/third-party-subscriptions/distribution";
 const PLANS = new Set(["monthly_basic", "monthly_plus", "yearly"]);

@@ -12,7 +12,7 @@ import { applyCoinWalletMigrations, COIN_WALLET_MIGRATIONS,
   REQUIRED_COIN_WALLET_MIGRATION_ID } from "../services/platform/coin-wallet-migrations.mjs";
 import { applyCoinCommerceMigrations, COIN_COMMERCE_MIGRATIONS,
   REQUIRED_COIN_COMMERCE_MIGRATION_ID } from "../services/platform/coin-commerce-migrations.mjs";
-import { COIN_COMMERCE_DATA_PACK_CANDIDATES } from "../services/platform/coin-commerce-production-catalog.mjs";
+import { COIN_COMMERCE_DATA_PACK_CANDIDATES } from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import { readFullMeteringBindings } from "../../scripts/lib/traffic-vless-recovery-baseline.mjs";
 
 // Synthetic acceptance only. The co-resident database is constructed from source,

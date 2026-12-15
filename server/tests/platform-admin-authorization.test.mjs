@@ -71,7 +71,11 @@ test("Admin principal derives the fixed admin read-capability set from an active
       "payments.read",
       "wallet.read",
       "catalog.read",
-      "runtime.read"
+      "runtime.read",
+      // Support Center (FL-SUPPORT-CENTER-002): plain admin reads
+      // support tickets, nothing else — no reply/status/assign, no
+      // internal notes, no wallet.write.
+      "support.tickets.read"
     ],
     authenticatedAt: "2026-07-30T00:00:00.000Z",
     expiresAt: "2026-07-30T01:00:00.000Z",
@@ -79,7 +83,7 @@ test("Admin principal derives the fixed admin read-capability set from an active
   });
 });
 
-test("Super Admin principal adds audit read without activating mutation capabilities", () => {
+test("Super Admin principal adds audit read and the wallet write capability; ordinary Admin holds neither", () => {
   const principal = adminAuth.createAdminPrincipal?.({
     session: {
       sessionRef: "admin_session_2",
@@ -100,10 +104,55 @@ test("Super Admin principal adds audit read without activating mutation capabili
     "wallet.read",
     "catalog.read",
     "runtime.read",
-    "audit.read"
+    "audit.read",
+    "wallet.write",
+    // Support Center (FL-SUPPORT-CENTER-002): super_admin holds all
+    // six support capabilities; they never imply wallet.write and
+    // wallet.write never implies them (verified below).
+    "support.tickets.read",
+    "support.tickets.reply",
+    "support.tickets.status.write",
+    "support.tickets.assign",
+    "support.internal_notes.read",
+    "support.internal_notes.write"
   ]);
+  // wallet.write is the only financial mutation capability, and it is
+  // the super_admin gate for financial writes such as a reward
+  // clawback. Support write capabilities are a separate family.
+  assert.deepEqual(
+    principal?.capabilities.filter((capability) => !capability.endsWith(".read")),
+    [
+      "wallet.write",
+      "support.tickets.reply",
+      "support.tickets.status.write",
+      "support.tickets.assign",
+      "support.internal_notes.write"
+    ]
+  );
   assert.equal(
-    principal?.capabilities.some((capability) => !capability.endsWith(".read")),
+    adminAuth.authorizeAdmin({
+      principal,
+      capability: "wallet.write"
+    }).allowed,
+    true
+  );
+  assert.equal(
+    adminAuth.authorizeAdmin({
+      principal: {
+        ...principal,
+        role: "admin",
+        capabilities: [
+          "operations.read",
+          "users.read",
+          "commerce.read",
+          "payments.read",
+          "wallet.read",
+          "catalog.read",
+          "runtime.read"
+        ]
+      },
+      capability: "wallet.write"
+    }).allowed,
     false
   );
 });

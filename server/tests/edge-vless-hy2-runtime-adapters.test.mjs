@@ -7,8 +7,8 @@ import { buildCredentialReconciliationApplyPlan, buildCredentialReconciliationPl
 import {
   createHysteria2ExplicitRestartAdapter,
   createHysteria2HostRuntimeAdapter
-} from "../services/edge/hysteria2-runtime-adapter.mjs";
-import { createXrayVlessRealityHostRuntimeAdapter } from "../services/edge/xray-vless-reality-runtime-adapter.mjs";
+} from "../../shared/edge-node/hysteria2-runtime-adapter.mjs";
+import { createXrayVlessRealityHostRuntimeAdapter } from "../../shared/edge-node/xray-vless-reality-runtime-adapter.mjs";
 
 function desiredState(runtime, channelRef) {
   return {

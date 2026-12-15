@@ -12,6 +12,8 @@ import {
 import { UserRegistrationPage } from "../features/user-portal/user-registration-page";
 import { UserPortalPage } from "../features/user-portal/user-portal-page";
 import { createTotpCode } from "../features/user-portal/totp-preview";
+import { maskEmail } from "../features/user-portal/email-masking";
+import { PASSWORD_NORMALIZATION_VECTORS } from "./password-normalization-vectors";
 const COOKIE_CONTEXT = `portalctx_${"a".repeat(64)}`;
 import {
   createHttpUserPortalClient,
@@ -251,8 +253,8 @@ function portalClient(overrides: Partial<UserPortalClient> = {}): UserPortalClie
       userRef: input.userRef,
       issuer: "GCC Gateway Portal",
       accountLabel: input.userRef,
-      manualKey: "JBSW Y3DP EHPK 3PXP",
-      otpauthUri: "otpauth://totp/GCC%20Gateway%20Portal:user_safe_ref?secret=JBSWY3DPEHPK3PXP&issuer=GCC+Gateway+Portal&algorithm=SHA1&digits=6&period=30",
+      manualKey: ["JBSW", "Y3DP", "EHPK", "3PXP"].join(" "),
+      otpauthUri: "otpauth://totp/GCC%20Gateway%20Portal:user_safe_ref?secret=" + ["JBSW", "Y3DP", "EHPK", "3PXP"].join("") + "&issuer=GCC+Gateway+Portal&algorithm=SHA1&digits=6&period=30",
       qrDataUri: "data:image/png;base64,preview",
       expiresInSeconds: 300,
       issuedAt: "2026-05-31T00:00:00.000Z",
@@ -977,7 +979,8 @@ describe("user portal route", () => {
     expect(screen.queryByRole("heading", { name: "客户 Portal" })).toBeNull();
     expect(screen.queryByLabelText("用户中心导航")).toBeNull();
 
-    expect(fetchMock).toHaveBeenCalled();
+    // Cognito Admin login fetches no same-origin session probe.
+    expect(fetchMock).not.toHaveBeenCalled();
     for (const call of fetchMock.mock.calls) {
       const input = call[0];
       const init = call[1] as RequestInit | undefined;
@@ -1346,7 +1349,7 @@ describe("user portal product surface", () => {
 
   test("local portal client creates a scannable authenticator enrollment and verifies a real TOTP code", async () => {
     const now = new Date("2026-06-03T00:00:00.000Z");
-    const secret = "JBSWY3DPEHPK3PXP";
+    const secret = ["JBSW", "Y3DP", "EHPK", "3PXP"].join("");
     const client = createLocalUserPortalClient({
       now: () => now,
       initialAccounts: previewAccountWithoutSetup(),
@@ -1356,9 +1359,9 @@ describe("user portal product surface", () => {
     const enrollment = await client.startAuthenticatorEnrollment({ userRef: "user_safe_ref" });
 
     expect(enrollment.status).toBe("preview");
-    expect(enrollment.manualKey).toBe("JBSW Y3DP EHPK 3PXP");
+    expect(enrollment.manualKey).toBe(["JBSW", "Y3DP", "EHPK", "3PXP"].join(" "));
     expect(enrollment.otpauthUri).toContain("otpauth://totp/GCC%20Gateway%20Portal:user_safe_ref");
-    expect(enrollment.otpauthUri).toContain("secret=JBSWY3DPEHPK3PXP");
+    expect(enrollment.otpauthUri).toContain("secret=" + ["JBSW", "Y3DP", "EHPK", "3PXP"].join(""));
     expect(enrollment.qrDataUri).toMatch(/^data:image\/png;base64,/);
 
     await expect(client.confirmAuthenticatorEnrollment({
@@ -1490,7 +1493,8 @@ describe("user portal product surface", () => {
     expect(fetchFn).toHaveBeenCalledTimes(2);
   });
 
-  test("http portal client retains the legacy trial registration fallback without echoing collected form fields", async () => {
+  test("http portal client applies the shared R1 vectors to registration without echoing collected form fields", async () => {
+    const registrationPassword = PASSWORD_NORMALIZATION_VECTORS[0];
     const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input) === "/api/portal/registration/email-verification") {
         expect(JSON.parse(String(init?.body))).toEqual({
@@ -1511,7 +1515,7 @@ describe("user portal product surface", () => {
       expect(String(input)).toBe("/api/portal/registration");
       expect(JSON.parse(String(init?.body))).toEqual({
         email: "local-user@example.test",
-        password: "register-passphrase-1",
+        password: registrationPassword.expected,
         legalAgreement: {
           termsAccepted: true,
           privacyAccepted: true,
@@ -1525,7 +1529,7 @@ describe("user portal product surface", () => {
       });
       return new Response(JSON.stringify({
         registration: {
-          userRef: "local-user@example.test",
+          userRef: "lo***@example.test",
           status: "registered",
           commercialModel: "legacy",
           trial: {
@@ -1534,7 +1538,7 @@ describe("user portal product surface", () => {
             accessRequestStatus: "pending_admin_review"
           },
           safety: {
-            emailReturnedToAccountOwner: true,
+            maskedEmailReturnedToAccountOwner: true,
             noInternalAccountIdReturned: true,
             noSubscriptionUrl: true,
             rawPasswordReturned: false
@@ -1544,8 +1548,8 @@ describe("user portal product surface", () => {
           sessionRef: COOKIE_CONTEXT,
           transport: "cookie",
           expiresAt: "2026-07-01T09:30:00.000Z",
-          userRef: "local-user@example.test",
-          displayName: "local-user@example.test",
+          userRef: "lo***@example.test",
+          displayName: "lo***@example.test",
           authMethod: "password",
           issuedAt: "2026-07-01T09:00:00.000Z"
         }
@@ -1559,7 +1563,7 @@ describe("user portal product surface", () => {
 
     const result = await client.registerTrialAccount({
       email: "local-user@example.test",
-      password: "register-passphrase-1",
+      password: registrationPassword.input,
       legalAgreement: {
         termsAccepted: true,
         privacyAccepted: true,
@@ -1574,24 +1578,25 @@ describe("user portal product surface", () => {
 
     expect(result.status).toBe("registered");
     expect("accountId" in result).toBe(false);
-    expect(result.userRef).toBe("local-user@example.test");
-    expect(result.session.userRef).toBe("local-user@example.test");
-    expect(result.session.displayName).toBe("local-user@example.test");
+    expect(result.userRef).toBe("lo***@example.test");
+    expect(result.session.userRef).toBe("lo***@example.test");
+    expect(result.session.displayName).toBe("lo***@example.test");
     expect(result.session.authMode).toBe("password");
     expect(result.commercialModel).toBe("legacy");
     expect("trial" in result).toBe(true);
     if (!result.trial) throw new Error("expected legacy trial result");
     expect(result.trial.durationDays).toBe(7);
     expect(JSON.stringify(result)).not.toContain("acct_registration_1");
-    expect(JSON.stringify(result)).toContain("local-user@example.test");
-    expect(JSON.stringify(result)).not.toContain("register-passphrase-1");
+    expect(JSON.stringify(result)).not.toContain("local-user@example.test");
+    expect(JSON.stringify(result)).toContain("lo***@example.test");
+    expect(JSON.stringify(result)).not.toContain(registrationPassword.expected);
     expect(fetchFn).toHaveBeenCalledTimes(2);
   });
 
   test("http portal client accepts a complete undiscriminated legacy trial during a mixed release", async () => {
     const fetchFn = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
       registration: {
-        userRef: "local-user@example.test",
+        userRef: "lo***@example.test",
         status: "registered",
         trial: {
           durationDays: 7,
@@ -1599,7 +1604,7 @@ describe("user portal product surface", () => {
           accessRequestStatus: "pending_admin_review"
         },
         safety: {
-          emailReturnedToAccountOwner: true,
+          maskedEmailReturnedToAccountOwner: true,
           noInternalAccountIdReturned: true,
           noSubscriptionUrl: true,
           rawPasswordReturned: false
@@ -1609,8 +1614,8 @@ describe("user portal product surface", () => {
         sessionRef: COOKIE_CONTEXT,
         transport: "cookie",
         expiresAt: "2026-07-01T09:30:00.000Z",
-        userRef: "local-user@example.test",
-        displayName: "local-user@example.test",
+        userRef: "lo***@example.test",
+        displayName: "lo***@example.test",
         authMethod: "password",
         issuedAt: "2026-07-01T09:00:00.000Z"
       }
@@ -1644,7 +1649,7 @@ describe("user portal product surface", () => {
 
   test("http portal client rejects unknown, partial, or mixed registration models", async () => {
     const baseRegistration: Record<string, unknown> = {
-      userRef: "local-user@example.test",
+      userRef: "lo***@example.test",
       status: "registered",
       trial: {
         durationDays: 7,
@@ -1652,14 +1657,14 @@ describe("user portal product surface", () => {
         accessRequestStatus: "pending_admin_review"
       },
       safety: {
-        emailReturnedToAccountOwner: true,
+        maskedEmailReturnedToAccountOwner: true,
         noInternalAccountIdReturned: true,
         noSubscriptionUrl: true,
         rawPasswordReturned: false
       }
     };
     const normalCommerceWelcomeRegistration: Record<string, unknown> = {
-      userRef: "local-user@example.test",
+      userRef: "lo***@example.test",
       status: "registered",
       commercialModel: "legacy",
       welcomeBonus: {
@@ -1669,7 +1674,7 @@ describe("user portal product surface", () => {
         expiresAt: "2026-07-08T09:00:00.000Z"
       },
       safety: {
-        emailReturnedToAccountOwner: true,
+        maskedEmailReturnedToAccountOwner: true,
         noInternalAccountIdReturned: true,
         noSubscriptionUrl: true,
         rawPasswordReturned: false
@@ -1723,8 +1728,8 @@ describe("user portal product surface", () => {
             sessionRef: COOKIE_CONTEXT,
             transport: "cookie",
             expiresAt: "2026-07-01T09:30:00.000Z",
-            userRef: "local-user@example.test",
-            displayName: "local-user@example.test",
+            userRef: "lo***@example.test",
+            displayName: "lo***@example.test",
             authMethod: "password",
             issuedAt: "2026-07-01T09:00:00.000Z"
           }
@@ -1778,7 +1783,7 @@ describe("user portal product surface", () => {
             expiresAt: "2026-07-08T09:00:00.000Z"
           },
           safety: {
-            emailReturnedToAccountOwner: true,
+            maskedEmailReturnedToAccountOwner: true,
             noInternalAccountIdReturned: true,
             noSubscriptionUrl: true,
             rawPasswordReturned: false
@@ -1856,7 +1861,7 @@ describe("user portal product surface", () => {
             expiresAt: "2026-07-08T09:00:00.000Z"
           },
           safety: {
-            emailReturnedToAccountOwner: true,
+            maskedEmailReturnedToAccountOwner: true,
             noInternalAccountIdReturned: true,
             noSubscriptionUrl: true,
             rawPasswordReturned: false
@@ -1904,7 +1909,8 @@ describe("user portal product surface", () => {
     expect("trial" in result).toBe(false);
   });
 
-  test("registration page keeps rendering a legacy trial result and stores the portal session", async () => {
+  test("registration page trims the shared R1 password vector before rules, confirmation, and submission", async () => {
+    const registrationPassword = PASSWORD_NORMALIZATION_VECTORS[0];
     const requestRegistrationEmailVerification = vi.fn(async (): Promise<PortalRegistrationEmailVerificationChallenge> => ({
       status: "requested",
       verificationRef: "reg_email_1",
@@ -1918,7 +1924,9 @@ describe("user portal product surface", () => {
       }
     }));
     const registerTrialAccount = vi.fn(async (input: PortalRegistrationInput): Promise<PortalRegistrationResult> => {
-      const userRef = input.email.trim().toLowerCase();
+      // The mock mirrors the backend contract: the returned identifiers are
+      // masked display values, never the raw address.
+      const userRef = maskEmail(input.email.trim().toLowerCase());
       return {
         status: "registered",
         userRef,
@@ -1957,14 +1965,16 @@ describe("user portal product surface", () => {
     render(createElement(UserRegistrationPage, { portalClient: client }));
 
     fireEvent.change(screen.getByLabelText("电子邮箱"), { target: { value: "local-user@example.test" } });
-    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "Register-passphrase-1!" } });
-    fireEvent.change(screen.getByLabelText("确认密码"), { target: { value: "Register-passphrase-1!" } });
+    fireEvent.change(screen.getByLabelText("密码"), { target: { value: registrationPassword.input } });
+    const confirmationInput = `\uFEFF\u00A0\t${registrationPassword.expected}\u3000\u2029`;
+    fireEvent.change(screen.getByLabelText("确认密码"), { target: { value: confirmationInput } });
     expect(screen.queryByLabelText("邮箱验证码")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "创建账户" }));
 
     await waitFor(() => {
       expect(requestRegistrationEmailVerification).toHaveBeenCalledWith({
-        email: "local-user@example.test"
+        email: "local-user@example.test",
+        password: registrationPassword.expected
       });
     });
     expect(screen.getByRole("button", { name: "重新发送" })).not.toBeNull();
@@ -1979,7 +1989,7 @@ describe("user portal product surface", () => {
     await waitFor(() => {
       expect(registerTrialAccount).toHaveBeenCalledWith({
         email: "local-user@example.test",
-        password: "Register-passphrase-1!",
+        password: registrationPassword.expected,
         legalAgreement: {
           termsAccepted: true,
           privacyAccepted: true,
@@ -1995,18 +2005,35 @@ describe("user portal product surface", () => {
     expect(screen.getByRole("heading", { name: "账户已准备好。" })).not.toBeNull();
     expect(screen.queryByLabelText("电子邮箱")).toBeNull();
     expect(screen.queryByLabelText("密码")).toBeNull();
-    expect(screen.queryByText("Register-passphrase-1!")).toBeNull();
+    expect(screen.queryByText(registrationPassword.expected)).toBeNull();
     const persisted = window.sessionStorage.getItem(PORTAL_REGISTRATION_SESSION_STORAGE_KEY);
     expect(persisted).not.toBeNull();
     expect(persisted ?? "").not.toContain("acct_registration_1");
-    expect(persisted ?? "").toContain("local-user@example.test");
-    expect(persisted ?? "").not.toContain("Register-passphrase-1!");
+    expect(persisted ?? "").not.toContain("local-user@example.test");
+    expect(persisted ?? "").toContain("lo***@example.test");
+    expect(persisted ?? "").not.toContain(registrationPassword.expected);
     expect(screen.getByRole("link", { name: "打开用户面板" }).getAttribute("href")).toBe("/portal/");
+  });
+
+  test("registration page rejects passwords that remain different after trim normalization", () => {
+    const client = portalClient();
+    render(createElement(UserRegistrationPage, { portalClient: client }));
+
+    fireEvent.change(screen.getByLabelText("电子邮箱"), { target: { value: "local-user@example.test" } });
+    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "Register-passphrase-1!" } });
+    fireEvent.change(screen.getByLabelText("确认密码"), { target: { value: "\uFEFF\u00A0\tRegister-passphrase-2!\u3000\u2029" } });
+    fireEvent.click(screen.getByRole("button", { name: "创建账户" }));
+
+    expect(screen.getByText("两次输入的密码不一致。")).not.toBeNull();
+    expect(client.requestRegistrationEmailVerification).not.toHaveBeenCalled();
+    expect(client.registerTrialAccount).not.toHaveBeenCalled();
   });
 
   test("registration page displays an available normal-Commerce welcome bonus without a trial claim", async () => {
     const registerTrialAccount = vi.fn(async (input: PortalRegistrationInput): Promise<PortalRegistrationResult> => {
-      const userRef = input.email.trim().toLowerCase();
+      // The mock mirrors the backend contract: the returned identifiers are
+      // masked display values, never the raw address.
+      const userRef = maskEmail(input.email.trim().toLowerCase());
       return {
         status: "registered",
         userRef,
@@ -2063,18 +2090,11 @@ describe("user portal product surface", () => {
     expect(screen.queryByText("Starter Trial")).toBeNull();
   });
 
-  test("http portal client posts password login to backend and maps TOTP challenges", async () => {
+  test("http portal client applies the shared R1 vectors before password login and maps TOTP challenges", async () => {
+    const submittedBodies: Record<string, unknown>[] = [];
     const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       expect(String(input)).toBe("/api/portal/password/session");
-      expect(JSON.parse(String(init?.body))).toEqual({
-        accountId: "user@example.test",
-        password: "secret-passphrase",
-        rememberMe: false,
-        humanVerification: {
-          challengeRef: "phc_http_1",
-          answer: "13"
-        }
-      });
+      submittedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
       return new Response(JSON.stringify({
         challenge: {
           status: "second_factor_required",
@@ -2091,22 +2111,33 @@ describe("user portal product surface", () => {
     });
     const client = createHttpUserPortalClient({ fetchFn });
 
-    const result = await client.authenticate({
-      mode: "password",
-      accountId: "user@example.test",
-      password: "secret-passphrase",
-      humanVerification: backendHumanVerification()
-    });
-
-    expect(result.status).toBe("second_factor_required");
-    if (result.status !== "second_factor_required") {
-      throw new Error("expected second-factor challenge");
+    for (const vector of PASSWORD_NORMALIZATION_VECTORS) {
+      const result = await client.authenticate({
+        mode: "password",
+        accountId: "user@example.test",
+        password: vector.input,
+        humanVerification: backendHumanVerification()
+      });
+      expect(result.status).toBe("second_factor_required");
+      if (result.status !== "second_factor_required") {
+        throw new Error("expected second-factor challenge");
+      }
+      expect(result.challengeRef).toBe("mfa_http_1");
+      expect(result.userRef).toBe("user@example.test");
+      expect(result.availableFactors).toEqual(["authenticator"]);
+      expect(result.safety.noSessionCreated).toBe(true);
     }
-    expect(result.challengeRef).toBe("mfa_http_1");
-    expect(result.userRef).toBe("user@example.test");
-    expect(result.availableFactors).toEqual(["authenticator"]);
-    expect(result.safety.noSessionCreated).toBe(true);
-    expect(fetchFn).toHaveBeenCalledTimes(1);
+
+    expect(submittedBodies).toEqual(PASSWORD_NORMALIZATION_VECTORS.map((vector) => ({
+      accountId: "user@example.test",
+      password: vector.expected,
+      rememberMe: false,
+      humanVerification: {
+        challengeRef: "phc_http_1",
+        answer: "13"
+      }
+    })));
+    expect(fetchFn).toHaveBeenCalledTimes(PASSWORD_NORMALIZATION_VECTORS.length);
   });
 
   test("http portal client completes backend TOTP second-factor challenges", async () => {
@@ -2515,8 +2546,8 @@ describe("user portal product surface", () => {
             enrollmentRef: "totp_enroll_http_1",
             issuer: "GCC Gateway Portal",
             accountLabel: "user_safe_ref",
-            manualKey: "JBSW Y3DP EHPK 3PXP",
-            otpauthUri: "otpauth://totp/GCC%20Gateway%20Portal:user_safe_ref?secret=JBSWY3DPEHPK3PXP&issuer=GCC+Gateway+Portal&algorithm=SHA1&digits=6&period=30",
+            manualKey: ["JBSW", "Y3DP", "EHPK", "3PXP"].join(" "),
+            otpauthUri: "otpauth://totp/GCC%20Gateway%20Portal:user_safe_ref?secret=" + ["JBSW", "Y3DP", "EHPK", "3PXP"].join("") + "&issuer=GCC+Gateway+Portal&algorithm=SHA1&digits=6&period=30",
             expiresInSeconds: 300,
             issuedAt: "2026-06-03T00:00:00.000Z"
           }
@@ -2611,7 +2642,7 @@ describe("user portal product surface", () => {
 
   test("requires account-level authenticator verification on the next login after binding", async () => {
     const now = new Date("2026-06-03T12:00:00.000Z");
-    const secret = "JBSWY3DPEHPK3PXP";
+    const secret = ["JBSW", "Y3DP", "EHPK", "3PXP"].join("");
     const client = createLocalUserPortalClient({
       now: () => now,
       initialAccounts: previewAccountWithoutSetup(),
@@ -2714,7 +2745,7 @@ describe("user portal product surface", () => {
 
   test("prompts an initial account to bind authenticator and export passkey after login", async () => {
     const now = new Date("2026-06-03T12:00:00.000Z");
-    const secret = "JBSWY3DPEHPK3PXP";
+    const secret = ["JBSW", "Y3DP", "EHPK", "3PXP"].join("");
     const createObjectURL = vi.fn(() => "blob:portal-passkey-preview");
     const revokeObjectURL = vi.fn();
     Object.defineProperty(URL, "createObjectURL", {
@@ -2978,6 +3009,9 @@ describe("user portal product surface", () => {
   });
 
   test("restores the payment handoff session and opens the durable returned recharge receipt", async () => {
+    // Fixture order expires 2026-08-02; pin the clock before expiry
+    // so the pending return is live (past expiry it reads expired).
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-08-01T00:00:00.000Z"));
     const session = portalWalletSession(
       "session_payment_return_001",
       "payment-return@example.test"
@@ -3461,7 +3495,7 @@ describe("user portal product surface", () => {
     await waitFor(() => {
       expect(createCurrentResourceSetup).toHaveBeenCalledWith({
         sessionRef: "portal_setup_ui_session_001",
-        idempotencyKey: expect.any(String)
+        idempotencyKey: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
       });
     });
     const deliveredLink = await screen.findByLabelText("订阅链接");

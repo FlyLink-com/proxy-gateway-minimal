@@ -1,0 +1,77 @@
+{
+  "result": {
+    "id": "e5aa6718-c594-4bb3-9041-195ce1534f0e",
+    "number": 4,
+    "metadata": {
+      "created_on": "2026-11-30T07:52:33.306007Z",
+      "source": "api",
+      "author_id": "db026ea80ec6e48acc3412839eeb2065",
+      "author_email": "redacted@example.invalid",
+      "has_preview": true
+    },
+    "annotations": {
+      "workers/tag": "c1-l1-final-zero-traffic-20261130",
+      "workers/triggered_by": "version_upload"
+    },
+    "resources": {
+      "script": {
+        "etag": "64690f6609ccf758df73ad13d052598c77d96a340b66a5fb8b975b563dd43f00",
+        "handlers": [
+          "fetch"
+        ],
+        "named_handlers": [
+          {
+            "name": "AdminAuthState",
+            "handlers": [
+              "class"
+            ]
+          },
+          {
+            "name": "PortalAuthState",
+            "handlers": [
+              "class"
+            ]
+          }
+        ],
+        "last_deployed_from": "api"
+      },
+      "script_runtime": {
+        "compatibility_date": "2025-06-01",
+        "usage_model": "standard"
+      },
+      "bindings": [
+        {
+          "name": "C1_SOURCE_AUTHORITY",
+          "service_id": "01a22b6f-4bd5-7fa2-82de-593eede31620",
+          "type": "vpc_service"
+        },
+        {
+          "name": "C1_SOURCE_TRANSPORT_KEY",
+          "type": "secret_text"
+        },
+        {
+          "name": "C1_WORKER_VERSION",
+          "type": "version_metadata"
+        },
+        {
+          "name": "C1_WRITER_POLICY",
+          "text": "{\"intent\":\"c1-l1-final-zero-traffic-20261130\",\"nodeRef\":\"node-bwh-us-a\",\"source\":\"bwh-us\",\"sourcePublicKey\":\"MCowBQYDK2VwAyEA0l0lMMxYkKHjkP1N3W9GOx_vS-JG3yuKUleFG_PU_GA\",\"channelRef\":\"channel-bwh-us-a-hy2\"}",
+          "type": "plain_text"
+        },
+        {
+          "name": "C1_WRITER_PRIVATE_KEY",
+          "type": "secret_text"
+        },
+        {
+          "database_id": "df4416ab-a22e-4d8c-a9e0-875155c3f0d3",
+          "id": "df4416ab-a22e-4d8c-a9e0-875155c3f0d3",
+          "name": "CONTROL_DB",
+          "type": "d1"
+        }
+      ]
+    }
+  },
+  "success": true,
+  "errors": [],
+  "messages": []
+}

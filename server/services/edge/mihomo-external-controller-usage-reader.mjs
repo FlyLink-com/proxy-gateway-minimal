@@ -196,7 +196,7 @@ function sourceRefFromPath(path) {
 async function defaultFetchJson({ url, headers, fetchFn }) {
   let response;
   try {
-    response = await fetchFn(url, { headers });
+    response = await fetchFn(url, { headers, signal: AbortSignal.timeout(10_000) });
   } catch {
     throw readerError("controller_error", "controller request failed");
   }

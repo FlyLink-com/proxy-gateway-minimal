@@ -1,7 +1,7 @@
 import {
   PER_ORDER_CREDENTIAL_MODE,
   SHARED_NODE_MODE
-} from "./validation.mjs";
+} from "../../../shared/domain/subscription/validation.mjs";
 
 const DEFAULT_STATUS = "online";
 const DEFAULT_CHANNEL_POOL = "stable";

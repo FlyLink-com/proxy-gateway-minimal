@@ -33,6 +33,7 @@ import {
   type LucideIcon
 } from "lucide-react";
 import { ModalFrame } from "../../shared/public/modal-frame";
+import { createSecurePortalSetupIdempotencyKey } from "./secure-idempotency-key";
 import { copyText } from "../../shared/public/clipboard";
 import { errorMessage } from "../../shared/public/errors";
 import { cn } from "../../shared/public/utils";
@@ -353,10 +354,7 @@ function uiText(locale: PortalAuthLocale, zh: string, en: string) {
 }
 
 function nextPortalSetupIdempotencyKey() {
-  if (typeof globalThis.crypto?.randomUUID === "function") {
-    return globalThis.crypto.randomUUID();
-  }
-  return `portal-setup-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return createSecurePortalSetupIdempotencyKey();
 }
 
 const defaultPaymentRedirect = (url: string) => {
@@ -992,6 +990,21 @@ function aggregateTrafficUsage(orderRows: PortalOrderRow[], accountEntitlements:
   if (summary.totalBytes <= 0 && entitlementQuotaBytes > 0) {
     summary.totalBytes = entitlementQuotaBytes;
   }
+  // Flag-on (Cognito) mode has no subscription requests; usage comes from
+  // the Worker rollup aggregate merged onto entitlements. Only fall back
+  // to it when no order carried usage, so the legacy path never doubles.
+  if (summary.measuredOrders === 0) {
+    for (const entitlement of accountEntitlements) {
+      if (!entitlement.usage || !usableTrafficEntitlement(entitlement)) continue;
+      summary.uploadBytes += entitlement.usage.uploadBytes;
+      summary.downloadBytes += entitlement.usage.downloadBytes;
+      summary.usedBytes += entitlement.usage.usedBytes;
+      summary.measuredOrders += 1;
+      if (summary.totalBytes > 0 && summary.usedBytes >= summary.totalBytes) {
+        summary.overLimitOrders = Math.max(summary.overLimitOrders, 1);
+      }
+    }
+  }
   return summary;
 }
 
@@ -1021,7 +1034,8 @@ function isPortalPlanId(value: string): value is PortalPlanId {
 }
 
 function usableTrafficEntitlement(entitlement: PortalAccountEntitlement) {
-  return entitlement.usable && Number(entitlement.quota?.trafficGb ?? 0) > 0;
+  // Quota 0 is unlimited; it must not exclude the entitlement's usage.
+  return entitlement.usable;
 }
 
 function entitlementTrafficBytes(entitlement: PortalAccountEntitlement) {
@@ -1533,11 +1547,18 @@ function downloadPasskeyExport(passkeyExport: PortalPasskeyExport) {
 export function UserPortalPage({
   initialSession,
   paymentRedirect = defaultPaymentRedirect,
-  portalClient
+  portalClient,
+  AdsConsentPanel
 }: {
   initialSession?: PortalSession;
   paymentRedirect?: (url: string) => void;
   portalClient: UserPortalClient;
+  AdsConsentPanel?: ComponentType<{
+    locale?: "zh" | "en" | "auto";
+    surface?: "site" | "portal";
+    sessionRef?: string;
+    adsConsentClient?: NonNullable<UserPortalClient["adsConsent"]>;
+  }>;
   onBackToAdmin?: () => void;
 }) {
   const { locale, setLocale } = usePublicLocalePreference();
@@ -2930,7 +2951,7 @@ export function UserPortalPage({
             <span className="portal-avatar">{userDisplayName.charAt(0).toUpperCase()}</span>
             <div>
               <strong>{userDisplayName}</strong>
-              <small>{uiText(locale, "邮箱：", "Email: ")}{portalSession.userRef}</small>
+              <small>{uiText(locale, "邮箱：", "Email: ")}{userDisplayName}</small>
             </div>
             <button
               type="button"
@@ -2947,6 +2968,14 @@ export function UserPortalPage({
           "portal-use-main portal-v2-main",
           paymentFlowActive && "portal-v2-main-payment"
         )}>
+          {portalClient.adsConsent && AdsConsentPanel ? (
+            <AdsConsentPanel
+              locale={locale}
+              surface="portal"
+              sessionRef={portalSession.sessionRef}
+              adsConsentClient={portalClient.adsConsent}
+            />
+          ) : null}
           {!paymentFlowActive ? (
             <>
               <header className="portal-use-topbar portal-v2-topbar">
@@ -3624,9 +3653,11 @@ function UsagePanel({
                   <small>{uiText(locale, "账户共享流量额度", "Account shared traffic quota")}</small>
                 </span>
                 <div className="portal-traffic-meter" aria-hidden="true">
-                  <span style={{ width: "0%" }} />
+                  <span style={{ width: `${entitlementQuotaBytes > 0 && currentEntitlement.usage
+                    ? Math.max(0, Math.min(100, (currentEntitlement.usage.usedBytes / entitlementQuotaBytes) * 100))
+                    : 0}%` }} />
                 </div>
-                <em>{`0 B / ${formatTrafficBytes(entitlementQuotaBytes)}`}</em>
+                <em>{`${formatTrafficBytes(currentEntitlement.usage?.usedBytes ?? 0)} / ${entitlementQuotaBytes > 0 ? formatTrafficBytes(entitlementQuotaBytes) : uiText(locale, "不限量", "unlimited")}`}</em>
               </div>
             </div>
           ) : (

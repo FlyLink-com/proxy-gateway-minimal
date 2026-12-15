@@ -1,0 +1,55 @@
+{
+  "result": {
+    "id": "7bec79b6-300e-4b19-a484-debacfcd50d6",
+    "number": 1,
+    "metadata": {
+      "created_on": "2026-11-28T18:21:02.729426Z",
+      "source": "wrangler",
+      "author_id": "db026ea80ec6e48acc3412839eeb2065",
+      "author_email": "redacted@example.invalid",
+      "has_preview": true
+    },
+    "annotations": {
+      "workers/message": "a35f3ff4; L1 only; no ingress or writer cutover",
+      "workers/triggered_by": "upload"
+    },
+    "resources": {
+      "script": {
+        "etag": "8e315624318c9e463a8fae6cd4d59b02162dcdcdff786632a16188795ac95760",
+        "handlers": [
+          "fetch"
+        ],
+        "named_handlers": [
+          {
+            "name": "AdminAuthState",
+            "handlers": [
+              "class"
+            ]
+          },
+          {
+            "name": "PortalAuthState",
+            "handlers": [
+              "class"
+            ]
+          }
+        ],
+        "last_deployed_from": "wrangler"
+      },
+      "script_runtime": {
+        "compatibility_date": "2025-06-01",
+        "usage_model": "standard"
+      },
+      "bindings": [
+        {
+          "database_id": "7b8837ff-3770-46c6-817d-5f2a510134cd",
+          "id": "7b8837ff-3770-46c6-817d-5f2a510134cd",
+          "name": "CONTROL_DB",
+          "type": "d1"
+        }
+      ]
+    }
+  },
+  "success": true,
+  "errors": [],
+  "messages": []
+}

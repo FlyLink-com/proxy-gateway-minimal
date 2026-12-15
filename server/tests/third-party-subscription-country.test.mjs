@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import countryCodes from "../../shared/third-party-country-codes.json" with { type: "json" };
-import { applyThirdPartyCountryFlag, isThirdPartyCountryCode } from "../services/platform/third-party-node-country.mjs";
+import { applyThirdPartyCountryFlag, isThirdPartyCountryCode } from "../../shared/domain/subscription/third-party-node-country.mjs";
 import { decorateThirdPartyServers } from "../services/platform/third-party-subscription-render.mjs";
 
 test("country allowlist is shared, finite, unique and included in publish manifest", () => {

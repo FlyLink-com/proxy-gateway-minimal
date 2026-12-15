@@ -4,7 +4,7 @@ import test from "node:test";
 
 import {
   COIN_COMMERCE_PRODUCTION_OFFERS
-} from "../services/platform/coin-commerce-production-catalog.mjs";
+} from "../../shared/domain/commerce/coin-commerce-production-catalog.mjs";
 import { portalCoinCommerceRoutes } from "../routes/portal-coin-commerce.mjs";
 
 const BASIC = COIN_COMMERCE_PRODUCTION_OFFERS[0];
