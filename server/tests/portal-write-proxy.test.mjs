@@ -139,6 +139,36 @@ test("referral link, admin money writes and touch forward on their own contracts
     "/api/write/v1/admin/user-commerce/settlement-rate"), true);
 });
 
+test("ads-consent write forwards exactly { decision }; stray account fields rejected", async () => {
+  const seen = [];
+  const handler = createPortalWriteProxyHandler({
+    env,
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init });
+      return Response.json({ consent: { decision: "granted" } });
+    },
+  });
+  let res = mockRes();
+  await handler(req({
+    url: "/api/write/v1/me/ads-consent", body: { decision: "granted" },
+  }), res);
+  assert.equal(res.status, 200);
+  assert.match(seen.at(-1).url, /\/api\/write\/v1\/me\/ads-consent$/);
+  assert.deepEqual(JSON.parse(seen.at(-1).init.body), { decision: "granted" });
+
+  for (const body of [
+    { decision: "granted", accountRef: "other" },
+    { adUserData: true },
+    {},
+  ]) {
+    res = mockRes();
+    await handler(req({ url: "/api/write/v1/me/ads-consent", body }), res);
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+  assert.equal(seen.length, 1);
+  assert.equal(isPortalWriteProxyPath("/api/write/v1/me/ads-consent"), true);
+});
+
 test("portal subscription generate/reveal/reset forward exact bodies", async () => {
   const seen = [];
   const handler = createPortalWriteProxyHandler({

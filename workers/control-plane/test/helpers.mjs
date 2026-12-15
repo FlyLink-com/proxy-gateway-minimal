@@ -100,6 +100,9 @@ const migrationPaths = [
   fileURLToPath(new URL("../migrations/0030_giftcard_mall_purchase_slice.sql", import.meta.url)),
   // 0031 Giftcard purchase guard hardening (purchase_ref NOT NULL).
   fileURLToPath(new URL("../migrations/0031_giftcard_purchase_ref_not_null.sql", import.meta.url)),
+  // 0032 Ads consent decisions (account-level decision table shared
+  // by the GET read surface and the POST write surface).
+  fileURLToPath(new URL("../migrations/0032_ads_consent_decisions_slice.sql", import.meta.url)),
 ];
 
 // Split a migration file into statements the same way applyMigration does.

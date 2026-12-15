@@ -70,6 +70,7 @@ import {
 import { handleRechargeOffers } from "./recharge-offer-projection.mjs";
 import { handleAdminRewardClawback, handleAdminSettlementRate } from "./admin-money-routes.mjs";
 import { handleCreateReferralLink, handleReferralTouch } from "./referral-entry-routes.mjs";
+import { handleRecordMyAdsConsent } from "./ads-consent-routes.mjs";
 import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleMeteringDelta, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleRechargeReconcile, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 import { handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptionToken } from "./subscription-runtime-routes.mjs";
 import { handleGenerateSubscriptionLink, handleMySubscriptionRequests, handleResetSubscriptionLink, handleRevealSubscriptionLink, handleCredentialMaterialSync } from "./portal-subscription-routes.mjs";
@@ -420,7 +421,15 @@ export default {
       }
       if (pathname === "/v1/me/referral/profile") return await handleMyReferralProfile(request, env);
       if (pathname === "/v1/me/referral/performance") return await handleMyReferralPerformance(request, env);
-      if (pathname === "/v1/me/ads-consent") return await handleMyAdsConsent(request, env);
+      if (pathname === "/v1/me/ads-consent") {
+        // Same path serves the consent read (GET) and the decision
+        // write (POST); dispatch by method so the read route never
+        // shadows the write with a 405. Both resolve the account
+        // from the Cognito binding, never from the request.
+        return request.method === "POST"
+          ? await handleRecordMyAdsConsent(request, env)
+          : await handleMyAdsConsent(request, env);
+      }
       if (pathname === "/v1/me/plan-switches") return await handleMyPlanSwitches(request, env);
       if (pathname === "/v1/me/plan-switch/state") return await handleMyPlanSwitchState(request, env);
       if (pathname === "/v1/me/deferred/transitions") return await handleMyDeferredTransitions(request, env);

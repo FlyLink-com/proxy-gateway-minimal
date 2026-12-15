@@ -282,6 +282,12 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
   "/api/write/v1/me/referral/link": Object.freeze({
     workerPath: "/v1/me/referral/link", kind: "user_write", method: "POST",
   }),
+  // Ads consent decision write (2026-12-14 audit P1-2): body is
+  // exactly { decision }; the Worker resolves the account from the
+  // Cognito binding and re-validates the enum.
+  "/api/write/v1/me/ads-consent": Object.freeze({
+    workerPath: "/v1/me/ads-consent", kind: "user_write", method: "POST",
+  }),
   "/api/write/v1/me/registration/provision": Object.freeze({
     workerPath: "/v1/me/registration/provision", kind: "user_write", method: "POST",
   }),
