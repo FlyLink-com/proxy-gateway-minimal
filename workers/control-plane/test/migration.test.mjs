@@ -132,6 +132,7 @@ test("migration applies and creates the slice schema verbatim", async (t) => {
     "table:platform_account_resource_authorities",
     "table:platform_accounts",
     "table:platform_admin_supply_desired",
+    "table:platform_ads_consent_decisions",
     "table:platform_coin_commerce_fulfillment_commands",
     "table:platform_coin_commerce_fulfillment_receipts",
     "table:platform_coin_commerce_offer_versions",
