@@ -81,6 +81,12 @@ export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
   "/api/write/v1/me/referral/link": Object.freeze({
     kind: "user_write", method: "POST", field: null,
   }),
+  // Ads consent decision write (2026-12-14 audit P1-2): the only
+  // body field is the decision enum; the account is resolved by the
+  // Worker from the Cognito binding, never sent by the browser.
+  "/api/write/v1/me/ads-consent": Object.freeze({
+    kind: "user_write", method: "POST", fields: ["decision"],
+  }),
   "/api/write/v1/me/registration/provision": Object.freeze({
     kind: "user_write", method: "POST", field: "email", maxLength: 254,
     referralCookie: true,
