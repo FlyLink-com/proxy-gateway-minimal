@@ -8,6 +8,7 @@ import {
   handleRefundCheckout,
 } from "../src/business-write-routes.mjs";
 import { handleAggregatePay } from "../src/aggregate-pay.mjs";
+import { resolveRelayMoneyRoute, relayForwardHeaders } from "../src/relay-money-entry.mjs";
 import { syntheticCallbackSignature } from "../src/commerce/recharge-referral-refund-isolated.mjs";
 import { legacyLoadDigest } from "../src/money-digest-construction.mjs";
 
@@ -599,7 +600,7 @@ test("wechat recharge: channel 1923, aggregate QR page + sibling jump, bad metho
   const order = (await created.json()).recharge.order;
   assert.equal(order.paymentMethod, "wechat_pay");
   assert.match(bodies.at(-1), /channel=1923/);
-  assert.ok(order.nextAction.aggregateUrl.includes("/pay/recharge/" + order.orderRef + "?t="));
+  assert.ok(order.nextAction.aggregateUrl.startsWith("https://agent-control.flinkvpn.com/pay/recharge/" + order.orderRef + "?t="));
   const agg = new URL(order.nextAction.aggregateUrl);
   const pageRes = await handleAggregatePay(
     new Request("https://worker.test" + agg.pathname + agg.search),
@@ -635,4 +636,17 @@ test("wechat recharge: channel 1923, aggregate QR page + sibling jump, bad metho
   assert.equal(crossAgain.status, 302);
   assert.equal((await db.prepare(
     "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 2);
+});
+
+test("relay aggregate pay route: token query canonical, junk rejected", () => {
+  const token = "a".repeat(40);
+  const ok = resolveRelayMoneyRoute("/pay/recharge/payorder_1", `?m=wechat_pay&t=${token}`);
+  assert.equal(ok.kind, "aggregate_pay");
+  assert.equal(ok.workerPath, `/pay/recharge/payorder_1?t=${token}&m=wechat_pay`);
+  assert.equal(resolveRelayMoneyRoute("/pay/recharge/payorder_1", "?t=short"), null);
+  assert.equal(resolveRelayMoneyRoute("/pay/recharge/payorder_1", `?t=${token}&m=paypal`), null);
+  assert.equal(resolveRelayMoneyRoute("/pay/recharge/payorder_1", `?t=${token}&x=1`), null);
+  assert.deepEqual(
+    relayForwardHeaders("aggregate_pay", { "user-agent": "MicroMessenger", cookie: "x" }),
+    { "user-agent": "MicroMessenger" });
 });

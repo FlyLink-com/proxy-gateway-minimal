@@ -458,8 +458,14 @@ export async function handleCreateRechargeOrder(request, env, options) {
     // 17 fields); absent HMAC key leaves direct entry only.
     if (result.order?.nextAction) {
       const { aggregatePayUrl } = await import("./aggregate-pay.mjs");
+      // Scanner-facing origin is the relay domain, never the
+      // Worker origin the relay forwarded to (Access-blocked).
+      const aggregateOrigin = env.AGGREGATE_PAY_ORIGIN
+        ?? (gate.gateMode === "production"
+          ? "https://agent-control.flinkvpn.com"
+          : new URL(request.url).origin);
       const aggregateUrl = await aggregatePayUrl(
-        env, new URL(request.url).origin, result.order);
+        env, aggregateOrigin, result.order);
       if (aggregateUrl) result.order.nextAction.aggregateUrl = aggregateUrl;
     }
     return jsonResponse(201,
