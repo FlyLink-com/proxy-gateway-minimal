@@ -349,11 +349,34 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
   }),
 });
 
+// Aggregate recharge QR landing (2026-12-16): public GET, the
+// per-order HMAC token in the query is the auth (Worker verifies).
+// Query is exactly t=<40 hex> plus optional m=alipay|wechat_pay,
+// rebuilt canonical; anything else is relay 404.
+const AGGREGATE_PAY_PATH = /^\/pay\/recharge\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})$/;
 const REFERRAL_TOUCH_PATH = /^\/api\/write\/v1\/referral\/touch\/([A-Za-z0-9_-]{32})$/;
 const SUB_ARTIFACT_PATH =
   /^\/sub\/a\/([A-Za-z0-9_-]{1,512}(?:\.yaml)?)(\/(?:profile|provider)\.yaml)?$/;
 
 export function resolveRelayMoneyRoute(pathname, search = "") {
+  const aggregate = AGGREGATE_PAY_PATH.exec(pathname);
+  if (aggregate) {
+    const params = new URLSearchParams(search);
+    const tokens = params.getAll("t");
+    const methods = params.getAll("m");
+    if (![...params.keys()].every((k) => k === "t" || k === "m")
+        || tokens.length !== 1 || !/^[a-f0-9]{40}$/.test(tokens[0])
+        || methods.length > 1
+        || (methods.length === 1 && !["alipay", "wechat_pay"].includes(methods[0]))) {
+      return null;
+    }
+    const query = methods.length === 1
+      ? `?t=${tokens[0]}&m=${methods[0]}` : `?t=${tokens[0]}`;
+    return Object.freeze({
+      workerPath: `/pay/recharge/${aggregate[1]}${query}`,
+      kind: "aggregate_pay", method: "GET",
+    });
+  }
   const subArtifact = SUB_ARTIFACT_PATH.exec(pathname);
   if (subArtifact) {
     if (search !== "") return null;
@@ -419,7 +442,7 @@ export function relayForwardHeaders(kind, headers = {}) {
     }
     return out;
   }
-  if (kind === "subscription_public") {
+  if (kind === "subscription_public" || kind === "aggregate_pay") {
     const out = {};
     const userAgent = get("user-agent");
     const accept = get("accept");
