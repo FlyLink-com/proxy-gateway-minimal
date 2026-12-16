@@ -14,6 +14,9 @@ export type PortalRechargeNextAction = {
   type: "redirect";
   url: string;
   expiresAt: string;
+  // Aggregate QR landing (Worker aggregate-pay): present only when
+  // the server issued one; shape-validated in nextActionProjection.
+  aggregateUrl?: string;
 };
 
 export type PortalRechargeOrderStatus =
@@ -294,7 +297,15 @@ function nextActionProjection(
   trustedOrigins: ReadonlyMap<string, ReadonlySet<string>>,
 ): PortalRechargeOrder["nextAction"] {
   if (value === null) return null;
-  const action = exactObject(value, ["type", "url", "expiresAt"]);
+  const baseFields = ["type", "url", "expiresAt"];
+  const keys = value && typeof value === "object" && !Array.isArray(value)
+    ? Reflect.ownKeys(value)
+    : [];
+  const hasAggregate = keys.length === baseFields.length + 1
+    && keys.every((key) => typeof key === "string"
+      && [...baseFields, "aggregateUrl"].includes(key));
+  const action = exactObject(
+    value, hasAggregate ? [...baseFields, "aggregateUrl"] : baseFields);
   if (
     action.type !== "redirect"
     || typeof action.url !== "string"
@@ -310,11 +321,39 @@ function nextActionProjection(
     || isUnsafeActionHost(url.hostname)
     || !trustedOrigins.get(adapterKey)?.has(url.origin)
   ) return invalidProjection();
-  return {
+  const projected: PortalRechargeNextAction = {
     type: "redirect",
     url: action.url,
     expiresAt: timestamp(action.expiresAt),
   };
+  if (hasAggregate) {
+    // The aggregate origin is server-configured (relay domain), so
+    // it cannot be pinned to the adapter trust roots; fail closed
+    // on shape instead: https, safe host, exact landing path and
+    // the 40-hex order token query the Worker issues.
+    if (
+      typeof action.aggregateUrl !== "string"
+      || /[^\x20-\x7e]/u.test(action.aggregateUrl)
+    ) return invalidProjection();
+    let aggregate: URL;
+    try { aggregate = new URL(action.aggregateUrl); }
+    catch { return invalidProjection(); }
+    const params = [...aggregate.searchParams.keys()];
+    if (
+      aggregate.protocol !== "https:"
+      || aggregate.username !== ""
+      || aggregate.password !== ""
+      || aggregate.hash !== ""
+      || isUnsafeActionHost(aggregate.hostname)
+      || !/^\/pay\/recharge\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u
+        .test(aggregate.pathname)
+      || params.length !== 1
+      || params[0] !== "t"
+      || !/^[a-f0-9]{40}$/u.test(aggregate.searchParams.get("t") ?? "")
+    ) return invalidProjection();
+    projected.aggregateUrl = action.aggregateUrl;
+  }
+  return projected;
 }
 
 function orderProjection(

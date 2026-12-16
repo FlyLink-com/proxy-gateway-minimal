@@ -9,6 +9,7 @@ import {
 } from "../src/business-write-routes.mjs";
 import { handleAggregatePay } from "../src/aggregate-pay.mjs";
 import { resolveRelayMoneyRoute, relayForwardHeaders } from "../src/relay-money-entry.mjs";
+import { createRelayMoneyHandler } from "../src/relay-money-handler.mjs";
 import { syntheticCallbackSignature } from "../src/commerce/recharge-referral-refund-isolated.mjs";
 import { legacyLoadDigest } from "../src/money-digest-construction.mjs";
 
@@ -649,4 +650,43 @@ test("relay aggregate pay route: token query canonical, junk rejected", () => {
   assert.deepEqual(
     relayForwardHeaders("aggregate_pay", { "user-agent": "MicroMessenger", cookie: "x" }),
     { "user-agent": "MicroMessenger" });
+});
+
+test("relay aggregate pay handler: no ingress key, page + redirect headers pass", async () => {
+  const token = "b".repeat(40);
+  // No AGENT_FRONT_SECRET configured and none sent: the scanner
+  // carries only the HMAC token, which the Worker verifies.
+  const env = {
+    CF_ACCESS_CLIENT_ID: "synthetic-access-id",
+    CF_ACCESS_CLIENT_SECRET: "synthetic-access-secret",
+    WORKER_ORIGIN: "https://worker.example.test",
+  };
+  const seen = [];
+  const page = createRelayMoneyHandler({ env, fetchImpl: async (url) => {
+    seen.push(String(url));
+    return new Response("<html>pay</html>", { status: 200, headers: {
+      "content-type": "text/html; charset=utf-8",
+      "referrer-policy": "no-referrer",
+      "x-upstream-internal": "must-not-pass",
+    } });
+  } });
+  const pageRes = await page(new Request(
+    `https://relay.example.test/pay/recharge/payorder_1?t=${token}`));
+  assert.equal(pageRes.status, 200);
+  assert.equal(pageRes.headers.get("content-type"), "text/html; charset=utf-8");
+  assert.equal(pageRes.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(pageRes.headers.get("x-upstream-internal"), null);
+  assert.equal(seen[0],
+    `https://worker.example.test/pay/recharge/payorder_1?t=${token}`);
+  const jump = createRelayMoneyHandler({ env, fetchImpl: async () =>
+    new Response(null, { status: 302, headers: {
+      location: "https://www.xsd8866.com/pay/synthetic-agg",
+      "referrer-policy": "no-referrer",
+    } }) });
+  const jumpRes = await jump(new Request(
+    `https://relay.example.test/pay/recharge/payorder_1?t=${token}&m=alipay`));
+  assert.equal(jumpRes.status, 302);
+  assert.equal(jumpRes.headers.get("location"),
+    "https://www.xsd8866.com/pay/synthetic-agg");
+  assert.equal(jumpRes.headers.get("referrer-policy"), "no-referrer");
 });
