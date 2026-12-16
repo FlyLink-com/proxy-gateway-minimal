@@ -218,6 +218,66 @@ describe("Portal recharge client", () => {
     })).resolves.toEqual(xsdOrder);
   });
 
+  test("accepts a server-issued aggregateUrl beside the direct entry", async () => {
+    const aggregateUrl =
+      `https://agent-control.flinkvpn.com/pay/recharge/payment_order_1?t=${"a".repeat(40)}`;
+    const xsdOrder = {
+      ...rechargeOrder("entry_ready"),
+      currency: "CNY",
+      adapterKey: "xsd_v1",
+      paymentMethod: "wechat_pay",
+      providerOrderRef: "xsd_order_aggregate_1",
+      nextAction: {
+        type: "redirect",
+        url: "https://www.xsd8866.com/pay/synthetic-agg",
+        expiresAt: "2026-08-01T00:10:00.000Z",
+        aggregateUrl,
+      },
+    };
+    const fetchFn = vi.fn(async () => new Response(
+      JSON.stringify({ recharge: { order: xsdOrder } }),
+      { status: 201, headers: { "Content-Type": "application/json" } },
+    ));
+    const client = createHttpUserPortalClient({ fetchFn });
+    await expect(client.recharge.createOrder({
+      sessionRef: "session_recharge_1",
+      offerRef: "coins_10",
+      idempotencyKey: "create_xsd_aggregate_1",
+    })).resolves.toEqual(xsdOrder);
+  });
+
+  test.each([
+    ["HTTP", `http://agent-control.flinkvpn.com/pay/recharge/payment_order_1?t=${"a".repeat(40)}`],
+    ["userinfo", `https://user:pass@agent-control.flinkvpn.com/pay/recharge/payment_order_1?t=${"a".repeat(40)}`],
+    ["fragment", `https://agent-control.flinkvpn.com/pay/recharge/payment_order_1?t=${"a".repeat(40)}#x`],
+    ["wrong path", `https://agent-control.flinkvpn.com/pay/other?t=${"a".repeat(40)}`],
+    ["short token", "https://agent-control.flinkvpn.com/pay/recharge/payment_order_1?t=short"],
+    ["extra query", `https://agent-control.flinkvpn.com/pay/recharge/payment_order_1?t=${"a".repeat(40)}&x=1`],
+    ["loopback", `https://localhost/pay/recharge/payment_order_1?t=${"a".repeat(40)}`],
+  ])("rejects a malformed aggregateUrl (%s)", async (_case, aggregateUrl) => {
+    const order = {
+      ...rechargeOrder("entry_ready"),
+      currency: "CNY",
+      adapterKey: "xsd_v1",
+      paymentMethod: "alipay",
+      nextAction: {
+        type: "redirect",
+        url: "https://www.xsd8866.com/pay/synthetic-agg",
+        expiresAt: "2026-08-01T00:10:00.000Z",
+        aggregateUrl,
+      },
+    };
+    const fetchFn = vi.fn(async () => new Response(
+      JSON.stringify({ recharge: { order } }),
+      { status: 201, headers: { "Content-Type": "application/json" } },
+    ));
+    await expect(createPortalRechargeClient({ fetchFn }).createOrder({
+      sessionRef: "session_recharge_1",
+      offerRef: "coins_10",
+      idempotencyKey: `create_aggregate_${_case.replace(/\s+/gu, "_")}`,
+    })).rejects.toMatchObject({ code: "payment_recharge_request_failed" });
+  });
+
   test("fails closed when the Portal build action-origin JSON is invalid", () => {
     expect(() => createHttpUserPortalClient({
       rechargeTrustedActionOriginsJson: "{invalid-json",

@@ -35,6 +35,16 @@ function timingSafeEqual(a, b) {
   return diff === 0 && ab.length > 0;
 }
 
+// Routes whose caller cannot carry the ingress key; each carries
+// its own authenticity check in the Worker (provider signature,
+// subscription token, Telegram secret_token, aggregate-pay HMAC
+// token). One set for both the config check and the ingress check
+// so the two cannot drift apart when a public kind is added.
+const NO_INGRESS_KEY_KINDS = new Set([
+  "provider_callback", "subscription_public", "telegram_webhook",
+  "aggregate_pay",
+]);
+
 const notFound = () => Response.json(
   { error: { code: "not_found", message: "not found" } },
   { status: 404, headers: { "cache-control": "no-store" } },
@@ -59,7 +69,7 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
     if (!route || request.method !== route.method) return notFound();
     if (!env?.CF_ACCESS_CLIENT_ID ||
         !env?.CF_ACCESS_CLIENT_SECRET || !env?.WORKER_ORIGIN ||
-        (!["provider_callback", "subscription_public", "telegram_webhook"].includes(route.kind)
+        (!NO_INGRESS_KEY_KINDS.has(route.kind)
           && !env?.AGENT_FRONT_SECRET)) {
       return Response.json(
         { error: { code: "relay_unavailable", message: "relay is not configured" } },
@@ -69,7 +79,7 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
     // Provider callbacks carry no ingress key (the provider cannot
     // send one); authenticity is the XSD signature the Worker
     // verifies, and the production gate still fails closed.
-    if (!["provider_callback", "subscription_public", "telegram_webhook"].includes(route.kind) &&
+    if (!NO_INGRESS_KEY_KINDS.has(route.kind) &&
         !timingSafeEqual(request.headers.get("x-flylink-ingress-key"), env.AGENT_FRONT_SECRET)) {
       return Response.json(
         { error: { code: "unauthorized", message: "unauthorized" } },
@@ -131,6 +141,15 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
       const contentType = upstream.headers.get("content-type");
       if (contentType) responseHeaders["content-type"] = contentType;
       responseHeaders["x-accel-buffering"] = "no";
+    }
+    if (route.kind === "aggregate_pay") {
+      // QR landing page (text/html) and the 302 to the payment
+      // provider are the contract; referrer-policy keeps the
+      // token URL out of the provider's referrer. Nothing else.
+      for (const name of ["content-type", "location", "referrer-policy"]) {
+        const value = upstream.headers.get(name);
+        if (value) responseHeaders[name] = value;
+      }
     }
     if (route.kind === "referral_touch") {
       const location = upstream.headers.get("location");
