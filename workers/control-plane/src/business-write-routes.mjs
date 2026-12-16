@@ -277,7 +277,7 @@ export async function handleConfirmCheckout(request, env, options) {
 // Shared gate for the generic segments: same isolation mode,
 // idempotency-key and epoch requirements as confirm, single-field
 // JSON body, account only from the verified token binding.
-async function gatedWrite(request, env, options, field, allowProduction = false, productionFlag = null) {
+async function gatedWrite(request, env, options, field, allowProduction = false, productionFlag = null, optionalEnumField = null) {
   if (request.method !== "POST") {
     return { response: jsonError(405, "method_not_allowed", "method not allowed") };
   }
@@ -298,15 +298,23 @@ async function gatedWrite(request, env, options, field, allowProduction = false,
   } catch {
     return { response: jsonError(400, "invalid_body", "request body must be a JSON object") };
   }
+  const keys = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? Object.keys(parsed) : [];
+  const optionalOk = !optionalEnumField
+    || keys.every((k) => k === field || k === optionalEnumField.name)
+    && (parsed[optionalEnumField.name] === undefined
+      || optionalEnumField.values.includes(parsed[optionalEnumField.name]));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
-      || Object.keys(parsed).length !== 1 || typeof parsed[field] !== "string"
-      || parsed[field].length < 1 || parsed[field].length > 128) {
+      || keys.length < 1 || keys.length > (optionalEnumField ? 2 : 1)
+      || typeof parsed[field] !== "string"
+      || parsed[field].length < 1 || parsed[field].length > 128 || !optionalOk) {
     return { response: jsonError(400, "invalid_body", `request body must contain exactly: ${field}`) };
   }
   const auth = await authenticatePortalAccount(request, env, options);
   if (auth.response) return { response: auth.response };
   return {
     epoch, gateMode: gated.gate.mode, idempotencyKey, value: parsed[field],
+    optionalValue: optionalEnumField ? (parsed[optionalEnumField.name] ?? null) : null,
     accountId: auth.account.id,
     actor: { type: "portal_user", accountId: auth.account.id },
     identity: {
@@ -402,18 +410,22 @@ export async function handleSchedulerTick(request, env, options) {
 // config mirroring BWH state.mjs assembly). Payment method must
 // match BWH PLATFORM_XSD_PAYMENT_METHOD; never guessed. Absent
 // method leaves synthetic rehearsal labelled synthetic_fixture.
-function xsdPaymentConfig(env) {
-  const method = env?.XSD_PAYMENT_METHOD;
+function xsdPaymentConfig(env, requestedMethod = null) {
+  const method = requestedMethod ?? env?.XSD_PAYMENT_METHOD;
   if (method === undefined || method === null || method === "") return null;
+  if (!["alipay", "wechat_pay"].includes(method)) return null;
   return { adapterKey: "xsd_v1", paymentMethod: method,
     merchantBindingRef: "xsd_production_primary" };
 }
 
-// POST /v1/me/recharge/orders { offerRef } — synthetic fixture
+// POST /v1/me/recharge/orders { offerRef, paymentMethod? } —
+// paymentMethod alipay|wechat_pay, defaulting to the env method
+// for older clients. Synthetic fixture
 // catalog, or production injected catalog + XSD entry client.
 // Response is the Portal recharge order projection (17 fields).
 export async function handleCreateRechargeOrder(request, env, options) {
-  const gate = await gatedWrite(request, env, options, "offerRef", true);
+  const gate = await gatedWrite(request, env, options, "offerRef", true, null,
+    { name: "paymentMethod", values: ["alipay", "wechat_pay"] });
   if (gate.response) return gate.response;
   try {
     let catalogOffer = null;
@@ -424,7 +436,7 @@ export async function handleCreateRechargeOrder(request, env, options) {
       catalogOffer = projectRechargeOffers(env.RECHARGE_OFFER_CATALOG_JSON)
         ?.find((offer) => offer.offerRef === gate.value) ?? null;
       createEntry = xsdCreateEntryFromEnv(env, options?.fetchImpl ?? fetch);
-      if (!catalogOffer || !createEntry || !xsdPaymentConfig(env)) {
+      if (!catalogOffer || !createEntry || !xsdPaymentConfig(env, gate.optionalValue)) {
         return jsonError(503, "payment_config_invalid",
           "production recharge is not configured");
       }
@@ -436,12 +448,20 @@ export async function handleCreateRechargeOrder(request, env, options) {
       offerRef: gate.value, idempotencyKey: gate.idempotencyKey,
       identity: gate.identity,
       receiptCodec: moneyReceiptCodecFromEnv(env),
-      paymentConfig: xsdPaymentConfig(env),
+      paymentConfig: xsdPaymentConfig(env, gate.optionalValue),
       catalogOffer, createEntry,
     });
     // BWH portal route answers 201 for create and idempotent replay
     // alike; the Portal client only accepts 201, so a 200 replay
     // would fail recovery and wedge the unresolved-create UI.
+    // Aggregate QR target rides inside nextAction (order stays
+    // 17 fields); absent HMAC key leaves direct entry only.
+    if (result.order?.nextAction) {
+      const { aggregatePayUrl } = await import("./aggregate-pay.mjs");
+      const aggregateUrl = await aggregatePayUrl(
+        env, new URL(request.url).origin, result.order);
+      if (aggregateUrl) result.order.nextAction.aggregateUrl = aggregateUrl;
+    }
     return jsonResponse(201,
       { recharge: { order: result.order } },
       result.replayed ? { "idempotency-replayed": "true" } : {});

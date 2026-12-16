@@ -27,9 +27,9 @@ export function projectRechargeOffers(rawCatalog) {
       offerRef, coinUnits, currency, amountMinor, provider,
       // Portal client contract fields (quoteVersion/currencyExponent are
       // the production recharge constants used at order creation; XSD
-      // production payment method is alipay).
+      // production payment methods are alipay + wechat_pay).
       quoteVersion: 1, paidCoinUnits: coinUnits, currencyExponent: 2,
-      paymentMethods: ["alipay"],
+      paymentMethods: ["alipay", "wechat_pay"],
     });
   }
   return offers;
