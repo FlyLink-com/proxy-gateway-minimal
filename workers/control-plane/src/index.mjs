@@ -68,6 +68,7 @@ import {
   handleMyDeferredTransition, handleMyUsage,
 } from "./business-read-routes.mjs";
 import { handleRechargeOffers } from "./recharge-offer-projection.mjs";
+import { handleAggregatePay } from "./aggregate-pay.mjs";
 import { handleAdminRewardClawback, handleAdminSettlementRate } from "./admin-money-routes.mjs";
 import { handleCreateReferralLink, handleReferralTouch } from "./referral-entry-routes.mjs";
 import { handleRecordMyAdsConsent } from "./ads-consent-routes.mjs";
@@ -450,6 +451,8 @@ export default {
       if (pathname === "/v1/me/checkout/cancel") return await handleCancelCheckout(request, env);
       if (pathname === "/v1/internal/checkout/scheduler/tick") return await handleSchedulerTick(request, env);
       if (pathname === "/v1/recharge/offers") return handleRechargeOffers(request, env);
+      const aggregatePayMatch = /^\/pay\/recharge\/([^/]+)$/.exec(pathname);
+      if (aggregatePayMatch) return await handleAggregatePay(request, env, safeDecodeRef(aggregatePayMatch[1]));
       if (pathname === "/v1/me/checkout/refund") return await handleRefundCheckout(request, env);
       if (pathname === "/v1/internal/recharge/callback") return await handleRechargeCallback(request, env);
       if (pathname === "/v1/internal/recharge/callback/xsd") return await handleXsdRechargeCallback(request, env);

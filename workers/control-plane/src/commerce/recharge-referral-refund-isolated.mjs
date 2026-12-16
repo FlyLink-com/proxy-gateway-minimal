@@ -168,6 +168,7 @@ async function obtainEntryAndMarkReady({
   const paymentOrderRef = row.payment_order_ref;
   const entry = await createEntry({
     paymentOrderRef, amountMinor: Number(row.amount_minor),
+    paymentMethod: row.payment_method,
   });
   if (!entry || typeof entry.url !== "string" || !entry.url.startsWith("https://")) {
     reject("recharge_order_not_created");
@@ -234,7 +235,13 @@ export async function createRechargeOrderIsolated({
     if (offer.currency !== "CNY") reject("offer_unavailable");
   }
   const pay = paymentConfig(config, gateMode);
-  const requestDigest = digest("create_recharge_order", accountId + "\0" + offerRef);
+  const requestDigest = digest("create_recharge_order",
+    accountId + "\0" + offerRef + "\0" + pay.paymentMethod);
+  // Pre-wechat orders digested without the method; accept that
+  // legacy digest on replay so an in-flight key survives deploy.
+  const legacyRequestDigest = digest("create_recharge_order", accountId + "\0" + offerRef);
+  const digestMatches = (value) => value === requestDigest
+    || (pay.paymentMethod === "alipay" && value === legacyRequestDigest);
   const keys = await digestKeys(receiptCodec, "paymentOrder",
     "portal:" + accountId, idempotencyKey, "create_recharge_order_key");
   const existing = await db.prepare(
@@ -242,7 +249,7 @@ export async function createRechargeOrderIsolated({
        AND create_idempotency_key_digest IN (SELECT value FROM json_each(?))`)
     .bind(accountId, keys.readJson).first();
   if (existing) {
-    if (existing.create_request_digest !== requestDigest) reject("idempotency_key_reused");
+    if (!digestMatches(existing.create_request_digest)) reject("idempotency_key_reused");
     // Same-key recovery of an order whose first provider entry call
     // failed: it is still 'created' and unexpired, so obtain the
     // entry now instead of returning a dead "creating" order.
@@ -295,7 +302,7 @@ export async function createRechargeOrderIsolated({
       `SELECT * FROM platform_payment_orders WHERE account_id=?
          AND create_idempotency_key_digest IN (SELECT value FROM json_each(?))`)
       .bind(accountId, keys.readJson).first();
-    if (replay && replay.create_request_digest === requestDigest) {
+    if (replay && digestMatches(replay.create_request_digest)) {
       const order = orderProjection(replay);
       return { paymentOrderRef: replay.payment_order_ref, status: order.status,
         order, replayed: true };
@@ -373,8 +380,12 @@ export async function acceptRechargeCallbackIsolated({
         && order.merchant_binding_ref !== "xsd_production_primary") {
       reject("payment_event_conflict");
     }
-    if (config && order.payment_method
-        && order.payment_method !== paymentConfig(config, gateMode).paymentMethod) {
+    // Order records its own method (XSD callback does not name
+    // one); either supported method is valid, config only proves
+    // the adapter assembly, not this order's channel.
+    if (config) paymentConfig(config, gateMode);
+    if (order.payment_method
+        && !["alipay", "wechat_pay"].includes(order.payment_method)) {
       reject("payment_event_conflict");
     }
   } else if (!fact) {

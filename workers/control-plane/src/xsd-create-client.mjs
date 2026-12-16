@@ -60,8 +60,10 @@ export function xsdCreateEntryFromEnv(env, fetchImpl = fetch) {
       || typeof fetchImpl !== "function") {
     return null;
   }
-  return async function createXsdEntry({ paymentOrderRef, amountMinor }) {
+  return async function createXsdEntry({ paymentOrderRef, amountMinor, paymentMethod: requestedMethod }) {
+    const method = requestedMethod ?? paymentMethod;
     if (!SAFE_REF_RE.test(paymentOrderRef ?? "")
+        || !Object.hasOwn(CHANNELS, method ?? "")
         || !Number.isSafeInteger(amountMinor) || amountMinor <= 0) {
       reject("payment_config_invalid");
     }
@@ -71,7 +73,7 @@ export function xsdCreateEntryFromEnv(env, fetchImpl = fetch) {
       notifyurl: notifyUrl,
       callbackurl: returnUrl,
       mchId: merchantId,
-      channel: CHANNELS[paymentMethod],
+      channel: CHANNELS[method],
       format: "json",
     };
     fields.sign = xsdFormSignature(fields, merchantSecret);

@@ -7,6 +7,7 @@ import {
   handleCreateRechargeOrder, handleRechargeCallback, handleReferralStep,
   handleRefundCheckout,
 } from "../src/business-write-routes.mjs";
+import { handleAggregatePay } from "../src/aggregate-pay.mjs";
 import { syntheticCallbackSignature } from "../src/commerce/recharge-referral-refund-isolated.mjs";
 import { legacyLoadDigest } from "../src/money-digest-construction.mjs";
 
@@ -561,4 +562,77 @@ test("production refund gate: flag closed zero writes, flag open refunds once", 
     .update("refund_key\0refund-prod-00001").digest("hex");
   assert.notEqual(row.idempotency_key_digest, fixtureDigest);
   assert.match(row.idempotency_key_digest, /^[a-f0-9]{64}$/);
+});
+
+test("wechat recharge: channel 1923, aggregate QR page + sibling jump, bad method 400", async (t) => {
+  const { env, db } = await setup(t);
+  await db.prepare("DELETE FROM checkout_candidate_marker").run();
+  const prod = { ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
+    RECHARGE_OFFER_CATALOG_JSON: JSON.stringify([
+      { offerRef: "coins_10", coinUnits: 10, currency: "CNY", amountMinor: 1000, provider: "xsd" }]),
+    XSD_MERCHANT_ID: "synthetic-merchant-1",
+    XSD_CALLBACK_SECRET: "synthetic-xsd-secret-0001",
+    XSD_PAYMENT_METHOD: "alipay",
+    XSD_NOTIFY_URL: "https://agent-control.example.test/api/callback/v1/recharge/xsd",
+    XSD_RETURN_URL: "https://portal.example.test/wallet",
+    MONEY_DIGEST_HMAC_KEY: "synthetic-money-digest-key-00000001",
+  };
+  const bodies = [];
+  const fetchImpl = async (url, init) => {
+    bodies.push(init.body);
+    return new Response(JSON.stringify({ code: "200", error: "ok",
+      datas: { code_url: "https://www.xsd8866.com/pay/synthetic-agg" } }),
+      { headers: { "content-type": "application/json" } });
+  };
+  const bad = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders",
+      { offerRef: "coins_10", paymentMethod: "paypal" }, "recharge-wechat-bad"),
+    prod, { ...options, fetchImpl });
+  assert.equal(bad.status, 400);
+  const created = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders",
+      { offerRef: "coins_10", paymentMethod: "wechat_pay" }, "recharge-wechat-001"),
+    prod, { ...options, fetchImpl });
+  assert.equal(created.status, 201);
+  const order = (await created.json()).recharge.order;
+  assert.equal(order.paymentMethod, "wechat_pay");
+  assert.match(bodies.at(-1), /channel=1923/);
+  assert.ok(order.nextAction.aggregateUrl.includes("/pay/recharge/" + order.orderRef + "?t="));
+  const agg = new URL(order.nextAction.aggregateUrl);
+  const pageRes = await handleAggregatePay(
+    new Request("https://worker.test" + agg.pathname + agg.search),
+    prod, order.orderRef, { fetchImpl });
+  assert.equal(pageRes.status, 200);
+  const html = await pageRes.text();
+  assert.match(html, /微信支付/);
+  assert.match(html, /支付宝支付/);
+  const forged = await handleAggregatePay(
+    new Request("https://worker.test" + agg.pathname + "?t=" + "0".repeat(40)),
+    prod, order.orderRef, { fetchImpl });
+  assert.equal(forged.status, 403);
+  // WeChat scan on a wechat order: direct entry redirect.
+  const jump = await handleAggregatePay(
+    new Request("https://worker.test" + agg.pathname + agg.search + "&m=wechat_pay"),
+    prod, order.orderRef, { fetchImpl });
+  assert.equal(jump.status, 302);
+  assert.equal(jump.headers.get("location"), "https://www.xsd8866.com/pay/synthetic-agg");
+  // Alipay scan: sibling alipay order created once, channel 1917.
+  const cross = await handleAggregatePay(
+    new Request("https://worker.test" + agg.pathname + agg.search + "&m=alipay"),
+    prod, order.orderRef, { fetchImpl });
+  assert.equal(cross.status, 302);
+  assert.match(bodies.at(-1), /channel=1917/);
+  const sibling = await db.prepare(
+    "SELECT payment_method, status FROM platform_payment_orders WHERE payment_order_ref<>?")
+    .bind(order.orderRef).first();
+  assert.equal(sibling.payment_method, "alipay");
+  assert.equal(sibling.status, "entry_ready");
+  const crossAgain = await handleAggregatePay(
+    new Request("https://worker.test" + agg.pathname + agg.search + "&m=alipay"),
+    prod, order.orderRef, { fetchImpl });
+  assert.equal(crossAgain.status, 302);
+  assert.equal((await db.prepare(
+    "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 2);
 });
