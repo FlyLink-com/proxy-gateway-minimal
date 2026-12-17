@@ -106,41 +106,73 @@ async function activeNodes(db) {
 }
 
 function projectLink(row, nowMs) {
-  const expiresMs = Date.parse(row.expires_at);
-  const status = row.tenant_status !== "active" || row.artifact_status !== "active"
-    ? "disabled"
-    : expiresMs <= nowMs ? "expired" : "active";
+  const expiresAt = row.expires_at ?? row.valid_until;
+  const expiresMs = Date.parse(expiresAt);
+  const validFromMs = Date.parse(row.valid_from);
+  // Status answers "is this link effective right now": any revoked /
+  // disabled layer wins, then the validity window decides between
+  // pending (not yet effective), active (effective) and expired.
+  const disabled = row.link_status !== "active"
+    || row.entitlement_status !== "active"
+    || (row.tenant_status !== null && row.tenant_status !== "active")
+    || (row.artifact_status !== null && row.artifact_status !== "active");
+  const status = disabled ? "disabled"
+    : expiresMs <= nowMs ? "expired"
+    : validFromMs > nowMs ? "pending" : "active";
   return {
     id: row.link_id,
-    label: row.display_name,
-    nodeId: row.node_id,
+    label: row.display_name ?? row.account_id,
+    source: row.purpose,
+    creator: row.requested_by_ref ?? row.account_id,
+    accountId: row.account_id,
+    plan: row.plan,
+    nodeId: row.node_id ?? "",
     status,
+    manageable: row.purpose === "admin_generated_link",
     trafficLimitBytes: Number(row.traffic_limit_bytes) || 0,
+    trafficUsedBytes: Number(row.traffic_used_bytes) || 0,
+    usageCollected: Number(row.rollup_count) > 0,
     validFrom: row.valid_from,
-    expiresAt: row.expires_at,
+    expiresAt,
     createdAt: row.created_at,
     lastUsedAt: row.last_used_at ?? null,
     refreshCount: Number(row.refresh_count) || 0,
   };
 }
 
+// Every issued subscription link on the platform (admin-generated,
+// giftcard grants, commerce fulfillment, distribution), not only the
+// admin-minted ones. Tenant/artifact are LEFT JOINs because some
+// sources key the tenant differently; usage is the metering rollup
+// sum for the entitlement, the same source the usage monitor reads.
 const LINK_SELECT = `
-  SELECT l.id AS link_id, t.display_name, t.node_id, t.status AS tenant_status,
-         t.expires_at, t.created_at, t.last_used_at,
-         e.traffic_limit_bytes, e.valid_from,
-         a.status AS artifact_status, a.refresh_count
+  SELECT l.id AS link_id, l.status AS link_status, l.created_at,
+         q.purpose, q.requested_by_ref, q.account_id, q.node_id,
+         e.plan, e.status AS entitlement_status,
+         e.traffic_limit_bytes, e.valid_from, e.valid_until,
+         t.display_name, t.status AS tenant_status, t.expires_at,
+         t.last_used_at,
+         (SELECT a.status FROM subscription_artifacts a
+           WHERE a.tenant_id = t.id
+           ORDER BY a.created_at DESC, a.id DESC LIMIT 1) AS artifact_status,
+         (SELECT a.refresh_count FROM subscription_artifacts a
+           WHERE a.tenant_id = t.id
+           ORDER BY a.created_at DESC, a.id DESC LIMIT 1) AS refresh_count,
+         (SELECT COALESCE(SUM(r.total_bytes), 0)
+            FROM platform_usage_rollups r
+           WHERE r.entitlement_id = e.id) AS traffic_used_bytes,
+         (SELECT COUNT(*) FROM platform_usage_rollups r
+           WHERE r.entitlement_id = e.id) AS rollup_count
     FROM platform_issued_subscription_links l
     JOIN platform_issuance_requests q ON q.id = l.request_id
     JOIN platform_entitlements e ON e.id = q.entitlement_id
-    JOIN subscription_tenants t ON t.id = l.tenant_ref
-    LEFT JOIN subscription_artifacts a ON a.tenant_id = t.id
-   WHERE q.purpose = 'admin_generated_link'`;
+    LEFT JOIN subscription_tenants t ON t.id = l.tenant_ref`;
 
 async function listLinks(request, env, options) {
   const db = env.CONTROL_DB;
   const nodes = await activeNodes(db);
   const rows = await all(db,
-    `${LINK_SELECT} ORDER BY t.created_at DESC, l.id DESC LIMIT 200`);
+    `${LINK_SELECT} ORDER BY l.created_at DESC, l.id DESC LIMIT 1000`);
   const nowMs = Date.parse(nowIso(options));
   return jsonResponse(200, {
     nodes: nodes.map((row) => ({ id: row.node_ref, region: row.region_ref })),
@@ -285,8 +317,11 @@ async function createLink(request, env, options, actor) {
   await runBatch(gated.fenced, statements);
   return jsonResponse(201, {
     item: {
-      id: linkId, label, nodeId: body.nodeId, status: "active",
-      trafficLimitBytes, validFrom: at, expiresAt: validUntil,
+      id: linkId, label, source: "admin_generated_link",
+      creator: actorRef, accountId: SYSTEM_ACCOUNT_ID,
+      plan: ADMIN_LINK_PLAN, nodeId: body.nodeId, status: "active",
+      manageable: true, trafficLimitBytes, trafficUsedBytes: 0,
+      usageCollected: false, validFrom: at, expiresAt: validUntil,
       createdAt: at, lastUsedAt: null, refreshCount: 0,
     },
     subscriptionUrl: `${publicBaseUrl(env)}/sub/a/${secret}`,
@@ -298,8 +333,11 @@ async function disableLink(request, env, options, actor, linkId) {
   if (gated.response) return gated.response;
   const db = env.CONTROL_DB;
   const row = await first(db,
-    `${LINK_SELECT} AND l.id = ?`, linkId);
+    `${LINK_SELECT} WHERE l.id = ?`, linkId);
   if (!row) return bareError(404, "not_found");
+  if (row.purpose !== "admin_generated_link") {
+    return bareError(400, "not_manageable");
+  }
   const at = nowIso(options);
   const s = gated.fenced;
   await runBatch(gated.fenced, [
@@ -328,7 +366,53 @@ async function disableLink(request, env, options, actor, linkId) {
     ).bind(`audit_${randomHex(16)}`, linkId, actor?.accountRef ?? "admin", at,
       JSON.stringify({ linkId })),
   ]);
-  const fresh = await first(db, `${LINK_SELECT} AND l.id = ?`, linkId);
+  const fresh = await first(db, `${LINK_SELECT} WHERE l.id = ?`, linkId);
+  return jsonResponse(200, {
+    item: projectLink(fresh, Date.parse(nowIso(options))),
+  });
+}
+
+async function enableLink(request, env, options, actor, linkId) {
+  const gated = await writeGate(env);
+  if (gated.response) return gated.response;
+  const db = env.CONTROL_DB;
+  const row = await first(db, `${LINK_SELECT} WHERE l.id = ?`, linkId);
+  if (!row) return bareError(404, "not_found");
+  if (row.purpose !== "admin_generated_link") {
+    return bareError(400, "not_manageable");
+  }
+  const at = nowIso(options);
+  if (Date.parse(row.expires_at ?? row.valid_until) <= Date.parse(at)) {
+    return bareError(409, "link_expired");
+  }
+  const s = gated.fenced;
+  await runBatch(gated.fenced, [
+    s.prepare(
+      `UPDATE subscription_tenants SET status = 'active', updated_at = ?
+        WHERE id = (SELECT tenant_ref FROM platform_issued_subscription_links WHERE id = ?)`,
+    ).bind(at, linkId),
+    s.prepare(
+      `UPDATE subscription_artifacts SET status = 'active', revoked_at = NULL, updated_at = ?
+        WHERE tenant_id = (SELECT tenant_ref FROM platform_issued_subscription_links WHERE id = ?)`,
+    ).bind(at, linkId),
+    s.prepare(
+      `UPDATE platform_entitlements SET status = 'active', updated_at = ?
+        WHERE id = (SELECT entitlement_id FROM platform_issuance_requests
+                     WHERE id = (SELECT request_id FROM platform_issued_subscription_links WHERE id = ?))`,
+    ).bind(at, linkId),
+    s.prepare(
+      `UPDATE platform_issued_subscription_links SET status = 'active', updated_at = ?
+        WHERE id = ?`,
+    ).bind(at, linkId),
+    s.prepare(
+      `INSERT INTO subscription_audit_events(id, action, tenant_id, actor, created_at, metadata_json)
+       SELECT ?, 'admin_link_enabled',
+              (SELECT tenant_ref FROM platform_issued_subscription_links WHERE id = ?),
+              ?, ?, ?`,
+    ).bind(`audit_${randomHex(16)}`, linkId, actor?.accountRef ?? "admin", at,
+      JSON.stringify({ linkId })),
+  ]);
+  const fresh = await first(db, `${LINK_SELECT} WHERE l.id = ?`, linkId);
   return jsonResponse(200, {
     item: projectLink(fresh, Date.parse(nowIso(options))),
   });
@@ -348,11 +432,13 @@ export async function handleAdminSubscriptionLinks(request, env, options, actor)
     if (pathname === ROOT && request.method === "POST") {
       return await createLink(request, env, options, actor);
     }
-    const disableMatch = new RegExp(`^${ROOT}/([^/]+)/disable$`).exec(pathname);
-    if (disableMatch) {
-      if (!LINK_ID.test(disableMatch[1])) return bareError(404, "not_found");
+    const actionMatch = new RegExp(`^${ROOT}/([^/]+)/(disable|enable)$`).exec(pathname);
+    if (actionMatch) {
+      if (!LINK_ID.test(actionMatch[1])) return bareError(404, "not_found");
       if (request.method !== "POST") return bareError(405, "method_not_allowed");
-      return await disableLink(request, env, options, actor, disableMatch[1]);
+      return actionMatch[2] === "disable"
+        ? await disableLink(request, env, options, actor, actionMatch[1])
+        : await enableLink(request, env, options, actor, actionMatch[1]);
     }
     return bareError(404, "not_found");
   } catch (error) {

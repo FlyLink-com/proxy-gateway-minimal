@@ -151,6 +151,55 @@ test("mint, render with quota header, list, disable", async (t) => {
     new Request(`https://sub.flinkvpn.com/sub/a/${secret}`),
     env, secret, "full");
   assert.equal(afterDisable.status, 410);
+
+  const enabled = await call(
+    `/api/admin/subscription-links/${created.body.item.id}/enable`,
+    { method: "POST" });
+  assert.equal(enabled.status, 200, JSON.stringify(enabled.body));
+  assert.equal(enabled.body.item.status, "active");
+  const afterEnable = await handleSubscriptionArtifact(
+    new Request(`https://sub.flinkvpn.com/sub/a/${secret}`),
+    env, secret, "full");
+  assert.equal(afterEnable.status, 200);
+});
+
+test("list covers every platform link with creator, usage and status", async (t) => {
+  const { db, call } = await setup(t);
+  const at = "2026-12-01T00:00:00.000Z";
+  await db.batch([
+    db.prepare(`INSERT INTO platform_accounts(id, owner_ref, status, created_at, updated_at)
+      VALUES ('user-1', 'user-1', 'active', ?, ?)`).bind(at, at),
+    db.prepare(`INSERT INTO platform_entitlements(id, account_id, plan, status,
+        valid_from, valid_until, traffic_limit_bytes, created_at, updated_at)
+      VALUES ('ent-gift', 'user-1', 'monthly_basic', 'active', ?, ?, ?, ?, ?)`)
+      .bind(at, "2027-01-01T00:00:00.000Z", 100 * 1024 ** 3, at, at),
+    db.prepare(`INSERT INTO platform_issuance_requests(id, account_id, entitlement_id,
+        approval_ref, status, quantity, node_id, purpose, requested_by_ref,
+        created_at, updated_at, metadata_json)
+      VALUES ('req-gift', 'user-1', 'ent-gift', 'appr', 'issued', 1, 'node-a',
+        'giftcard_subscription_grant', 'gift-creator', ?, ?, '{}')`).bind(at, at),
+    db.prepare(`INSERT INTO platform_issued_subscription_links(id, request_id,
+        tenant_ref, artifact_ref, status, created_at, updated_at)
+      VALUES ('link-gift', 'req-gift', 'user-1', 'art-ref', 'active', ?, ?)`)
+      .bind(at, at),
+    db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref, account_id,
+        entitlement_id, request_id, channel_ref, upload_bytes, download_bytes,
+        total_bytes, last_observed_at, updated_at)
+      VALUES ('cred-1', 'user-1', 'ent-gift', 'req-gift', 'node-a', 1, 2, ?, ?, ?)`)
+      .bind(25 * 1024 ** 3, at, at),
+  ]);
+  const listed = await call("/api/admin/subscription-links");
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  assert.equal(listed.body.items.length, 1);
+  const item = listed.body.items[0];
+  assert.equal(item.source, "giftcard_subscription_grant");
+  assert.equal(item.creator, "gift-creator");
+  assert.equal(item.accountId, "user-1");
+  assert.equal(item.status, "active");
+  assert.equal(item.manageable, false);
+  assert.equal(item.trafficUsedBytes, 25 * 1024 ** 3);
+  assert.equal(item.usageCollected, true);
+  assert.equal(item.createdAt, at);
 });
 
 test("invalid input and unknown node are rejected without writes", async (t) => {
