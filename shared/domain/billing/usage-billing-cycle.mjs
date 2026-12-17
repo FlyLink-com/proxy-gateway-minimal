@@ -87,7 +87,10 @@ export function monthlyUsageCycleFor({ validFrom, validUntil, at } = {}) {
 }
 
 export function usageCycleForBinding(binding, at) {
-  if (isLifetimeDataPackBinding(binding)) {
+  // Admin-generated links carry a single traffic quota for the whole
+  // validity window: usage never refreshes at a monthly boundary.
+  if (String(binding?.plan || "").trim() === "admin_generated_link"
+      || isLifetimeDataPackBinding(binding)) {
     const startedAt = dateFromIso(binding?.validFrom);
     const endedAt = dateFromIso(binding?.validUntil);
     const observedAt = dateFromIso(at);

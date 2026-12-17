@@ -25,6 +25,7 @@ import {
   parseLimit, queryObject, requireAdmin, safeAdd, safeCount,
 } from "./admin-backend-shared.mjs";
 import { handleAdminDistribution } from "./admin-distribution-routes.mjs";
+import { handleAdminSubscriptionLinks } from "./admin-subscription-link-routes.mjs";
 import {
   EMAIL_DISPLAY_FALLBACK, maskEmail,
 } from "../../../server/services/platform/email-masking.mjs";
@@ -1287,6 +1288,10 @@ export async function handleAdminBackend(request, env, options) {
       request, env, options, session.actor,
     );
     if (distribution) return distribution;
+    const subscriptionLinks = await handleAdminSubscriptionLinks(
+      request, env, options, session.actor,
+    );
+    if (subscriptionLinks) return subscriptionLinks;
     const coinsMatch = /^\/api\/admin\/platform\/user-monitor\/accounts\/([^/]+)\/coins$/.exec(pathname);
     const trafficMatch = /^\/api\/admin\/platform\/user-monitor\/accounts\/([^/]+)\/traffic$/.exec(pathname);
     if (coinsMatch || trafficMatch) {
