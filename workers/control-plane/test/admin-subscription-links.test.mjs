@@ -1,0 +1,174 @@
+// Admin-generated subscription links: mint with chosen validity +
+// traffic quota, render through the existing subscription runtime,
+// list, disable. Synthetic Miniflare D1 only.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { Miniflare } from "miniflare";
+import { splitMigrationStatements } from "./helpers.mjs";
+import { handleAdminBackend } from "../src/admin-backend-routes.mjs";
+import { handleSubscriptionArtifact } from "../src/subscription-runtime-routes.mjs";
+
+const NOW = Date.parse("2026-12-17T12:00:00.000Z");
+const MIGRATIONS = [
+  "0001_accounts_slice.sql",
+  "0003_agent_protocol_slice.sql",
+  "0005_writer_authority_guard_slice.sql",
+  "0009_subscription_metering_slice.sql",
+  "0010_subscription_runtime_distribution.sql",
+  "0012_subscription_credential_materials.sql",
+  "0013_usage_rollup_cycle_baseline.sql",
+  "0020_writer_authority_global_slice.sql",
+];
+const FIXTURE_DDL = [
+  `CREATE TABLE checkout_candidate_marker (
+     singleton INTEGER PRIMARY KEY, mode TEXT NOT NULL)`,
+  `INSERT INTO checkout_candidate_marker VALUES (1, 'synthetic_only')`,
+  `CREATE TABLE platform_entitlements (
+     id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT NOT NULL,
+     status TEXT NOT NULL, valid_from TEXT NOT NULL, valid_until TEXT NOT NULL,
+     max_artifacts INTEGER NOT NULL DEFAULT 1,
+     max_devices INTEGER NOT NULL DEFAULT 1,
+     traffic_limit_bytes INTEGER NOT NULL DEFAULT 0,
+     created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+  `CREATE TABLE platform_portal_access_requests (
+     id TEXT PRIMARY KEY, portal_user_ref TEXT NOT NULL, plan TEXT NOT NULL,
+     client_target TEXT NOT NULL, duration_days INTEGER NOT NULL,
+     quantity INTEGER NOT NULL, status TEXT NOT NULL, next_action TEXT NOT NULL,
+     note_provided INTEGER NOT NULL DEFAULT 0, prior_trial_state TEXT NOT NULL,
+     submitted_at TEXT NOT NULL, updated_at TEXT NOT NULL, reviewed_at TEXT,
+     reviewed_by_ref TEXT, safe_reason_code TEXT, expires_at TEXT,
+     valid_until TEXT, entitlement_ref TEXT, access_grant_ref TEXT,
+     tenant_id TEXT, artifact_id TEXT, subscription_url TEXT,
+     edge_channel_ref TEXT, edge_credential_ref TEXT,
+     edge_material_digest TEXT,
+     edge_lifecycle_mutation INTEGER NOT NULL DEFAULT 0,
+     event_json TEXT NOT NULL DEFAULT '{}')`,
+  `CREATE TABLE platform_portal_edge_credentials (
+     request_id TEXT NOT NULL, edge_channel_ref TEXT NOT NULL,
+     edge_credential_ref TEXT NOT NULL, edge_material_digest TEXT NOT NULL,
+     ordinal INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (request_id, edge_channel_ref))`,
+  `INSERT INTO platform_edge_registered_nodes
+     (node_ref, provider_ref, region_ref, role_ref, channel_refs_json,
+      image_manifest_ref, release_ref, lifecycle, status,
+      first_boot_packet_ref, registered_at, updated_at)
+   VALUES ('node-a', 'synth', 'JP', 'edge', '["node-a"]', 'img', 'rel',
+           'active', 'active', 'boot', '2026-12-01T00:00:00.000Z',
+           '2026-12-01T00:00:00.000Z')`,
+  `INSERT INTO platform_writer_authority_global
+     (singleton, authority, phase, epoch, changed_at, receipt_ref)
+   VALUES (1, 'BWH', 'FROZEN', 20, '2026-12-10T00:00:00.000Z', 'synth-freeze-20')`,
+  `UPDATE platform_writer_authority_global
+      SET authority='D1', phase='D1_ACTIVE', epoch=21,
+          changed_at='2026-12-10T00:00:01.000Z' WHERE singleton=1`,
+];
+
+async function setup(t) {
+  const mf = new Miniflare({
+    modules: true,
+    script: "export default { fetch() { return new Response('ok'); } };",
+    d1Databases: ["CONTROL_DB"],
+  });
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("CONTROL_DB");
+  for (const name of MIGRATIONS) {
+    const sql = await readFile(new URL(`../migrations/${name}`, import.meta.url), "utf8");
+    await db.batch(splitMigrationStatements(sql).map((s) => db.prepare(s)));
+  }
+  await db.batch(FIXTURE_DDL.map((s) => db.prepare(s)));
+  const env = {
+    CONTROL_DB: db,
+    BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+    THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: Buffer.alloc(32, 7).toString("base64url"),
+    SUBSCRIPTION_PROXY_CONFIG_JSON: JSON.stringify({
+      servers: [{
+        name: "node-a", id: "node-a", displayName: "Node A",
+        host: "node-a.example.com", port: 443, protocol: "hysteria2",
+        type: "hysteria2", password: "synthetic-pass",
+        sni: "node-a.example.com", status: "online", lifecycle: "active",
+        channelPool: "stable", subscriptionBundleRef: "bundle-a",
+        credentialMode: "per-order",
+      }],
+    }),
+  };
+  const actor = {
+    subject: "admin-1", accountRef: "cognito-admin:admin-1",
+    scopes: ["admin"], authTime: Math.floor(NOW / 1000) - 60,
+    expiresAt: Math.floor(NOW / 1000) + 3600,
+  };
+  const options = { now: NOW, sessionValidator: async () => ({ actor }) };
+  const call = async (path, init = {}) => {
+    const response = await handleAdminBackend(
+      new Request(`https://admin.test${path}`, init), env, options);
+    return { status: response.status, body: await response.json() };
+  };
+  return { db, env, call };
+}
+
+test("mint, render with quota header, list, disable", async (t) => {
+  const { env, call } = await setup(t);
+  const created = await call("/api/admin/subscription-links", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      label: "测试链接", durationDays: 30, trafficGb: 50, nodeId: "node-a",
+    }),
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.item.trafficLimitBytes, 50 * 1024 ** 3);
+  assert.equal(created.body.item.expiresAt, "2027-01-16T12:00:00.000Z");
+  const url = new URL(created.body.subscriptionUrl);
+  assert.equal(url.origin, "https://sub.flinkvpn.com");
+  const secret = url.pathname.replace("/sub/a/", "");
+  assert.ok(secret.length >= 32);
+
+  const rendered = await handleSubscriptionArtifact(
+    new Request(`https://sub.flinkvpn.com/sub/a/${secret}`),
+    env, secret, "full");
+  assert.equal(rendered.status, 200, await rendered.clone().text());
+  const yaml = await rendered.text();
+  assert.match(yaml, /proxies:/);
+  assert.match(yaml, /node-a\.example\.com/);
+  const info = rendered.headers.get("subscription-userinfo") || "";
+  assert.match(info, new RegExp(`total=${50 * 1024 ** 3}`));
+  assert.match(info, /expire=\d+/);
+
+  const listed = await call("/api/admin/subscription-links");
+  assert.equal(listed.status, 200);
+  assert.deepEqual(listed.body.nodes, [{ id: "node-a", region: "JP" }]);
+  assert.equal(listed.body.items.length, 1);
+  assert.equal(listed.body.items[0].label, "测试链接");
+  assert.equal(listed.body.items[0].status, "active");
+  assert.ok(!JSON.stringify(listed.body).includes(secret));
+
+  const disabled = await call(
+    `/api/admin/subscription-links/${created.body.item.id}/disable`,
+    { method: "POST" });
+  assert.equal(disabled.status, 200, JSON.stringify(disabled.body));
+  assert.equal(disabled.body.item.status, "disabled");
+  const afterDisable = await handleSubscriptionArtifact(
+    new Request(`https://sub.flinkvpn.com/sub/a/${secret}`),
+    env, secret, "full");
+  assert.equal(afterDisable.status, 410);
+});
+
+test("invalid input and unknown node are rejected without writes", async (t) => {
+  const { call } = await setup(t);
+  for (const body of [
+    { label: "", durationDays: 30, trafficGb: 50, nodeId: "node-a" },
+    { label: "x", durationDays: 0, trafficGb: 50, nodeId: "node-a" },
+    { label: "x", durationDays: 30, trafficGb: 0, nodeId: "node-a" },
+    { label: "x", durationDays: 30, trafficGb: 50, nodeId: "nope" },
+    { label: "x", durationDays: 30, trafficGb: 50, nodeId: "node-a", extra: 1 },
+  ]) {
+    const res = await call("/api/admin/subscription-links", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+  const listed = await call("/api/admin/subscription-links");
+  assert.equal(listed.body.items.length, 0);
+});
