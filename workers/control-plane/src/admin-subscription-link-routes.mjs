@@ -342,11 +342,16 @@ async function systemUsageSummary(db, nowMs) {
   };
 }
 
-async function listLinks(request, env, options) {
+async function listLinks(request, env, options, accountId = null) {
   const db = env.CONTROL_DB;
   const nodes = await activeNodes(db);
+  // Optional per-account filter for the user-management detail
+  // drawer; nodes/summary stay platform-wide either way.
   const rows = await all(db,
-    `${LINK_SELECT} ORDER BY l.created_at DESC, l.id DESC LIMIT 1000`);
+    `${LINK_SELECT}
+      WHERE (? IS NULL OR q.account_id = ?)
+      ORDER BY l.created_at DESC, l.id DESC LIMIT 1000`,
+    accountId, accountId);
   const nowMs = Date.parse(nowIso(options));
   const usage = await usageByEntitlement(db, rows, nowMs);
   const summary = await systemUsageSummary(db, nowMs);
@@ -614,9 +619,16 @@ export async function handleAdminSubscriptionLinks(request, env, options, actor)
   const { pathname } = url;
   if (pathname !== ROOT && !pathname.startsWith(`${ROOT}/`)) return null;
   try {
-    if ([...url.searchParams.keys()].length !== 0) fail(400, "invalid_input");
+    const params = [...url.searchParams.keys()];
+    const accountId = url.searchParams.get("accountId");
+    if (params.length !== 0
+        && !(pathname === ROOT && request.method === "GET"
+          && params.length === 1 && params[0] === "accountId"
+          && /^[A-Za-z0-9._:-]{1,128}$/.test(accountId ?? ""))) {
+      fail(400, "invalid_input");
+    }
     if (pathname === ROOT && request.method === "GET") {
-      return await listLinks(request, env, options);
+      return await listLinks(request, env, options, accountId);
     }
     if (pathname === ROOT && request.method === "POST") {
       return await createLink(request, env, options, actor);

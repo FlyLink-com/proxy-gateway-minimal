@@ -7,6 +7,10 @@
 //   GET /api/admin/platform/subscription-usage-monitor
 //   GET /api/admin/platform/traffic-collector-status
 //   GET /api/admin/platform/user-monitor/growth | accounts | registrations
+//     accounts accepts q (server-side email/id substring), source
+//     (self_service|authority_portal|admin_generated|system_issuance|
+//     other), status, accountId, cursor, limit; items carry the
+//     masked email label and derived source, never the raw email
 //   GET /api/admin/platform/user-monitor/accounts/:id/coins | traffic
 //   GET /api/admin/platform/user-monitor/usage-ledger-summary
 //   GET /api/admin/user-commerce/orders | ledger | share-users | settlement
@@ -45,6 +49,66 @@ const REGISTRATION_SOURCE_SQL = `
   CASE WHEN json_valid(metadata_json)
         AND json_extract(metadata_json, '$.registrationSource') = 'self_service_portal'
        THEN 'self_service_portal' ELSE 'other' END`;
+
+// Account origin, derived only from fields account creation actually
+// writes (metadata.registrationSource / metadata.source):
+//   self_service    portal password registration or Cognito
+//                   self-registration (registration-routes.mjs)
+//   authority_portal authority (Cognito) registration
+//   admin_generated the admin-generated-links system account
+//   system_issuance operator CLI subscription issuance
+//   other           everything else (initial/lead/legacy accounts;
+//                   gift-card claims bind to an existing account and
+//                   never create one, so there is no gift-card origin)
+const ACCOUNT_SOURCES = new Set([
+  "self_service", "authority_portal", "admin_generated",
+  "system_issuance", "other",
+]);
+const ACCOUNT_SOURCE_SQL = `
+  CASE
+    WHEN json_valid(metadata_json)
+     AND json_extract(metadata_json, '$.registrationSource')
+         IN ('self_service_portal', 'self_service_cognito')
+      THEN 'self_service'
+    WHEN json_valid(metadata_json)
+     AND json_extract(metadata_json, '$.registrationSource')
+         = 'authority_portal'
+      THEN 'authority_portal'
+    WHEN json_valid(metadata_json)
+     AND json_extract(metadata_json, '$.source') = 'admin_generated_link'
+      THEN 'admin_generated'
+    WHEN json_valid(metadata_json)
+     AND json_extract(metadata_json, '$.source')
+         IN ('platform-plan-subscription', 'platform-issue-subscription')
+      THEN 'system_issuance'
+    ELSE 'other'
+  END`;
+
+// Free-text account search: matched server-side against the account id
+// and the stored login/display email refs; the raw email never leaves
+// the server (list items carry only the masked label). LIKE wildcards
+// in the query are escaped so %/_ match literally.
+function parseAccountSearch(value) {
+  if (value === undefined) return null;
+  if (typeof value !== "string") fail(400, "invalid_query");
+  const text = value.trim().toLowerCase();
+  if (!text) return null;
+  if (text.length > 128 || /[\u0000-\u001f\u007f]/.test(text)) {
+    fail(400, "invalid_query");
+  }
+  return `%${text.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+}
+
+const ACCOUNT_SEARCH_SQL = `(
+       lower(id) LIKE ? ESCAPE '\\'
+    OR lower(owner_ref) LIKE ? ESCAPE '\\'
+    OR (json_valid(metadata_json) AND (
+          lower(coalesce(json_extract(metadata_json, '$.loginRef'), ''))
+            LIKE ? ESCAPE '\\'
+       OR lower(coalesce(json_extract(metadata_json, '$.displayRef'), ''))
+            LIKE ? ESCAPE '\\'
+    ))
+  )`;
 
 function envelope(options, fields) {
   return {
@@ -245,6 +309,24 @@ function maskEmailOrKeep(value) {
   return `${local.slice(0, 1)}***@${domain}`;
 }
 
+// JS mirror of ACCOUNT_SOURCE_SQL for rows already loaded with their
+// metadata parsed (platform accounts list).
+function accountSourceOf(metadata) {
+  if (metadata.registrationSource === "self_service_portal"
+      || metadata.registrationSource === "self_service_cognito") {
+    return "self_service";
+  }
+  if (metadata.registrationSource === "authority_portal") {
+    return "authority_portal";
+  }
+  if (metadata.source === "admin_generated_link") return "admin_generated";
+  if (metadata.source === "platform-plan-subscription"
+      || metadata.source === "platform-issue-subscription") {
+    return "system_issuance";
+  }
+  return "other";
+}
+
 function metadataOf(row) {
   try {
     const parsed = JSON.parse(row.metadata_json ?? "{}");
@@ -267,9 +349,11 @@ function entitlementUsable(row, nowMs) {
 }
 
 async function platformAccounts(db, url, options) {
-  const query = queryObject(url, new Set(["search", "q", "status"]));
+  const query = queryObject(url, new Set(["search", "q", "status", "source"]));
   const search = textOrNull(query.search ?? query.q)?.toLowerCase() ?? null;
   const status = textOrNull(query.status);
+  const source = query.source === undefined ? null : query.source;
+  if (source !== null && !ACCOUNT_SOURCES.has(source)) fail(400, "invalid_query");
   const rows = await all(db, `
     SELECT a.id, a.owner_ref, a.status, a.created_at, a.updated_at, a.metadata_json,
            COUNT(e.id) AS entitlement_count
@@ -306,13 +390,19 @@ async function platformAccounts(db, url, options) {
       status: row.status,
       organization: textOrNull(metadata.organization),
       email: maskedDisplay ?? (loginRef ? maskEmailOrKeep(loginRef) : null),
+      source: accountSourceOf(metadata),
       displayName,
       entitlementCount: safeCount(row.entitlement_count ?? 0),
       usableEntitlementCount: usableByAccount.get(row.id) ?? 0,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
-    if (search && !JSON.stringify(item).toLowerCase().includes(search)) continue;
+    // Search matches the raw login/display email and account id
+    // server-side; the returned item stays masked-only.
+    if (source && item.source !== source) continue;
+    if (search && !JSON.stringify(item).toLowerCase().includes(search)
+        && ![row.id, row.owner_ref, loginRef, textOrNull(metadata.displayRef)]
+          .some((value) => value?.toLowerCase().includes(search))) continue;
     items.push(item);
   }
   return jsonResponse(200, { items });
@@ -593,10 +683,15 @@ async function userMonitorRegistrations(db, url, options) {
 }
 
 async function userMonitorAccounts(db, url, options) {
-  const query = queryObject(url, new Set(["accountId", "status", "cursor", "limit"]));
+  const query = queryObject(url, new Set([
+    "accountId", "status", "source", "q", "cursor", "limit",
+  ]));
   const accountId = query.accountId === undefined ? null : requireRef(query.accountId);
   const status = query.status === undefined ? null : query.status;
   if (status !== null && !ACCOUNT_STATUSES.has(status)) fail(400, "invalid_query");
+  const source = query.source === undefined ? null : query.source;
+  if (source !== null && !ACCOUNT_SOURCES.has(source)) fail(400, "invalid_query");
+  const search = parseAccountSearch(query.q);
   const limit = parseLimit(query.limit);
   let afterCreatedAt = null;
   let afterId = null;
@@ -610,15 +705,19 @@ async function userMonitorAccounts(db, url, options) {
     afterId = requireRef(cursor.id);
   }
   const rows = await all(db, `
-    SELECT id, status, created_at,
-           ${REGISTRATION_SOURCE_SQL} AS registration_source
+    SELECT id, owner_ref, status, created_at, metadata_json,
+           ${REGISTRATION_SOURCE_SQL} AS registration_source,
+           ${ACCOUNT_SOURCE_SQL} AS account_source
       FROM platform_accounts
      WHERE (? IS NULL OR id = ?)
        AND (? IS NULL OR status = ?)
+       AND (? IS NULL OR ${ACCOUNT_SOURCE_SQL} = ?)
+       AND (? IS NULL OR ${ACCOUNT_SEARCH_SQL})
        AND (? IS NULL OR created_at < ? OR (created_at = ? AND id < ?))
      ORDER BY created_at DESC, id DESC
      LIMIT ?`,
-  accountId, accountId, status, status,
+  accountId, accountId, status, status, source, source,
+  search, search, search, search, search,
   afterCreatedAt, afterCreatedAt, afterCreatedAt, afterId, limit + 1);
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
@@ -626,11 +725,19 @@ async function userMonitorAccounts(db, url, options) {
     if (!ACCOUNT_STATUSES.has(row.status)) fail(503, "source_unavailable");
     if (row.registration_source !== "self_service_portal"
         && row.registration_source !== "other") fail(503, "source_unavailable");
+    if (!ACCOUNT_SOURCES.has(row.account_source)) fail(503, "source_unavailable");
+    const metadata = metadataOf(row);
+    const storedMasked = typeof metadata.displayEmailMasked === "string"
+      && metadata.displayEmailMasked.includes("***@")
+      ? metadata.displayEmailMasked : null;
     return {
       id: sourceRef(row.id),
       status: row.status,
       createdAt: canonicalIsoOrFail(row.created_at),
       registrationSource: row.registration_source,
+      source: row.account_source,
+      email: storedMasked ?? registrationEmail(metadata)
+        ?? maskedEmailOrNull(row.owner_ref),
     };
   });
   const last = items[items.length - 1];
@@ -1004,10 +1111,26 @@ function daysInMonth(year, month) {
   return leap ? 29 : 28;
 }
 
-function commerceQuery(url) {
+function commerceQuery(url, options) {
   const query = queryObject(url, new Set(["accountId", "from", "to"]));
-  if (!Object.hasOwn(query, "accountId") || !Object.hasOwn(query, "from")
-      || !Object.hasOwn(query, "to")) fail(400, "invalid_query");
+  if (!Object.hasOwn(query, "accountId")) fail(400, "invalid_query");
+  // from/to are a pair. Callers that pass options (the orders list,
+  // used by the account detail drawer) may omit both and get the
+  // trailing 366 days; ledger/share-users keep requiring the range.
+  if (!Object.hasOwn(query, "from") && !Object.hasOwn(query, "to")
+      && options !== undefined) {
+    const end = new Date(nowIso(options));
+    const start = new Date(end.getTime() - 366 * DAY_MS);
+    if (!COMMERCE_ACCOUNT.test(query.accountId)) fail(400, "invalid_query");
+    return {
+      accountId: query.accountId,
+      start: start.toISOString(),
+      end: new Date(end.getTime() + DAY_MS).toISOString(),
+    };
+  }
+  if (!Object.hasOwn(query, "from") || !Object.hasOwn(query, "to")) {
+    fail(400, "invalid_query");
+  }
   if (!COMMERCE_ACCOUNT.test(query.accountId)) fail(400, "invalid_query");
   const readDay = (value) => {
     const match = DAY.exec(value ?? "");
@@ -1075,8 +1198,8 @@ function coinLabel(units) {
   return label;
 }
 
-async function commerceOrders(db, url) {
-  const query = commerceQuery(url);
+async function commerceOrders(db, url, options) {
+  const query = commerceQuery(url, options ?? {});
   const rows = [];
   const paymentRows = await all(db, `
     SELECT payment_order_ref AS order_ref, account_id, status,
@@ -1232,7 +1355,7 @@ const READ_ROUTES = new Map([
   ["/api/admin/platform/user-monitor/accounts", userMonitorAccounts],
   ["/api/admin/platform/user-monitor/registrations", userMonitorRegistrations],
   ["/api/admin/platform/user-monitor/usage-ledger-summary", usageLedgerSummary],
-  ["/api/admin/user-commerce/orders", (db, url) => commerceOrders(db, url)],
+  ["/api/admin/user-commerce/orders", commerceOrders],
   ["/api/admin/user-commerce/ledger", (db, url) => commerceLedger(db, url)],
   ["/api/admin/user-commerce/share-users", (db, url) => commerceShareUsers(db, url)],
   ["/api/admin/user-commerce/settlement", (db, url, options) => commerceSettlement(db, options)],
