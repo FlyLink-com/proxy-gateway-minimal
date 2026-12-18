@@ -167,8 +167,10 @@ test("list covers every platform link with creator, usage and status", async (t)
   const { db, call } = await setup(t);
   const at = "2026-12-01T00:00:00.000Z";
   await db.batch([
-    db.prepare(`INSERT INTO platform_accounts(id, owner_ref, status, created_at, updated_at)
-      VALUES ('user-1', 'user-1', 'active', ?, ?)`).bind(at, at),
+    db.prepare(`INSERT INTO platform_accounts(id, owner_ref, status, created_at, updated_at, metadata_json)
+      VALUES ('user-1', 'user-1', 'active', ?, ?, '{"loginRef":"owner@example.com"}')`).bind(at, at),
+    db.prepare(`INSERT INTO platform_accounts(id, owner_ref, status, created_at, updated_at, metadata_json)
+      VALUES ('gift-creator', 'gift-creator', 'active', ?, ?, '{"loginRef":"creator@example.com"}')`).bind(at, at),
     db.prepare(`INSERT INTO platform_entitlements(id, account_id, plan, status,
         valid_from, valid_until, traffic_limit_bytes, created_at, updated_at)
       VALUES ('ent-gift', 'user-1', 'monthly_basic', 'active', ?, ?, ?, ?, ?)`)
@@ -188,12 +190,32 @@ test("list covers every platform link with creator, usage and status", async (t)
       VALUES ('cred-1', 'user-1', 'ent-gift', 'req-gift', 'node-a', 1, 2, ?, ?, ?)`)
       .bind(25 * 1024 ** 3, at, at),
   ]);
+  await db.batch([
+    db.prepare(`INSERT INTO platform_entitlements(id, account_id, plan, status,
+        valid_from, valid_until, traffic_limit_bytes, created_at, updated_at)
+      VALUES ('ent-auto', 'user-1', 'monthly_basic', 'active', ?, ?, ?, ?, ?)`)
+      .bind(at, "2027-01-01T00:00:00.000Z", 50 * 1024 ** 3, at, at),
+    db.prepare(`INSERT INTO platform_issuance_requests(id, account_id, entitlement_id,
+        approval_ref, status, quantity, node_id, purpose, requested_by_ref,
+        created_at, updated_at, metadata_json)
+      VALUES ('req-auto', 'user-1', 'ent-auto', 'appr2', 'issued', 1, 'node-a',
+        'commerce_fulfillment', 'portal_auto_issuer', ?, ?, '{}')`).bind(at, at),
+    db.prepare(`INSERT INTO platform_issued_subscription_links(id, request_id,
+        tenant_ref, artifact_ref, status, created_at, updated_at)
+      VALUES ('link-auto', 'req-auto', 'user-1', 'art-ref2', 'active', ?, ?)`)
+      .bind(at, at),
+  ]);
   const listed = await call("/api/admin/subscription-links");
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
-  assert.equal(listed.body.items.length, 1);
-  const item = listed.body.items[0];
+  assert.equal(listed.body.items.length, 2);
+  const auto = listed.body.items.find((row) => row.id === "link-auto");
+  assert.equal(auto.creator, "portal_auto_issuer");
+  assert.equal(auto.creatorEmail, "ow***@example.com");
+  const item = listed.body.items.find((row) => row.id === "link-gift");
   assert.equal(item.source, "giftcard_subscription_grant");
   assert.equal(item.creator, "gift-creator");
+  assert.equal(item.creatorEmail, "cr***@example.com");
+  assert.ok(!JSON.stringify(listed.body).includes("creator@example.com"));
   assert.equal(item.accountId, "user-1");
   assert.equal(item.status, "active");
   assert.equal(item.manageable, false);
