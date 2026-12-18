@@ -30,13 +30,19 @@ import { EMAIL_DISPLAY_FALLBACK, maskEmail } from
   "../../../server/services/platform/email-masking.mjs";
 import { cycleUsageFromRollup, usageCycleForBinding } from
   "../../../shared/domain/billing/usage-billing-cycle.mjs";
+import {
+  GIFTCARD_WRITE, hasGiftcardCapability, resolveGiftcardCapabilities,
+} from "./giftcard-capabilities.mjs";
 
 const ROOT = "/api/admin/subscription-links";
 const DAY_MS = 86_400_000;
 const GIB = 1024 ** 3;
 const MAX_EDGE_CHANNELS = 16;
 export const ADMIN_LINK_PLAN = "admin_generated_link";
-const SYSTEM_ACCOUNT_ID = "admin_generated_links";
+// Each link gets its OWN account: a shared system account let the
+// account-level queued-plan promotion rebind a disabled/expired
+// link onto another link's entitlement (cross-link continuation).
+const linkAccountId = (suffix) => `admin_link_${suffix}`;
 const LABEL = /^[^\u0000-\u001f\u007f]{1,80}$/;
 const NODE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const LINK_ID = /^admlink_[a-f0-9]{32}$/;
@@ -79,6 +85,30 @@ async function writeGate(env) {
     return { response: bareError(503, error?.code ?? "business_write_not_enabled") };
   }
   return { gate, fenced: createEpochFencedD1Global(env.CONTROL_DB, gate.epoch) };
+}
+
+// Free traffic issuance is a domain write, not a plain Admin login:
+// same boundary as giftcard writes (giftcard.write capability,
+// super_admin or explicit grant; support_agent/plain admin hold
+// none) plus fresh MFA (auth_time within 15 minutes). Applies to
+// create/disable/enable; the list read stays plain Admin.
+const MFA_MAX_AGE_MS = 15 * 60 * 1000;
+async function requireIssuanceWriteAuth(env, options, actor) {
+  const nowMs = Date.parse(nowIso(options));
+  const authMs = Number.isSafeInteger(actor?.authTime)
+    ? actor.authTime * 1000 : null;
+  if (authMs === null || authMs > nowMs + 60_000
+      || nowMs - authMs > MFA_MAX_AGE_MS) {
+    fail(403, "admin_fresh_mfa_required");
+  }
+  let capabilities;
+  try {
+    capabilities = await resolveGiftcardCapabilities(
+      env.CONTROL_DB, actor?.accountRef ?? "");
+  } catch { fail(503, "subscription_link_unavailable"); }
+  if (!hasGiftcardCapability(capabilities, GIFTCARD_WRITE)) {
+    fail(403, "subscription_link_forbidden");
+  }
 }
 
 async function runBatch(fenced, statements) {
@@ -363,6 +393,7 @@ async function listLinks(request, env, options, accountId = null) {
 }
 
 async function createLink(request, env, options, actor) {
+  await requireIssuanceWriteAuth(env, options, actor);
   const gated = await writeGate(env);
   if (gated.response) return gated.response;
   const body = await readJsonBody(request);
@@ -379,11 +410,16 @@ async function createLink(request, env, options, actor) {
   const nodes = await activeNodes(db);
   const selected = nodes.find((row) => row.node_ref === body.nodeId);
   if (!selected) fail(400, "node_unavailable");
+  const selectedChannels = parseChannelRefs(selected.channel_refs_json);
   const channels = [...new Set([
-    ...parseChannelRefs(selected.channel_refs_json),
+    ...selectedChannels,
     ...nodes.filter((row) => row.node_ref !== body.nodeId)
       .flatMap((row) => parseChannelRefs(row.channel_refs_json)),
   ])];
+  // The registry node_ref (physical node, e.g. vultr-nrt-a) is not a
+  // renderable server id/name; the tenant/issuance node_id must be a
+  // channel of the selected node or rendering 403s node-unavailable.
+  const renderNodeId = selectedChannels[0];
   if (!channels.length || channels.length > MAX_EDGE_CHANNELS) {
     fail(503, "edge_material_unavailable");
   }
@@ -407,6 +443,7 @@ async function createLink(request, env, options, actor) {
   const secret = randomSecret();
   const tenantSecret = randomSecret();
   const actorRef = actor?.accountRef ?? "admin";
+  const accountId = linkAccountId(suffix);
   const label = body.label.trim();
 
   const s = gated.fenced;
@@ -414,21 +451,20 @@ async function createLink(request, env, options, actor) {
     s.prepare(
       `INSERT INTO platform_accounts(id, owner_ref, status, created_at, updated_at, metadata_json)
        VALUES (?, 'admin-generated-links', 'active', ?, ?,
-               '{"source":"admin_generated_link"}')
-       ON CONFLICT(id) DO NOTHING`,
-    ).bind(SYSTEM_ACCOUNT_ID, at, at),
+               '{"source":"admin_generated_link"}')`,
+    ).bind(accountId, at, at),
     s.prepare(
       `INSERT INTO platform_entitlements(id, account_id, plan, status, valid_from,
           valid_until, max_artifacts, max_devices, traffic_limit_bytes, created_at, updated_at)
        VALUES (?, ?, ?, 'active', ?, ?, 1, 1, ?, ?, ?)`,
-    ).bind(entitlementId, SYSTEM_ACCOUNT_ID, ADMIN_LINK_PLAN, at, validUntil,
+    ).bind(entitlementId, accountId, ADMIN_LINK_PLAN, at, validUntil,
       trafficLimitBytes, at, at),
     s.prepare(
       `INSERT INTO platform_issuance_requests(id, account_id, entitlement_id,
           approval_ref, status, quantity, node_id, purpose, requested_by_ref,
           created_at, updated_at, metadata_json)
        VALUES (?, ?, ?, ?, 'issued', 1, ?, 'admin_generated_link', ?, ?, ?, ?)`,
-    ).bind(requestId, SYSTEM_ACCOUNT_ID, entitlementId, linkId, body.nodeId,
+    ).bind(requestId, accountId, entitlementId, linkId, renderNodeId,
       actorRef, at, at, JSON.stringify({ label, linkId, tenantId })),
     s.prepare(
       `INSERT INTO platform_issued_subscription_links(id, request_id, tenant_ref,
@@ -440,7 +476,7 @@ async function createLink(request, env, options, actor) {
           node_id, credential_mode, token_hash, token_prefix, last_used_at,
           created_at, updated_at)
        VALUES (?, ?, 'active', ?, 'admin-generated', ?, 'shared-node', ?, ?, NULL, ?, ?)`,
-    ).bind(tenantId, label, validUntil, body.nodeId, sha256(tenantSecret),
+    ).bind(tenantId, label, validUntil, renderNodeId, sha256(tenantSecret),
       tenantSecret.slice(0, 12), at, at),
     s.prepare(
       `INSERT INTO subscription_artifacts(id, tenant_id, artifact_hash,
@@ -483,7 +519,7 @@ async function createLink(request, env, options, actor) {
      VALUES (?, ?, ?, 'clash', ?, 1, 'issued', 'subscription_active', 0,
         'admin_generated_link', ?, ?, ?, ?, 'admin_generated_link', ?,
         ?, ?, ?, ?, NULL, NULL, ?, ?, ?, 0, ?)`,
-  ).bind(requestId, SYSTEM_ACCOUNT_ID,
+  ).bind(requestId, accountId,
     body.durationDays > 31 ? "yearly" : "monthly", body.durationDays,
     at, at, at, actorRef, validUntil, validUntil, entitlementId, linkId,
     tenantId, primary?.channel ?? null, primary?.ref ?? null,
@@ -493,7 +529,7 @@ async function createLink(request, env, options, actor) {
     `INSERT INTO subscription_audit_events(id, action, tenant_id, actor, created_at, metadata_json)
      VALUES (?, 'admin_link_created', ?, ?, ?, ?)`,
   ).bind(`audit_${suffix}`, tenantId, actorRef, at,
-    JSON.stringify({ linkId, nodeId: body.nodeId,
+    JSON.stringify({ linkId, nodeId: body.nodeId, channelRef: renderNodeId,
       durationDays: body.durationDays, trafficGb: body.trafficGb })));
 
   await runBatch(gated.fenced, statements);
@@ -505,8 +541,8 @@ async function createLink(request, env, options, actor) {
       id: linkId, label, source: "admin_generated_link",
       creator: actorRef,
       creatorEmail: accountEmail(actorRow?.metadata_json, actorRow?.owner_ref),
-      accountId: SYSTEM_ACCOUNT_ID,
-      plan: ADMIN_LINK_PLAN, nodeId: body.nodeId, status: "active",
+      accountId,
+      plan: ADMIN_LINK_PLAN, nodeId: renderNodeId, status: "active",
       manageable: true, trafficLimitBytes, trafficUsedBytes: 0,
       trafficLifetimeUsedBytes: 0, trafficLifetimeLimitBytes: trafficLimitBytes,
       usageCadence: "lifetime",
@@ -519,6 +555,7 @@ async function createLink(request, env, options, actor) {
 }
 
 async function disableLink(request, env, options, actor, linkId) {
+  await requireIssuanceWriteAuth(env, options, actor);
   const gated = await writeGate(env);
   if (gated.response) return gated.response;
   const db = env.CONTROL_DB;
@@ -565,6 +602,7 @@ async function disableLink(request, env, options, actor, linkId) {
 }
 
 async function enableLink(request, env, options, actor, linkId) {
+  await requireIssuanceWriteAuth(env, options, actor);
   const gated = await writeGate(env);
   if (gated.response) return gated.response;
   const db = env.CONTROL_DB;

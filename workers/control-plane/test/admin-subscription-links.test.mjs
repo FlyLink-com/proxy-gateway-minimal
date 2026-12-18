@@ -8,6 +8,10 @@ import { Miniflare } from "miniflare";
 import { splitMigrationStatements } from "./helpers.mjs";
 import { handleAdminBackend } from "../src/admin-backend-routes.mjs";
 import { handleSubscriptionArtifact } from "../src/subscription-runtime-routes.mjs";
+import { recordDeltaUsageIsolated } from
+  "../src/commerce/subscription-metering-isolated.mjs";
+import { SubscriptionRepository } from
+  "../src/repositories/subscription-repository.mjs";
 
 const NOW = Date.parse("2026-12-17T12:00:00.000Z");
 const MIGRATIONS = [
@@ -53,7 +57,7 @@ const FIXTURE_DDL = [
      (node_ref, provider_ref, region_ref, role_ref, channel_refs_json,
       image_manifest_ref, release_ref, lifecycle, status,
       first_boot_packet_ref, registered_at, updated_at)
-   VALUES ('node-a', 'synth', 'JP', 'edge', '["node-a"]', 'img', 'rel',
+   VALUES ('physical-a', 'synth', 'JP', 'edge', '["node-a"]', 'img', 'rel',
            'active', 'active', 'boot', '2026-12-01T00:00:00.000Z',
            '2026-12-01T00:00:00.000Z')`,
   `INSERT INTO platform_writer_authority_global
@@ -92,9 +96,16 @@ async function setup(t) {
       }],
     }),
   };
+  await db.prepare(
+    `INSERT INTO platform_accounts(id, owner_ref, status, created_at,
+        updated_at, metadata_json)
+     VALUES ('cognito-admin:admin-1', 'admin-1', 'active', ?, ?,
+        '{"giftcard_role":"super_admin"}')`)
+    .bind(new Date(NOW).toISOString(), new Date(NOW).toISOString()).run();
   const actor = {
     subject: "admin-1", accountRef: "cognito-admin:admin-1",
-    scopes: ["admin"], authTime: Math.floor(NOW / 1000) - 60,
+    scopes: ["wallet.write"], supportRole: "super_admin",
+    authTime: Math.floor(NOW / 1000) - 60,
     expiresAt: Math.floor(NOW / 1000) + 3600,
   };
   const options = { now: NOW, sessionValidator: async () => ({ actor }) };
@@ -103,7 +114,13 @@ async function setup(t) {
       new Request(`https://admin.test${path}`, init), env, options);
     return { status: response.status, body: await response.json() };
   };
-  return { db, env, call };
+  const callAs = async (actorOverride, path, init = {}) => {
+    const response = await handleAdminBackend(
+      new Request(`https://admin.test${path}`, init), env,
+      { now: NOW, sessionValidator: async () => ({ actor: actorOverride }) });
+    return { status: response.status, body: await response.json() };
+  };
+  return { db, env, call, callAs, actor };
 }
 
 test("mint, render with quota header, list, disable", async (t) => {
@@ -112,7 +129,7 @@ test("mint, render with quota header, list, disable", async (t) => {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      label: "测试链接", durationDays: 30, trafficGb: 50, nodeId: "node-a",
+      label: "测试链接", durationDays: 30, trafficGb: 50, nodeId: "physical-a",
     }),
   });
   assert.equal(created.status, 201, JSON.stringify(created.body));
@@ -136,7 +153,8 @@ test("mint, render with quota header, list, disable", async (t) => {
 
   const listed = await call("/api/admin/subscription-links");
   assert.equal(listed.status, 200);
-  assert.deepEqual(listed.body.nodes, [{ id: "node-a", region: "JP" }]);
+  assert.deepEqual(listed.body.nodes, [{ id: "physical-a", region: "JP" }]);
+  assert.equal(created.body.item.nodeId, "node-a");
   assert.equal(listed.body.items.length, 1);
   assert.equal(listed.body.items[0].label, "测试链接");
   assert.equal(listed.body.items[0].status, "active");
@@ -243,11 +261,11 @@ test("list covers every platform link with creator, usage and status", async (t)
 test("invalid input and unknown node are rejected without writes", async (t) => {
   const { call } = await setup(t);
   for (const body of [
-    { label: "", durationDays: 30, trafficGb: 50, nodeId: "node-a" },
-    { label: "x", durationDays: 0, trafficGb: 50, nodeId: "node-a" },
-    { label: "x", durationDays: 30, trafficGb: 0, nodeId: "node-a" },
+    { label: "", durationDays: 30, trafficGb: 50, nodeId: "physical-a" },
+    { label: "x", durationDays: 0, trafficGb: 50, nodeId: "physical-a" },
+    { label: "x", durationDays: 30, trafficGb: 0, nodeId: "physical-a" },
     { label: "x", durationDays: 30, trafficGb: 50, nodeId: "nope" },
-    { label: "x", durationDays: 30, trafficGb: 50, nodeId: "node-a", extra: 1 },
+    { label: "x", durationDays: 30, trafficGb: 50, nodeId: "physical-a", extra: 1 },
   ]) {
     const res = await call("/api/admin/subscription-links", {
       method: "POST",
@@ -421,4 +439,91 @@ test("list summary reports not_collected when no samples landed", async (t) => {
   assert.equal(listed.body.summary.today.state, "not_collected");
   assert.equal(listed.body.summary.month.state, "not_collected");
   assert.equal(listed.body.summary.monthBytes, 0);
+});
+
+test("write auth: plain/support admin and stale MFA cannot mint or disable", async (t) => {
+  const { db, call, callAs, actor } = await setup(t);
+  const mint = {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      label: "x", durationDays: 30, trafficGb: 50, nodeId: "physical-a",
+    }),
+  };
+  // support_agent: no giftcard.write grant, fresh authTime.
+  const support = await callAs({
+    ...actor, accountRef: "support-1", scopes: [],
+    supportRole: "support_agent",
+  }, "/api/admin/subscription-links", mint);
+  assert.equal(support.status, 403, JSON.stringify(support.body));
+  // Plain admin account without the domain grant.
+  await db.prepare(
+    `INSERT INTO platform_accounts(id, owner_ref, status, created_at,
+        updated_at, metadata_json)
+     VALUES ('plain-1', 'plain-1', 'active', ?, ?, '{}')`)
+    .bind(new Date(NOW).toISOString(), new Date(NOW).toISOString()).run();
+  const plain = await callAs({ ...actor, accountRef: "plain-1" },
+    "/api/admin/subscription-links", mint);
+  assert.equal(plain.status, 403, JSON.stringify(plain.body));
+  // Granted but stale MFA (auth_time 1h ago).
+  const stale = await callAs(
+    { ...actor, authTime: Math.floor(NOW / 1000) - 3600 },
+    "/api/admin/subscription-links", mint);
+  assert.equal(stale.status, 403, JSON.stringify(stale.body));
+  assert.equal(stale.body.error,
+    "admin_fresh_mfa_required");
+  const listed = await call("/api/admin/subscription-links");
+  assert.equal(listed.body.items.length, 0);
+});
+
+test("minted link meters usage and links are account-isolated", async (t) => {
+  const { db, call } = await setup(t);
+  const mint = (label) => call("/api/admin/subscription-links", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      label, durationDays: 30, trafficGb: 50, nodeId: "physical-a",
+    }),
+  });
+  const a = await mint("A");
+  const b = await mint("B");
+  assert.equal(a.status, 201, JSON.stringify(a.body));
+  assert.equal(b.status, 201, JSON.stringify(b.body));
+  assert.notEqual(a.body.item.accountId, b.body.item.accountId);
+
+  // First metering report for the freshly minted credential lands
+  // (no desired-state material, no prior rollup).
+  const cred = await db.prepare(
+    `SELECT c.edge_channel_ref AS channel, c.edge_credential_ref AS ref,
+            q.id AS request_id, q.account_id, q.entitlement_id
+       FROM platform_portal_edge_credentials c
+       JOIN platform_issuance_requests q ON q.id = c.request_id
+      WHERE q.account_id = ?`).bind(a.body.item.accountId).first();
+  const metered = await recordDeltaUsageIsolated({
+    db, epoch: 21, gateMode: "synthetic", sourceRef: "collector-1",
+    channelRef: cred.channel, edgeCredentialRef: cred.ref,
+    accountId: cred.account_id, entitlementId: cred.entitlement_id,
+    requestId: cred.request_id,
+    observedAt: "2026-12-17T12:05:00.000Z",
+    intervalStartedAt: "2026-12-17T12:00:00.000Z",
+    intervalEndedAt: "2026-12-17T12:05:00.000Z",
+    uploadBytes: 100, downloadBytes: 200,
+  });
+  assert.equal(metered.status, "calculated");
+  const rollup = await db.prepare(
+    "SELECT total_bytes FROM platform_usage_rollups WHERE edge_credential_ref = ?")
+    .bind(cred.ref).first();
+  assert.equal(rollup.total_bytes, 300);
+
+  // Disabling A must not let promotion rebind A onto B's entitlement.
+  const disabled = await call(
+    `/api/admin/subscription-links/${a.body.item.id}/disable`,
+    { method: "POST" });
+  assert.equal(disabled.status, 200, JSON.stringify(disabled.body));
+  const promotable = await new SubscriptionRepository(db)
+    .findPromotableBindings({ limit: 10 });
+  assert.deepEqual(promotable, []);
+  const listed = await call("/api/admin/subscription-links");
+  const byId = Object.fromEntries(listed.body.items.map((row) => [row.id, row]));
+  assert.equal(byId[a.body.item.id].status, "disabled");
+  assert.equal(byId[b.body.item.id].status, "active");
+  assert.equal(byId[a.body.item.id].trafficUsedBytes, 300);
 });
