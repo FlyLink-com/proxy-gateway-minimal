@@ -287,6 +287,112 @@ test("user monitor growth, accounts, coins, traffic, ledger summary", async (t) 
   assert.equal(summary.body.reconciliation.state, "totals_match");
 });
 
+test("user monitor accounts q search, source filter, masked email", async (t) => {
+  const { mf, db, call } = await setup();
+  t.after(() => mf.dispose());
+  const account = (id, createdAt, metadata) => db.prepare(
+    "INSERT INTO platform_accounts VALUES (?, ?, 'active', ?, ?, ?)",
+  ).bind(id, id, createdAt, createdAt, JSON.stringify(metadata));
+  await db.batch([
+    account("acct-cognito", "2026-12-09T09:00:00.000Z", {
+      registrationSource: "self_service_cognito",
+      loginRef: "Cognito.User@Example.com",
+      displayEmailMasked: "co***@example.com",
+    }),
+    account("acct-authority", "2026-12-09T10:00:00.000Z", {
+      registrationSource: "authority_portal", loginRef: "auth@example.com",
+    }),
+    account("admin_generated_links", "2026-12-09T11:00:00.000Z", {
+      source: "admin_generated_link",
+    }),
+    account("acct-issued", "2026-12-09T12:00:00.000Z", {
+      source: "platform-issue-subscription",
+    }),
+    account("acct-percent", "2026-12-09T13:00:00.000Z", {
+      loginRef: "pct%_user@example.com",
+    }),
+  ]);
+  const base = "/api/admin/platform/user-monitor/accounts";
+  const ids = (body) => body.items.map((item) => item.id);
+
+  // q matches the raw email server-side (case-insensitive substring);
+  // only the masked label comes back.
+  const byEmail = await call(`${base}?q=${encodeURIComponent("cognito.user@")}`);
+  assert.equal(byEmail.status, 200, JSON.stringify(byEmail.body));
+  assert.deepEqual(ids(byEmail.body), ["acct-cognito"]);
+  assert.equal(byEmail.body.items[0].email, "co***@example.com");
+  assert.equal(byEmail.body.items[0].source, "self_service");
+  assert.equal(byEmail.body.items[0].registrationSource, "other");
+  assert.doesNotMatch(JSON.stringify(byEmail.body), /cognito\.user/i);
+
+  // q matches a partial account id.
+  const byId = await call(`${base}?q=authority`);
+  assert.deepEqual(ids(byId.body), ["acct-authority"]);
+  assert.equal(byId.body.items[0].email, "au***@example.com");
+  assert.equal(byId.body.items[0].source, "authority_portal");
+
+  // LIKE wildcards in q are literal, not pattern operators.
+  const literal = await call(`${base}?q=${encodeURIComponent("pct%_user")}`);
+  assert.deepEqual(ids(literal.body), ["acct-percent"]);
+  const wildcard = await call(`${base}?q=${encodeURIComponent("%")}`);
+  assert.deepEqual(ids(wildcard.body), ["acct-percent"]);
+
+  // Source filter covers every origin account creation writes.
+  const selfService = await call(`${base}?source=self_service&limit=100`);
+  assert.deepEqual(ids(selfService.body).sort(), ["acct-1", "acct-cognito"]);
+  for (const [source, expected] of [
+    ["authority_portal", ["acct-authority"]],
+    ["admin_generated", ["admin_generated_links"]],
+    ["system_issuance", ["acct-issued"]],
+    ["other", ["acct-2", "acct-percent"]],
+  ]) {
+    const filtered = await call(`${base}?source=${source}&limit=100`);
+    assert.equal(filtered.status, 200, source);
+    assert.deepEqual(ids(filtered.body).sort(), expected.sort(), source);
+    assert.ok(filtered.body.items.every((item) => item.source === source));
+  }
+  const noEmail = await call(`${base}?source=admin_generated`);
+  assert.equal(noEmail.body.items[0].email, null);
+
+  // q and source compose; bad values are invalid_query.
+  const composed = await call(`${base}?q=acct-&source=self_service`);
+  assert.deepEqual(ids(composed.body), ["acct-cognito", "acct-1"]);
+  for (const bad of [
+    `${base}?source=gift_card`,
+    `${base}?q=${"x".repeat(129)}`,
+    `${base}?q=a&q=b`,
+  ]) {
+    const rejected = await call(bad);
+    assert.equal(rejected.status, 400, bad);
+    assert.equal(rejected.body.error, "invalid_query");
+  }
+
+  // Platform accounts list: same server-side email search + source.
+  const platform = await call(
+    `/api/admin/platform/accounts?q=${encodeURIComponent("auth@example")}`);
+  assert.equal(platform.status, 200, JSON.stringify(platform.body));
+  assert.deepEqual(platform.body.items.map((item) => item.id),
+    ["acct-authority"]);
+  assert.equal(platform.body.items[0].source, "authority_portal");
+  assert.doesNotMatch(JSON.stringify(platform.body), /auth@example\.com/);
+  const platformSource = await call(
+    "/api/admin/platform/accounts?source=system_issuance");
+  assert.deepEqual(platformSource.body.items.map((item) => item.id),
+    ["acct-issued"]);
+
+  // Orders for the detail drawer: accountId alone defaults to the
+  // trailing 366 days; a half range stays invalid.
+  const orders = await call("/api/admin/user-commerce/orders?accountId=acct-1");
+  assert.equal(orders.status, 200, JSON.stringify(orders.body));
+  assert.equal(orders.body.orders.length, 2);
+  const half = await call(
+    "/api/admin/user-commerce/orders?accountId=acct-1&from=2026-12-01");
+  assert.equal(half.status, 400);
+  const ledgerNoRange = await call(
+    "/api/admin/user-commerce/ledger?accountId=acct-1");
+  assert.equal(ledgerNoRange.status, 400);
+});
+
 test("user commerce orders, ledger, share users, settlement", async (t) => {
   const { mf, call } = await setup();
   t.after(() => mf.dispose());

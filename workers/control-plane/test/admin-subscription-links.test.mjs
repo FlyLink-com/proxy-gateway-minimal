@@ -221,6 +221,23 @@ test("list covers every platform link with creator, usage and status", async (t)
   assert.equal(item.trafficUsedBytes, 25 * 1024 ** 3);
   assert.equal(item.usageCollected, true);
   assert.equal(item.createdAt, at);
+
+  // Per-account filter for the user-management detail drawer.
+  const mine = await call("/api/admin/subscription-links?accountId=user-1");
+  assert.equal(mine.status, 200, JSON.stringify(mine.body));
+  assert.equal(mine.body.items.length, 2);
+  assert.ok(mine.body.items.every((row) => row.accountId === "user-1"));
+  const none = await call("/api/admin/subscription-links?accountId=user-9");
+  assert.equal(none.status, 200);
+  assert.deepEqual(none.body.items, []);
+  for (const bad of [
+    "/api/admin/subscription-links?accountId=",
+    "/api/admin/subscription-links?accountId=user-1&extra=1",
+    "/api/admin/subscription-links?foo=bar",
+  ]) {
+    const rejected = await call(bad);
+    assert.equal(rejected.status, 400, bad);
+  }
 });
 
 test("invalid input and unknown node are rejected without writes", async (t) => {
