@@ -112,15 +112,21 @@ async function activeNodes(db) {
 // a platform account id for user/admin-minted links; system issuers
 // (portal_auto_issuer etc.) have no account row, so fall back to the
 // owning account's email, then null (client shows the raw creator).
-function accountEmail(metadataJson) {
+// When the creator account exists but carries no email, do NOT fall
+// back: the owner's email would mislabel the redeemer as creator.
+// Candidate fields mirror assigneeDisplayName (support-capabilities):
+// operator-seeded accounts may carry the email in displayName or
+// owner_ref instead of loginRef/displayRef.
+function accountEmail(metadataJson, ownerRef) {
   let metadata;
-  try { metadata = JSON.parse(metadataJson || "{}"); } catch { return null; }
-  if (!metadata || typeof metadata !== "object") return null;
+  try { metadata = JSON.parse(metadataJson || "{}"); } catch { metadata = {}; }
+  if (!metadata || typeof metadata !== "object") metadata = {};
   const storedMasked = typeof metadata.displayEmailMasked === "string"
     && metadata.displayEmailMasked.includes("***@")
     ? metadata.displayEmailMasked : null;
   if (storedMasked) return storedMasked;
-  for (const value of [metadata.loginRef, metadata.displayRef]) {
+  for (const value of [metadata.displayName, metadata.loginRef,
+    metadata.displayRef, ownerRef]) {
     if (typeof value !== "string" || !value.trim()) continue;
     const masked = maskEmail(value);
     if (masked !== EMAIL_DISPLAY_FALLBACK) return masked;
@@ -147,8 +153,10 @@ function projectLink(row, nowMs) {
     label: row.display_name ?? row.account_id,
     source: row.purpose,
     creator: row.requested_by_ref ?? row.account_id,
-    creatorEmail: accountEmail(row.creator_metadata_json)
-      ?? accountEmail(row.account_metadata_json),
+    creatorEmail: accountEmail(row.creator_metadata_json, row.creator_owner_ref)
+      ?? (row.creator_account_id == null
+        ? accountEmail(row.account_metadata_json, row.account_owner_ref)
+        : null),
     accountId: row.account_id,
     plan: row.plan,
     nodeId: row.node_id ?? "",
@@ -173,7 +181,9 @@ function projectLink(row, nowMs) {
 const LINK_SELECT = `
   SELECT l.id AS link_id, l.status AS link_status, l.created_at,
          q.purpose, q.requested_by_ref, q.account_id, q.node_id,
+         ca.id AS creator_account_id, ca.owner_ref AS creator_owner_ref,
          ca.metadata_json AS creator_metadata_json,
+         aa.owner_ref AS account_owner_ref,
          aa.metadata_json AS account_metadata_json,
          e.plan, e.status AS entitlement_status,
          e.traffic_limit_bytes, e.valid_from, e.valid_until,
@@ -345,13 +355,13 @@ async function createLink(request, env, options, actor) {
 
   await runBatch(gated.fenced, statements);
   const actorRow = await first(db,
-    "SELECT metadata_json FROM platform_accounts WHERE id = ?", actorRef)
+    "SELECT owner_ref, metadata_json FROM platform_accounts WHERE id = ?", actorRef)
     .catch(() => null);
   return jsonResponse(201, {
     item: {
       id: linkId, label, source: "admin_generated_link",
       creator: actorRef,
-      creatorEmail: accountEmail(actorRow?.metadata_json),
+      creatorEmail: accountEmail(actorRow?.metadata_json, actorRow?.owner_ref),
       accountId: SYSTEM_ACCOUNT_ID,
       plan: ADMIN_LINK_PLAN, nodeId: body.nodeId, status: "active",
       manageable: true, trafficLimitBytes, trafficUsedBytes: 0,
