@@ -337,9 +337,13 @@ test("usage is current-cycle, not lifetime cumulative vs monthly quota", async (
   assert.equal(byId["link-yearly"].trafficUsedBytes, 133 * gib);
   assert.equal(byId["link-yearly"].trafficLifetimeUsedBytes, 1233 * gib);
   assert.equal(byId["link-yearly"].trafficLimitBytes, 200 * gib);
+  // Dual bars: cumulative denominator is the whole-validity quota
+  // (12 monthly cycles x 200GB), current-cycle stays 200GB.
+  assert.equal(byId["link-yearly"].trafficLifetimeLimitBytes, 2400 * gib);
   assert.equal(byId["link-yearly"].usageCadence, "monthly_anniversary");
   assert.equal(byId["link-yearly"].usageCycleStartedAt, "2026-12-09T14:26:00.000Z");
   assert.equal(byId["link-stale"].trafficUsedBytes, 0);
   assert.equal(byId["link-stale"].trafficLifetimeUsedBytes, 327 * gib);
+  assert.equal(byId["link-stale"].trafficLifetimeLimitBytes, 0);
   assert.equal(byId["link-stale"].usageCollected, true);
 });

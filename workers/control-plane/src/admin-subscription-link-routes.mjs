@@ -144,6 +144,30 @@ function accountEmail(metadataJson, ownerRef) {
 // 200GB/month link at 1233GB/200GB after five months. Report
 // current-cycle usage as trafficUsedBytes (same cycleUsageFromRollup
 // the runtime uses) and keep the lifetime cumulative separately.
+// The Admin list shows two bars (Yi 2026-12-17): cumulative on top,
+// current cycle below. The cumulative bar's denominator is the quota
+// for the whole validity (per-cycle limit x cycle count, e.g. a
+// yearly 200GB/month plan is 2400GB cumulative), never one cycle.
+function cycleCountForBinding(binding) {
+  const startMs = Date.parse(binding?.validFrom);
+  const endMs = Date.parse(binding?.validUntil);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+    return 1;
+  }
+  let count = 0;
+  let atMs = startMs;
+  while (atMs < endMs && count < 600) {
+    const cycle = usageCycleForBinding(binding, new Date(atMs).toISOString());
+    if (!cycle) break;
+    if (cycle.cadence === "lifetime") return 1;
+    count += 1;
+    const nextMs = Date.parse(cycle.endedAt);
+    if (!Number.isFinite(nextMs) || nextMs <= atMs) break;
+    atMs = nextMs;
+  }
+  return Math.max(1, count);
+}
+
 async function usageByEntitlement(db, rows, nowMs) {
   const at = new Date(nowMs).toISOString();
   const bindings = new Map();
@@ -152,6 +176,7 @@ async function usageByEntitlement(db, rows, nowMs) {
       bindings.set(row.entitlement_id, {
         plan: row.plan, validFrom: row.valid_from,
         validUntil: row.valid_until,
+        trafficLimitBytes: Number(row.traffic_limit_bytes) || 0,
       });
     }
   }
@@ -160,6 +185,8 @@ async function usageByEntitlement(db, rows, nowMs) {
     const cycle = usageCycleForBinding(binding, at);
     usage.set(entitlementId, {
       cycleBytes: 0, lifetimeBytes: 0, collected: false,
+      lifetimeLimitBytes: binding.trafficLimitBytes > 0
+        ? binding.trafficLimitBytes * cycleCountForBinding(binding) : 0,
       cadence: cycle?.cadence ?? null,
       cycleStartedAt: cycle?.startedAt ?? null,
       cycleEndedAt: cycle?.endedAt ?? null,
@@ -218,6 +245,7 @@ function projectLink(row, nowMs, usage) {
     trafficLimitBytes: Number(row.traffic_limit_bytes) || 0,
     trafficUsedBytes: usage?.cycleBytes ?? 0,
     trafficLifetimeUsedBytes: usage?.lifetimeBytes ?? 0,
+    trafficLifetimeLimitBytes: usage?.lifetimeLimitBytes ?? 0,
     usageCadence: usage?.cadence ?? null,
     usageCycleStartedAt: usage?.cycleStartedAt ?? null,
     usageCycleEndedAt: usage?.cycleEndedAt ?? null,
@@ -418,7 +446,8 @@ async function createLink(request, env, options, actor) {
       accountId: SYSTEM_ACCOUNT_ID,
       plan: ADMIN_LINK_PLAN, nodeId: body.nodeId, status: "active",
       manageable: true, trafficLimitBytes, trafficUsedBytes: 0,
-      trafficLifetimeUsedBytes: 0, usageCadence: "lifetime",
+      trafficLifetimeUsedBytes: 0, trafficLifetimeLimitBytes: trafficLimitBytes,
+      usageCadence: "lifetime",
       usageCycleStartedAt: at, usageCycleEndedAt: validUntil,
       usageCollected: false, validFrom: at, expiresAt: validUntil,
       createdAt: at, lastUsedAt: null, refreshCount: 0,
