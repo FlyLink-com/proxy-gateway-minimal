@@ -347,3 +347,61 @@ test("usage is current-cycle, not lifetime cumulative vs monthly quota", async (
   assert.equal(byId["link-stale"].trafficLifetimeLimitBytes, 0);
   assert.equal(byId["link-stale"].usageCollected, true);
 });
+
+test("list summary is system-wide today and month-to-date usage (UTC)", async (t) => {
+  const { db, call } = await setup(t);
+  const at = "2026-12-01T00:00:00.000Z";
+  await db.prepare(`INSERT INTO platform_accounts(id, owner_ref, status,
+      created_at, updated_at, metadata_json)
+    VALUES ('user-1', 'user-1', 'active', ?, ?, '{}')`).bind(at, at).run();
+  const sample = (id, observedAt, upload, download) => db.prepare(
+    `INSERT INTO platform_usage_samples(id, source_ref, channel_ref,
+        edge_credential_ref, account_id, entitlement_id, request_id,
+        observed_at, interval_started_at, interval_ended_at,
+        upload_bytes, download_bytes, total_bytes, sample_digest, created_at)
+     VALUES (?, 'src', 'node-a', 'cred-1', 'user-1', 'ent-1', 'req-1',
+        ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .bind(id, observedAt, observedAt, observedAt,
+      upload, download, upload + download, `digest-${id}`, observedAt);
+  await db.batch([
+    sample("s-last-month", "2026-11-30T23:59:59.000Z", 1000, 1000),
+    sample("s-month-start", "2026-12-01T00:00:00.000Z", 10, 20),
+    sample("s-earlier-month", "2026-12-16T23:59:59.000Z", 100, 200),
+    sample("s-today-start", "2026-12-17T00:00:00.000Z", 1, 2),
+    sample("s-today", "2026-12-17T11:59:59.000Z", 3, 4),
+    sample("s-future", "2026-12-17T12:00:01.000Z", 5000, 5000),
+  ]);
+  const listed = await call("/api/admin/subscription-links");
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  const { summary } = listed.body;
+  assert.equal(summary.timezone, "UTC");
+  assert.equal(summary.today.from, "2026-12-17T00:00:00.000Z");
+  assert.equal(summary.today.to, "2026-12-17T12:00:00.000Z");
+  assert.equal(summary.today.uploadBytes, 4);
+  assert.equal(summary.today.downloadBytes, 6);
+  assert.equal(summary.today.totalBytes, 10);
+  assert.equal(summary.today.sampleCount, 2);
+  assert.equal(summary.today.collected, true);
+  assert.equal(summary.today.state, "measured");
+  assert.equal(summary.month.from, "2026-12-01T00:00:00.000Z");
+  assert.equal(summary.month.uploadBytes, 114);
+  assert.equal(summary.month.downloadBytes, 226);
+  assert.equal(summary.month.totalBytes, 340);
+  assert.equal(summary.month.sampleCount, 4);
+  assert.equal(summary.todayBytes, 10);
+  assert.equal(summary.monthBytes, 340);
+  assert.equal(summary.todayUploadBytes, 4);
+  assert.equal(summary.monthDownloadBytes, 226);
+});
+
+test("list summary reports not_collected when no samples landed", async (t) => {
+  const { call } = await setup(t);
+  const listed = await call("/api/admin/subscription-links");
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  assert.equal(listed.body.summary.today.totalBytes, 0);
+  assert.equal(listed.body.summary.today.sampleCount, 0);
+  assert.equal(listed.body.summary.today.collected, false);
+  assert.equal(listed.body.summary.today.state, "not_collected");
+  assert.equal(listed.body.summary.month.state, "not_collected");
+  assert.equal(listed.body.summary.monthBytes, 0);
+});

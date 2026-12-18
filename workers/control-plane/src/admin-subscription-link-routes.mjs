@@ -287,6 +287,61 @@ const LINK_SELECT = `
     LEFT JOIN platform_accounts ca ON ca.id = q.requested_by_ref
     LEFT JOIN platform_accounts aa ON aa.id = q.account_id`;
 
+// System-wide usage for the dashboard cards: every metering sample on
+// the platform (all accounts/sources), today and month-to-date. Same
+//口径 as the usage ledger summary: UTC windows over
+// platform_usage_samples.observed_at, sample deltas summed as stored.
+// collected=false means no sample landed in the window
+// (not_collected), which is not the same as a measured zero.
+async function systemUsageSummary(db, nowMs) {
+  const to = new Date(nowMs).toISOString();
+  const todayFrom = `${to.slice(0, 10)}T00:00:00.000Z`;
+  const monthFrom = `${to.slice(0, 7)}-01T00:00:00.000Z`;
+  const windowColumns = (prefix) => `
+      COUNT(CASE WHEN observed_at >= ? THEN 1 END) AS ${prefix}_sample_count,
+      COALESCE(SUM(CASE WHEN observed_at >= ? THEN upload_bytes ELSE 0 END), 0)
+        AS ${prefix}_upload_bytes,
+      COALESCE(SUM(CASE WHEN observed_at >= ? THEN download_bytes ELSE 0 END), 0)
+        AS ${prefix}_download_bytes,
+      COALESCE(SUM(CASE WHEN observed_at >= ? THEN total_bytes ELSE 0 END), 0)
+        AS ${prefix}_total_bytes`;
+  const row = await first(db,
+    `SELECT ${windowColumns("today")}, ${windowColumns("month")}
+       FROM platform_usage_samples
+      WHERE observed_at >= ? AND observed_at <= ?`,
+    todayFrom, todayFrom, todayFrom, todayFrom,
+    monthFrom, monthFrom, monthFrom, monthFrom,
+    monthFrom, to);
+  const windowOf = (prefix, from) => {
+    const sampleCount = Number(row?.[`${prefix}_sample_count`]) || 0;
+    const totalBytes = Number(row?.[`${prefix}_total_bytes`]) || 0;
+    return {
+      from, to,
+      uploadBytes: Number(row?.[`${prefix}_upload_bytes`]) || 0,
+      downloadBytes: Number(row?.[`${prefix}_download_bytes`]) || 0,
+      totalBytes,
+      sampleCount,
+      collected: sampleCount > 0,
+      state: sampleCount === 0 ? "not_collected"
+        : totalBytes === 0 ? "measured_zero" : "measured",
+    };
+  };
+  const today = windowOf("today", todayFrom);
+  const month = windowOf("month", monthFrom);
+  return {
+    timezone: "UTC",
+    today,
+    month,
+    // Flat aliases for simple dashboard cards.
+    todayBytes: today.totalBytes,
+    monthBytes: month.totalBytes,
+    todayUploadBytes: today.uploadBytes,
+    todayDownloadBytes: today.downloadBytes,
+    monthUploadBytes: month.uploadBytes,
+    monthDownloadBytes: month.downloadBytes,
+  };
+}
+
 async function listLinks(request, env, options) {
   const db = env.CONTROL_DB;
   const nodes = await activeNodes(db);
@@ -294,9 +349,11 @@ async function listLinks(request, env, options) {
     `${LINK_SELECT} ORDER BY l.created_at DESC, l.id DESC LIMIT 1000`);
   const nowMs = Date.parse(nowIso(options));
   const usage = await usageByEntitlement(db, rows, nowMs);
+  const summary = await systemUsageSummary(db, nowMs);
   return jsonResponse(200, {
     nodes: nodes.map((row) => ({ id: row.node_ref, region: row.region_ref })),
     items: rows.map((row) => projectLink(row, nowMs, usage.get(row.entitlement_id))),
+    summary,
   });
 }
 
