@@ -26,6 +26,8 @@ import { createPortalTotpSecretProtector } from
   "../../../shared/domain/security/portal-totp-verifier.mjs";
 import { edgeCredentialRefForOrderChannel } from
   "../../../server/services/edge/order-credential-issuer.mjs";
+import { EMAIL_DISPLAY_FALLBACK, maskEmail } from
+  "../../../server/services/platform/email-masking.mjs";
 
 const ROOT = "/api/admin/subscription-links";
 const DAY_MS = 86_400_000;
@@ -105,6 +107,27 @@ async function activeNodes(db) {
     && parseChannelRefs(row.channel_refs_json).length > 0);
 }
 
+// Creator display email, masked with the same口径 as every other
+// Admin list (first two local chars + ***@domain). The creator ref is
+// a platform account id for user/admin-minted links; system issuers
+// (portal_auto_issuer etc.) have no account row, so fall back to the
+// owning account's email, then null (client shows the raw creator).
+function accountEmail(metadataJson) {
+  let metadata;
+  try { metadata = JSON.parse(metadataJson || "{}"); } catch { return null; }
+  if (!metadata || typeof metadata !== "object") return null;
+  const storedMasked = typeof metadata.displayEmailMasked === "string"
+    && metadata.displayEmailMasked.includes("***@")
+    ? metadata.displayEmailMasked : null;
+  if (storedMasked) return storedMasked;
+  for (const value of [metadata.loginRef, metadata.displayRef]) {
+    if (typeof value !== "string" || !value.trim()) continue;
+    const masked = maskEmail(value);
+    if (masked !== EMAIL_DISPLAY_FALLBACK) return masked;
+  }
+  return null;
+}
+
 function projectLink(row, nowMs) {
   const expiresAt = row.expires_at ?? row.valid_until;
   const expiresMs = Date.parse(expiresAt);
@@ -124,6 +147,8 @@ function projectLink(row, nowMs) {
     label: row.display_name ?? row.account_id,
     source: row.purpose,
     creator: row.requested_by_ref ?? row.account_id,
+    creatorEmail: accountEmail(row.creator_metadata_json)
+      ?? accountEmail(row.account_metadata_json),
     accountId: row.account_id,
     plan: row.plan,
     nodeId: row.node_id ?? "",
@@ -148,6 +173,8 @@ function projectLink(row, nowMs) {
 const LINK_SELECT = `
   SELECT l.id AS link_id, l.status AS link_status, l.created_at,
          q.purpose, q.requested_by_ref, q.account_id, q.node_id,
+         ca.metadata_json AS creator_metadata_json,
+         aa.metadata_json AS account_metadata_json,
          e.plan, e.status AS entitlement_status,
          e.traffic_limit_bytes, e.valid_from, e.valid_until,
          t.display_name, t.status AS tenant_status, t.expires_at,
@@ -166,7 +193,9 @@ const LINK_SELECT = `
     FROM platform_issued_subscription_links l
     JOIN platform_issuance_requests q ON q.id = l.request_id
     JOIN platform_entitlements e ON e.id = q.entitlement_id
-    LEFT JOIN subscription_tenants t ON t.id = l.tenant_ref`;
+    LEFT JOIN subscription_tenants t ON t.id = l.tenant_ref
+    LEFT JOIN platform_accounts ca ON ca.id = q.requested_by_ref
+    LEFT JOIN platform_accounts aa ON aa.id = q.account_id`;
 
 async function listLinks(request, env, options) {
   const db = env.CONTROL_DB;
@@ -315,10 +344,15 @@ async function createLink(request, env, options, actor) {
       durationDays: body.durationDays, trafficGb: body.trafficGb })));
 
   await runBatch(gated.fenced, statements);
+  const actorRow = await first(db,
+    "SELECT metadata_json FROM platform_accounts WHERE id = ?", actorRef)
+    .catch(() => null);
   return jsonResponse(201, {
     item: {
       id: linkId, label, source: "admin_generated_link",
-      creator: actorRef, accountId: SYSTEM_ACCOUNT_ID,
+      creator: actorRef,
+      creatorEmail: accountEmail(actorRow?.metadata_json),
+      accountId: SYSTEM_ACCOUNT_ID,
       plan: ADMIN_LINK_PLAN, nodeId: body.nodeId, status: "active",
       manageable: true, trafficLimitBytes, trafficUsedBytes: 0,
       usageCollected: false, validFrom: at, expiresAt: validUntil,
