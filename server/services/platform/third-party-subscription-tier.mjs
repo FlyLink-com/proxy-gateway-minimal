@@ -133,6 +133,17 @@ export function resolveThirdPartyPlanIdFromBinding(binding, tenantStatus) {
   // only after bound ownership/history evidence. It does not grant unlimited
   // traffic, rewrite the stored quota, or apply to formal offers/other plans.
   if (!Number.isSafeInteger(binding.trafficLimitBytes)) return null;
+  // Admin-generated links carry one total quota for the whole validity
+  // window (not a monthly allowance); the stored plan and quota stay
+  // untouched. Only the third-party distribution tier is derived from
+  // that total: up to 50 GiB basic, up to 100 GiB plus, above that the
+  // yearly tier. A non-positive total admits nothing.
+  if (binding.plan === "admin_generated_link") {
+    if (binding.trafficLimitBytes <= 0) return null;
+    if (binding.trafficLimitBytes <= 50 * GIB) return "monthly_basic";
+    if (binding.trafficLimitBytes <= 100 * GIB) return "monthly_plus";
+    return "yearly";
+  }
   if (binding.plan === "monthly") {
     if (binding.trafficLimitBytes === 0 || binding.trafficLimitBytes === 50 * GIB) return "monthly_basic";
     if (binding.trafficLimitBytes === 100 * GIB) return "monthly_plus";
