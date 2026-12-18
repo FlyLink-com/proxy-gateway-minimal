@@ -207,8 +207,7 @@ test("list covers every platform link with creator, usage and status", async (t)
   ]);
   const listed = await call("/api/admin/subscription-links");
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
-  assert.equal(listed.body.items.length, 2);
-  const auto = listed.body.items.find((row) => row.id === "link-auto");
+  assert.equal(listed.body.items.length, 2);  const auto = listed.body.items.find((row) => row.id === "link-auto");
   assert.equal(auto.creator, "portal_auto_issuer");
   assert.equal(auto.creatorEmail, "ow***@example.com");
   const item = listed.body.items.find((row) => row.id === "link-gift");
@@ -242,4 +241,48 @@ test("invalid input and unknown node are rejected without writes", async (t) => 
   }
   const listed = await call("/api/admin/subscription-links");
   assert.equal(listed.body.items.length, 0);
+});
+
+test("creator email resolves displayName/owner_ref and never mislabels owner", async (t) => {
+  const { db, call } = await setup(t);
+  const at = "2026-12-01T00:00:00.000Z";
+  const account = (id, ownerRef, metadata) => db.prepare(
+    `INSERT INTO platform_accounts(id, owner_ref, status, created_at, updated_at, metadata_json)
+     VALUES (?, ?, 'active', ?, ?, ?)`)
+    .bind(id, ownerRef, at, at, JSON.stringify(metadata));
+  const link = (suffix, creator) => [
+    db.prepare(`INSERT INTO platform_entitlements(id, account_id, plan, status,
+        valid_from, valid_until, traffic_limit_bytes, created_at, updated_at)
+      VALUES (?, 'owner-x', 'monthly_basic', 'active', ?, ?, 0, ?, ?)`)
+      .bind(`ent-${suffix}`, at, "2027-01-01T00:00:00.000Z", at, at),
+    db.prepare(`INSERT INTO platform_issuance_requests(id, account_id, entitlement_id,
+        approval_ref, status, quantity, node_id, purpose, requested_by_ref,
+        created_at, updated_at, metadata_json)
+      VALUES (?, 'owner-x', ?, 'appr', 'issued', 1, 'node-a',
+        'giftcard_subscription_grant', ?, ?, ?, '{}')`)
+      .bind(`req-${suffix}`, `ent-${suffix}`, creator, at, at),
+    db.prepare(`INSERT INTO platform_issued_subscription_links(id, request_id,
+        tenant_ref, artifact_ref, status, created_at, updated_at)
+      VALUES (?, ?, 'owner-x', 'art', 'active', ?, ?)`)
+      .bind(`link-${suffix}`, `req-${suffix}`, at, at),
+  ];
+  await db.batch([
+    account("owner-x", "owner-x", { loginRef: "redeemer@example.com" }),
+    account("creator-dn", "creator-dn", { displayName: "display@example.com" }),
+    account("creator-or", "ownerref@example.com", {}),
+    account("creator-none", "creator-none", { support_role: "super_admin" }),
+    ...link("dn", "creator-dn"),
+    ...link("or", "creator-or"),
+    ...link("none", "creator-none"),
+  ]);
+  const listed = await call("/api/admin/subscription-links");
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  const byId = Object.fromEntries(listed.body.items.map((row) => [row.id, row]));
+  assert.equal(byId["link-dn"].creatorEmail, "di***@example.com");
+  assert.equal(byId["link-or"].creatorEmail, "ow***@example.com");
+  // Creator account exists without any email: the redeemer's email
+  // must not be presented as the creator's.
+  assert.equal(byId["link-none"].creatorEmail, null);
+  assert.ok(!JSON.stringify(listed.body).includes("redeemer@example.com"));
+  assert.ok(!JSON.stringify(listed.body).includes("display@example.com"));
 });
