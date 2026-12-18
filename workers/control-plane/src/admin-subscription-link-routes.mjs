@@ -28,6 +28,8 @@ import { edgeCredentialRefForOrderChannel } from
   "../../../server/services/edge/order-credential-issuer.mjs";
 import { EMAIL_DISPLAY_FALLBACK, maskEmail } from
   "../../../server/services/platform/email-masking.mjs";
+import { cycleUsageFromRollup, usageCycleForBinding } from
+  "../../../shared/domain/billing/usage-billing-cycle.mjs";
 
 const ROOT = "/api/admin/subscription-links";
 const DAY_MS = 86_400_000;
@@ -134,7 +136,58 @@ function accountEmail(metadataJson, ownerRef) {
   return null;
 }
 
-function projectLink(row, nowMs) {
+// Usage口径 must match the subscription runtime / portal display:
+// rollups are cumulative for the credential lifetime, but the quota
+// (traffic_limit_bytes) is per usage cycle (monthly for yearly plans,
+// whole validity for admin_generated_link / lifetime packs). Summing
+// the cumulative rollup against a monthly quota showed e.g. a yearly
+// 200GB/month link at 1233GB/200GB after five months. Report
+// current-cycle usage as trafficUsedBytes (same cycleUsageFromRollup
+// the runtime uses) and keep the lifetime cumulative separately.
+async function usageByEntitlement(db, rows, nowMs) {
+  const at = new Date(nowMs).toISOString();
+  const bindings = new Map();
+  for (const row of rows) {
+    if (!bindings.has(row.entitlement_id)) {
+      bindings.set(row.entitlement_id, {
+        plan: row.plan, validFrom: row.valid_from,
+        validUntil: row.valid_until,
+      });
+    }
+  }
+  const usage = new Map();
+  for (const [entitlementId, binding] of bindings) {
+    const cycle = usageCycleForBinding(binding, at);
+    usage.set(entitlementId, {
+      cycleBytes: 0, lifetimeBytes: 0, collected: false,
+      cadence: cycle?.cadence ?? null,
+      cycleStartedAt: cycle?.startedAt ?? null,
+      cycleEndedAt: cycle?.endedAt ?? null,
+    });
+  }
+  const ids = [...bindings.keys()];
+  for (let offset = 0; offset < ids.length; offset += 100) {
+    const chunk = ids.slice(offset, offset + 100);
+    const rollups = await all(db,
+      `SELECT entitlement_id, upload_bytes, download_bytes, total_bytes,
+              cycle_started_at, cycle_baseline_upload_bytes,
+              cycle_baseline_download_bytes, cycle_baseline_total_bytes
+         FROM platform_usage_rollups
+        WHERE entitlement_id IN (${chunk.map(() => "?").join(",")})`,
+      ...chunk);
+    for (const rollup of rollups) {
+      const entry = usage.get(rollup.entitlement_id);
+      if (!entry) continue;
+      entry.collected = true;
+      entry.lifetimeBytes += Number(rollup.total_bytes) || 0;
+      entry.cycleBytes += cycleUsageFromRollup(
+        rollup, bindings.get(rollup.entitlement_id), at).totalBytes;
+    }
+  }
+  return usage;
+}
+
+function projectLink(row, nowMs, usage) {
   const expiresAt = row.expires_at ?? row.valid_until;
   const expiresMs = Date.parse(expiresAt);
   const validFromMs = Date.parse(row.valid_from);
@@ -163,8 +216,12 @@ function projectLink(row, nowMs) {
     status,
     manageable: row.purpose === "admin_generated_link",
     trafficLimitBytes: Number(row.traffic_limit_bytes) || 0,
-    trafficUsedBytes: Number(row.traffic_used_bytes) || 0,
-    usageCollected: Number(row.rollup_count) > 0,
+    trafficUsedBytes: usage?.cycleBytes ?? 0,
+    trafficLifetimeUsedBytes: usage?.lifetimeBytes ?? 0,
+    usageCadence: usage?.cadence ?? null,
+    usageCycleStartedAt: usage?.cycleStartedAt ?? null,
+    usageCycleEndedAt: usage?.cycleEndedAt ?? null,
+    usageCollected: usage?.collected ?? false,
     validFrom: row.valid_from,
     expiresAt,
     createdAt: row.created_at,
@@ -176,8 +233,8 @@ function projectLink(row, nowMs) {
 // Every issued subscription link on the platform (admin-generated,
 // giftcard grants, commerce fulfillment, distribution), not only the
 // admin-minted ones. Tenant/artifact are LEFT JOINs because some
-// sources key the tenant differently; usage is the metering rollup
-// sum for the entitlement, the same source the usage monitor reads.
+// sources key the tenant differently; usage comes from the metering
+// rollups via usageByEntitlement (current-cycle, runtime口径).
 const LINK_SELECT = `
   SELECT l.id AS link_id, l.status AS link_status, l.created_at,
          q.purpose, q.requested_by_ref, q.account_id, q.node_id,
@@ -185,7 +242,7 @@ const LINK_SELECT = `
          ca.metadata_json AS creator_metadata_json,
          aa.owner_ref AS account_owner_ref,
          aa.metadata_json AS account_metadata_json,
-         e.plan, e.status AS entitlement_status,
+         e.id AS entitlement_id, e.plan, e.status AS entitlement_status,
          e.traffic_limit_bytes, e.valid_from, e.valid_until,
          t.display_name, t.status AS tenant_status, t.expires_at,
          t.last_used_at,
@@ -194,12 +251,7 @@ const LINK_SELECT = `
            ORDER BY a.created_at DESC, a.id DESC LIMIT 1) AS artifact_status,
          (SELECT a.refresh_count FROM subscription_artifacts a
            WHERE a.tenant_id = t.id
-           ORDER BY a.created_at DESC, a.id DESC LIMIT 1) AS refresh_count,
-         (SELECT COALESCE(SUM(r.total_bytes), 0)
-            FROM platform_usage_rollups r
-           WHERE r.entitlement_id = e.id) AS traffic_used_bytes,
-         (SELECT COUNT(*) FROM platform_usage_rollups r
-           WHERE r.entitlement_id = e.id) AS rollup_count
+           ORDER BY a.created_at DESC, a.id DESC LIMIT 1) AS refresh_count
     FROM platform_issued_subscription_links l
     JOIN platform_issuance_requests q ON q.id = l.request_id
     JOIN platform_entitlements e ON e.id = q.entitlement_id
@@ -213,9 +265,10 @@ async function listLinks(request, env, options) {
   const rows = await all(db,
     `${LINK_SELECT} ORDER BY l.created_at DESC, l.id DESC LIMIT 1000`);
   const nowMs = Date.parse(nowIso(options));
+  const usage = await usageByEntitlement(db, rows, nowMs);
   return jsonResponse(200, {
     nodes: nodes.map((row) => ({ id: row.node_ref, region: row.region_ref })),
-    items: rows.map((row) => projectLink(row, nowMs)),
+    items: rows.map((row) => projectLink(row, nowMs, usage.get(row.entitlement_id))),
   });
 }
 
@@ -365,6 +418,8 @@ async function createLink(request, env, options, actor) {
       accountId: SYSTEM_ACCOUNT_ID,
       plan: ADMIN_LINK_PLAN, nodeId: body.nodeId, status: "active",
       manageable: true, trafficLimitBytes, trafficUsedBytes: 0,
+      trafficLifetimeUsedBytes: 0, usageCadence: "lifetime",
+      usageCycleStartedAt: at, usageCycleEndedAt: validUntil,
       usageCollected: false, validFrom: at, expiresAt: validUntil,
       createdAt: at, lastUsedAt: null, refreshCount: 0,
     },
@@ -411,8 +466,10 @@ async function disableLink(request, env, options, actor, linkId) {
       JSON.stringify({ linkId })),
   ]);
   const fresh = await first(db, `${LINK_SELECT} WHERE l.id = ?`, linkId);
+  const nowMs = Date.parse(nowIso(options));
+  const usage = await usageByEntitlement(db, [fresh], nowMs);
   return jsonResponse(200, {
-    item: projectLink(fresh, Date.parse(nowIso(options))),
+    item: projectLink(fresh, nowMs, usage.get(fresh.entitlement_id)),
   });
 }
 
@@ -457,8 +514,10 @@ async function enableLink(request, env, options, actor, linkId) {
       JSON.stringify({ linkId })),
   ]);
   const fresh = await first(db, `${LINK_SELECT} WHERE l.id = ?`, linkId);
+  const nowMs = Date.parse(nowIso(options));
+  const usage = await usageByEntitlement(db, [fresh], nowMs);
   return jsonResponse(200, {
-    item: projectLink(fresh, Date.parse(nowIso(options))),
+    item: projectLink(fresh, nowMs, usage.get(fresh.entitlement_id)),
   });
 }
 

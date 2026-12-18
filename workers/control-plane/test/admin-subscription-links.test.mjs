@@ -286,3 +286,60 @@ test("creator email resolves displayName/owner_ref and never mislabels owner", a
   assert.ok(!JSON.stringify(listed.body).includes("redeemer@example.com"));
   assert.ok(!JSON.stringify(listed.body).includes("display@example.com"));
 });
+
+test("usage is current-cycle, not lifetime cumulative vs monthly quota", async (t) => {
+  const { db, call } = await setup(t);
+  const gib = 1024 ** 3;
+  const seed = (suffix, validFrom, validUntil, limitGb, rollup) => [
+    db.prepare(`INSERT INTO platform_entitlements(id, account_id, plan, status,
+        valid_from, valid_until, traffic_limit_bytes, created_at, updated_at)
+      VALUES (?, 'user-1', 'offerv_plan_365d_200gb_monthly_v1', 'active',
+        ?, ?, ?, ?, ?)`)
+      .bind(`ent-${suffix}`, validFrom, validUntil, limitGb * gib, validFrom, validFrom),
+    db.prepare(`INSERT INTO platform_issuance_requests(id, account_id, entitlement_id,
+        approval_ref, status, quantity, node_id, purpose, requested_by_ref,
+        created_at, updated_at, metadata_json)
+      VALUES (?, 'user-1', ?, 'appr', 'issued', 1, 'node-a',
+        'portal_auto_issuance', 'portal_auto_issuer', ?, ?, '{}')`)
+      .bind(`req-${suffix}`, `ent-${suffix}`, validFrom, validFrom),
+    db.prepare(`INSERT INTO platform_issued_subscription_links(id, request_id,
+        tenant_ref, artifact_ref, status, created_at, updated_at)
+      VALUES (?, ?, 'user-1', 'art', 'active', ?, ?)`)
+      .bind(`link-${suffix}`, `req-${suffix}`, validFrom, validFrom),
+    db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref, account_id,
+        entitlement_id, request_id, channel_ref, upload_bytes, download_bytes,
+        total_bytes, last_observed_at, updated_at, cycle_started_at,
+        cycle_baseline_upload_bytes, cycle_baseline_download_bytes,
+        cycle_baseline_total_bytes)
+      VALUES (?, 'user-1', ?, ?, 'node-a', 0, ?, ?, ?, ?, ?, 0, ?, ?)`)
+      .bind(`cred-${suffix}`, `ent-${suffix}`, `req-${suffix}`,
+        rollup.totalGb * gib, rollup.totalGb * gib, rollup.at, rollup.at,
+        rollup.cycleStartedAt, rollup.baselineGb * gib, rollup.baselineGb * gib),
+  ];
+  await db.batch([
+    db.prepare(`INSERT INTO platform_accounts(id, owner_ref, status, created_at, updated_at, metadata_json)
+      VALUES ('user-1', 'user-1', 'active', '2026-07-09T14:26:00.000Z',
+        '2026-07-09T14:26:00.000Z', '{}')`),
+    // Yearly 200GB/month, five months in: lifetime 1233GB, current
+    // cycle (from 2026-12-09) 133GB. Must not read 1233/200 = 100%.
+    ...seed("yearly", "2026-07-09T14:26:00.000Z", "2027-07-09T14:26:00.000Z", 200,
+      { totalGb: 1233, baselineGb: 1100,
+        cycleStartedAt: "2026-12-09T14:26:00.000Z", at: "2026-12-17T00:00:00.000Z" }),
+    // No sample since the cycle boundary: stored cycle is older, so
+    // current-cycle usage is zero even though lifetime is 327GB.
+    ...seed("stale", "2026-07-08T10:02:00.000Z", "2027-07-08T10:02:00.000Z", 0,
+      { totalGb: 327, baselineGb: 300,
+        cycleStartedAt: "2026-11-08T10:02:00.000Z", at: "2026-12-01T00:00:00.000Z" }),
+  ]);
+  const listed = await call("/api/admin/subscription-links");
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  const byId = Object.fromEntries(listed.body.items.map((row) => [row.id, row]));
+  assert.equal(byId["link-yearly"].trafficUsedBytes, 133 * gib);
+  assert.equal(byId["link-yearly"].trafficLifetimeUsedBytes, 1233 * gib);
+  assert.equal(byId["link-yearly"].trafficLimitBytes, 200 * gib);
+  assert.equal(byId["link-yearly"].usageCadence, "monthly_anniversary");
+  assert.equal(byId["link-yearly"].usageCycleStartedAt, "2026-12-09T14:26:00.000Z");
+  assert.equal(byId["link-stale"].trafficUsedBytes, 0);
+  assert.equal(byId["link-stale"].trafficLifetimeUsedBytes, 327 * gib);
+  assert.equal(byId["link-stale"].usageCollected, true);
+});
