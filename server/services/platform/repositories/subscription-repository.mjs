@@ -131,6 +131,8 @@ export class SubscriptionRepository {
             AND e.valid_from<=${CLOCK} AND e.valid_until>${CLOCK}
             AND e.valid_until<'9000' AND e.plan NOT LIKE 'offerv_pack_%'
           WHERE p.status IN ('delivered','issued')
+            AND old.plan<>'admin_generated_link'
+            AND e.plan<>'admin_generated_link'
             AND (old.status<>'active' OR old.valid_until<=${CLOCK})
           ORDER BY e.valid_until DESC,p.id LIMIT ?`,
       )

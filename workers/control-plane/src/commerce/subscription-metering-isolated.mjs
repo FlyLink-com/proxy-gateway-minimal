@@ -434,6 +434,49 @@ const ROLLUP_UPSERT = `INSERT INTO platform_usage_rollups(edge_credential_ref,ac
           cycle_baseline_download_bytes=excluded.cycle_baseline_download_bytes,
           cycle_baseline_total_bytes=excluded.cycle_baseline_total_bytes`;
 
+// Metering scope: the issuance binding (request/account/entitlement
+// exact) plus a persistent credential binding for this channel.
+// The credential binding is either an agent desired-state material
+// (distribution path) or the portal edge credential row every
+// issuance vehicle writes at mint time (commerce / giftcard /
+// admin-generated links). Without the portal row, a freshly minted
+// credential had neither material nor rollup and its first report
+// was metering_scope_denied forever, so usage never started.
+// Production takeover fallback: derive scope from the migrated
+// rollup row, caller ids matching exactly.
+async function meteringScopeAuthorized(db, {
+  channelRef, edgeCredentialRef, accountId, entitlementId, requestId,
+  gateMode,
+}) {
+  const binding = await db.prepare(
+    `SELECT 1 AS ok FROM platform_issuance_requests
+     WHERE id=? AND account_id=? AND entitlement_id=?`)
+    .bind(requestId, accountId, entitlementId).first().catch(() => null);
+  if (binding) {
+    const material = await db.prepare(
+      `SELECT 1 AS ok FROM agent_desired_state_materials
+       WHERE channel_ref=? AND edge_credential_ref=? LIMIT 1`)
+      .bind(channelRef, edgeCredentialRef).first().catch(() => null);
+    if (material) return true;
+    const portalCredential = await db.prepare(
+      `SELECT 1 AS ok FROM platform_portal_edge_credentials
+       WHERE request_id=? AND edge_channel_ref=? AND edge_credential_ref=?
+       LIMIT 1`)
+      .bind(requestId, channelRef, edgeCredentialRef).first().catch(() => null);
+    if (portalCredential) return true;
+  }
+  if (gateMode !== "production") return false;
+  const rollupScope = await db.prepare(
+    `SELECT account_id, entitlement_id, request_id, channel_ref
+     FROM platform_usage_rollups WHERE edge_credential_ref=?`)
+    .bind(edgeCredentialRef).first().catch(() => null);
+  return Boolean(rollupScope
+    && rollupScope.account_id === accountId
+    && rollupScope.entitlement_id === entitlementId
+    && rollupScope.request_id === requestId
+    && rollupScope.channel_ref === channelRef);
+}
+
 // Cumulative counter observation -> delta sample + rollup + cursor,
 // mirroring BWH recordCumulativeUsageSample statuses.
 export async function recordCumulativeUsageIsolated({
@@ -450,30 +493,10 @@ export async function recordCumulativeUsageIsolated({
   if (typeof observedAt !== "string" || !Number.isFinite(Date.parse(observedAt))) {
     reject("invalid_observed_at");
   }
-  const binding = await db.prepare(
-    `SELECT 1 AS ok FROM platform_issuance_requests
-     WHERE id=? AND account_id=? AND entitlement_id=?`)
-    .bind(requestId, accountId, entitlementId).first().catch(() => null);
-  const material = await db.prepare(
-    `SELECT 1 AS ok FROM agent_desired_state_materials
-     WHERE channel_ref=? AND edge_credential_ref=? LIMIT 1`)
-    .bind(channelRef, edgeCredentialRef).first().catch(() => null);
-  if (!binding || !material) {
-    // Production takeover: samples were not migrated and the Agent
-    // desired-state material may not exist yet, but rollups/cursors
-    // migrated equal. Derive scope from the rollup row for this
-    // credential; every caller-supplied id must match it exactly.
-    const rollupScope = gateMode === "production" ? await db.prepare(
-      `SELECT account_id, entitlement_id, request_id, channel_ref
-       FROM platform_usage_rollups WHERE edge_credential_ref=?`)
-      .bind(edgeCredentialRef).first().catch(() => null) : null;
-    if (!rollupScope || rollupScope.account_id !== accountId
-        || rollupScope.entitlement_id !== entitlementId
-        || rollupScope.request_id !== requestId
-        || rollupScope.channel_ref !== channelRef) {
-      reject("metering_scope_denied");
-    }
-  }
+  if (!await meteringScopeAuthorized(db, {
+    channelRef, edgeCredentialRef, accountId, entitlementId, requestId,
+    gateMode,
+  })) reject("metering_scope_denied");
   const at = new Date().toISOString();
   const cursor = await db.prepare(
     `SELECT * FROM platform_usage_counter_cursors
@@ -586,26 +609,10 @@ export async function recordDeltaUsageIsolated({
       reject("invalid_observed_at");
     }
   }
-  const binding = await db.prepare(
-    `SELECT 1 AS ok FROM platform_issuance_requests
-     WHERE id=? AND account_id=? AND entitlement_id=?`)
-    .bind(requestId, accountId, entitlementId).first().catch(() => null);
-  const material = await db.prepare(
-    `SELECT 1 AS ok FROM agent_desired_state_materials
-     WHERE channel_ref=? AND edge_credential_ref=? LIMIT 1`)
-    .bind(channelRef, edgeCredentialRef).first().catch(() => null);
-  if (!binding || !material) {
-    const rollupScope = gateMode === "production" ? await db.prepare(
-      `SELECT account_id, entitlement_id, request_id, channel_ref
-       FROM platform_usage_rollups WHERE edge_credential_ref=?`)
-      .bind(edgeCredentialRef).first().catch(() => null) : null;
-    if (!rollupScope || rollupScope.account_id !== accountId
-        || rollupScope.entitlement_id !== entitlementId
-        || rollupScope.request_id !== requestId
-        || rollupScope.channel_ref !== channelRef) {
-      reject("metering_scope_denied");
-    }
-  }
+  if (!await meteringScopeAuthorized(db, {
+    channelRef, edgeCredentialRef, accountId, entitlementId, requestId,
+    gateMode,
+  })) reject("metering_scope_denied");
   const sampleDigest = "sha256:" + sha256([sourceRef, channelRef,
     edgeCredentialRef, observedAt, intervalStartedAt, intervalEndedAt,
     String(uploadBytes), String(downloadBytes)].join("\0"));
