@@ -1247,11 +1247,8 @@ test("U-F16 replayed claim is never relabelled with a newer epoch", async (t) =>
   const replayHeaders = headersFor(open.agent, { idempotencyKey });
   delete replayHeaders["x-writer-epoch"];
   const replay = await fetchDesired(open.mf, open.agent, replayHeaders);
-  assert.equal(replay.status, 200);
-  const replayEnvelope = await replay.json();
-  assert.equal(replayEnvelope.writerEpoch, "3", "claim keeps its accepting epoch after a flip");
-  assert.equal(replayEnvelope.manifest.writerEpoch, "3");
-  assert.deepEqual(replayEnvelope, firstEnvelope);
+  assert.equal(replay.status, 409, "old-epoch claim must not replay into the new epoch");
+  assert.equal((await replay.json()).error.code, "writer_epoch_stale");
 
   const stale = await fetchDesired(
     open.mf,

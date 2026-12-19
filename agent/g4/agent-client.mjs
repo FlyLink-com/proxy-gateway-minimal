@@ -432,6 +432,26 @@ export function createAgentClient({
         return { status: "rejected", stage: "state", code: "agent_state_unreadable" };
       }
       if (!state || typeof state !== "object" || Array.isArray(state)) state = {};
+      if (serverWriterEpoch) {
+        // The fence epoch is persisted independently of any claim record:
+        // clearing a claim (claim_expired, scope change) must never erase
+        // the only copy and reopen bootstrap adoption after a flip.
+        // Derive it from legacy claim records on first upgraded cycle.
+        const recordedEpoch = state.writerEpoch
+          ?? state.pendingClaim?.writerEpoch
+          ?? state.lastClaim?.writerEpoch;
+        if (recordedEpoch !== undefined && recordedEpoch !== null) {
+          if (!isValidWriterEpoch(recordedEpoch)) {
+            return { status: "retry_later", stage: "state", code: "writer_epoch_invalid" };
+          }
+          const claimEpochs = [state.pendingClaim?.writerEpoch, state.lastClaim?.writerEpoch]
+            .filter((epoch) => epoch !== undefined && epoch !== null);
+          if (claimEpochs.some((epoch) => epoch !== recordedEpoch)) {
+            return { status: "retry_later", stage: "state", code: "writer_epoch_stale" };
+          }
+          state = { ...state, writerEpoch: recordedEpoch };
+        }
+      }
       if (Object.hasOwn(state, "pendingApply") && state.pendingApply !== null) {
         // No guessing whether apply ran. Block before polling or receipt
         // recovery even if the new process uses a different epoch or scope.
@@ -523,7 +543,8 @@ export function createAgentClient({
       // is not pending work for epoch reconciliation.
       let reusableClaim = state.pendingClaim ?? state.lastClaim;
       let claimIdempotencyKey = reusableClaim?.idempotencyKey;
-      let claimEpoch = reusableClaim?.writerEpoch;
+      let claimEpoch = reusableClaim?.writerEpoch
+        ?? (serverWriterEpoch ? state.writerEpoch : undefined);
       let desired;
       // The server claim lease is bounded (120s) while the poll timer
       // runs every 60s, so a reused lastClaim is guaranteed to expire
@@ -683,7 +704,12 @@ export function createAgentClient({
         ...(epochBindingEnabled ? { writerEpoch: claimEpoch } : {}),
       };
       const settleClaim = async () => {
-        state = { ...state, pendingClaim: null, lastClaim: settledClaim };
+        state = {
+          ...state,
+          pendingClaim: null,
+          lastClaim: settledClaim,
+          ...(serverWriterEpoch ? { writerEpoch: claimEpoch } : {}),
+        };
         await stateStore.save(state);
       };
 
@@ -833,6 +859,7 @@ export function createAgentClient({
               ...(epochBindingEnabled ? { writerEpoch: claimEpoch } : {}),
             },
             lastClaim: null,
+            ...(serverWriterEpoch ? { writerEpoch: claimEpoch } : {}),
             pendingApply,
           });
         } catch {
@@ -867,6 +894,7 @@ export function createAgentClient({
         // claim_expired.
         pendingClaim: null,
         lastClaim: settledClaim,
+        ...(serverWriterEpoch ? { writerEpoch: claimEpoch } : {}),
         // The epoch belongs to the durable queue entry, not the wire receipt.
         // Every receipt for a claim keeps the epoch used to obtain that claim.
         pendingReceipts: epochBindingEnabled

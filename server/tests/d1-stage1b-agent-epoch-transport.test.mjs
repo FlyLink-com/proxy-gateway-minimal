@@ -666,3 +666,51 @@ test("UF16-AGT-6: apply intent needs durable state, not epoch forwarding", async
   assert.equal((await durable.client.runOnce()).status, "applied");
   assert.equal(Object.hasOwn(await stateStore.load(), "pendingApply"), false);
 });
+
+test("UF16-AGT-7: claim_expired clearing never erases the recorded fence epoch", async () => {
+  const stateStore = durableStore();
+  let mode = "apply";
+  const fetchEpochs = [];
+  const transport = {
+    async fetchDesiredState({ headers }) {
+      fetchEpochs.push(headers["x-writer-epoch"] ?? null);
+      if (mode === "expired") {
+        const error = new Error("claim_expired");
+        error.code = "claim_expired";
+        error.statusCode = 410;
+        throw error;
+      }
+      if (mode === "flipped") throw writerError("writer_epoch_stale", 409);
+      return makeDesired({ writerEpoch: "3" });
+    },
+    async submitReceipt() {},
+  };
+  const make = () => makeClient({
+    stateStore,
+    transport,
+    serverWriterEpoch: true,
+    config: { dryRun: false, applyEnabled: true, applyIntentEnabled: true },
+  });
+  assert.equal((await make().client.runOnce()).status, "applied");
+  assert.equal((await stateStore.load()).writerEpoch, "3");
+
+  mode = "expired";
+  const expired = await make().client.runOnce();
+  assert.equal(expired.status, "retry_later");
+  assert.equal(expired.code, "claim_expired");
+  const cleared = await stateStore.load();
+  assert.equal(cleared.pendingClaim, null);
+  assert.equal(cleared.lastClaim, null);
+  assert.equal(cleared.writerEpoch, "3", "fence epoch survives claim clearing");
+
+  // Restart after the clear (crash window included): the next claim must
+  // present epoch 3, not bootstrap into a flipped epoch.
+  mode = "flipped";
+  const blocked = make();
+  const result = await blocked.client.runOnce();
+  assert.equal(result.status, "retry_later");
+  assert.equal(result.code, "writer_epoch_stale");
+  assert.equal(blocked.calls.apply, 0);
+  assert.equal(fetchEpochs.at(-1), "3");
+  assert.equal((await stateStore.load()).writerEpoch, "3");
+});

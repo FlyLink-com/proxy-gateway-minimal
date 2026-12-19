@@ -359,6 +359,13 @@ export async function handleAgentDesiredState(request, env) {
       return jsonError(410, "claim_expired", "manifest claim lease expired; request a new claim key");
     }
     const existingManifest = JSON.parse(existing.manifest_json);
+    if (existingManifest.writerEpoch !== auth.writerEpoch) {
+      // U-F16: a claim accepted under another epoch (or a legacy claim
+      // with no bound epoch) must not be replayed into the current
+      // epoch. The client keeps its local record for reconciliation;
+      // after lease expiry the 410 path above lets it mint a fresh claim.
+      return jsonError(409, "writer_epoch_stale", "manifest claim was accepted under a different writer epoch");
+    }
     return jsonResponse(200, {
       manifest: existingManifest,
       signature: existing.signature,
@@ -483,6 +490,9 @@ export async function handleAgentDesiredState(request, env) {
       return jsonError(410, "claim_expired", "manifest claim lease expired; request a new claim key");
     }
     const committedManifest = JSON.parse(committed.manifest_json);
+    if (committedManifest.writerEpoch !== auth.writerEpoch) {
+      return jsonError(409, "writer_epoch_stale", "manifest claim was accepted under a different writer epoch");
+    }
     return jsonResponse(200, {
       manifest: committedManifest,
       signature: committed.signature,
