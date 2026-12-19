@@ -152,10 +152,22 @@ test("subscription-userinfo carries cycle usage and quota via safe tenant ref", 
        upload_bytes,download_bytes,total_bytes,sample_digest,created_at)
       VALUES ('s-ui','src','chan','cred-ui','acct','ent-ui','req-ui',?,?,?,111,222,333,'digest-ui',?)`)
       .bind(now, now, now, now),
+    // Baselined row: cycle started at valid_from, zero baseline, so
+    // the whole cumulative is current-cycle usage.
+    db.prepare(`INSERT INTO platform_usage_rollups
+      (edge_credential_ref,account_id,entitlement_id,request_id,channel_ref,
+       upload_bytes,download_bytes,total_bytes,last_observed_at,updated_at,
+       cycle_started_at,cycle_baseline_upload_bytes,
+       cycle_baseline_download_bytes,cycle_baseline_total_bytes)
+      VALUES ('cred-ui','acct','ent-ui','req-ui','chan',1000,2000,3000,?,?,?,0,0,0)`)
+      .bind(now, now, past),
+    // Legacy row (no baseline) with TB-scale history on the same
+    // entitlement: display isolation keeps it out of userinfo.
     db.prepare(`INSERT INTO platform_usage_rollups
       (edge_credential_ref,account_id,entitlement_id,request_id,channel_ref,
        upload_bytes,download_bytes,total_bytes,last_observed_at,updated_at)
-      VALUES ('cred-ui','acct','ent-ui','req-ui','chan',1000,2000,3000,?,?)`)
+      VALUES ('cred-ui-legacy','acct','ent-ui','req-ui','chan2',
+        4000000000000,16000000000000,20000000000000,?,?)`)
       .bind(now, now),
   ]);
   const ok = await handleSubscriptionArtifact(

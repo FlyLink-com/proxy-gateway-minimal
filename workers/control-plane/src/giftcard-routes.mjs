@@ -76,7 +76,7 @@
 
 import { authenticateAdmin, requireAdminFreshSession } from "./admin-auth.mjs";
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
-import { cycleUsageFromRollup } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
+import { displayCycleUsageFromRollup } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { randomBase64Url, sha256Hex } from "./digests.mjs";
 import {
@@ -654,6 +654,8 @@ async function redemptionUsage(db, giftcard, redemption, atIso) {
   let usedBytes = 0;
   let lastObservedAt = null;
   let usageUnavailable = false;
+  let usageCycleUnknown = false;
+  let usageLegacyHistoryBytes = 0;
   try {
     const { results } = await db.prepare(
       `SELECT upload_bytes, download_bytes, total_bytes, last_observed_at,
@@ -662,13 +664,18 @@ async function redemptionUsage(db, giftcard, redemption, atIso) {
          FROM platform_usage_rollups WHERE entitlement_id=?`,
     ).bind(redemption.entitlementRef).all();
     // Current-cycle usage only: stale-cycle rollups read as zero,
-    // inherited baselines are subtracted (cycleUsageFromRollup).
+    // inherited baselines are subtracted, and legacy rows without a
+    // baseline are unknown (flagged, historical cumulative reported
+    // separately) rather than reading as current usage.
     for (const row of results) {
-      usedBytes += cycleUsageFromRollup(row, {
+      const display = displayCycleUsageFromRollup(row, {
         plan: entitlement.plan,
         validFrom: entitlement.valid_from,
         validUntil: entitlement.valid_until,
-      }, atIso).totalBytes;
+      }, atIso);
+      usedBytes += display.totalBytes;
+      usageCycleUnknown ||= display.cycleUnknown;
+      usageLegacyHistoryBytes += display.legacyHistoryBytes;
       if (!lastObservedAt || row.last_observed_at > lastObservedAt) {
         lastObservedAt = row.last_observed_at;
       }
@@ -685,6 +692,8 @@ async function redemptionUsage(db, giftcard, redemption, atIso) {
     trafficLimitBytes: entitlement.traffic_limit_bytes,
     usedBytes: usageUnavailable ? null : usedBytes,
     usageUnavailable,
+    usageCycleUnknown: usageUnavailable ? false : usageCycleUnknown,
+    usageLegacyHistoryBytes: usageUnavailable ? 0 : usageLegacyHistoryBytes,
     usageLastObservedAt: lastObservedAt,
   };
 }

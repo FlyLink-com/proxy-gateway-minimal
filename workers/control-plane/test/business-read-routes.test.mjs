@@ -356,6 +356,15 @@ test("identity-sync reads return bound-account projections, no subject leak", as
     assert.ok(key in body, `${name} missing ${key}`);
     assert.ok(!JSON.stringify(body).includes(SUB), name);
   }
+  // Legacy rollup fixture (no cycle baseline): /me/usage flags the
+  // cycle as unknown and reports history separately, never as
+  // current-cycle usage.
+  const usage = await (await handleMyUsage(request(jwt()), env, options)).json();
+  assert.deepEqual(usage.usage, [{
+    entitlementId: "ent-1", uploadBytes: 0, downloadBytes: 0,
+    totalBytes: 0, lastObservedAt: "2026-01-03T00:00:00.000Z",
+    cycleUnknown: true, legacyHistoryBytes: 100,
+  }]);
   const perf = await (await handleMyReferralPerformance(request(jwt()), env, options)).json();
   assert.equal(perf.performance.registrations, 4);
   assert.equal(perf.performance.conversionRate, 0.25);

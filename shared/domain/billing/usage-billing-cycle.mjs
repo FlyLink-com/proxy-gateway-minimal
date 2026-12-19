@@ -221,6 +221,41 @@ export function cycleUsageFromRollup(row, binding, at) {
   };
 }
 
+// Display-only isolation for legacy rollup rows (Yi 2026-12-19,
+// option 1: isolate the display, never touch the data). A legacy row
+// has no cycle baseline (cycle_started_at null, migrated before
+// baselines existed), so its current-cycle usage is genuinely
+// unknown: cycleUsageFromRollup falls back to the lifetime
+// cumulative, which for pre-migration rows carries the ~89 TB
+// historical over-count and must not read as this cycle's usage.
+// Display surfaces use this helper instead: legacy rows contribute
+// zero known cycle bytes, flag cycleUnknown, and report their
+// cumulative separately as legacyHistoryBytes so the UI can annotate
+// it as historical/abnormal instead of presenting it as current.
+// A legacy row with zero cumulative is just zero usage (nothing
+// unknown, nothing to annotate). Rows with a baseline are unchanged.
+// Quota enforcement (quotaView) deliberately does NOT use this
+// helper; enforcement semantics are untouched by display isolation.
+export function displayCycleUsageFromRollup(row, binding, at) {
+  const storedStart = row?.cycle_started_at ?? row?.cycleStartedAt ?? null;
+  if (!storedStart) {
+    const upload = nonNegativeNumber(row?.upload_bytes ?? row?.uploadBytes);
+    const download = nonNegativeNumber(row?.download_bytes ?? row?.downloadBytes);
+    const total = nonNegativeNumber(
+      row?.total_bytes ?? row?.totalBytes ?? upload + download);
+    return {
+      uploadBytes: 0, downloadBytes: 0, totalBytes: 0,
+      cycleUnknown: total > 0,
+      legacyHistoryBytes: total,
+    };
+  }
+  return {
+    ...cycleUsageFromRollup(row, binding, at),
+    cycleUnknown: false,
+    legacyHistoryBytes: 0,
+  };
+}
+
 // Baseline to store on the next metering write for this rollup row.
 // Crossing a cycle boundary snapshots the pre-delta cumulative totals
 // as the new baseline (the straddling collector interval, at most one
