@@ -77,6 +77,14 @@ const REQUIRED_FIELDS = [
   "keyId",
 ];
 const SAFE_GENERATION_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+const WRITER_EPOCH_PATTERN = /^(0|[1-9][0-9]*)$/;
+const WRITER_EPOCH_MAX = 2147483647;
+
+function isValidManifestWriterEpoch(value) {
+  if (typeof value !== "string" || !WRITER_EPOCH_PATTERN.test(value)) return false;
+  const epoch = Number(value);
+  return Number.isSafeInteger(epoch) && epoch >= 1 && epoch <= WRITER_EPOCH_MAX;
+}
 
 export function normalizeManifest(payload) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
@@ -97,6 +105,7 @@ export function normalizeManifest(payload) {
     expiresAt,
     antiReplayId,
     keyId,
+    writerEpoch,
   } = payload;
   const textFields = { nodeRef, generation, desiredStateRef, antiReplayId, keyId };
   for (const [field, value] of Object.entries(textFields)) {
@@ -127,6 +136,13 @@ export function normalizeManifest(payload) {
   if (Date.parse(expiresAt) <= Date.parse(issuedAt)) {
     throw new ManifestError("manifest_invalid", "manifest expiresAt must be after issuedAt");
   }
+  // U-F16: new Worker claims bind the accepting writer epoch inside the
+  // signed manifest, so a replayed claim cannot be relabelled after an
+  // authority flip. Legacy manifests without the field keep their exact
+  // historical signature shape; server-epoch clients reject them.
+  if (writerEpoch !== undefined && !isValidManifestWriterEpoch(writerEpoch)) {
+    throw new ManifestError("manifest_invalid", "manifest writerEpoch is malformed");
+  }
   return {
     nodeRef,
     channelRefs: [...channelRefs].sort(),
@@ -137,6 +153,7 @@ export function normalizeManifest(payload) {
     expiresAt,
     antiReplayId,
     keyId,
+    ...(writerEpoch !== undefined ? { writerEpoch } : {}),
   };
 }
 

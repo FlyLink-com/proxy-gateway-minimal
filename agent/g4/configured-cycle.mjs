@@ -15,6 +15,9 @@ function requiredEnv(name) {
 
 // The installed CLI never passes a staged adapter. There is no environment
 // opt-in here. The programmatic candidate is limited to synthetic loopback HTTP.
+// U-F16: the installed (production) cycle uses server-returned writer
+// epoch fencing plus the durable apply-intent guard; only the staged
+// loopback candidate uses a coordinator epoch provider.
 export async function runConfiguredCycle({ validateBaseUrl, writeAppliedMaterials, stagedAdapter } = {}) {
   const baseUrl = validateBaseUrl(requiredEnv("GCCGW_G4_BASE_URL"));
   const nodeRef = requiredEnv("GCCGW_G4_NODE_REF");
@@ -30,6 +33,8 @@ export async function runConfiguredCycle({ validateBaseUrl, writeAppliedMaterial
     const provider = stagedAdapter({ baseUrl: url.origin, nodeRef });
     if (typeof provider !== "function") throw new Error("staged Agent startup requires a verified authority reader");
     stageOptions = { epochProvider: provider, writerEpochForwarding: true };
+  } else {
+    stageOptions = { serverWriterEpoch: true };
   }
   const channelRefs = requiredEnv("GCCGW_G4_CHANNEL_REFS")
     .split(",")
@@ -93,11 +98,11 @@ export async function runConfiguredCycle({ validateBaseUrl, writeAppliedMaterial
       });
       if (!response.ok) {
         const error = new Error(`receipt submit failed: HTTP ${response.status}`);
-        if (staged) {
-          const body = await response.json().catch(() => null);
-          if (WRITER_ERROR_CODES.has(body?.error?.code)) error.code = body.error.code;
-          error.statusCode = response.status;
-        }
+        // Preserve stable writer-authority codes in every mode so a
+        // stale-epoch receipt rejection is reported, not swallowed.
+        const body = await response.json().catch(() => null);
+        if (WRITER_ERROR_CODES.has(body?.error?.code)) error.code = body.error.code;
+        error.statusCode = response.status;
         throw error;
       }
     },
@@ -114,7 +119,9 @@ export async function runConfiguredCycle({ validateBaseUrl, writeAppliedMaterial
     lock: createFileLock(join(stateDir, "agent.lock")),
     auth: { keyId, token },
     config: {
-      applyIntentEnabled: staged,
+      // Durable apply intent in both modes (state store below is
+      // durable): production no longer applies without an intent record.
+      applyIntentEnabled: true,
       dryRun: process.env.GCCGW_G4_DRY_RUN !== "false",
       applyEnabled: process.env.GCCGW_G4_APPLY_ENABLED === "true",
     },

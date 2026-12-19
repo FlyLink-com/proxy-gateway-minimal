@@ -253,6 +253,7 @@ async function authenticateAgent(request, env, {
   // any mutation, including expiry cleanup and nonce consumption.
   const nowIso = now.toISOString();
   let fencedDb;
+  let writerEpoch;
   try {
     // Epoch wiring: a caller-supplied x-writer-epoch is still
     // validated exactly as before (stale is rejected). When the
@@ -268,6 +269,7 @@ async function authenticateAgent(request, env, {
       ? await resolveServerEpoch(env.CONTROL_DB)
       : parseWriterEpoch(presentedEpoch);
     await new WriterAuthorityRepository(env.CONTROL_DB).assertWritable(epoch);
+    writerEpoch = String(epoch);
     fencedDb = createEpochFencedD1(env.CONTROL_DB, epoch);
     if (overlapExpired) {
       await new AgentRepository(fencedDb).expireOverlap(keyId, nowIso);
@@ -300,7 +302,7 @@ async function authenticateAgent(request, env, {
     }
     throw error;
   }
-  return { credential, keyId, now, db: fencedDb };
+  return { credential, keyId, now, db: fencedDb, writerEpoch };
 }
 
 export async function handleAgentDesiredState(request, env) {
@@ -356,10 +358,15 @@ export async function handleAgentDesiredState(request, env) {
         .run();
       return jsonError(410, "claim_expired", "manifest claim lease expired; request a new claim key");
     }
+    const existingManifest = JSON.parse(existing.manifest_json);
     return jsonResponse(200, {
-      manifest: JSON.parse(existing.manifest_json),
+      manifest: existingManifest,
       signature: existing.signature,
       materials: JSON.parse(existing.materials_json),
+      // U-F16: a replayed claim keeps the epoch bound into its signed
+      // manifest at claim time; it is never relabelled with the epoch
+      // that happens to authenticate the replay request.
+      writerEpoch: existingManifest.writerEpoch ?? auth.writerEpoch,
     });
   }
 
@@ -429,9 +436,10 @@ export async function handleAgentDesiredState(request, env) {
     expiresAt: leaseUntil,
     antiReplayId,
     keyId: signingKeyId,
+    writerEpoch: auth.writerEpoch,
   };
   const signature = await signManifest(manifest, privateKeyPem);
-  const envelope = { manifest, signature, materials };
+  const envelope = { manifest, signature, materials, writerEpoch: auth.writerEpoch };
 
   try {
     await db
@@ -474,10 +482,12 @@ export async function handleAgentDesiredState(request, env) {
     if (committed.status === "expired" || Date.parse(committed.lease_until) <= auth.now.getTime()) {
       return jsonError(410, "claim_expired", "manifest claim lease expired; request a new claim key");
     }
+    const committedManifest = JSON.parse(committed.manifest_json);
     return jsonResponse(200, {
-      manifest: JSON.parse(committed.manifest_json),
+      manifest: committedManifest,
       signature: committed.signature,
       materials: JSON.parse(committed.materials_json),
+      writerEpoch: committedManifest.writerEpoch ?? auth.writerEpoch,
     });
   }
   return jsonResponse(200, envelope);

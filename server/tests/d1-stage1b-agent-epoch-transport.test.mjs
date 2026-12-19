@@ -41,7 +41,7 @@ const MATERIALS = [
 ];
 
 let replayCounter = 0;
-function makeDesired({ generation = "gen-1" } = {}) {
+function makeDesired({ generation = "gen-1", writerEpoch } = {}) {
   const materials = MATERIALS.map((m) => ({
     channelRef: m.channelRef,
     edgeCredentialRef: m.edgeCredentialRef,
@@ -63,8 +63,14 @@ function makeDesired({ generation = "gen-1" } = {}) {
     expiresAt: iso(NOW + 600_000),
     antiReplayId: `arp-synth-${(replayCounter += 1)}`,
     keyId: KEY_ID,
+    ...(writerEpoch !== undefined ? { writerEpoch } : {}),
   };
-  return { manifest, signature: signManifest(manifest, privateKey), materials };
+  return {
+    manifest,
+    signature: signManifest(manifest, privateKey),
+    materials,
+    ...(writerEpoch !== undefined ? { writerEpoch } : {}),
+  };
 }
 
 function makeVerifier() {
@@ -113,8 +119,16 @@ function makeClient(overrides = {}) {
     ...(overrides.writerEpochForwarding !== undefined
       ? { writerEpochForwarding: overrides.writerEpochForwarding }
       : {}),
+    ...(overrides.serverWriterEpoch !== undefined
+      ? { serverWriterEpoch: overrides.serverWriterEpoch }
+      : {}),
   });
   return { client, calls };
+}
+
+function durableStore(initial = null) {
+  const inner = createMemoryStateStore(initial);
+  return { durable: true, load: () => inner.load(), save: (next) => inner.save(next) };
 }
 
 test("S1B-AGT-1: writer-epoch forwarding is off by default and sends no header", async () => {
@@ -471,4 +485,184 @@ test("S1B-AGT-14: receipts from one claim never switch epoch within a run", asyn
   assert.deepEqual(submittedEpochs, ["3"]);
   const state = await stateStore.load();
   assert.deepEqual(state.pendingReceipts.map((receipt) => receipt.writerEpoch), ["3", "3"]);
+});
+
+
+test("UF16-AGT-1: server epoch bootstraps once, then binds claim and receipts", async () => {
+  const stateStore = durableStore();
+  const fetchEpochs = [];
+  const receiptEpochs = [];
+  const transport = {
+    async fetchDesiredState({ headers }) {
+      fetchEpochs.push(headers["x-writer-epoch"] ?? null);
+      return makeDesired({ writerEpoch: "3" });
+    },
+    async submitReceipt(receipt, { headers }) {
+      receiptEpochs.push(headers["x-writer-epoch"] ?? null);
+      assert.equal(Object.hasOwn(receipt, "writerEpoch"), false);
+    },
+  };
+  const { client, calls } = makeClient({
+    stateStore,
+    transport,
+    serverWriterEpoch: true,
+    config: { dryRun: false, applyEnabled: true, applyIntentEnabled: true },
+  });
+  const first = await client.runOnce();
+  assert.equal(first.status, "applied");
+  assert.deepEqual(fetchEpochs, [null], "first claim bootstraps without a guessed epoch");
+  assert.deepEqual(receiptEpochs, ["3", "3"]);
+  const state = await stateStore.load();
+  assert.equal(state.lastClaim.writerEpoch, "3");
+  assert.equal(state.pendingClaim, null);
+  assert.equal(Object.hasOwn(state, "pendingApply"), false, "intent cleared after successful apply");
+  assert.deepEqual(state.pendingReceipts, []);
+
+  const second = await client.runOnce();
+  assert.equal(second.status, "unchanged");
+  assert.deepEqual(fetchEpochs, [null, "3"], "later claims present the recorded epoch");
+  assert.equal(calls.apply, 1);
+});
+
+test("UF16-AGT-2: authority flip rejects the recorded claim and retains local state", async () => {
+  const stateStore = durableStore();
+  let flipped = false;
+  const transport = {
+    async fetchDesiredState({ headers }) {
+      if (flipped) {
+        assert.equal(headers["x-writer-epoch"], "3");
+        throw writerError("writer_epoch_stale", 409);
+      }
+      return makeDesired({ writerEpoch: "3" });
+    },
+    async submitReceipt() {},
+  };
+  const make = () => makeClient({
+    stateStore,
+    transport,
+    serverWriterEpoch: true,
+    config: { dryRun: false, applyEnabled: true, applyIntentEnabled: true },
+  });
+  assert.equal((await make().client.runOnce()).status, "applied");
+  const before = await stateStore.load();
+  flipped = true;
+  const blocked = make();
+  const result = await blocked.client.runOnce();
+  assert.equal(result.status, "retry_later");
+  assert.equal(result.stage, "fetch");
+  assert.equal(result.code, "writer_epoch_stale");
+  assert.equal(blocked.calls.apply, 0);
+  assert.deepEqual(await stateStore.load(), before, "old claim is retained, never relabelled");
+});
+
+test("UF16-AGT-3: missing or mismatched server epoch fails closed before apply", async () => {
+  for (const desired of [
+    makeDesired(),
+    { ...makeDesired({ writerEpoch: "3" }), writerEpoch: "4" },
+    { ...makeDesired({ writerEpoch: "3" }), writerEpoch: "007" },
+  ]) {
+    const stateStore = durableStore();
+    const transport = {
+      async fetchDesiredState() { return desired; },
+      async submitReceipt() { throw new Error("must not submit"); },
+    };
+    const { client, calls } = makeClient({
+      stateStore,
+      transport,
+      serverWriterEpoch: true,
+      config: { dryRun: false, applyEnabled: true, applyIntentEnabled: true },
+    });
+    const result = await client.runOnce();
+    assert.equal(result.status, "retry_later");
+    assert.equal(result.stage, "fetch");
+    assert.ok(["writer_epoch_required", "writer_epoch_invalid", "writer_epoch_stale"].includes(result.code));
+    assert.equal(calls.apply, 0);
+    const state = await stateStore.load();
+    assert.ok(state.pendingClaim, "claim retained for reconciliation");
+    assert.equal(Object.hasOwn(state.pendingClaim, "writerEpoch"), false);
+  }
+});
+
+test("UF16-AGT-4: unbound legacy receipts never bootstrap across an epoch flip", async () => {
+  const receipt = buildChannelReceipt({
+    nodeRef: NODE,
+    channelRef: CHANNELS[0],
+    generation: "gen-1",
+    desiredStateRef: "desired-gen-1",
+    materialDigests: [{
+      channelRef: CHANNELS[0],
+      edgeCredentialRef: "cred-synth-a",
+      digest: createHash("sha256").update(MATERIAL_A).digest("hex"),
+    }],
+    idempotencyKey: "receipt-synth-uf16-legacy",
+    status: "applied",
+    detail: { mode: "apply" },
+  });
+  const stateStore = durableStore({ pendingReceipts: [receipt], deferredReceipts: [] });
+  let submitted = 0;
+  let fetched = 0;
+  const transport = {
+    async fetchDesiredState() { fetched += 1; return makeDesired({ writerEpoch: "4" }); },
+    async submitReceipt() { submitted += 1; },
+  };
+  const { client } = makeClient({ stateStore, transport, serverWriterEpoch: true });
+  const result = await client.runOnce();
+  assert.equal(result.status, "retry_later");
+  assert.equal(result.stage, "receipt");
+  assert.equal(result.code, "writer_epoch_required");
+  assert.equal(submitted, 0);
+  assert.equal(fetched, 0);
+  assert.deepEqual((await stateStore.load()).pendingReceipts, [receipt]);
+});
+
+test("UF16-AGT-5: production apply intent records epoch and blocks restart after failure", async () => {
+  const stateStore = durableStore();
+  const transport = {
+    async fetchDesiredState() { return makeDesired({ writerEpoch: "3" }); },
+    async submitReceipt() { throw new Error("must not submit after failed apply"); },
+  };
+  const failing = makeClient({
+    stateStore,
+    transport,
+    serverWriterEpoch: true,
+    config: { dryRun: false, applyEnabled: true, applyIntentEnabled: true },
+    apply: async () => { throw new Error("synthetic partial apply"); },
+  });
+  const result = await failing.client.runOnce();
+  assert.equal(result.status, "rejected");
+  assert.equal(result.code, "apply_reconciliation_required");
+  const state = await stateStore.load();
+  assert.equal(state.pendingApply.writerEpoch, "3");
+  assert.equal(state.pendingClaim.writerEpoch, "3");
+  assert.equal(state.pendingClaim.idempotencyKey, state.pendingApply.claimIdempotencyKey);
+
+  const restarted = makeClient({
+    stateStore,
+    transport,
+    serverWriterEpoch: true,
+    config: { dryRun: false, applyEnabled: true, applyIntentEnabled: true },
+  });
+  const blocked = await restarted.client.runOnce();
+  assert.equal(blocked.status, "rejected");
+  assert.equal(blocked.code, "apply_reconciliation_required");
+  assert.equal(restarted.calls.fetchCalls, 0);
+  assert.equal(restarted.calls.apply, 0);
+});
+
+test("UF16-AGT-6: apply intent needs durable state, not epoch forwarding", async () => {
+  const nonDurable = makeClient({
+    config: { dryRun: false, applyEnabled: true, applyIntentEnabled: true },
+  });
+  const rejected = await nonDurable.client.runOnce();
+  assert.equal(rejected.status, "rejected");
+  assert.equal(rejected.code, "durable_apply_intent_required");
+  assert.equal(nonDurable.calls.fetchCalls, 0);
+
+  const stateStore = durableStore();
+  const durable = makeClient({
+    stateStore,
+    config: { dryRun: false, applyEnabled: true, applyIntentEnabled: true },
+  });
+  assert.equal((await durable.client.runOnce()).status, "applied");
+  assert.equal(Object.hasOwn(await stateStore.load(), "pendingApply"), false);
 });
