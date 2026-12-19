@@ -442,12 +442,16 @@ test("entitlements/usage/catalog tools: own data, published prices only", async 
              5, 999000000000, ?, ?)`,
   ).bind(NOW_ISO, NOW_ISO).run();
   await db.prepare(
+    // Baselined rollup: cycle started at valid_from, zero baseline.
     `INSERT INTO platform_usage_rollups
        (edge_credential_ref, account_id, entitlement_id, request_id,
         channel_ref, upload_bytes, download_bytes, total_bytes,
-        last_observed_at, updated_at)
+        last_observed_at, updated_at, cycle_started_at,
+        cycle_baseline_upload_bytes, cycle_baseline_download_bytes,
+        cycle_baseline_total_bytes)
      VALUES ('edge_ai_1', 'acct-ai-user-1', 'ent_ai_own', 'req_ai_1',
-             'chan_ai_1', 1000000000, 4000000000, 5000000000, ?, ?)`,
+             'chan_ai_1', 1000000000, 4000000000, 5000000000, ?, ?,
+             '2026-12-01T00:00:00.000Z', 0, 0, 0)`,
   ).bind(NOW_ISO, NOW_ISO).run();
   const provider = createFakeProvider([
     [
@@ -467,6 +471,8 @@ test("entitlements/usage/catalog tools: own data, published prices only", async 
   assert.equal(ent.entitlements[0].validUntil, "2027-01-01T00:00:00.000Z");
   assert.equal(usage.usage.length, 1);
   assert.equal(usage.usage[0].totalBytes, 5000000000);
+  assert.equal(usage.usage[0].cycleUnknown, false);
+  assert.equal(usage.usage[0].legacyHistoryBytes, 0);
   assert.equal(usage.usage[0].trafficLimitBytes, 50000000000);
   assert.ok(catalog.offers.length >= 1);
   assert.ok(catalog.offers.every((o) => typeof o.baseCoinUnits === "number"));
