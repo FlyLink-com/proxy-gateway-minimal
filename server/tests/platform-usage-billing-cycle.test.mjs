@@ -164,3 +164,46 @@ test("rollup cycle baseline: monthly refresh without deleting cumulative history
   assert.deepEqual(cycleUsageFromRollup(stored, binding, "2027-01-06T00:00:00.000Z"),
     { uploadBytes: 0, downloadBytes: 0, totalBytes: 0 });
 });
+
+test("display isolation: legacy rollup cycle usage is unknown, not cumulative", async () => {
+  const { displayCycleUsageFromRollup } = await import(
+    "../../shared/domain/billing/usage-billing-cycle.mjs");
+  const binding = {
+    plan: "yearly",
+    validFrom: "2026-09-05T00:00:00.000Z",
+    validUntil: "2027-09-05T00:00:00.000Z"
+  };
+  const at = "2026-12-19T00:00:00.000Z";
+  // Legacy row (no baseline) with historical cumulative: known cycle
+  // bytes are zero, flagged unknown, history reported separately.
+  assert.deepEqual(displayCycleUsageFromRollup(
+    { upload_bytes: 40, download_bytes: 60, total_bytes: 100, cycle_started_at: null },
+    binding, at),
+    { uploadBytes: 0, downloadBytes: 0, totalBytes: 0,
+      cycleUnknown: true, legacyHistoryBytes: 100 });
+  // Legacy zero-usage row: plain zero, nothing unknown or annotated.
+  assert.deepEqual(displayCycleUsageFromRollup(
+    { upload_bytes: 0, download_bytes: 0, total_bytes: 0, cycle_started_at: null },
+    binding, at),
+    { uploadBytes: 0, downloadBytes: 0, totalBytes: 0,
+      cycleUnknown: false, legacyHistoryBytes: 0 });
+  // Row with a baseline in the current cycle: unchanged cycle math,
+  // never flagged legacy.
+  assert.deepEqual(displayCycleUsageFromRollup(
+    { upload_bytes: 45, download_bytes: 70, total_bytes: 115,
+      cycle_started_at: "2026-12-05T00:00:00.000Z",
+      cycle_baseline_upload_bytes: 40, cycle_baseline_download_bytes: 60,
+      cycle_baseline_total_bytes: 100 },
+    binding, at),
+    { uploadBytes: 5, downloadBytes: 10, totalBytes: 15,
+      cycleUnknown: false, legacyHistoryBytes: 0 });
+  // Stale baseline (no sample since boundary): zero, not legacy.
+  assert.deepEqual(displayCycleUsageFromRollup(
+    { upload_bytes: 40, download_bytes: 60, total_bytes: 100,
+      cycle_started_at: "2026-11-05T00:00:00.000Z",
+      cycle_baseline_upload_bytes: 0, cycle_baseline_download_bytes: 0,
+      cycle_baseline_total_bytes: 0 },
+    binding, at),
+    { uploadBytes: 0, downloadBytes: 0, totalBytes: 0,
+      cycleUnknown: false, legacyHistoryBytes: 0 });
+});

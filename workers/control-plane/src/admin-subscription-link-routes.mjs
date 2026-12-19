@@ -28,7 +28,7 @@ import { edgeCredentialRefForOrderChannel } from
   "../../../server/services/edge/order-credential-issuer.mjs";
 import { EMAIL_DISPLAY_FALLBACK, maskEmail } from
   "../../../server/services/platform/email-masking.mjs";
-import { cycleUsageFromRollup, usageCycleForBinding } from
+import { displayCycleUsageFromRollup, usageCycleForBinding } from
   "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import {
   GIFTCARD_WRITE, hasGiftcardCapability, resolveGiftcardCapabilities,
@@ -174,8 +174,12 @@ function accountEmail(metadataJson, ownerRef) {
 // whole validity for admin_generated_link / lifetime packs). Summing
 // the cumulative rollup against a monthly quota showed e.g. a yearly
 // 200GB/month link at 1233GB/200GB after five months. Report
-// current-cycle usage as trafficUsedBytes (same cycleUsageFromRollup
-// the runtime uses) and keep the lifetime cumulative separately.
+// current-cycle usage as trafficUsedBytes (displayCycleUsageFromRollup:
+// legacy rows without a cycle baseline contribute unknown, not their
+// historical cumulative) and keep the lifetime cumulative separately,
+// with usageLegacyHistoryBytes / usageCycleUnknown flagging the part
+// of the cumulative that is pre-baseline history (display isolation,
+// data untouched).
 // The Admin list shows two bars (Yi 2026-12-17): cumulative on top,
 // current cycle below. The cumulative bar's denominator is the quota
 // for the whole validity (per-cycle limit x cycle count, e.g. a
@@ -216,7 +220,8 @@ async function usageByEntitlement(db, rows, nowMs) {
   for (const [entitlementId, binding] of bindings) {
     const cycle = usageCycleForBinding(binding, at);
     usage.set(entitlementId, {
-      cycleBytes: 0, lifetimeBytes: 0, collected: false,
+      cycleBytes: 0, lifetimeBytes: 0, legacyHistoryBytes: 0,
+      cycleUnknown: false, collected: false,
       lastCollectedAt: null, lastCollectedMs: null,
       lifetimeLimitBytes: binding.trafficLimitBytes > 0
         ? binding.trafficLimitBytes * cycleCountForBinding(binding) : 0,
@@ -249,8 +254,11 @@ async function usageByEntitlement(db, rows, nowMs) {
         entry.lastCollectedAt = rollup.last_observed_at;
       }
       entry.lifetimeBytes += Number(rollup.total_bytes) || 0;
-      entry.cycleBytes += cycleUsageFromRollup(
-        rollup, bindings.get(rollup.entitlement_id), at).totalBytes;
+      const display = displayCycleUsageFromRollup(
+        rollup, bindings.get(rollup.entitlement_id), at);
+      entry.cycleBytes += display.totalBytes;
+      entry.legacyHistoryBytes += display.legacyHistoryBytes;
+      entry.cycleUnknown ||= display.cycleUnknown;
     }
   }
   return usage;
@@ -293,6 +301,8 @@ function projectLink(row, nowMs, usage) {
     usageCycleEndedAt: usage?.cycleEndedAt ?? null,
     usageCollected: usage?.collected ?? false,
     usageLastCollectedAt: usage?.lastCollectedAt ?? null,
+    usageCycleUnknown: usage?.cycleUnknown ?? false,
+    usageLegacyHistoryBytes: usage?.legacyHistoryBytes ?? 0,
     validFrom: row.valid_from,
     expiresAt,
     createdAt: row.created_at,
@@ -562,6 +572,7 @@ async function createLink(request, env, options, actor) {
       usageCadence: "lifetime",
       usageCycleStartedAt: at, usageCycleEndedAt: validUntil,
       usageCollected: false, usageLastCollectedAt: null,
+      usageCycleUnknown: false, usageLegacyHistoryBytes: 0,
       validFrom: at, expiresAt: validUntil,
       createdAt: at, lastUsedAt: null, refreshCount: 0,
     },

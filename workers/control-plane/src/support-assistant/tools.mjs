@@ -23,7 +23,7 @@ import {
   validateRelatedOrderKind,
 } from "../repositories/support-ticket-repository.mjs";
 import { redactSensitive } from "./context.mjs";
-import { cycleUsageFromRollup } from "../../../../shared/domain/billing/usage-billing-cycle.mjs";
+import { displayCycleUsageFromRollup } from "../../../../shared/domain/billing/usage-billing-cycle.mjs";
 import { ASSISTANT_LIMITS } from "./validation.mjs";
 
 export class AssistantToolError extends Error {
@@ -434,8 +434,9 @@ export function createAssistantToolRegistry({ db, accountId }) {
   tools.set("get_my_usage", async (args) => {
     exactArgs(args, [], []);
     // Same current-cycle aggregation as GET /v1/me/usage: rollups are
-    // cumulative, subtract each row's cycle baseline. Credential /
-    // channel refs in rollup rows never leave the Worker.
+    // cumulative, subtract each row's cycle baseline; legacy rows
+    // without a baseline are unknown and flagged, never reported as
+    // current usage. Credential / channel refs never leave the Worker.
     const { results: rollupRows } = await db
       .prepare(
         `SELECT r.entitlement_id, r.upload_bytes, r.download_bytes,
@@ -453,7 +454,7 @@ export function createAssistantToolRegistry({ db, accountId }) {
     const byEntitlement = new Map();
     const nowIso = new Date().toISOString();
     for (const r of rollupRows ?? []) {
-      const cycle = cycleUsageFromRollup(r, {
+      const cycle = displayCycleUsageFromRollup(r, {
         plan: r.plan, validFrom: r.valid_from, validUntil: r.valid_until,
       }, nowIso);
       const agg = byEntitlement.get(r.entitlement_id) ?? {
@@ -461,11 +462,13 @@ export function createAssistantToolRegistry({ db, accountId }) {
         validUntil: r.valid_until ?? null,
         trafficLimitBytes: num(r.traffic_limit_bytes),
         uploadBytes: 0, downloadBytes: 0, totalBytes: 0,
-        lastObservedAt: null,
+        lastObservedAt: null, cycleUnknown: false, legacyHistoryBytes: 0,
       };
       agg.uploadBytes += cycle.uploadBytes;
       agg.downloadBytes += cycle.downloadBytes;
       agg.totalBytes += cycle.totalBytes;
+      agg.cycleUnknown ||= cycle.cycleUnknown;
+      agg.legacyHistoryBytes += cycle.legacyHistoryBytes;
       if (!agg.lastObservedAt || r.last_observed_at > agg.lastObservedAt) {
         agg.lastObservedAt = r.last_observed_at;
       }
@@ -473,7 +476,7 @@ export function createAssistantToolRegistry({ db, accountId }) {
     }
     return {
       usage: [...byEntitlement.values()].slice(0, 20),
-      note: "Current-cycle usage in bytes; convert to GB (1 GB = 1000000000 bytes) when reporting. Remaining = trafficLimitBytes - totalBytes only when trafficLimitBytes is not null; never invent a limit.",
+      note: "Current-cycle usage in bytes; convert to GB (1 GB = 1000000000 bytes) when reporting. Remaining = trafficLimitBytes - totalBytes only when trafficLimitBytes is not null; never invent a limit. When cycleUnknown is true, part of the historical cumulative has no cycle baseline: current-cycle usage is unknown (totalBytes counts only rows with a baseline) and legacyHistoryBytes is abnormal historical cumulative pending cleanup; say the current usage cannot be determined for that part instead of reporting zero or the historical figure as current usage.",
     };
   });
 

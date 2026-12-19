@@ -460,6 +460,8 @@ async function usageMonitor(db, url, options) {
   const rows = await all(db, `
     SELECT e.id AS entitlement_id, e.account_id, e.plan, e.status,
            COALESCE(SUM(r.total_bytes), 0) AS used_bytes,
+           COALESCE(SUM(CASE WHEN r.cycle_started_at IS NULL
+             THEN r.total_bytes ELSE 0 END), 0) AS legacy_history_bytes,
            MAX(r.last_observed_at) AS last_observed_at,
            COUNT(r.entitlement_id) AS rollup_count
       FROM platform_entitlements e
@@ -478,6 +480,10 @@ async function usageMonitor(db, url, options) {
       plan: row.plan,
       status: row.status,
       usedBytes,
+      // Part of usedBytes that is pre-baseline historical cumulative
+      // (display isolation annotation; data untouched).
+      legacyHistoryBytes: safeCount(row.legacy_history_bytes ?? 0),
+      cycleUnknown: safeCount(row.legacy_history_bytes ?? 0) > 0,
       usageStatus,
       collectionStatus: usageStatus,
       lastUsageObservedAt: row.last_observed_at ?? null,

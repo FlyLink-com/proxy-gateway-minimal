@@ -19,7 +19,7 @@ import { verifyCognitoAccessToken } from "./cognito-verifier.mjs";
 import { AccountRepository } from "./repositories/account-repository.mjs";
 import { IdentityBindingRepository } from "./repositories/identity-binding-repository.mjs";
 import { projectOfferRow as projectCatalogOfferRow } from "./write-response-projection.mjs";
-import { cycleUsageFromRollup } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
+import { displayCycleUsageFromRollup } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import { currentReferralPolicy } from "./referral-policy.mjs";
 
 function jsonResponse(status, body) {
@@ -716,6 +716,10 @@ export async function handleMyUsage(request, env, options) {
     // the rollup rows are delivery material and never leave the Worker.
     // Current-cycle usage per entitlement: rollups are cumulative, so
     // subtract each row's cycle baseline (monthly quota refresh).
+    // Legacy rows without a baseline have unknown cycle usage: they
+    // contribute no known bytes and are flagged (cycleUnknown +
+    // legacyHistoryBytes) instead of reading as TB-scale current
+    // usage. Display isolation only; stored data is untouched.
     const { results: rollupRows } = await env.CONTROL_DB
       .prepare(
         `SELECT r.entitlement_id, r.upload_bytes, r.download_bytes,
@@ -731,16 +735,19 @@ export async function handleMyUsage(request, env, options) {
     const usageByEntitlement = new Map();
     const nowIso = new Date().toISOString();
     for (const r of rollupRows) {
-      const cycle = cycleUsageFromRollup(r, {
+      const cycle = displayCycleUsageFromRollup(r, {
         plan: r.plan, validFrom: r.valid_from, validUntil: r.valid_until,
       }, nowIso);
       const agg = usageByEntitlement.get(r.entitlement_id) ?? {
         entitlementId: r.entitlement_id, uploadBytes: 0, downloadBytes: 0,
         totalBytes: 0, lastObservedAt: null,
+        cycleUnknown: false, legacyHistoryBytes: 0,
       };
       agg.uploadBytes += cycle.uploadBytes;
       agg.downloadBytes += cycle.downloadBytes;
       agg.totalBytes += cycle.totalBytes;
+      agg.cycleUnknown ||= cycle.cycleUnknown;
+      agg.legacyHistoryBytes += cycle.legacyHistoryBytes;
       if (!agg.lastObservedAt || r.last_observed_at > agg.lastObservedAt) {
         agg.lastObservedAt = r.last_observed_at;
       }

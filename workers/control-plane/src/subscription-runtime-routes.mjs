@@ -46,7 +46,7 @@ import {
 } from "../../../server/services/platform/third-party-subscription-render.mjs";
 import { resolveThirdPartyPlanIdFromBinding } from "../../../server/services/platform/third-party-subscription-tier.mjs";
 import {
-  cycleUsageFromRollup, usageCycleFiltersForBinding,
+  displayCycleUsageFromRollup, usageCycleFiltersForBinding,
 } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(String(value), "utf8").digest("hex");
@@ -355,8 +355,11 @@ async function applyThirdPartyServers(env, tenant, status, scoped) {
 // (same source as the portal /me/usage display): rollups are
 // cumulative and each row carries a cycle baseline snapshot, so the
 // monthly quota refreshes at the cycle boundary without deleting
-// history. Falls back to current-cycle samples when no rollup
-// exists yet.
+// history. Legacy rows without a baseline have unknown cycle usage
+// and contribute no known bytes to subscription-userinfo (display
+// isolation; their historical cumulative must not read as current
+// usage in clients). Falls back to current-cycle samples when no
+// rollup exists yet.
 async function usageForTenant(db, tenantId) {
   const id = String(tenantId || "").trim();
   if (!id) return null;
@@ -385,7 +388,7 @@ async function usageForTenant(db, tenantId) {
       const nowIso = new Date().toISOString();
       let uploadBytes = 0, downloadBytes = 0;
       for (const row of rollupRows) {
-        const cycle = cycleUsageFromRollup(row, {
+        const cycle = displayCycleUsageFromRollup(row, {
           plan: binding.plan, validFrom: binding.valid_from,
           validUntil: binding.valid_until,
         }, nowIso);
@@ -422,7 +425,7 @@ async function usageForTenant(db, tenantId) {
            FROM platform_usage_rollups WHERE edge_credential_ref = ?`)
         .bind(binding.edge_credential_ref).first();
       if (rollup) {
-        const cycle = cycleUsageFromRollup(rollup, {
+        const cycle = displayCycleUsageFromRollup(rollup, {
           plan: binding.plan, validFrom: binding.valid_from,
           validUntil: binding.valid_until,
         }, new Date().toISOString());

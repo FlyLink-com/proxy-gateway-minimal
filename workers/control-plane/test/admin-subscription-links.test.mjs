@@ -205,11 +205,15 @@ test("list covers every platform link with creator, usage and status", async (t)
         tenant_ref, artifact_ref, status, created_at, updated_at)
       VALUES ('link-gift', 'req-gift', 'user-1', 'art-ref', 'active', ?, ?)`)
       .bind(at, at),
+    // Baselined rollup (as the metering write path stores it): cycle
+    // started at valid_from with a zero baseline.
     db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref, account_id,
         entitlement_id, request_id, channel_ref, upload_bytes, download_bytes,
-        total_bytes, last_observed_at, updated_at)
-      VALUES ('cred-1', 'user-1', 'ent-gift', 'req-gift', 'node-a', 1, 2, ?, ?, ?)`)
-      .bind(25 * 1024 ** 3, at, at),
+        total_bytes, last_observed_at, updated_at, cycle_started_at,
+        cycle_baseline_upload_bytes, cycle_baseline_download_bytes,
+        cycle_baseline_total_bytes)
+      VALUES ('cred-1', 'user-1', 'ent-gift', 'req-gift', 'node-a', 1, 2, ?, ?, ?, ?, 0, 0, 0)`)
+      .bind(25 * 1024 ** 3, at, at, at),
     // Second rollup row for the same entitlement, observed later:
     // usageLastCollectedAt must be the max last_observed_at.
     db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref, account_id,
@@ -384,12 +388,32 @@ test("usage is current-cycle, not lifetime cumulative vs monthly quota", async (
     ...seed("stale", "2026-07-08T10:02:00.000Z", "2027-07-08T10:02:00.000Z", 0,
       { totalGb: 327, baselineGb: 300,
         cycleStartedAt: "2026-11-08T10:02:00.000Z", at: "2026-12-01T00:00:00.000Z" }),
+    // Legacy row: no cycle baseline, TB-scale historical cumulative.
+    // Display isolation: current cycle must not read as the history.
+    ...seed("legacy", "2026-07-09T14:26:00.000Z", "2027-07-09T14:26:00.000Z", 0,
+      { totalGb: 19000, baselineGb: 0,
+        cycleStartedAt: null, at: "2026-10-08T00:00:00.000Z" }),
+    // Legacy zero-usage row: plain zero, no anomaly flag.
+    ...seed("legacy-zero", "2026-07-09T14:26:00.000Z", "2027-07-09T14:26:00.000Z", 0,
+      { totalGb: 0, baselineGb: 0,
+        cycleStartedAt: null, at: "2026-10-08T00:00:00.000Z" }),
   ]);
+  // Mixed entitlement: one baselined channel (known cycle usage) plus
+  // one legacy channel (unknown) on the yearly link.
+  await db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref, account_id,
+      entitlement_id, request_id, channel_ref, upload_bytes, download_bytes,
+      total_bytes, last_observed_at, updated_at, cycle_started_at,
+      cycle_baseline_upload_bytes, cycle_baseline_download_bytes,
+      cycle_baseline_total_bytes)
+    VALUES ('cred-yearly-legacy', 'user-1', 'ent-yearly', 'req-yearly',
+      'node-b', 0, ?, ?, '2026-10-08T00:00:00.000Z',
+      '2026-10-08T00:00:00.000Z', NULL, 0, 0, 0)`)
+    .bind(5000 * gib, 5000 * gib).run();
   const listed = await call("/api/admin/subscription-links");
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
   const byId = Object.fromEntries(listed.body.items.map((row) => [row.id, row]));
   assert.equal(byId["link-yearly"].trafficUsedBytes, 133 * gib);
-  assert.equal(byId["link-yearly"].trafficLifetimeUsedBytes, 1233 * gib);
+  assert.equal(byId["link-yearly"].trafficLifetimeUsedBytes, 6233 * gib);
   assert.equal(byId["link-yearly"].trafficLimitBytes, 200 * gib);
   // Dual bars: cumulative denominator is the whole-validity quota
   // (12 monthly cycles x 200GB), current-cycle stays 200GB.
@@ -402,6 +426,23 @@ test("usage is current-cycle, not lifetime cumulative vs monthly quota", async (
   assert.equal(byId["link-stale"].usageCollected, true);
   assert.equal(byId["link-yearly"].usageLastCollectedAt, "2026-12-17T00:00:00.000Z");
   assert.equal(byId["link-stale"].usageLastCollectedAt, "2026-12-01T00:00:00.000Z");
+  // Legacy isolation: history stays in the lifetime figure, flagged;
+  // current cycle is unknown (zero known bytes), never the TB history.
+  assert.equal(byId["link-legacy"].trafficUsedBytes, 0);
+  assert.equal(byId["link-legacy"].trafficLifetimeUsedBytes, 19000 * gib);
+  assert.equal(byId["link-legacy"].usageCycleUnknown, true);
+  assert.equal(byId["link-legacy"].usageLegacyHistoryBytes, 19000 * gib);
+  assert.equal(byId["link-legacy-zero"].trafficUsedBytes, 0);
+  assert.equal(byId["link-legacy-zero"].usageCycleUnknown, false);
+  assert.equal(byId["link-legacy-zero"].usageLegacyHistoryBytes, 0);
+  // Baselined rows are never flagged; mixed rows keep known cycle
+  // usage and flag only the legacy part.
+  assert.equal(byId["link-stale"].usageCycleUnknown, false);
+  assert.equal(byId["link-stale"].usageLegacyHistoryBytes, 0);
+  assert.equal(byId["link-yearly"].trafficUsedBytes, 133 * gib);
+  assert.equal(byId["link-yearly"].trafficLifetimeUsedBytes, 6233 * gib);
+  assert.equal(byId["link-yearly"].usageCycleUnknown, true);
+  assert.equal(byId["link-yearly"].usageLegacyHistoryBytes, 5000 * gib);
 });
 
 test("list summary is system-wide today and month-to-date usage (UTC)", async (t) => {
