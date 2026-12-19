@@ -136,7 +136,9 @@ test("G4 desired-state endpoint returns a signed manifest and refs/digests only"
   const response = await fetchDesired(mf, agent);
   assert.equal(response.status, 200);
   const envelope = await response.json();
-  assert.deepEqual(Object.keys(envelope).sort(), ["manifest", "materials", "signature"]);
+  assert.deepEqual(Object.keys(envelope).sort(), ["manifest", "materials", "signature", "writerEpoch"]);
+  assert.equal(envelope.writerEpoch, "3");
+  assert.equal(envelope.manifest.writerEpoch, "3", "epoch is bound into the signed manifest");
   assert.equal(envelope.manifest.nodeRef, agent.nodeRef);
   assert.deepEqual(envelope.manifest.channelRefs, AGENT_CHANNEL_REFS);
   assert.equal(envelope.manifest.generation, "gen-synth-001");
@@ -1215,4 +1217,44 @@ test("Agent production gate fails closed in production mode until explicitly ena
   delete noEpoch["x-writer-epoch"];
   const ok = await fetchDesired(open.mf, open.agent, noEpoch);
   assert.equal(ok.status, 200);
+  const envelope = await ok.json();
+  assert.equal(envelope.writerEpoch, "3", "injected epoch is returned for U-F16 binding");
+  assert.equal(envelope.manifest.writerEpoch, "3");
+});
+
+test("U-F16 replayed claim is never relabelled with a newer epoch", async (t) => {
+  const open = await createWorker({
+    extraBindings: {
+      BUSINESS_WRITE_ISOLATION_MODE: "production",
+      AGENT_WRITE_PRODUCTION_ENABLED: "true",
+    },
+  });
+  t.after(() => open.mf.dispose());
+  const idempotencyKey = "claim:" + open.agent.nodeRef + ":uf16-replay-key-000000001";
+  const firstHeaders = headersFor(open.agent, { idempotencyKey });
+  delete firstHeaders["x-writer-epoch"];
+  const first = await fetchDesired(open.mf, open.agent, firstHeaders);
+  assert.equal(first.status, 200);
+  const firstEnvelope = await first.json();
+  assert.equal(firstEnvelope.writerEpoch, "3");
+
+  await open.db.prepare(
+    "UPDATE platform_writer_authority SET phase = 'RECOVERY', epoch = 4 WHERE singleton = 1",
+  ).run();
+  await open.db.prepare(
+    "UPDATE platform_writer_authority SET phase = 'D1_ACTIVE', epoch = 5 WHERE singleton = 1",
+  ).run();
+  const replayHeaders = headersFor(open.agent, { idempotencyKey });
+  delete replayHeaders["x-writer-epoch"];
+  const replay = await fetchDesired(open.mf, open.agent, replayHeaders);
+  assert.equal(replay.status, 409, "old-epoch claim must not replay into the new epoch");
+  assert.equal((await replay.json()).error.code, "writer_epoch_stale");
+
+  const stale = await fetchDesired(
+    open.mf,
+    open.agent,
+    headersFor(open.agent, { writerEpoch: "3" }),
+  );
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).error.code, "writer_epoch_stale");
 });

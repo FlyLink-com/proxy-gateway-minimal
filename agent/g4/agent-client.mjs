@@ -31,15 +31,19 @@ export class AgentContractError extends Error {
   }
 }
 
-// D1 Stage 1B writer-epoch forwarding (handoff docs/D1_STAGE1B_AGENT_
-// EPOCH_MUSE_HANDOFF_V1.md). x-writer-epoch is a decimal ASCII integer
-// in 1..2147483647 with no leading zeroes. It is NOT authentication:
-// the scoped bearer token, nonce, timestamp, key ID, nodeRef and
-// idempotency rules remain necessary. The epoch only ever comes from a
-// durable coordinator receipt via epochProvider; it is never generated,
-// defaulted, or guessed by this client. Forwarding is OFF by default:
-// production transport stays disabled until an approved staged handover
-// explicitly enables it.
+// Writer-epoch fencing. x-writer-epoch is a decimal ASCII integer in
+// 1..2147483647 with no leading zeroes. It is NOT authentication: the
+// scoped bearer token, nonce, timestamp, key ID, nodeRef and
+// idempotency rules remain necessary. Two epoch sources exist and are
+// mutually exclusive:
+// - coordinator forwarding (staged handover): epochProvider supplies a
+//   durable coordinator receipt epoch and every operation must match it;
+// - server epoch (U-F16 production): the Worker returns the accepting
+//   epoch in the desired-state envelope and binds it into the signed
+//   manifest. The client persists that epoch on the claim, apply intent
+//   and receipt queue, then presents it on later claims/receipts so an
+//   authority flip rejects old state instead of silently relabelling it.
+// The epoch is never generated, defaulted, or guessed by this client.
 const WRITER_EPOCH_PATTERN = /^(0|[1-9][0-9]*)$/;
 const WRITER_EPOCH_MAX = 2147483647;
 
@@ -333,7 +337,12 @@ export function createAgentClient({
   // x-writer-epoch header and behaves exactly as before.
   epochProvider = null,
   writerEpochForwarding = false,
+  serverWriterEpoch = false,
 }) {
+  if (writerEpochForwarding && serverWriterEpoch) {
+    throw new TypeError("coordinator and server writer-epoch modes are mutually exclusive");
+  }
+  const epochBindingEnabled = writerEpochForwarding || serverWriterEpoch;
   const dryRun = config.dryRun !== false;
   const applyEnabled = config.applyEnabled === true;
   const applyIntentEnabled = config.applyIntentEnabled === true;
@@ -371,7 +380,7 @@ export function createAgentClient({
     return epochText;
   }
 
-  function buildHeaders(writerEpoch) {
+  function buildHeaders(writerEpoch, { allowMissingEpoch = false } = {}) {
     const headers = {};
     if (auth) {
       headers.authorization = `Bearer ${auth.token}`;
@@ -380,8 +389,14 @@ export function createAgentClient({
       headers["x-agent-timestamp"] = now().toISOString();
       headers["x-agent-nonce"] = randomUUID();
     }
-    if (writerEpochForwarding) {
+    if (epochBindingEnabled) {
       if (writerEpoch === undefined || writerEpoch === null) {
+        // Server-epoch bootstrap: a claim with no recorded epoch may be
+        // fetched without the header; the Worker injects the current
+        // epoch and returns it bound into the signed manifest. Receipts
+        // never bootstrap: an unbound queued receipt stays pending for
+        // reconciliation instead of crossing an authority flip.
+        if (serverWriterEpoch && allowMissingEpoch) return headers;
         throw new AgentContractError(
           "writer_epoch_required",
           "pending operation has no recorded writer epoch",
@@ -390,7 +405,7 @@ export function createAgentClient({
       if (!isValidWriterEpoch(writerEpoch)) {
         throw new AgentContractError("writer_epoch_invalid", "recorded writer epoch is malformed");
       }
-      if (writerEpoch !== coordinatorWriterEpoch()) {
+      if (writerEpochForwarding && writerEpoch !== coordinatorWriterEpoch()) {
         throw new AgentContractError("writer_epoch_stale", "recorded writer epoch is no longer current");
       }
       headers["x-writer-epoch"] = writerEpoch;
@@ -404,7 +419,10 @@ export function createAgentClient({
       return { status: "skipped_locked" };
     }
     try {
-      if (applyIntentEnabled && (!writerEpochForwarding || stateStore.durable !== true)) {
+      // U-F16: the apply-intent guard is decoupled from epoch
+      // forwarding. It only requires a durable state store, so the
+      // production cycle can enable it without a coordinator receipt.
+      if (applyIntentEnabled && stateStore.durable !== true) {
         return { status: "rejected", stage: "state", code: "durable_apply_intent_required" };
       }
       let state;
@@ -414,6 +432,26 @@ export function createAgentClient({
         return { status: "rejected", stage: "state", code: "agent_state_unreadable" };
       }
       if (!state || typeof state !== "object" || Array.isArray(state)) state = {};
+      if (serverWriterEpoch) {
+        // The fence epoch is persisted independently of any claim record:
+        // clearing a claim (claim_expired, scope change) must never erase
+        // the only copy and reopen bootstrap adoption after a flip.
+        // Derive it from legacy claim records on first upgraded cycle.
+        const recordedEpoch = state.writerEpoch
+          ?? state.pendingClaim?.writerEpoch
+          ?? state.lastClaim?.writerEpoch;
+        if (recordedEpoch !== undefined && recordedEpoch !== null) {
+          if (!isValidWriterEpoch(recordedEpoch)) {
+            return { status: "retry_later", stage: "state", code: "writer_epoch_invalid" };
+          }
+          const claimEpochs = [state.pendingClaim?.writerEpoch, state.lastClaim?.writerEpoch]
+            .filter((epoch) => epoch !== undefined && epoch !== null);
+          if (claimEpochs.some((epoch) => epoch !== recordedEpoch)) {
+            return { status: "retry_later", stage: "state", code: "writer_epoch_stale" };
+          }
+          state = { ...state, writerEpoch: recordedEpoch };
+        }
+      }
       if (Object.hasOwn(state, "pendingApply") && state.pendingApply !== null) {
         // No guessing whether apply ran. Block before polling or receipt
         // recovery even if the new process uses a different epoch or scope.
@@ -505,7 +543,8 @@ export function createAgentClient({
       // is not pending work for epoch reconciliation.
       let reusableClaim = state.pendingClaim ?? state.lastClaim;
       let claimIdempotencyKey = reusableClaim?.idempotencyKey;
-      let claimEpoch = reusableClaim?.writerEpoch;
+      let claimEpoch = reusableClaim?.writerEpoch
+        ?? (serverWriterEpoch ? state.writerEpoch : undefined);
       let desired;
       // The server claim lease is bounded (120s) while the poll timer
       // runs every 60s, so a reused lastClaim is guaranteed to expire
@@ -522,7 +561,14 @@ export function createAgentClient({
             || !claimKeyPattern.test(claimIdempotencyKey)
             || reusableClaim?.scopeFingerprint !== claimScopeFingerprint
           ) {
-            claimEpoch = writerEpochForwarding ? coordinatorWriterEpoch() : undefined;
+            // Server mode keeps any recorded epoch across a scope-change
+            // claim replacement: presenting it lets the Worker reject
+            // old state after a flip instead of bootstrapping past it.
+            claimEpoch = writerEpochForwarding
+              ? coordinatorWriterEpoch()
+              : serverWriterEpoch
+                ? claimEpoch
+                : undefined;
             claimIdempotencyKey = "claim:" + nodeRef + ":" + randomUUID();
             state = {
               ...state,
@@ -530,7 +576,9 @@ export function createAgentClient({
               pendingClaim: {
                 idempotencyKey: claimIdempotencyKey,
                 scopeFingerprint: claimScopeFingerprint,
-                ...(writerEpochForwarding ? { writerEpoch: claimEpoch } : {}),
+                ...(epochBindingEnabled && claimEpoch !== undefined
+                  ? { writerEpoch: claimEpoch }
+                  : {}),
               },
             };
             try {
@@ -546,7 +594,7 @@ export function createAgentClient({
           desired = await transport.fetchDesiredState({
             nodeRef,
             channelRefs,
-            headers: buildHeaders(claimEpoch),
+            headers: buildHeaders(claimEpoch, { allowMissingEpoch: true }),
             idempotencyKey: claimIdempotencyKey,
           });
           break;
@@ -583,7 +631,10 @@ export function createAgentClient({
             if (claimAttempt === 0) {
               reusableClaim = null;
               claimIdempotencyKey = undefined;
-              claimEpoch = undefined;
+              // Server mode presents the same recorded epoch on the
+              // replacement claim; a flip between the 410 and the retry
+              // is rejected by the Worker rather than bootstrapped past.
+              if (!serverWriterEpoch) claimEpoch = undefined;
               continue;
             }
             return {
@@ -602,6 +653,43 @@ export function createAgentClient({
         }
       }
 
+      if (serverWriterEpoch) {
+        // The accepting epoch must arrive both at envelope level and
+        // bound into the signed manifest. Anything missing, malformed,
+        // or different from the epoch this claim presented fails closed
+        // with the local claim retained for reconciliation; the client
+        // never adopts a new epoch for old pending work.
+        const returnedEpoch = desired?.writerEpoch;
+        const manifestEpoch = desired?.manifest?.writerEpoch;
+        if (returnedEpoch === undefined || returnedEpoch === null
+          || manifestEpoch === undefined || manifestEpoch === null) {
+          return {
+            status: "retry_later",
+            stage: "fetch",
+            code: "writer_epoch_required",
+            error: "desired-state response carries no bound writer epoch",
+          };
+        }
+        if (!isValidWriterEpoch(returnedEpoch) || !isValidWriterEpoch(manifestEpoch)) {
+          return {
+            status: "retry_later",
+            stage: "fetch",
+            code: "writer_epoch_invalid",
+            error: "desired-state writer epoch is malformed",
+          };
+        }
+        if (returnedEpoch !== manifestEpoch
+          || (claimEpoch !== undefined && claimEpoch !== returnedEpoch)) {
+          return {
+            status: "retry_later",
+            stage: "fetch",
+            code: "writer_epoch_stale",
+            error: "desired-state writer epoch does not match the recorded claim epoch",
+          };
+        }
+        claimEpoch = returnedEpoch;
+      }
+
       try {
         assertRefsOnlyMaterials(desired?.materials);
       } catch (error) {
@@ -613,10 +701,15 @@ export function createAgentClient({
       const settledClaim = {
         idempotencyKey: claimIdempotencyKey,
         scopeFingerprint: claimScopeFingerprint,
-        ...(writerEpochForwarding ? { writerEpoch: claimEpoch } : {}),
+        ...(epochBindingEnabled ? { writerEpoch: claimEpoch } : {}),
       };
       const settleClaim = async () => {
-        state = { ...state, pendingClaim: null, lastClaim: settledClaim };
+        state = {
+          ...state,
+          pendingClaim: null,
+          lastClaim: settledClaim,
+          ...(serverWriterEpoch ? { writerEpoch: claimEpoch } : {}),
+        };
         await stateStore.save(state);
       };
 
@@ -758,16 +851,28 @@ export function createAgentClient({
           desiredStateDigest: manifest.desiredStateDigest,
         };
         try {
-          await stateStore.save({ ...state, pendingApply });
+          await stateStore.save({
+            ...state,
+            pendingClaim: {
+              idempotencyKey: claimIdempotencyKey,
+              scopeFingerprint: claimScopeFingerprint,
+              ...(epochBindingEnabled ? { writerEpoch: claimEpoch } : {}),
+            },
+            lastClaim: null,
+            ...(serverWriterEpoch ? { writerEpoch: claimEpoch } : {}),
+            pendingApply,
+          });
         } catch {
           return { status: "retry_later", stage: "state", code: "apply_intent_save_failed" };
         }
-        try {
-          if (claimEpoch !== coordinatorWriterEpoch()) {
+        if (writerEpochForwarding) {
+          try {
+            if (claimEpoch !== coordinatorWriterEpoch()) {
+              return { status: "rejected", stage: "apply_recovery", code: "apply_reconciliation_required" };
+            }
+          } catch {
             return { status: "rejected", stage: "apply_recovery", code: "apply_reconciliation_required" };
           }
-        } catch {
-          return { status: "rejected", stage: "apply_recovery", code: "apply_reconciliation_required" };
         }
         try {
           await apply({ manifest, materials: resolved });
@@ -789,9 +894,10 @@ export function createAgentClient({
         // claim_expired.
         pendingClaim: null,
         lastClaim: settledClaim,
+        ...(serverWriterEpoch ? { writerEpoch: claimEpoch } : {}),
         // The epoch belongs to the durable queue entry, not the wire receipt.
         // Every receipt for a claim keeps the epoch used to obtain that claim.
-        pendingReceipts: writerEpochForwarding
+        pendingReceipts: epochBindingEnabled
           ? receipts.map((receipt) => ({ ...receipt, writerEpoch: claimEpoch }))
           : receipts,
         deferredReceipts: Array.isArray(state.deferredReceipts) ? state.deferredReceipts : [],

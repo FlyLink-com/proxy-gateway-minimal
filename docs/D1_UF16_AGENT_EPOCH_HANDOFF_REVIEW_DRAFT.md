@@ -6,11 +6,45 @@ document_metadata:
   lifecycle: active
   authority_scope: source_only_uf16_local_synthetic_review
   superseded_by: null
-  last_verified_at: 2026-11-26
+  last_verified_at: 2026-12-19
   production_authority: false
 ```
 
 **U-F16 stays locked; E3 stays NO-GO.** This is a local test of the launcher and protocol, not authority to deploy, set a production epoch, contact BWH/E4/Staging, enable D1 writes, or change a service/timer. The R5 production T5 unfreeze receipt is not an Agent D1 activation receipt and is not a fixture input.
+
+## 2026-12-19 source implementation (not deployed)
+
+Yi released U-F16 implementation on 2026-12-19. The coordinator-projection
+design below is superseded for the production Agent by server-returned epoch
+fencing; the staged loopback coordinator path remains synthetic-only.
+
+- Worker desired-state responses carry `writerEpoch`, and new claims bind the
+  accepting epoch into the signed manifest. A claim accepted under another
+  epoch (or a legacy claim with no bound epoch) is not replayed into the
+  current epoch: the Worker returns 409 `writer_epoch_stale` until lease
+  expiry, so a lost bootstrap response cannot adopt pre-flip desired state.
+- The installed Agent cycle bootstraps a claim without guessing an epoch,
+  persists the returned epoch independently in state (claim clearing cannot
+  erase it) and on the claim, apply intent and receipt queue,
+  and presents it on later claims and receipts. After an authority flip the
+  Worker rejects the old epoch; local claim/receipt/intent records are retained
+  for reconciliation and are never relabelled or silently retried.
+- Unbound legacy queued receipts do not bootstrap. They stay pending until a
+  separately reviewed reconciliation establishes their accepting epoch.
+- The durable apply-intent guard is enabled in the installed cycle and no
+  longer depends on coordinator epoch forwarding. A failed or interrupted
+  apply retains the intent and blocks later cycles with
+  `apply_reconciliation_required`.
+- Rollout order is Worker first, then the BWH Agent, each under its own
+  production approval, and the two approvals must be paired tightly: in the
+  Worker-first window the old Agent cannot verify new manifests (the signed
+  `writerEpoch` field is unknown to it) and fails closed with
+  `signature_invalid`, so it cannot apply new desired state until the Agent
+  update lands. That pause is fail-closed and self-heals on Agent update, but
+  a delayed second approval extends it. This source change alone does not
+  deploy either side,
+  change a service/timer, or close the Notion U-F16 cards; closure requires
+  deployed runtime evidence. B-0 remains separate.
 
 ## Review candidate
 
