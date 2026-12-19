@@ -177,6 +177,9 @@ export function summarizeUsageAccountingReport(report, {
     unresolvedPolicy,
     unresolvedBindingTolerated,
     mappingReviewRequired: unresolvedBindingTolerated,
+    // Explicit alert surface: any unresolved observation this cycle,
+    // regardless of the tolerate policy that keeps the exit code 0.
+    unresolvedBindingAlert: unresolvedCount > 0,
     reports: safeReports,
     nextAction: unresolvedBindingTolerated
       ? "continue_usage_monitoring_review_unresolved_mapping"

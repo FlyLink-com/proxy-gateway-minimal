@@ -629,3 +629,50 @@ test("runtime usage accounting reports rollover sweep failures without a hot loo
   assert.deepEqual(report.quotaCycleRollover.blockers, ["quota_cycle_rollover_exception"]);
   assert.doesNotMatch(JSON.stringify(report), /pareq_secret|sensitive requestRef/i);
 });
+
+test("interval cycle alerts unresolved counts instead of discarding the report", async (t) => {
+  const alerts = [];
+  const service = createRuntimeUsageAccountingService({
+    collectors: [{
+      channelRef: "channel-good",
+      collect: async () => ({
+        ok: true,
+        status: "collected",
+        accountingMode: "cumulative",
+        observations: [observation()],
+        nextAction: "record_usage_observations_with_control_plane_accounting"
+      })
+    }],
+    accounting: {
+      recordUsageObservation(input) {
+        return {
+          ok: false,
+          status: "unresolved_binding",
+          unresolvedReason: "binding_missing",
+          channelRef: input.channelRef,
+          edgeCredentialRef: input.edgeCredentialRef,
+          sampleInserted: false,
+          blockers: [{ code: "metering_scope_denied" }],
+          nextAction: "review_collector_mapping_before_quota_decision"
+        };
+      }
+    },
+    unresolvedAlertLog: (line) => alerts.push(line)
+  });
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  assert.equal(service.start({ intervalMs: 5000 }), true);
+  t.mock.timers.tick(5000);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  service.stop();
+  assert.equal(alerts.length, 1);
+  const alert = JSON.parse(alerts[0]);
+  assert.equal(alert.type, "traffic_usage_collect_unresolved");
+  assert.equal(alert.unresolvedCount, 1);
+  assert.equal(alert.unresolvedReasonCounts.bindingMissing, 1);
+  assert.equal(alerts[0].includes("edgecred_good"), false);
+  const status = service.schedulerStatus();
+  assert.equal(status.lastUnresolvedCount, 1);
+  assert.equal(status.lastUnresolvedReasonCounts.bindingMissing, 1);
+  assert.equal(status.lastError, null);
+});

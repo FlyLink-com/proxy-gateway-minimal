@@ -282,45 +282,58 @@ export function createTrafficAccountingService({
       downloadBytes: integer(input.downloadBytes ?? 0, "downloadBytes", { min: 0 })
     };
     const binding = controlStore.findIssuedSubscriptionBindingByEdgeCredentialRef(normalized.edgeCredentialRef);
-    if (!binding || binding.nodeId !== normalized.channelRef) {
-      const unresolvedReason = binding ? "channel_mismatch" : "binding_missing";
-      return {
-        ok: false,
-        status: "unresolved_binding",
-        unresolvedReason,
-        sourceRef: normalized.sourceRef,
-        channelRef: normalized.channelRef,
-        edgeCredentialRef: normalized.edgeCredentialRef,
-        sampleInserted: false,
-        sample: null,
-        rollup: null,
-        quota: null,
-        blockers: [{
-          code: unresolvedReason === "channel_mismatch"
-            ? "channel_binding_mismatch"
-            : "credential_binding_missing"
-        }],
-        nextAction: "review_collector_mapping_before_quota_decision",
-        execution: {
-          directRuntimeMutationAllowed: false,
-          subscriptionMutationRequired: false
-        },
-        safety: {
-          noRawRuntimePayload: true,
-          noSecretMaterialReturned: true
-        }
-      };
-    }
-
-    const record = {
-      ...normalized,
-      accountId: binding.accountId,
-      entitlementId: binding.entitlementId,
-      requestId: binding.requestId,
-      createdAt: isoNow(nowFn)
-    };
+    const localBindingUsable = Boolean(binding)
+      && binding.nodeId === normalized.channelRef;
+    const unresolvedReason = binding ? "channel_mismatch" : "binding_missing";
+    const unresolvedResult = (blockerCode) => ({
+      ok: false,
+      status: "unresolved_binding",
+      unresolvedReason,
+      sourceRef: normalized.sourceRef,
+      channelRef: normalized.channelRef,
+      edgeCredentialRef: normalized.edgeCredentialRef,
+      sampleInserted: false,
+      sample: null,
+      rollup: null,
+      quota: null,
+      blockers: [{ code: blockerCode }],
+      nextAction: "review_collector_mapping_before_quota_decision",
+      execution: {
+        directRuntimeMutationAllowed: false,
+        subscriptionMutationRequired: false
+      },
+      safety: {
+        noRawRuntimePayload: true,
+        noSecretMaterialReturned: true
+      }
+    });
     const remoteRecorder = normalized.accountingMode === "cumulative"
       ? remoteCumulativeRecorder : deltaRecorder;
+    if (!localBindingUsable && !remoteRecorder) {
+      return unresolvedResult(unresolvedReason === "channel_mismatch"
+        ? "channel_binding_mismatch"
+        : "credential_binding_missing");
+    }
+
+    // Local binding missing/mismatched but a Worker recorder is
+    // configured: forward the observation without caller ids and let
+    // the Worker resolve the binding from D1. Credentials minted
+    // after the C1 cutover (admin links, giftcards, commerce, portal
+    // purchases) exist only in D1, so the local lookup above can
+    // never find them; dropping here silently zeroed their metering.
+    // A Worker metering_scope_denied comes back as a counted
+    // unresolved result (unresolvedReasonCounts / status snapshot),
+    // never a silent drop; transport failures still throw so the
+    // next collection re-observes the cumulative counter.
+    const record = {
+      ...normalized,
+      ...(localBindingUsable ? {
+        accountId: binding.accountId,
+        entitlementId: binding.entitlementId,
+        requestId: binding.requestId
+      } : {}),
+      createdAt: isoNow(nowFn)
+    };
     if (remoteRecorder) {
       if (normalized.accountingMode === "cumulative") {
         inFlightCumulativeSampleWrites += 1;
@@ -330,13 +343,30 @@ export function createTrafficAccountingService({
       return Promise.resolve()
         .then(() => remoteRecorder(record))
         .then((usage) => finishObservation({
-          normalized, binding, usage,
+          normalized,
+          binding: {
+            requestId: usage.binding?.requestId ?? binding?.requestId ?? null,
+            accountId: usage.binding?.accountId ?? binding?.accountId ?? null,
+            entitlementId: usage.binding?.entitlementId
+              ?? binding?.entitlementId ?? null,
+            portalUserRef: binding?.portalUserRef ?? null,
+            trafficLimitBytes: Number(
+              usage.quota?.trafficLimitBytes
+              ?? binding?.trafficLimitBytes ?? 0)
+          },
+          usage,
           currentCycleUsage: {
             uploadBytes: Number(usage.rollup?.uploadBytes ?? 0),
             downloadBytes: Number(usage.rollup?.downloadBytes ?? 0),
             totalBytes: Number(usage.quota?.usedBytes ?? usage.rollup?.totalBytes ?? 0)
           }
         }))
+        .catch((error) => {
+          if (error?.code === "metering_scope_denied") {
+            return unresolvedResult("metering_scope_denied");
+          }
+          throw error;
+        })
         .finally(() => {
           if (normalized.accountingMode === "cumulative") {
             inFlightCumulativeSampleWrites -= 1;

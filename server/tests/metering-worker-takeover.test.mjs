@@ -137,3 +137,111 @@ test("remote delta recorder: hysteria2 delta records only on Worker, no local wr
   assert.equal(sent.uploadBytes, 100);
   assert.equal(sent.intervalStartedAt, observation.intervalStartedAt);
 });
+
+// Binding resolution segment (2026-12-19): credentials minted in D1
+// after C1 have no local BWH row, so the local lookup returns null.
+// The observation must be forwarded to the Worker for D1-side
+// resolution instead of dropped as unresolved_binding.
+function unresolvedStore(localWrites, binding) {
+  return {
+    findIssuedSubscriptionBindingByEdgeCredentialRef: () => binding,
+    recordUsageSample: () => { localWrites.push("delta"); throw new Error("local write"); },
+    recordCumulativeUsageSample: () => { localWrites.push("cumulative"); throw new Error("local write"); },
+  };
+}
+
+test("local binding missing: forwarded without ids, Worker-resolved binding recorded", async () => {
+  const localWrites = [];
+  const calls = [];
+  const recorder = createMeteringWorkerRecorder({
+    origin: "https://worker.example.test",
+    writeToken: "synthetic-write-token",
+    fetchFn: async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ metering: {
+        status: "calculated", inserted: true, sampleId: "usage_y",
+        accountId: "acct-d1", entitlementId: "ent-d1", requestId: "req-d1",
+        quotaBytes: 10000, usedBytes: 1010, remainingBytes: 8990,
+        exhausted: false, quotaEnforcement: "within_quota",
+        rollup: { uploadBytes: 450, downloadBytes: 560, totalBytes: 1010,
+          lastObservedAt: observation.observedAt },
+      } }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  const accounting = createTrafficAccountingService({
+    controlStore: unresolvedStore(localWrites, null),
+    remoteCumulativeRecorder: recorder,
+  });
+  const result = await accounting.recordUsageObservation(observation);
+  assert.equal(result.ok, true);
+  assert.equal(result.accountId, "acct-d1");
+  assert.equal(result.entitlementId, "ent-d1");
+  assert.equal(result.requestId, "req-d1");
+  assert.equal(result.sampleInserted, true);
+  assert.equal(result.quota.trafficLimitBytes, 10000);
+  assert.deepEqual(localWrites, []);
+  const sent = JSON.parse(calls[0].init.body);
+  assert.equal("accountId" in sent, false);
+  assert.equal("entitlementId" in sent, false);
+  assert.equal("requestId" in sent, false);
+  assert.equal(sent.edgeCredentialRef, "cred1");
+  assert.equal(sent.channelRef, "chan1");
+});
+
+test("local channel mismatch: forwarded for Worker resolution on reported channel", async () => {
+  const localWrites = [];
+  const accounting = createTrafficAccountingService({
+    controlStore: unresolvedStore(localWrites, {
+      nodeId: "chan-stale", accountId: "acct-old", entitlementId: "ent-old",
+      requestId: "req-old", portalUserRef: null, trafficLimitBytes: 5,
+    }),
+    remoteCumulativeRecorder: async (record) => {
+      assert.equal(record.accountId, undefined);
+      return {
+        status: "calculated", inserted: true, sample: { id: "usage_z" },
+        binding: { accountId: "acct-d1", entitlementId: "ent-d1", requestId: "req-d1" },
+        rollup: { uploadBytes: 1, downloadBytes: 2, totalBytes: 3,
+          lastObservedAt: observation.observedAt },
+        quota: { trafficLimitBytes: 10000, usedBytes: 3 },
+      };
+    },
+  });
+  const result = await accounting.recordUsageObservation(observation);
+  assert.equal(result.ok, true);
+  assert.equal(result.accountId, "acct-d1");
+  assert.deepEqual(localWrites, []);
+});
+
+test("Worker scope denied: counted unresolved result, not a silent drop or throw", async () => {
+  const localWrites = [];
+  const recorder = createMeteringWorkerRecorder({
+    origin: "https://worker.example.test",
+    writeToken: "synthetic-write-token",
+    fetchFn: async () => new Response(JSON.stringify({
+      error: { code: "metering_scope_denied", message: "denied" },
+    }), { status: 403, headers: { "content-type": "application/json" } }),
+  });
+  const accounting = createTrafficAccountingService({
+    controlStore: unresolvedStore(localWrites, null),
+    remoteCumulativeRecorder: recorder,
+  });
+  const result = await accounting.recordUsageObservation(observation);
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "unresolved_binding");
+  assert.equal(result.unresolvedReason, "binding_missing");
+  assert.deepEqual(result.blockers, [{ code: "metering_scope_denied" }]);
+  assert.equal(result.sampleInserted, false);
+  assert.deepEqual(localWrites, []);
+});
+
+test("local binding missing and no remote recorder: unresolved as before", async () => {
+  const localWrites = [];
+  const accounting = createTrafficAccountingService({
+    controlStore: unresolvedStore(localWrites, null),
+  });
+  const result = await accounting.recordUsageObservation(observation);
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "unresolved_binding");
+  assert.equal(result.unresolvedReason, "binding_missing");
+  assert.deepEqual(localWrites, []);
+});
