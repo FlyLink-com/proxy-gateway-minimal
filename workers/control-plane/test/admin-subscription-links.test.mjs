@@ -134,6 +134,8 @@ test("mint, render with quota header, list, disable", async (t) => {
     }),
   });
   assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.item.usageCollected, false);
+  assert.equal(created.body.item.usageLastCollectedAt, null);
   assert.equal(created.body.item.trafficLimitBytes, 50 * 1024 ** 3);
   assert.equal(created.body.item.expiresAt, "2027-01-16T12:00:00.000Z");
   const url = new URL(created.body.subscriptionUrl);
@@ -208,6 +210,19 @@ test("list covers every platform link with creator, usage and status", async (t)
         total_bytes, last_observed_at, updated_at)
       VALUES ('cred-1', 'user-1', 'ent-gift', 'req-gift', 'node-a', 1, 2, ?, ?, ?)`)
       .bind(25 * 1024 ** 3, at, at),
+    // Second rollup row for the same entitlement, observed later:
+    // usageLastCollectedAt must be the max last_observed_at.
+    db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref, account_id,
+        entitlement_id, request_id, channel_ref, upload_bytes, download_bytes,
+        total_bytes, last_observed_at, updated_at)
+      VALUES ('cred-1b', 'user-1', 'ent-gift', 'req-gift', 'node-b', 0, 0, 0, ?, ?)`)
+      .bind("2026-12-02T08:30:00.000Z", at),
+    // Invalid timestamps are ignored, not surfaced as collection time.
+    db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref, account_id,
+        entitlement_id, request_id, channel_ref, upload_bytes, download_bytes,
+        total_bytes, last_observed_at, updated_at)
+      VALUES ('cred-1c', 'user-1', 'ent-gift', 'req-gift', 'node-c', 0, 0, 0,
+        'not-a-time', ?)`).bind(at),
   ]);
   await db.batch([
     db.prepare(`INSERT INTO platform_entitlements(id, account_id, plan, status,
@@ -227,6 +242,8 @@ test("list covers every platform link with creator, usage and status", async (t)
   const listed = await call("/api/admin/subscription-links");
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
   assert.equal(listed.body.items.length, 2);  const auto = listed.body.items.find((row) => row.id === "link-auto");
+  assert.equal(auto.usageCollected, false);
+  assert.equal(auto.usageLastCollectedAt, null);
   assert.equal(auto.creator, "portal_auto_issuer");
   assert.equal(auto.creatorEmail, "ow***@example.com");
   const item = listed.body.items.find((row) => row.id === "link-gift");
@@ -239,6 +256,7 @@ test("list covers every platform link with creator, usage and status", async (t)
   assert.equal(item.manageable, false);
   assert.equal(item.trafficUsedBytes, 25 * 1024 ** 3);
   assert.equal(item.usageCollected, true);
+  assert.equal(item.usageLastCollectedAt, "2026-12-02T08:30:00.000Z");
   assert.equal(item.createdAt, at);
 
   // Per-account filter for the user-management detail drawer.
@@ -382,6 +400,8 @@ test("usage is current-cycle, not lifetime cumulative vs monthly quota", async (
   assert.equal(byId["link-stale"].trafficLifetimeUsedBytes, 327 * gib);
   assert.equal(byId["link-stale"].trafficLifetimeLimitBytes, 0);
   assert.equal(byId["link-stale"].usageCollected, true);
+  assert.equal(byId["link-yearly"].usageLastCollectedAt, "2026-12-17T00:00:00.000Z");
+  assert.equal(byId["link-stale"].usageLastCollectedAt, "2026-12-01T00:00:00.000Z");
 });
 
 test("list summary is system-wide today and month-to-date usage (UTC)", async (t) => {
@@ -574,6 +594,7 @@ test("collector forwarding without caller ids resolves binding in D1", async (t)
   const item = listed.body.items.find((row) => row.id === minted.body.item.id);
   assert.equal(item.trafficUsedBytes, 1000);
   assert.equal(item.usageCollected, true);
+  assert.equal(item.usageLastCollectedAt, "2026-12-17T12:02:00.000Z");
 
   // Delta forwarding resolves the same way.
   const delta = await recordDeltaUsageIsolated({

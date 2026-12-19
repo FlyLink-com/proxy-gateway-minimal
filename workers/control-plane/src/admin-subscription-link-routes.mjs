@@ -215,6 +215,7 @@ async function usageByEntitlement(db, rows, nowMs) {
     const cycle = usageCycleForBinding(binding, at);
     usage.set(entitlementId, {
       cycleBytes: 0, lifetimeBytes: 0, collected: false,
+      lastCollectedAt: null, lastCollectedMs: null,
       lifetimeLimitBytes: binding.trafficLimitBytes > 0
         ? binding.trafficLimitBytes * cycleCountForBinding(binding) : 0,
       cadence: cycle?.cadence ?? null,
@@ -227,6 +228,7 @@ async function usageByEntitlement(db, rows, nowMs) {
     const chunk = ids.slice(offset, offset + 100);
     const rollups = await all(db,
       `SELECT entitlement_id, upload_bytes, download_bytes, total_bytes,
+              last_observed_at,
               cycle_started_at, cycle_baseline_upload_bytes,
               cycle_baseline_download_bytes, cycle_baseline_total_bytes
          FROM platform_usage_rollups
@@ -236,6 +238,14 @@ async function usageByEntitlement(db, rows, nowMs) {
       const entry = usage.get(rollup.entitlement_id);
       if (!entry) continue;
       entry.collected = true;
+      // Collection time = latest metering sample folded into a rollup
+      // for this entitlement (not subscription refresh/pull time).
+      const observedMs = Date.parse(rollup.last_observed_at);
+      if (Number.isFinite(observedMs)
+        && (entry.lastCollectedMs === null || observedMs > entry.lastCollectedMs)) {
+        entry.lastCollectedMs = observedMs;
+        entry.lastCollectedAt = rollup.last_observed_at;
+      }
       entry.lifetimeBytes += Number(rollup.total_bytes) || 0;
       entry.cycleBytes += cycleUsageFromRollup(
         rollup, bindings.get(rollup.entitlement_id), at).totalBytes;
@@ -280,6 +290,7 @@ function projectLink(row, nowMs, usage) {
     usageCycleStartedAt: usage?.cycleStartedAt ?? null,
     usageCycleEndedAt: usage?.cycleEndedAt ?? null,
     usageCollected: usage?.collected ?? false,
+    usageLastCollectedAt: usage?.lastCollectedAt ?? null,
     validFrom: row.valid_from,
     expiresAt,
     createdAt: row.created_at,
@@ -547,7 +558,8 @@ async function createLink(request, env, options, actor) {
       trafficLifetimeUsedBytes: 0, trafficLifetimeLimitBytes: trafficLimitBytes,
       usageCadence: "lifetime",
       usageCycleStartedAt: at, usageCycleEndedAt: validUntil,
-      usageCollected: false, validFrom: at, expiresAt: validUntil,
+      usageCollected: false, usageLastCollectedAt: null,
+      validFrom: at, expiresAt: validUntil,
       createdAt: at, lastUsedAt: null, refreshCount: 0,
     },
     subscriptionUrl: `${publicBaseUrl(env)}/sub/a/${secret}`,
