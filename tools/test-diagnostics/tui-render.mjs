@@ -58,7 +58,7 @@ function truncate(text, width) {
       const m = /^\x1b\[[0-9;]*[A-Za-z]/.exec(text.slice(i));
       if (m) { out += m[0]; i += m[0].length; continue; }
     }
-    if (visible >= width) return `${out}\x1b[0m`;
+    if (visible >= width) return out.includes("\x1b[") ? `${out}\x1b[0m` : out;
     out += text[i];
     visible++;
     i++;
@@ -71,7 +71,7 @@ function padRight(text, width) {
 }
 
 export function renderFrame(state, { columns = 100, rows = 30, colors = true, trueColor = false } = {}) {
-  const cols = Math.max(40, columns);
+  const cols = Math.max(1, columns - 1);
   const lines = [];
   const pal = paletteFor(colors, trueColor);
   const counts = displayCounts(state);
@@ -96,9 +96,17 @@ export function renderFrame(state, { columns = 100, rows = 30, colors = true, tr
     const filled = Math.round((barWidth * progress.completed) / progress.total);
     progressText = `Progress: [${"█".repeat(filled)}${"░".repeat(barWidth - filled)}] ${progress.pct}% (${progress.completed} / ${progress.total})`;
   }
-  const statsText = `✓ ${counts.pass} Passed  ✕ ${counts.fail} Failed  ◉ ${counts.running} Running  ○ ${progress.pending ?? 0} Pending · Skipped ${counts.skipped} · TODO ${counts.todo}`;
-  const statsPad = Math.max(1, cols - progressText.length - statsText.length);
-  lines.push(truncate(`${progressText}${" ".repeat(statsPad)}${pal.ok}✓ ${counts.pass} Passed${pal.reset}  ${pal.bad}✕ ${counts.fail} Failed${pal.reset}  ${pal.run}◉ ${counts.running} Running${pal.reset}  ${pal.pend}○ ${progress.pending ?? 0} Pending${pal.reset} ${pal.pend}· Skipped ${counts.skipped} · TODO ${counts.todo}${pal.reset}`, cols));
+  const pending = progress.pending ?? "—";
+  const stats = `${pal.ok}✓ ${counts.pass} Passed${pal.reset}  ${pal.bad}✕ ${counts.fail} Failed${pal.reset}  ${pal.run}◉ ${counts.running} Running${pal.reset}  ${pal.pend}○ ${pending} Pending · Skipped ${counts.skipped} · TODO ${counts.todo}${pal.reset}`;
+  const statsPad = cols - progressText.length - stripLength(stats);
+  if (statsPad > 0) lines.push(progressText + " ".repeat(statsPad) + stats);
+  else lines.push(truncate(progressText, cols), truncate(stats, cols));
+
+  const statusWord = state.status === "running" ? "Running" : state.status === "passed" ? "Passed" : state.status === "failed" ? "Failed" : state.status === "unverified" ? "Unverified" : "Interrupted";
+  const footerColor = state.status === "running" ? pal.run : state.status === "passed" ? pal.ok : state.status === "failed" ? pal.bad : pal.warn;
+  const footerLeft = `Test Result: ${footerColor}${statusWord}${pal.reset}  ${counts.pass} passed | ${counts.fail} failed | ${counts.running} running | ${pending} pending`;
+  const footerRight = `Time: ${fmtElapsed(elapsedMs)} · Exit Code: ${state.exitCode ?? "—"}`;
+  const footerPad = cols - stripLength(footerLeft) - footerRight.length;
 
   // Module tabs.
   const statusGlyph = { running: "●", passed: "✓", failed: "✕", unverified: "?", pending: "○", skipped: "○", manual: "◐", not_run: "○", interrupted: "◼" };
@@ -123,7 +131,7 @@ export function renderFrame(state, { columns = 100, rows = 30, colors = true, tr
     const viewed = modules.find((m) => m.id === viewing);
     lines.push(truncate(`${pal.pend}${viewed.label.split(" ")[0]} has not run in this session — ${viewed.status === "manual" ? "Manual (runbook only)" : viewed.status === "not_run" ? "Not Run (evidence required)" : "Pending"}${pal.reset}`, cols));
   } else {
-  const fixedAfter = state.showLog ? 4 : (state.failures.length ? 6 : 2);
+  const fixedAfter = (state.showLog ? 10 : state.failures.length ? 7 : 2) + (footerPad > 0 ? 0 : 1);
   const visibleRows = Math.max(1, rows - lines.length - fixedAfter - 2);
   let start = 0;
   if (state.selectedRow >= start + visibleRows) start = state.selectedRow - visibleRows + 1;
@@ -185,11 +193,8 @@ export function renderFrame(state, { columns = 100, rows = 30, colors = true, tr
   }
 
   // Footer.
-  const statusWord = state.status === "running" ? "Running" : state.status === "passed" ? "Passed" : state.status === "failed" ? "Failed" : state.status === "unverified" ? "Unverified" : "Interrupted";
-  const footerColor = state.status === "running" ? pal.run : state.status === "passed" ? pal.ok : state.status === "failed" ? pal.bad : pal.warn;
-  const footerLeft = `Test Result: ${footerColor}${statusWord}${pal.reset}  ${counts.pass} passed | ${counts.fail} failed | ${counts.running} running | ${progress.pending ?? 0} pending`;
-  const footerRight = `Time: ${fmtElapsed(elapsedMs)} · Exit Code: ${state.exitCode === null || state.exitCode === undefined ? "—" : state.exitCode}`;
-  lines.push(truncate(`${footerLeft}${" ".repeat(Math.max(1, cols - stripLength(footerLeft) - footerRight.length))}${pal.pend}${footerRight}${pal.reset}`, cols));
+  if (footerPad > 0) lines.push(footerLeft + " ".repeat(footerPad) + pal.pend + footerRight + pal.reset);
+  else lines.push(truncate(footerLeft, cols), truncate(pal.pend + footerRight + pal.reset, cols));
   lines.push(truncate(`${pal.dim}Up/Down select · Enter details · Tab modules · L logs · Ctrl+C interrupt${pal.reset}`, cols));
   return lines.join("\n");
 }
@@ -203,3 +208,4 @@ export const ALT_SCREEN_EXIT = "\x1b[?1049l";
 export const HIDE_CURSOR = "\x1b[?25l";
 export const SHOW_CURSOR = "\x1b[?25h";
 export const CURSOR_HOME = "\x1b[H";
+export const ERASE_TO_END = "\x1b[J";

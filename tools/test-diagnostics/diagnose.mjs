@@ -2,10 +2,14 @@ import { mkdtemp, open, readFile, realpath, stat, writeFile } from "node:fs/prom
 import { isAbsolute, join, relative, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync, spawn } from "node:child_process";
-import { SOURCE_VALIDATION_EMPTY_ENV_RELATIVE_PATH, sanitizeSourceValidationChildEnvironment } from "../../scripts/source-validation-test-runner.mjs";
+import { fileURLToPath } from "node:url";
+import { SOURCE_VALIDATION_EMPTY_ENV_RELATIVE_PATH, countSourceValidationTestBatches, sanitizeSourceValidationChildEnvironment } from "../../scripts/source-validation-test-runner.mjs";
+
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
+const REPOSITORY_ROOT = resolve(dirname(SCRIPT_PATH), "../..");
 
 export const MODULES = {
-  server: { label: "Server / SQLite", command: "npm test", tapSections: 2 },
+  server: { label: "Server / SQLite", command: "npm test", get tapSections() { return diagnosticTapSections("server", "full"); } },
   worker: { label: "Worker / D1 (local Miniflare)", command: "npm --prefix workers/control-plane test", tapSections: 1 },
   agent: { label: "Agent protocol", command: "node --test server/tests/agent-g4-contract.test.mjs", tapSections: 1 },
   migration: { label: "Migration / reconciliation", command: "Run the exact authorized local synthetic suite from its PR or runbook." },
@@ -15,10 +19,11 @@ export const MODULES = {
 // These fixed Node invocations mirror the existing npm test scripts, with TAP explicit.
 const TAP = ["--test", "--test-reporter=tap"];
 export const PROFILES = {
-  server: { full: { sections: 2, steps: [
+  server: { full: { steps: [
     [".", "scripts/source-validation-test-runner.mjs", "--test-reporter=tap"],
     [".", ...TAP, "tools/c2-worker-config-policy/check.test.mjs"],
     [".", "tools/c2-worker-config-policy/check.mjs"],
+    [".", ...TAP, "tools/c1-pre-deploy-check/check.test.mjs"],
   ] }, focused: { sections: 1 } },
   worker: { full: { sections: 1, steps: [
     ["workers/control-plane", ...TAP, "test/**/*.test.mjs", "../../server/tests/agent-g4-contract.test.mjs"],
@@ -30,6 +35,17 @@ export const PROFILES = {
   integration: {},
 };
 export const DEFAULT_PROFILE = { server: "full", worker: "full", agent: "focused" };
+
+export function diagnosticTapSections(module, profile, repositoryRoot = REPOSITORY_ROOT) {
+  if (module === "server" && profile === "full") {
+    const steps = PROFILES.server.full.steps;
+    const sourceArgs = steps[0].slice(2);
+    const sourceBatches = countSourceValidationTestBatches({ repositoryRoot, argv: sourceArgs });
+    return sourceBatches + steps.slice(1).filter(([, firstArg]) => firstArg === "--test").length;
+  }
+  return PROFILES[module]?.[profile]?.sections;
+}
+
 const commandReceipt = (steps) => steps.map(([cwd, ...argv]) => ({ cwd, argv: ["node", ...argv] }));
 function matchesCommand(command, steps) {
   return Array.isArray(command) && command.length === steps.length && steps.every(([cwd, ...args], index) => {
@@ -265,7 +281,7 @@ export async function diagnose(input, directory, now = Date.now()) {
     requireValue(typeof row.node === "string" && NODES.test(row.node), "invalid_node_version");
     const exitCode = row.exitCode ?? null;
     requireValue(exitCode === null || Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255, "invalid_exit_code");
-    const expected = profile?.sections ?? row.expectedTapSections;
+    const expected = diagnosticTapSections(module, row.profile) ?? row.expectedTapSections;
     requireValue(row.expectedTapSections === undefined || expected === row.expectedTapSections, "invalid_expected_tap_sections");
     requireValue(Number.isInteger(expected) && expected >= 1 && expected <= 16, "invalid_expected_tap_sections");
     requireValue(typeof row.log === "string" && /\.(log|tap)$/i.test(row.log) && !isAbsolute(row.log), "invalid_log_path");
@@ -284,7 +300,7 @@ export async function diagnose(input, directory, now = Date.now()) {
       continue;
     }
     const parsed = inspectTap(log, exitCode, expected);
-    // TAP summaries do not cover non-TAP commands, such as the final Server policy check.
+    // TAP summaries do not cover non-TAP commands, such as the Server policy check.
     if (parsed.status === "passed" && row.profile === "full" && row.attemptedSteps !== profile.steps.length) {
       parsed.status = "unverified";
       parsed.reason = "incomplete_step_evidence";
@@ -372,11 +388,12 @@ function readGit(root, env, args) {
 }
 
 export async function runModule(module, {
-  root = resolve(dirname(import.meta.filename), "../.."), temporaryRoot = tmpdir(),
+  root = REPOSITORY_ROOT, temporaryRoot = tmpdir(),
 } = {}) {
   requireValue(itemOf(module, DEFAULT_PROFILE), "module_not_runnable");
   const profile = DEFAULT_PROFILE[module];
-  const { steps, sections } = PROFILES[module][profile];
+  const { steps } = PROFILES[module][profile];
+  const sections = diagnosticTapSections(module, profile, root);
   const dir = await mkdtemp(join(temporaryRoot, `flylink-diagnostics-${module}-`));
   const logName = "run.log";
   const env = {
@@ -433,7 +450,7 @@ export async function runModule(module, {
   return { dir, receipt };
 }
 
-async function main(args) {
+export async function runDiagnosticCli(args) {
   if (args.length === 1 && args[0] === "--list") {
     console.log(JSON.stringify(MODULES, null, 2));
     return;
@@ -479,14 +496,14 @@ async function main(args) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
-  // Deliberately not `await main(...)`: the live runner (live-run.mjs)
+if (process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH) {
+  // Deliberately not `await runDiagnosticCli(...)`: the live runner (live-run.mjs)
   // imports this module's tables, and a top-level await here would
   // deadlock that circular import — this module's evaluation could never
   // finish while main() waits for the live runner, and the live runner
-  // waits for this module. main() keeps the loop alive through its child
+  // waits for this module. runDiagnosticCli() keeps the loop alive through its child
   // processes and file I/O, and sets process.exitCode itself on every path.
-  main(process.argv.slice(2)).catch((error) => {
+  runDiagnosticCli(process.argv.slice(2)).catch((error) => {
     console.error(error?.message ?? error);
     process.exitCode = 2;
   });

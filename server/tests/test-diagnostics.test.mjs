@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { diagnose, formatReport, inspectTap, runModule } from "../../tools/test-diagnostics/diagnose.mjs";
+import { diagnose, diagnosticTapSections, formatReport, inspectTap, runModule } from "../../tools/test-diagnostics/diagnose.mjs";
 
 const CLI = fileURLToPath(new URL("../../tools/test-diagnostics/diagnose.mjs", import.meta.url));
 const NOW = Date.parse("2026-11-27T12:00:00Z");
@@ -37,7 +37,7 @@ test("CLI module inventory does not combine server, worker, Agent or integration
   assert.equal(r.status, 0, r.stderr);
   const all = JSON.parse(r.stdout);
   assert.deepEqual(Object.keys(all), ["server", "worker", "agent", "migration", "integration"]);
-  assert.equal(all.server.tapSections, 2);
+  assert.equal(all.server.tapSections, diagnosticTapSections("server", "full"));
   assert.match(all.worker.command, /--prefix workers\/control-plane/);
 });
 
@@ -363,30 +363,38 @@ test("same-SHA evidence from another lane or without a full command cannot pass"
   assert.equal(r.ci[0].reason, "ci_provenance_unverified");
 });
 
-test("offline full Server pass requires the non-TAP policy step too", async (t) => {
+test("offline full Server pass requires every command and TAP batch", async (t) => {
   const dir = await fixture(t);
   const bundle = join(dir, "bundle.json");
-  await writeFile(join(dir, "run.log"), tap(1) + tap(2));
+  const expectedSections = diagnosticTapSections("server", "full");
+  assert.ok(expectedSections >= 3);
+  const sections = Array.from({ length: expectedSections }, (_, index) => tap(index + 1));
+  await writeFile(join(dir, "run.log"), sections.join(""));
+  await writeFile(join(dir, "missing-batch.log"), sections.slice(1).join(""));
   const row = { ...local, module: "server", profile: "full", worktreeClean: true, exitCode: 0, command: [
     { cwd: ".", argv: ["node", "scripts/source-validation-test-runner.mjs", "--test-reporter=tap"] },
     { cwd: ".", argv: ["node", "--test", "--test-reporter=tap", "tools/c2-worker-config-policy/check.test.mjs"] },
     { cwd: ".", argv: ["node", "tools/c2-worker-config-policy/check.mjs"] },
+    { cwd: ".", argv: ["node", "--test", "--test-reporter=tap", "tools/c1-pre-deploy-check/check.test.mjs"] },
   ] };
   await writeFile(bundle, JSON.stringify({ ...target, module: "server", tests: [
-    { ...row, attemptedSteps: 2 },
-    row,
-    { ...row, attemptedSteps: 4 },
     { ...row, attemptedSteps: 3 },
-    { ...row, attemptedSteps: 2, exitCode: 1 },
-    { ...row, attemptedSteps: 2, signal: "SIGTERM" },
-    { ...row, attemptedSteps: 2, launchFailed: true },
+    row,
+    { ...row, attemptedSteps: 5 },
+    { ...row, attemptedSteps: 4 },
+    { ...row, attemptedSteps: 3, exitCode: 1 },
+    { ...row, attemptedSteps: 3, signal: "SIGTERM" },
+    { ...row, attemptedSteps: 3, launchFailed: true },
+    { ...row, attemptedSteps: 4, log: "missing-batch.log" },
   ] }));
   const result = spawnSync(process.execPath, [CLI, "--bundle", bundle, "--json"], { encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   const { tests } = JSON.parse(result.stdout);
   assert.deepEqual(tests.map(({ status }) => status),
-    ["unverified", "unverified", "unverified", "passed", "failed", "interrupted", "not_run"]);
+    ["unverified", "unverified", "unverified", "passed", "failed", "interrupted", "not_run", "unverified"]);
   assert.ok(tests.slice(0, 3).every((test) => test.reason === "incomplete_step_evidence" && test.logComplete));
+  assert.equal(tests[7].reason, "incomplete_tap");
+  assert.equal(tests[7].logComplete, false);
 });
 
 test("module CLI rejects manual, unknown and extra arguments", () => {

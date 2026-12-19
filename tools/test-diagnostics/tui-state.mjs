@@ -41,7 +41,7 @@ export function moduleMeta(id) {
   return MODULE_META[id];
 }
 
-export function createLiveState({ module, label, command, branch, sha, node, startedAtMs = Date.now() }) {
+export function createLiveState({ module, label, command, branch, sha, node, startedAtMs = Date.now(), expectedSections = 1 }) {
   return {
     module,
     label: label ?? MODULE_META[module]?.label ?? module,
@@ -61,10 +61,11 @@ export function createLiveState({ module, label, command, branch, sha, node, sta
     resultsSeen: 0, // depth-0 result lines seen; the progress numerator
     section: 0, // current TAP section (incremented on section-start)
     droppedSuiteNames: new Set(), // suite rows already dropped; a late header for one opens nothing
+    expectedSections,
+    plannedSections: new Set(),
     planTotal: null, // sum of top-level plans across sections
     totals: { tests: null, pass: 0, fail: 0, cancelled: 0, skipped: 0, todo: 0, running: 0 },
     rows: { pass: 0, fail: 0, skipped: 0, todo: 0, cancelled: 0 },
-    summarySeen: false,
     durationMs: null,
     failures: [], // seq numbers of failed rows, in arrival order
     selectedFailure: 0,
@@ -144,12 +145,14 @@ export function applyTapEvent(state, event, nowMs = Date.now()) {
     }
     case "plan": {
       if (event.depth !== 0) return state;
+      const section = event.section ?? state.section;
+      if (state.plannedSections.has(section)) return state;
+      state.plannedSections.add(section);
       state.planTotal = (state.planTotal ?? 0) + event.total;
       return state;
     }
     case "summary": {
       // Authoritative counters (all depths), same numbers inspectTap checks.
-      state.summarySeen = true;
       state.totals.tests = (state.totals.tests ?? 0) + event.counters.tests;
       state.totals.pass += event.counters.pass;
       state.totals.fail += event.counters.fail;
@@ -157,6 +160,7 @@ export function applyTapEvent(state, event, nowMs = Date.now()) {
       state.totals.skipped += event.counters.skipped;
       state.totals.todo += event.counters.todo;
       state.suites += event.counters.suites;
+      for (const key of Object.keys(state.rows)) state.rows[key] = 0;
       return state;
     }
     case "duration": {
@@ -177,19 +181,12 @@ export function applyTick(state, nowMs = Date.now()) {
   return state;
 }
 
-// Counts the terminal displays. While a run is in flight they come from
-// the visible rows (top level); once Node prints a summary, the summary
-// counters (all depths, the numbers the offline verifier checks) take
-// over. Pending is never in either set.
+// Use authoritative summaries for completed sections and stream the observed
+// top-level counts from the current section until its summary arrives.
 export function displayCounts(state) {
-  if (state.summarySeen) {
-    return { tests: state.totals.tests, pass: state.totals.pass, fail: state.totals.fail,
-      cancelled: state.totals.cancelled, skipped: state.totals.skipped, todo: state.totals.todo,
-      running: state.totals.running };
-  }
-  return { tests: null, pass: state.rows.pass, fail: state.rows.fail,
-    cancelled: state.rows.cancelled, skipped: state.rows.skipped, todo: state.rows.todo,
-    running: state.totals.running };
+  return { tests: state.totals.tests, pass: state.totals.pass + state.rows.pass, fail: state.totals.fail + state.rows.fail,
+    cancelled: state.totals.cancelled + state.rows.cancelled, skipped: state.totals.skipped + state.rows.skipped,
+    todo: state.totals.todo + state.rows.todo, running: state.totals.running };
 }
 
 export function progressOf(state) {
@@ -198,7 +195,7 @@ export function progressOf(state) {
   // counting rows would leave phantom "pending" tests at the end.
   const completed = state.resultsSeen;
   const running = state.tests.filter((t) => t.status === "running").length;
-  if (state.planTotal === null || state.planTotal === 0) {
+  if (!state.planTotal || state.plannedSections.size < state.expectedSections) {
     return { indeterminate: true, total: null, completed, running, pending: null, pct: null };
   }
   const pending = Math.max(0, state.planTotal - completed - running);

@@ -558,7 +558,24 @@ test("renderer fits a narrow terminal and truncates long names", () => {
   const state = conceptState();
   state.tests[0].name = "a very long test name ".repeat(10).trim();
   const frame = renderFrame(state, { columns: 80, rows: 24, colors: false });
-  for (const line of stripAnsi(frame).split("\n")) assert.ok(line.length <= 80, line);
+  for (const line of frame.split("\n")) assert.ok(line.length < 80, line);
+  assert.doesNotMatch(frame, /\x1b\[/);
+  assert.match(frame, /3 Pending/);
+  assert.match(frame, /Exit Code: —/);
+});
+
+test("live progress waits for every expected TAP plan across batches", () => {
+  const state = createLiveState({ module: "server", expectedSections: 2 });
+  feedAll(state, FLAT_TAP);
+  assert.equal(progressOf(state).indeterminate, true);
+  assert.match(renderFrame(state, { colors: false }), /— Pending/);
+  const first = displayCounts(state);
+  applyTapEvent(state, { type: "section-start" });
+  applyTapEvent(state, { type: "test-result", depth: 0, section: 2, name: "second batch test", index: 1, ok: true });
+  assert.equal(displayCounts(state).pass, first.pass + 1);
+  applyTapEvent(state, { type: "plan", depth: 0, section: 2, total: 3 });
+  assert.equal(progressOf(state).indeterminate, false);
+  assert.equal(progressOf(state).total, 8);
 });
 
 test("empty state renders indeterminate progress, not a fabricated total", () => {
@@ -692,6 +709,20 @@ test("TTY-like stream gets alternate screen enter and exit; plain stream gets no
 });
 
 // --- CLI wiring ---
+
+test("npm test preserves streamed CI output, arguments and the child exit code", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "flylink-test-entry-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const npm = join(root, "npm-fixture.mjs");
+  await writeFile(npm, "console.log(JSON.stringify(process.argv.slice(2))); process.exitCode = 7;");
+  const runner = fileURLToPath(new URL("../../scripts/npm-test.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [runner, "--example"], {
+    env: { ...process.env, CI: "true", npm_execpath: npm },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 7, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), ["run", "test:server", "--example"]);
+});
 
 test("CLI --live runs the agent module end to end and keeps the standard report", async (t) => {
   const env = { ...process.env };
