@@ -53,7 +53,12 @@ export function createMeteringWorkerRecorder({
   // record: { sourceRef, channelRef, edgeCredentialRef, accountId,
   // entitlementId, requestId, observedAt, uploadBytes (cumulative),
   // downloadBytes (cumulative) } -> Worker metering result mapped to
-  // the local usage shape { status, inserted, sample, rollup, quota }.
+  // the local usage shape { status, inserted, binding, sample, rollup,
+  // quota }. accountId/entitlementId/requestId may be omitted when the
+  // collector could not resolve the binding locally (credentials minted
+  // in D1 after the C1 cutover have no local row): the Worker resolves
+  // the binding from D1 and echoes it back, or rejects
+  // metering_scope_denied, which the caller counts as unresolved.
   async function recordCumulativeOnWorker(record) {
     const idempotencyKey = [
       "metering", record.sourceRef, record.channelRef,
@@ -96,6 +101,15 @@ export function createMeteringWorkerRecorder({
     return {
       status: metering.status,
       inserted: metering.inserted === true,
+      // Worker-resolved binding (present when the collector forwarded
+      // an observation it could not resolve locally; echoed either way).
+      binding: metering.accountId && metering.entitlementId && metering.requestId
+        ? {
+          accountId: metering.accountId,
+          entitlementId: metering.entitlementId,
+          requestId: metering.requestId,
+        }
+        : null,
       sample: metering.sampleId ? { id: metering.sampleId } : null,
       rollup: metering.rollup ? {
         uploadBytes: metering.rollup.uploadBytes,
@@ -160,6 +174,15 @@ export function createMeteringWorkerRecorder({
     return {
       status: metering.status,
       inserted: metering.inserted === true,
+      // Worker-resolved binding (present when the collector forwarded
+      // an observation it could not resolve locally; echoed either way).
+      binding: metering.accountId && metering.entitlementId && metering.requestId
+        ? {
+          accountId: metering.accountId,
+          entitlementId: metering.entitlementId,
+          requestId: metering.requestId,
+        }
+        : null,
       sample: metering.sampleId ? { id: metering.sampleId } : null,
       rollup: metering.rollup ? {
         uploadBytes: metering.rollup.uploadBytes,

@@ -477,6 +477,102 @@ async function meteringScopeAuthorized(db, {
     && rollupScope.channel_ref === channelRef);
 }
 
+// Binding resolution for collectors that cannot resolve locally.
+// Since C1 the production write authority is D1, so credentials
+// minted after the cutover (admin links, giftcards, commerce,
+// portal purchases) exist only in D1; the BWH collector's local
+// SQLite has no row for them and its binding lookup dropped every
+// observation before it reached this Worker. The collector now
+// forwards unresolved observations with only source/channel/
+// credential/bytes and the Worker -- already the metering
+// authority -- resolves the binding here: the persistent portal
+// edge credential row (exact channel + credential, unique index on
+// the credential ref), then the portal access request's primary
+// credential, then (production only) the migrated rollup row.
+// Only active link + issued request + active entitlement rows
+// resolve; anything else stays metering_scope_denied and is
+// counted collector-side instead of silently dropped.
+async function resolveMeteringBinding(db, {
+  channelRef, edgeCredentialRef, gateMode,
+}) {
+  const joins = `
+    JOIN platform_issuance_requests r ON r.id = c.request_id
+    JOIN platform_entitlements e ON e.id = r.entitlement_id
+    JOIN platform_issued_subscription_links l ON l.request_id = r.id
+    WHERE c.edge_credential_ref = ? AND c.edge_channel_ref = ?
+      AND l.status = 'active' AND r.status = 'issued'
+      AND e.status = 'active'
+    LIMIT 2`;
+  const pick = (rows) => {
+    const byRequest = new Map();
+    for (const row of rows || []) {
+      if (row?.request_id) byRequest.set(row.request_id, row);
+    }
+    if (byRequest.size !== 1) return null;
+    const row = byRequest.values().next().value;
+    return {
+      accountId: row.account_id,
+      entitlementId: row.entitlement_id,
+      requestId: row.request_id,
+    };
+  };
+  const credentialRows = await db.prepare(
+    `SELECT r.id AS request_id, r.account_id, r.entitlement_id
+     FROM platform_portal_edge_credentials c ${joins}`)
+    .bind(edgeCredentialRef, channelRef).all()
+    .then((r) => r.results).catch(() => null);
+  const fromCredential = pick(credentialRows);
+  if (fromCredential) return fromCredential;
+  const accessRows = await db.prepare(
+    `SELECT r.id AS request_id, r.account_id, r.entitlement_id
+     FROM platform_portal_access_requests c ${joins.replace(
+       "c.request_id", "c.id")}`)
+    .bind(edgeCredentialRef, channelRef).all()
+    .then((r) => r.results).catch(() => null);
+  const fromAccess = pick(accessRows);
+  if (fromAccess) return fromAccess;
+  if (gateMode !== "production") return null;
+  const rollup = await db.prepare(
+    `SELECT account_id, entitlement_id, request_id
+     FROM platform_usage_rollups
+     WHERE edge_credential_ref = ? AND channel_ref = ? LIMIT 1`)
+    .bind(edgeCredentialRef, channelRef).first().catch(() => null);
+  return rollup ? {
+    accountId: rollup.account_id,
+    entitlementId: rollup.entitlement_id,
+    requestId: rollup.request_id,
+  } : null;
+}
+
+// Caller ids are all-or-nothing: with all three, the existing
+// exact scope check decides; with none (or a partial set that must
+// match), the Worker resolves the binding from D1. Returns the
+// authoritative ids or rejects metering_scope_denied.
+async function authorizeMeteringScope(db, {
+  channelRef, edgeCredentialRef, accountId, entitlementId, requestId,
+  gateMode,
+}) {
+  const supplied = { accountId, entitlementId, requestId };
+  const present = Object.entries(supplied)
+    .filter(([, value]) => value !== undefined && value !== null && value !== "");
+  for (const [, value] of present) assertRef(value);
+  if (present.length === 3) {
+    if (!await meteringScopeAuthorized(db, {
+      channelRef, edgeCredentialRef, accountId, entitlementId, requestId,
+      gateMode,
+    })) reject("metering_scope_denied");
+    return supplied;
+  }
+  const resolved = await resolveMeteringBinding(db, {
+    channelRef, edgeCredentialRef, gateMode,
+  });
+  if (!resolved
+      || present.some(([key, value]) => resolved[key] !== value)) {
+    reject("metering_scope_denied");
+  }
+  return resolved;
+}
+
 // Cumulative counter observation -> delta sample + rollup + cursor,
 // mirroring BWH recordCumulativeUsageSample statuses.
 export async function recordCumulativeUsageIsolated({
@@ -485,18 +581,17 @@ export async function recordCumulativeUsageIsolated({
   cumulativeDownloadBytes, gateMode = "synthetic",
 }) {
   await assertIsolated(db, epoch, gateMode);
-  for (const value of [sourceRef, channelRef, edgeCredentialRef, accountId,
-    entitlementId, requestId]) assertRef(value);
+  for (const value of [sourceRef, channelRef, edgeCredentialRef]) assertRef(value);
   for (const value of [cumulativeUploadBytes, cumulativeDownloadBytes]) {
     if (!Number.isSafeInteger(value) || value < 0) reject("invalid_usage_counter");
   }
   if (typeof observedAt !== "string" || !Number.isFinite(Date.parse(observedAt))) {
     reject("invalid_observed_at");
   }
-  if (!await meteringScopeAuthorized(db, {
+  ({ accountId, entitlementId, requestId } = await authorizeMeteringScope(db, {
     channelRef, edgeCredentialRef, accountId, entitlementId, requestId,
     gateMode,
-  })) reject("metering_scope_denied");
+  }));
   const at = new Date().toISOString();
   const cursor = await db.prepare(
     `SELECT * FROM platform_usage_counter_cursors
@@ -516,6 +611,7 @@ export async function recordCumulativeUsageIsolated({
     cumulativeDownloadBytes, observedAt, epochValue, at);
   const finish = async (status, inserted, cursorEpoch, sampleId = null) => ({
     status, inserted, sampleId, cursorEpoch,
+    accountId, entitlementId, requestId,
     ...(await quotaView(db, entitlementId, edgeCredentialRef)),
   });
   try {
@@ -599,8 +695,7 @@ export async function recordDeltaUsageIsolated({
   intervalEndedAt, uploadBytes, downloadBytes, gateMode = "synthetic",
 }) {
   await assertIsolated(db, epoch, gateMode);
-  for (const value of [sourceRef, channelRef, edgeCredentialRef, accountId,
-    entitlementId, requestId]) assertRef(value);
+  for (const value of [sourceRef, channelRef, edgeCredentialRef]) assertRef(value);
   for (const value of [uploadBytes, downloadBytes]) {
     if (!Number.isSafeInteger(value) || value < 0) reject("invalid_usage_counter");
   }
@@ -609,16 +704,17 @@ export async function recordDeltaUsageIsolated({
       reject("invalid_observed_at");
     }
   }
-  if (!await meteringScopeAuthorized(db, {
+  ({ accountId, entitlementId, requestId } = await authorizeMeteringScope(db, {
     channelRef, edgeCredentialRef, accountId, entitlementId, requestId,
     gateMode,
-  })) reject("metering_scope_denied");
+  }));
   const sampleDigest = "sha256:" + sha256([sourceRef, channelRef,
     edgeCredentialRef, observedAt, intervalStartedAt, intervalEndedAt,
     String(uploadBytes), String(downloadBytes)].join("\0"));
   const sampleId = "usage_" + sampleDigest.slice(7, 31);
   const finish = async (status, inserted, id = null) => ({
     status, inserted, sampleId: id,
+    accountId, entitlementId, requestId,
     ...(await quotaView(db, entitlementId, edgeCredentialRef)),
   });
   const prior = await db.prepare(

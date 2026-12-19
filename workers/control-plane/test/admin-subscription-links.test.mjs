@@ -8,8 +8,9 @@ import { Miniflare } from "miniflare";
 import { splitMigrationStatements } from "./helpers.mjs";
 import { handleAdminBackend } from "../src/admin-backend-routes.mjs";
 import { handleSubscriptionArtifact } from "../src/subscription-runtime-routes.mjs";
-import { recordDeltaUsageIsolated } from
-  "../src/commerce/subscription-metering-isolated.mjs";
+import {
+  recordCumulativeUsageIsolated, recordDeltaUsageIsolated,
+} from "../src/commerce/subscription-metering-isolated.mjs";
 import { SubscriptionRepository } from
   "../src/repositories/subscription-repository.mjs";
 
@@ -526,4 +527,90 @@ test("minted link meters usage and links are account-isolated", async (t) => {
   assert.equal(byId[a.body.item.id].status, "disabled");
   assert.equal(byId[b.body.item.id].status, "active");
   assert.equal(byId[a.body.item.id].trafficUsedBytes, 300);
+});
+
+test("collector forwarding without caller ids resolves binding in D1", async (t) => {
+  const { db, call } = await setup(t);
+  const minted = await call("/api/admin/subscription-links", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      label: "fwd", durationDays: 30, trafficGb: 50, nodeId: "physical-a",
+    }),
+  });
+  assert.equal(minted.status, 201, JSON.stringify(minted.body));
+  const cred = await db.prepare(
+    `SELECT c.edge_channel_ref AS channel, c.edge_credential_ref AS ref,
+            q.id AS request_id, q.account_id, q.entitlement_id
+       FROM platform_portal_edge_credentials c
+       JOIN platform_issuance_requests q ON q.id = c.request_id
+      WHERE q.account_id = ?`).bind(minted.body.item.accountId).first();
+
+  // The BWH collector cannot resolve this credential locally (the
+  // binding rows exist only in D1 since C1), so it forwards source/
+  // channel/credential/bytes with no account/entitlement/request ids.
+  const base = {
+    db, epoch: 21, gateMode: "synthetic", sourceRef: "collector-1",
+    channelRef: cred.channel, edgeCredentialRef: cred.ref,
+  };
+  const first = await recordCumulativeUsageIsolated({
+    ...base, observedAt: "2026-12-17T12:01:00.000Z",
+    cumulativeUploadBytes: 1000, cumulativeDownloadBytes: 2000,
+  });
+  assert.equal(first.status, "cursor_initialized");
+  assert.equal(first.accountId, cred.account_id);
+  assert.equal(first.entitlementId, cred.entitlement_id);
+  assert.equal(first.requestId, cred.request_id);
+  const second = await recordCumulativeUsageIsolated({
+    ...base, observedAt: "2026-12-17T12:02:00.000Z",
+    cumulativeUploadBytes: 1400, cumulativeDownloadBytes: 2600,
+  });
+  assert.equal(second.status, "calculated");
+  assert.equal(second.inserted, true);
+  const rollup = await db.prepare(
+    "SELECT total_bytes FROM platform_usage_rollups WHERE edge_credential_ref = ?")
+    .bind(cred.ref).first();
+  assert.equal(rollup.total_bytes, 1000);
+  const listed = await call("/api/admin/subscription-links");
+  const item = listed.body.items.find((row) => row.id === minted.body.item.id);
+  assert.equal(item.trafficUsedBytes, 1000);
+  assert.equal(item.usageCollected, true);
+
+  // Delta forwarding resolves the same way.
+  const delta = await recordDeltaUsageIsolated({
+    ...base, observedAt: "2026-12-17T12:03:00.000Z",
+    intervalStartedAt: "2026-12-17T12:02:00.000Z",
+    intervalEndedAt: "2026-12-17T12:03:00.000Z",
+    uploadBytes: 10, downloadBytes: 20,
+  });
+  assert.equal(delta.status, "calculated");
+  assert.equal(delta.requestId, cred.request_id);
+
+  // Unknown credential, wrong channel, and a partial id that does
+  // not match the resolved binding all stay denied.
+  const denied = (error) => error?.code === "metering_scope_denied";
+  await assert.rejects(recordCumulativeUsageIsolated({
+    ...base, edgeCredentialRef: "edgecred_unknown",
+    observedAt: "2026-12-17T12:04:00.000Z",
+    cumulativeUploadBytes: 1, cumulativeDownloadBytes: 1,
+  }), denied);
+  await assert.rejects(recordCumulativeUsageIsolated({
+    ...base, channelRef: "chan-other",
+    observedAt: "2026-12-17T12:04:00.000Z",
+    cumulativeUploadBytes: 1500, cumulativeDownloadBytes: 2700,
+  }), denied);
+  await assert.rejects(recordCumulativeUsageIsolated({
+    ...base, accountId: "acct-other",
+    observedAt: "2026-12-17T12:04:00.000Z",
+    cumulativeUploadBytes: 1500, cumulativeDownloadBytes: 2700,
+  }), denied);
+
+  // A disabled link no longer resolves.
+  const disabled = await call(
+    `/api/admin/subscription-links/${minted.body.item.id}/disable`,
+    { method: "POST" });
+  assert.equal(disabled.status, 200, JSON.stringify(disabled.body));
+  await assert.rejects(recordCumulativeUsageIsolated({
+    ...base, observedAt: "2026-12-17T12:05:00.000Z",
+    cumulativeUploadBytes: 1600, cumulativeDownloadBytes: 2800,
+  }), denied);
 });

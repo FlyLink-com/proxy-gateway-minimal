@@ -176,7 +176,11 @@ export function createRuntimeUsageAccountingService({
   accounting,
   trafficSupplyLifecycleGate,
   collectionScope,
-  beforeRecordGuard
+  beforeRecordGuard,
+  // Sink for the per-cycle unresolved-binding alert line (counts
+  // only, no refs). Defaults to console.warn so the systemd journal
+  // carries it; tests inject a capture function.
+  unresolvedAlertLog = (line) => console.warn(line)
 } = {}) {
   const scope = normalizeTrafficUsageCollectionScope(collectionScope);
   if (scope && beforeRecordGuard !== undefined && typeof beforeRecordGuard !== "function") {
@@ -452,6 +456,8 @@ export function createRuntimeUsageAccountingService({
   let running = false;
   let lastError = null;
   let lastRunAt = null;
+  let lastUnresolvedCount = 0;
+  let lastUnresolvedReasonCounts = null;
   function start({ intervalMs = 60_000 } = {}) {
     if (timer) return false;
     const ms = Number.isSafeInteger(intervalMs) && intervalMs >= 5_000
@@ -460,8 +466,26 @@ export function createRuntimeUsageAccountingService({
       if (running) return;
       running = true;
       try {
-        await collectAndRecord({});
+        const report = await collectAndRecord({});
         lastError = null;
+        lastUnresolvedCount = Number(report?.unresolvedCount || 0);
+        lastUnresolvedReasonCounts = report?.unresolvedReasonCounts ?? null;
+        // Never drop unresolved observations silently: the interval
+        // cycle used to discard the report, so a whole class of
+        // credentials metered zero for days with no signal anywhere.
+        // Counts only -- no credential/channel refs in the journal.
+        if (lastUnresolvedCount > 0) {
+          try {
+            unresolvedAlertLog(JSON.stringify({
+              type: "traffic_usage_collect_unresolved",
+              unresolvedCount: lastUnresolvedCount,
+              unresolvedReasonCounts: lastUnresolvedReasonCounts,
+              observationCount: Number(report?.observationCount || 0),
+              recordedCount: Number(report?.recordedCount || 0),
+              nextAction: "review_unresolved_metering_bindings"
+            }));
+          } catch { /* alert sink must never break collection */ }
+        }
       } catch (error) {
         lastError = text(error?.code) || "collect_failed";
       } finally {
@@ -480,7 +504,10 @@ export function createRuntimeUsageAccountingService({
     return true;
   }
   function schedulerStatus() {
-    return { scheduled: timer !== null, running, lastError, lastRunAt };
+    return {
+      scheduled: timer !== null, running, lastError, lastRunAt,
+      lastUnresolvedCount, lastUnresolvedReasonCounts
+    };
   }
 
   return {
