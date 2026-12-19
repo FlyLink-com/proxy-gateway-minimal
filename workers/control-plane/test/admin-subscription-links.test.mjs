@@ -635,3 +635,184 @@ test("collector forwarding without caller ids resolves binding in D1", async (t)
     cumulativeUploadBytes: 1600, cumulativeDownloadBytes: 2800,
   }), denied);
 });
+
+test("collection self-test: fresh mint waits, metered link is ok, no writes", async (t) => {
+  const { db, call } = await setup(t);
+  const minted = await call("/api/admin/subscription-links", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      label: "selftest", durationDays: 30, trafficGb: 50, nodeId: "physical-a",
+    }),
+  });
+  assert.equal(minted.status, 201, JSON.stringify(minted.body));
+  const id = minted.body.item.id;
+  const secret = new URL(minted.body.subscriptionUrl).pathname.replace("/sub/a/", "");
+
+  // Just minted: binding resolvable, no sample yet, sync pending.
+  // That is waiting, not a failure, and must not fabricate a sample.
+  const fresh = await call(
+    `/api/admin/subscription-links/${id}/collection-self-test`);
+  assert.equal(fresh.status, 200, JSON.stringify(fresh.body));
+  const freshTest = fresh.body.selfTest;
+  assert.equal(freshTest.overall, "waiting");
+  assert.equal(freshTest.linkStatus, "active");
+  assert.equal(freshTest.usageCollected, false);
+  assert.equal(freshTest.usageLastCollectedAt, null);
+  assert.ok(freshTest.credentialCount >= 1);
+  assert.ok(freshTest.resolvableCredentialCount >= 1);
+  const byKey = Object.fromEntries(
+    freshTest.checks.map((check) => [check.key, check]));
+  assert.equal(byKey.link_status.status, "pass");
+  assert.equal(byKey.entitlement.status, "pass");
+  assert.equal(byKey.credential_binding.status, "pass");
+  assert.equal(byKey.credential_sync.status, "warn");
+  assert.equal(byKey.collection_sample.status, "warn");
+  assert.match(byKey.collection_sample.detail, /尚无样本属正常/);
+  assert.equal(byKey.collector_status.status, "unknown");
+  assert.match(byKey.collector_status.detail, /无数据/);
+  // No secret, credential ref, or raw email leaves the server.
+  const cred = await db.prepare(
+    `SELECT c.edge_channel_ref AS channel, c.edge_credential_ref AS ref,
+            q.id AS request_id, q.account_id, q.entitlement_id
+       FROM platform_portal_edge_credentials c
+       JOIN platform_issuance_requests q ON q.id = c.request_id
+      WHERE q.account_id = ?`).bind(minted.body.item.accountId).first();
+  assert.ok(!JSON.stringify(fresh.body).includes(secret));
+  assert.ok(!JSON.stringify(fresh.body).includes(cred.ref));
+  const rollups = await db.prepare(
+    "SELECT COUNT(*) AS n FROM platform_usage_rollups").first();
+  const samples = await db.prepare(
+    "SELECT COUNT(*) AS n FROM platform_usage_samples").first();
+  assert.equal(rollups.n, 0);
+  assert.equal(samples.n, 0);
+
+  // After a real metered sample lands, the same link reads ok.
+  const metered = await recordDeltaUsageIsolated({
+    db, epoch: 21, gateMode: "synthetic", sourceRef: "collector-1",
+    channelRef: cred.channel, edgeCredentialRef: cred.ref,
+    accountId: cred.account_id, entitlementId: cred.entitlement_id,
+    requestId: cred.request_id,
+    observedAt: "2026-12-17T12:05:00.000Z",
+    intervalStartedAt: "2026-12-17T12:00:00.000Z",
+    intervalEndedAt: "2026-12-17T12:05:00.000Z",
+    uploadBytes: 100, downloadBytes: 200,
+  });
+  assert.equal(metered.status, "calculated");
+  const after = await call(
+    `/api/admin/subscription-links/${id}/collection-self-test`);
+  assert.equal(after.status, 200, JSON.stringify(after.body));
+  assert.equal(after.body.selfTest.overall, "ok");
+  assert.equal(after.body.selfTest.usageCollected, true);
+  assert.equal(after.body.selfTest.usageLastCollectedAt,
+    "2026-12-17T12:05:00.000Z");
+  const afterByKey = Object.fromEntries(
+    after.body.selfTest.checks.map((check) => [check.key, check]));
+  assert.equal(afterByKey.collection_sample.status, "pass");
+  assert.equal(afterByKey.credential_binding.status, "pass");
+  // Collector unknown alone never drags an ok link down.
+  assert.equal(afterByKey.collector_status.status, "unknown");
+
+  // Unknown link and wrong method are explicit, not a fake result.
+  const missing = await call(
+    "/api/admin/subscription-links/admlink_00000000000000000000000000000000/collection-self-test");
+  assert.equal(missing.status, 404);
+  const wrongMethod = await call(
+    `/api/admin/subscription-links/${id}/collection-self-test`,
+    { method: "POST" });
+  assert.equal(wrongMethod.status, 405);
+});
+
+test("collection self-test: unresolvable binding, disabled and expired are problem", async (t) => {
+  const { db, call } = await setup(t);
+  const at = "2026-12-01T00:00:00.000Z";
+  const seed = (suffix, { requestStatus = "issued", linkStatus = "active",
+    validUntil = "2027-01-01T00:00:00.000Z", withCredential = true } = {}) => [
+    db.prepare(`INSERT INTO platform_entitlements(id, account_id, plan, status,
+        valid_from, valid_until, traffic_limit_bytes, created_at, updated_at)
+      VALUES (?, 'user-1', 'monthly_basic', 'active', ?, ?, 0, ?, ?)`)
+      .bind(`ent-${suffix}`, at, validUntil, at, at),
+    db.prepare(`INSERT INTO platform_issuance_requests(id, account_id, entitlement_id,
+        approval_ref, status, quantity, node_id, purpose, requested_by_ref,
+        created_at, updated_at, metadata_json)
+      VALUES (?, 'user-1', ?, 'appr', ?, 1, 'node-a',
+        'giftcard_subscription_grant', 'gift-creator', ?, ?, '{}')`)
+      .bind(`req-${suffix}`, `ent-${suffix}`, requestStatus, at, at),
+    db.prepare(`INSERT INTO platform_issued_subscription_links(id, request_id,
+        tenant_ref, artifact_ref, status, created_at, updated_at)
+      VALUES (?, ?, 'user-1', 'art', ?, ?, ?)`)
+      .bind(`link-${suffix}`, `req-${suffix}`, linkStatus, at, at),
+    ...(withCredential ? [db.prepare(
+      `INSERT INTO platform_portal_edge_credentials
+         (request_id, edge_channel_ref, edge_credential_ref,
+          edge_material_digest, ordinal)
+       VALUES (?, 'node-a', ?, 'sha256:x', 0)`)
+      .bind(`req-${suffix}`, `cred-${suffix}`)] : []),
+  ];
+  await db.batch([
+    db.prepare(`INSERT INTO platform_accounts(id, owner_ref, status, created_at,
+        updated_at, metadata_json)
+      VALUES ('user-1', 'user-1', 'active', ?, ?, '{}')`).bind(at, at),
+    // Credential exists but the issuance request is not issued, so
+    // the #1153 resolution cannot resolve it: a real binding fault
+    // on an otherwise active link.
+    ...seed("unresolved", { requestStatus: "planned" }),
+    // No credential rows at all.
+    ...seed("nocred", { withCredential: false }),
+    ...seed("disabled", { linkStatus: "disabled" }),
+    ...seed("expired", { validUntil: "2026-12-10T00:00:00.000Z" }),
+  ]);
+  for (const [suffix, failingKey] of [
+    ["unresolved", "credential_binding"],
+    ["nocred", "credential_binding"],
+    ["disabled", "link_status"],
+    ["expired", "link_status"],
+  ]) {
+    const res = await call(
+      `/api/admin/subscription-links/link-${suffix}/collection-self-test`);
+    assert.equal(res.status, 200, `${suffix} ${JSON.stringify(res.body)}`);
+    assert.equal(res.body.selfTest.overall, "problem", suffix);
+    const check = res.body.selfTest.checks.find((c) => c.key === failingKey);
+    assert.equal(check.status, "fail", `${suffix} ${JSON.stringify(check)}`);
+    assert.ok(!JSON.stringify(res.body).includes(`cred-${suffix}`), suffix);
+  }
+  const expired = await call(
+    "/api/admin/subscription-links/link-expired/collection-self-test");
+  assert.equal(expired.body.selfTest.linkStatus, "expired");
+});
+
+test("collection self-test auth: plain Admin read, unauthenticated denied", async (t) => {
+  const { db, env, call, callAs, actor } = await setup(t);
+  const minted = await call("/api/admin/subscription-links", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      label: "auth", durationDays: 30, trafficGb: 50, nodeId: "physical-a",
+    }),
+  });
+  assert.equal(minted.status, 201, JSON.stringify(minted.body));
+  const path =
+    `/api/admin/subscription-links/${minted.body.item.id}/collection-self-test`;
+  // Read-only diagnosis at list level: a plain admin without the
+  // giftcard.write grant and with stale MFA can still self-test
+  // (the write gate applies to mint/disable/enable, not this read).
+  await db.prepare(
+    `INSERT INTO platform_accounts(id, owner_ref, status, created_at,
+        updated_at, metadata_json)
+     VALUES ('plain-1', 'plain-1', 'active', ?, ?, '{}')`)
+    .bind(new Date(NOW).toISOString(), new Date(NOW).toISOString()).run();
+  const plain = await callAs({
+    ...actor, accountRef: "plain-1", scopes: [], supportRole: "admin",
+    authTime: Math.floor(NOW / 1000) - 3600,
+  }, path);
+  assert.equal(plain.status, 200, JSON.stringify(plain.body));
+  assert.equal(plain.body.selfTest.overall, "waiting");
+  // No admin session at all: denied before any diagnosis runs.
+  const denied = await handleAdminBackend(
+    new Request(`https://admin.test${path}`), env, {
+      now: NOW,
+      sessionValidator: async () => ({
+        response: new Response(JSON.stringify({ error: "unauthorized" }),
+          { status: 401, headers: { "content-type": "application/json" } }),
+      }),
+    });
+  assert.equal(denied.status, 401);
+});

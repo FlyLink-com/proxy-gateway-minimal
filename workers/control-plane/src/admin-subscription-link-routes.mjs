@@ -33,6 +33,8 @@ import { cycleUsageFromRollup, usageCycleForBinding } from
 import {
   GIFTCARD_WRITE, hasGiftcardCapability, resolveGiftcardCapabilities,
 } from "./giftcard-capabilities.mjs";
+import { resolveMeteringBinding } from
+  "./commerce/subscription-metering-isolated.mjs";
 
 const ROOT = "/api/admin/subscription-links";
 const DAY_MS = 86_400_000;
@@ -306,6 +308,7 @@ function projectLink(row, nowMs, usage) {
 // rollups via usageByEntitlement (current-cycle, runtime口径).
 const LINK_SELECT = `
   SELECT l.id AS link_id, l.status AS link_status, l.created_at,
+         q.id AS request_id, q.status AS request_status,
          q.purpose, q.requested_by_ref, q.account_id, q.node_id,
          ca.id AS creator_account_id, ca.owner_ref AS creator_owner_ref,
          ca.metadata_json AS creator_metadata_json,
@@ -662,6 +665,189 @@ async function enableLink(request, env, options, actor, linkId) {
   });
 }
 
+// Collection self-test (采集自测), read-only diagnosis for one link:
+// can owned-node metering samples for this link be collected, and
+// have any landed yet? It never writes, never fabricates a sample,
+// and never treats a subscription pull (refreshCount) as collection.
+// Binding resolvability is judged by resolveMeteringBinding, the
+// exact #1153 logic the collector forwarding path uses, applied to
+// each credential row minted for this link (portal edge credentials,
+// then the access request's primary credential, then rollup rows).
+// Credential refs/channels stay server-side; only counts leave.
+// A freshly minted link has no sample and its credentials need
+// ~0-70s to sync to owned nodes, so "no sample yet" on an otherwise
+// resolvable active link is waiting, not a failure. Third-party node
+// traffic is never metered, so no sample can also simply mean the
+// link was only used on third-party nodes (or not used yet).
+// Collector unresolved counters live in BWH-local state with no
+// read-only Worker channel, so that check honestly reports unknown
+// instead of inventing a number.
+const SELF_TEST_SYNC_WAIT_MS = 2 * 60 * 1000;
+async function collectionSelfTest(env, options, linkId) {
+  const db = env.CONTROL_DB;
+  const row = await first(db, `${LINK_SELECT} WHERE l.id = ?`, linkId);
+  if (!row) return bareError(404, "not_found");
+  const nowMs = Date.parse(nowIso(options));
+  const usage = await usageByEntitlement(db, [row], nowMs);
+  const entry = usage.get(row.entitlement_id);
+  const item = projectLink(row, nowMs, entry);
+  const collected = entry?.collected ?? false;
+  const lastCollectedAt = entry?.lastCollectedAt ?? null;
+  const ageMs = nowMs - Date.parse(row.created_at);
+  const fresh = Number.isFinite(ageMs) && ageMs < SELF_TEST_SYNC_WAIT_MS;
+  const checks = [];
+  const add = (key, status, label, detail) =>
+    checks.push({ key, status, label, detail });
+
+  if (item.status === "active") {
+    add("link_status", "pass", "链接状态",
+      "链接存在且当前有效，在有效期内。");
+  } else if (item.status === "pending") {
+    add("link_status", "warn", "链接状态",
+      "链接尚未生效（未到生效时间），生效前不会采集。");
+  } else if (item.status === "expired") {
+    add("link_status", "fail", "链接状态",
+      "链接已过期，过期后不会再采集新样本。");
+  } else {
+    add("link_status", "fail", "链接状态",
+      "链接已停用（链接、租户或订阅文件有一层被停用），停用后不会再采集新样本。");
+  }
+
+  const validFromMs = Date.parse(row.valid_from);
+  const validUntilMs = Date.parse(row.valid_until);
+  if (row.entitlement_status !== "active") {
+    add("entitlement", "fail", "权益状态",
+      "权益不是有效状态，采集绑定要求权益有效，样本会被拒绝。");
+  } else if (validUntilMs <= nowMs) {
+    add("entitlement", "fail", "权益状态", "权益已到期，样本会被拒绝。");
+  } else if (validFromMs > nowMs) {
+    add("entitlement", "warn", "权益状态", "权益尚未生效，生效前不会采集。");
+  } else {
+    add("entitlement", "pass", "权益状态", "权益有效且在有效期内。");
+  }
+
+  // Candidate credentials for this link, deduplicated. Refs are
+  // internal only; the response carries counts, never the refs.
+  const candidates = new Map();
+  const addCandidate = (channel, ref) => {
+    if (typeof channel === "string" && channel
+        && typeof ref === "string" && ref) {
+      candidates.set(`${channel}\0${ref}`, { channel, ref });
+    }
+  };
+  for (const cred of await all(db,
+    `SELECT edge_channel_ref AS channel, edge_credential_ref AS ref
+       FROM platform_portal_edge_credentials WHERE request_id = ?`,
+    row.request_id).catch(() => [])) {
+    addCandidate(cred.channel, cred.ref);
+  }
+  const access = await first(db,
+    `SELECT edge_channel_ref AS channel, edge_credential_ref AS ref
+       FROM platform_portal_access_requests WHERE id = ?`,
+    row.request_id).catch(() => null);
+  if (access) addCandidate(access.channel, access.ref);
+  for (const rollup of await all(db,
+    `SELECT channel_ref AS channel, edge_credential_ref AS ref
+       FROM platform_usage_rollups WHERE request_id = ?`,
+    row.request_id).catch(() => [])) {
+    addCandidate(rollup.channel, rollup.ref);
+  }
+  // Same gateMode derivation the metering write path resolves from
+  // the deployment mode; read-only here, no write gate is entered.
+  const gateMode = env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
+    ? "production" : "synthetic";
+  let resolvable = 0;
+  for (const { channel, ref } of candidates.values()) {
+    const resolved = await resolveMeteringBinding(db, {
+      channelRef: channel, edgeCredentialRef: ref, gateMode,
+    }).catch(() => null);
+    if (resolved && resolved.requestId === row.request_id
+        && resolved.entitlementId === row.entitlement_id
+        && resolved.accountId === row.account_id) {
+      resolvable += 1;
+    }
+  }
+  if (resolvable > 0) {
+    add("credential_binding", "pass", "凭据绑定",
+      `共 ${candidates.size} 个节点凭据，其中 ${resolvable} 个可被采集解析到这条链接，`
+      + "自有节点流量上报时能落到这条链接上。");
+  } else if (collected) {
+    // A landed sample proves collection worked even if no portal
+    // credential row remains resolvable now (legacy vehicles).
+    add("credential_binding", "pass", "凭据绑定",
+      "已有采集样本落到这条链接，证明绑定曾经可解析并完成采集。");
+  } else if (candidates.size === 0) {
+    add("credential_binding", "fail", "凭据绑定",
+      "找不到这条链接的节点凭据绑定，自有节点流量上报时无法解析到这条链接，"
+      + "用量会一直采不到。");
+  } else {
+    add("credential_binding", "fail", "凭据绑定",
+      `共 ${candidates.size} 个节点凭据，没有一个能被采集解析到这条链接`
+      + "（链接停用、权益失效或绑定缺失都会这样），自有节点流量上报会被拒绝。");
+  }
+
+  if (collected) {
+    add("credential_sync", "pass", "凭据同步",
+      "已有样本，说明凭据已同步到自有节点并产生过可计量流量。");
+  } else if (fresh && item.status === "active") {
+    add("credential_sync", "warn", "凭据同步",
+      "刚生成不久：凭据同步到自有节点约需 0–70 秒，等待同步属正常，"
+      + "自测无法直接确认每个节点都已收到凭据。");
+  } else {
+    add("credential_sync", "unknown", "凭据同步",
+      "没有只读通道能直接确认每个自有节点是否已收到凭据，"
+      + "以是否出现采集样本为准。");
+  }
+
+  if (collected) {
+    add("collection_sample", "pass", "采集样本",
+      lastCollectedAt
+        ? `已有自有节点计量样本，最近一次采集时间 ${lastCollectedAt}。`
+        : "已有自有节点计量样本。");
+  } else if (item.status !== "active") {
+    add("collection_sample", "warn", "采集样本",
+      "尚无自有节点样本；链接当前非有效状态，不会再产生新样本。");
+  } else if (fresh) {
+    add("collection_sample", "warn", "采集样本",
+      "尚无样本属正常：刚生成的链接还没有流量，"
+      + "用自有节点产生流量后，下一采集周期应出现样本。自测不能凭空产生样本。");
+  } else {
+    add("collection_sample", "warn", "采集样本",
+      "尚无自有节点样本：可能还没用自有节点产生流量，"
+      + "或只用了三方节点（三方流量不计量）。绑定可解析时，"
+      + "用自有节点产生流量后下一采集周期应出现；未采集不等于链接失效。");
+  }
+
+  add("collector_status", "unknown", "采集器状态",
+    "无数据：采集器 unresolved 计数在采集端本地状态里，"
+    + "Worker 没有只读通道，本次自测看不到，不影响上面逐项结论。");
+
+  const overall = checks.some((check) => check.status === "fail")
+    ? "problem"
+    : checks.some((check) => check.status === "warn") ? "waiting" : "ok";
+  const summary = overall === "ok"
+    ? "采集正常：绑定可解析且已有自有节点样本。"
+    : overall === "waiting"
+      ? "等待中：绑定可解析，尚无样本或刚生成等待同步，属正常等待，"
+        + "用自有节点产生流量后再测。"
+      : "异常：有检查项不通过，按上面失败项处理；"
+        + "自测只诊断，不会伪造样本或改用量。";
+  return jsonResponse(200, {
+    selfTest: {
+      linkId: row.link_id,
+      checkedAt: new Date(nowMs).toISOString(),
+      linkStatus: item.status,
+      overall,
+      summary,
+      usageCollected: collected,
+      usageLastCollectedAt: lastCollectedAt,
+      credentialCount: candidates.size,
+      resolvableCredentialCount: resolvable,
+      checks,
+    },
+  });
+}
+
 // Returns a Response for /api/admin/subscription-links paths, or null.
 // The caller has already authenticated the admin session.
 export async function handleAdminSubscriptionLinks(request, env, options, actor) {
@@ -682,6 +868,21 @@ export async function handleAdminSubscriptionLinks(request, env, options, actor)
     }
     if (pathname === ROOT && request.method === "POST") {
       return await createLink(request, env, options, actor);
+    }
+    // Read-only collection self-test for any listed link (not only
+    // admin-generated): same plain Admin session as the list read,
+    // no giftcard.write / fresh-MFA write gate, zero writes.
+    const selfTestMatch = new RegExp(
+      `^${ROOT}/([^/]+)/collection-self-test$`).exec(pathname);
+    if (selfTestMatch) {
+      if (request.method !== "GET") return bareError(405, "method_not_allowed");
+      let linkId;
+      try { linkId = decodeURIComponent(selfTestMatch[1]); }
+      catch { return bareError(404, "not_found"); }
+      if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(linkId)) {
+        return bareError(404, "not_found");
+      }
+      return await collectionSelfTest(env, options, linkId);
     }
     const actionMatch = new RegExp(`^${ROOT}/([^/]+)/(disable|enable)$`).exec(pathname);
     if (actionMatch) {

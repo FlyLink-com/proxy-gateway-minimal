@@ -492,7 +492,9 @@ async function meteringScopeAuthorized(db, {
 // Only active link + issued request + active entitlement rows
 // resolve; anything else stays metering_scope_denied and is
 // counted collector-side instead of silently dropped.
-async function resolveMeteringBinding(db, {
+// Exported for the Admin collection self-test, which must judge
+// resolvability by this exact logic instead of a copied variant.
+export async function resolveMeteringBinding(db, {
   channelRef, edgeCredentialRef, gateMode,
 }) {
   const joins = `
