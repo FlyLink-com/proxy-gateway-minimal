@@ -118,7 +118,10 @@ test("portal generate mints once, reveal returns same, list carries current URL"
   const profileText = await profile.text();
   assert.ok(profileText.includes(
     "http://127.0.0.1:18787/sub/a/" + secret + "/provider.yaml"));
-  assert.ok(!profileText.includes("sub.flinkvpn.com"));
+  const profileUrls = profileText.match(/https?:\/\/[^\s"']+/g) ?? [];
+  assert.ok(profileUrls.length > 0);
+  assert.ok(profileUrls.every(
+    (candidate) => new URL(candidate).hostname !== "sub.flinkvpn.com"));
 
   const revealed = await handleRevealSubscriptionLink(
     post("/v1/me/subscription/reveal", { requestRef: "req1" }),
