@@ -228,6 +228,10 @@ test("register + issue: ES256 Grant shape, TTL, projection hash, audit clean", a
   assert.equal(parsed.endpoint, "203.0.113.7");
   assert.match(parsed.engineConfig, /synthetic-node-pass/);
   assert.match(parsed.engineConfig, /MATCH,FlyLink/);
+  // Rule mode is load-bearing: global mode routes via the GLOBAL
+  // group (default DIRECT) and ignores MATCH, egressing direct.
+  assert.match(parsed.engineConfig, /^mode: rule$/m);
+  assert.doesNotMatch(parsed.engineConfig, /^mode: global$/m);
   const hash = Buffer.from(await crypto.subtle.digest("SHA-256", projection))
     .toString("hex");
   assert.equal(claims.config_hash, hash);

@@ -91,6 +91,10 @@ async function distributionRoute(db, planId) {
 // engine config is a single-proxy Mihomo document rendered by the
 // same Clash generator as subscriptions; TUN is helper-owned
 // (auto-route false), matching the helper session contract.
+// Mode must be "rule": in "global" mode Mihomo routes via the
+// GLOBAL group (default DIRECT) and ignores the MATCH rule, so
+// traffic silently egresses direct despite a connected TUN
+// (lucky true-machine finding, 2026-12-20).
 export function projectionBytesForServer(server, mode) {
   const endpoint = String(server.host || server.server || "").trim();
   if (!endpoint) return null;
@@ -101,7 +105,7 @@ export function projectionBytesForServer(server, mode) {
     "  enable: true",
     "  device: FlyLinkTun",
     "  auto-route: false",
-    "mode: global",
+    "mode: rule",
     proxies.trimEnd(),
     "proxy-groups:",
     "  - name: FlyLink",
