@@ -323,3 +323,55 @@ test("epoch bump is reflected in next Grant; grant-keys publishes rotation + bla
   assert.deepEqual(keys.blacklisted_key_ids, ["grant-key-bad"]);
   assert.ok(!JSON.stringify(keys).includes('"d"'));
 });
+
+test("idempotent replay refuses when rebuilt projection differs (P1)", async (t) => {
+  const { env, options } = await makeEnv(t);
+  let builds = 0;
+  options.projectionBuilder = async () => {
+    builds++;
+    // Non-deterministic builder: second build differs (rotated
+    // credential / time field). Replay must not return a Grant
+    // whose config_hash binds different bytes than the projection.
+    return PROJECTION.replace("203.0.113.7", `203.0.113.${builds}`);
+  };
+  const { res, device } = await register(env, options);
+  const { device_id } = await res.json();
+  const first = await applyGrant(env, options, device, device_id);
+  assert.equal(first.res.status, 200);
+  const replay = await applyGrant(env, options, device, device_id, {
+    challengeId: first.challenge.challengeId,
+    sessionId: first.challenge.sessionId, nonce: first.challenge.nonce,
+    idempotencyKey: first.idem,
+  });
+  assert.equal(replay.res.status, 503);
+  assert.equal((await replay.res.json()).error.code, "GRANT_CONFIG_UNAVAILABLE");
+});
+
+test("idempotent replay after key rotation re-signs with original kid", async (t) => {
+  const { env, options } = await makeEnv(t);
+  const { res, device } = await register(env, options);
+  const { device_id } = await res.json();
+  const first = await applyGrant(env, options, device, device_id);
+  assert.equal(first.res.status, 200);
+  // Rotate: grant-key-2 active (newer not_before), grant-key-1 retired.
+  env.DESKTOP_GRANT_SIGNING_KEYS_JSON = JSON.stringify([
+    { key_id: "grant-key-1", private_jwk: issuerKey.priv,
+      not_before: 0, not_after: 4102444800, status: "retired" },
+    { key_id: "grant-key-2", private_jwk: issuerKey2.priv,
+      not_before: 1, not_after: 4102444800, status: "active" },
+  ]);
+  const replay = await applyGrant(env, options, device, device_id, {
+    challengeId: first.challenge.challengeId,
+    sessionId: first.challenge.sessionId, nonce: first.challenge.nonce,
+    idempotencyKey: first.idem,
+  });
+  assert.equal(replay.res.status, 200);
+  const body = await replay.res.json();
+  const [h, p] = body.grant.split(".");
+  assert.equal(decodePart(h).kid, "grant-key-1");
+  assert.equal(decodePart(p).key_id, "grant-key-1");
+  const projection = Buffer.from(body.config_projection, "base64url");
+  const hash = Buffer.from(await crypto.subtle.digest("SHA-256", projection))
+    .toString("hex");
+  assert.equal(decodePart(p).config_hash, hash);
+});

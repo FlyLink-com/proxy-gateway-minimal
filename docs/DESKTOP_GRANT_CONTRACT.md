@@ -2,15 +2,15 @@
 
 Yi 拍板 10 项全按推荐。后端隔离签发（M1）实现于 proxy-gateway-minimal
 `workers/control-plane/src/desktop-grant-routes.mjs` + migration 0033，
-Draft PR，未合并、未部署、不接生产流量。客户端 PR #13 / helper PR #14
-的 CONTRACT-ALIGN 标注以本文件为准收敛。
+Draft PR，未合并、未部署、不接生产流量。客户端/helper 整合 PR
+以本文件为准（audience 单认、challenge 过期字段 `expires_at_ms`）。
 
 ## 定版值（单一值，不再双认）
 
 | 项 | 定版 |
 |---|---|
 | issuer | `flylink-desktop-grant` |
-| audience | `windows`（helper 双认 `windows-service` 待其收敛删除） |
+| audience | `windows`（单一值；helper 已删 `windows-service` 双认） |
 | Grant 载体 | JWS compact，header `{alg:"ES256", typ:"FLGRANT", kid:<key_id>}`，低 s |
 | payload | 21 字段，与 helper GRANT_FIELDS 逐字一致（见下） |
 | TTL | 300 秒（issued_at = not_before，expires_at = +300） |
@@ -30,8 +30,11 @@ device_revocation_epoch、key_id。
 
 ## 接口
 
-全部要求 Cognito Bearer（portal 池，账号由 identity binding 解析，
-不取请求体）。隔离开关：`DESKTOP_GRANT_MODE=isolated` 且注入
+注册/解绑/签发要求 Cognito Bearer（portal 池，账号由 identity
+binding 解析，不取请求体）。`grant-keys` 例外为公开接口：只发布
+公钥半边与黑名单 id、无任何秘密，helper 以固定 origin HTTPS
+直连拉取并钉扎（不经客户端转发，客户端不把 access token 交给
+helper）。隔离开关：`DESKTOP_GRANT_MODE=isolated` 且注入
 `DESKTOP_GRANT_SIGNING_KEYS_JSON`（secret，含私钥 JWK）才工作，
 否则一律 503 `GRANT_SERVICE_UNAVAILABLE`、零写入。
 
@@ -65,7 +68,12 @@ issued_at_ms。
 grant_id}`。投影为 JSON v1（helper 形状：version/endpoint/dns/tun/
 killSwitch/allowLan/engineConfig），随签发生成、不存储、不进日志。
 Challenge 原子 CAS：并发同 Challenge 至多一张；同幂等键+同语义
-重签同一 claims（同 grant_id，TTL 内）；同键异语义 409
+重签同一 claims（同 grant_id，TTL 内），但仅当重建投影字节哈希
+仍等于 claims.config_hash 且原签发钥仍可发布（轮换后以原 kid
+重签，header kid 与 claims.key_id 一致）；投影已变（凭据轮换/
+时间字段等非确定性生成）拒绝 503 `GRANT_CONFIG_UNAVAILABLE`，
+客户端以新 Challenge+新幂等键重试，绝不返回 helper 必拒的
+Grant+投影组合。同键异语义 409
 `IDEMPOTENCY_CONFLICT`；已消费 Challenge 新键 409 `CHALLENGE_REPLAY`；
 过期重放 410 `GRANT_EXPIRED`。
 拒绝：`GRANT_REQUEST_INVALID` 400、`DEVICE_NOT_REGISTERED` 403、
@@ -73,7 +81,7 @@ Challenge 原子 CAS：并发同 Challenge 至多一张；同幂等键+同语义
 `ENTITLEMENT_EXPIRED` / `TRAFFIC_EXHAUSTED` / `ACCOUNT_DISABLED` 403、
 `GRANT_CONFIG_UNAVAILABLE` 503（无投影生成器时拒绝，不编造配置）。
 
-### GET /api/desktop/grant-keys
+### GET /api/desktop/grant-keys（公开，无 Bearer）
 200：`{issuer, audience, keys:[{key_id,kty,crv,x,y,not_before,
 not_after,status}], blacklisted_key_ids:[...]}`。双钥轮换：active
 新钥签发、retired 旧钥过渡期可验、blacklisted 不发布公钥只列 id。

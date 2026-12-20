@@ -17,8 +17,8 @@
 // Contract (finalised here, mirrored in
 // workspace/flylink-desktop-formal-20261219/be-grant-01-contract-v1.md):
 //   issuer   = "flylink-desktop-grant"   (single pinned value)
-//   audience = "windows"                 (single value; the helper
-//              dual-accepts "windows-service" until it converges)
+//   audience = "windows"                 (single value; helper
+//              rejects every other spelling)
 //   Grant    = JWS compact, header {alg:"ES256",typ:"FLGRANT",kid},
 //              21-claim payload identical to helper GRANT_FIELDS,
 //              TTL 300s, low-s signature.
@@ -35,9 +35,14 @@
 // Validation happens before the claim so a refused application
 // does not burn the Challenge; concurrent claims race on INSERT
 // and exactly one wins. Same idempotency key + same request
-// digest re-signs the identical claims (same grant_id); same key
-// with different semantics is an idempotency conflict; a consumed
-// Challenge under a new key is a replay. Both are audited.
+// digest re-signs the identical claims (same grant_id) ONLY if the
+// rebuilt projection still hashes to claims.config_hash and the
+// original signing key is still publishable; a non-deterministic
+// projection (credential rotation / time fields) refuses with
+// GRANT_CONFIG_UNAVAILABLE so the client retries with a fresh
+// Challenge instead of receiving a Grant the helper must reject.
+// Same key with different semantics is an idempotency conflict; a
+// consumed Challenge under a new key is a replay. Both are audited.
 //
 // Audit rows carry account/device/event/result category only —
 // Grant text, projection and credentials never land in audit,
@@ -440,6 +445,27 @@ async function buildProjection(env, options, { accountId, nodeId, mode, entitlem
   return enc.encode(text);
 }
 
+// Idempotent replay response: re-sign the stored claims with the
+// ORIGINAL key (header kid must equal claims.key_id even after
+// rotation) and only when the rebuilt projection is byte-identical
+// to the one the claims bind. Returns { grant } or { code, status }.
+async function replayGrant(keys, row, projection, nowMs) {
+  if (nowMs >= Number(row.expires_at_ms)) {
+    return { status: 410, code: "GRANT_EXPIRED" };
+  }
+  let claims;
+  try { claims = JSON.parse(row.claims_json); }
+  catch { return { status: 503, code: "GRANT_SERVICE_UNAVAILABLE" }; }
+  if (await sha256Hex(projection) !== claims.config_hash) {
+    return { status: 503, code: "GRANT_CONFIG_UNAVAILABLE" };
+  }
+  const key = keys.find((k) => k.key_id === claims.key_id
+    && k.status !== "blacklisted"
+    && k.not_before <= claims.issued_at && claims.issued_at < k.not_after);
+  if (!key) return { status: 503, code: "GRANT_SERVICE_UNAVAILABLE" };
+  return { grant: await signGrant(key, claims) };
+}
+
 // --- POST /api/desktop/grants ---
 export async function handleDesktopGrantIssue(request, env, options) {
   if (request.method !== "POST") return jsonError(405, "method_not_allowed", "method not allowed");
@@ -522,16 +548,17 @@ export async function handleDesktopGrantIssue(request, env, options) {
       if (existing.idempotency_key === idempotencyKey
           && existing.request_digest === requestDigest
           && existing.account_id === accountId) {
-        if (nowMs >= Number(existing.expires_at_ms)) {
-          return refuse(410, "GRANT_EXPIRED", "grant has expired", body.device_id);
+        const replay = await replayGrant(keys, existing, projection, nowMs);
+        if (!replay.grant) {
+          return refuse(replay.status, replay.code,
+            "idempotent replay cannot reproduce the issued grant",
+            body.device_id);
         }
-        const claims = JSON.parse(existing.claims_json);
-        const grant = await signGrant(signingKey, claims);
         await audit(db, { accountId, deviceId: body.device_id,
           event: "grant_issue", code: "OK_IDEMPOTENT_REPLAY",
           grantId: existing.grant_id, at: nowMs });
         return jsonResponse(200, {
-          grant,
+          grant: replay.grant,
           config_projection: b64url(projection),
           expires_at_ms: Number(existing.expires_at_ms),
           grant_id: existing.grant_id,
@@ -585,10 +612,16 @@ export async function handleDesktopGrantIssue(request, env, options) {
         "SELECT * FROM platform_desktop_grant_challenges WHERE challenge_id = ?",
       ).bind(body.challenge_id).first();
       if (raced && raced.idempotency_key === idempotencyKey
-          && raced.request_digest === requestDigest) {
-        const grant = await signGrant(signingKey, JSON.parse(raced.claims_json));
+          && raced.request_digest === requestDigest
+          && raced.account_id === accountId) {
+        const replay = await replayGrant(keys, raced, projection, nowMs);
+        if (!replay.grant) {
+          return refuse(replay.status, replay.code,
+            "idempotent replay cannot reproduce the issued grant",
+            body.device_id);
+        }
         return jsonResponse(200, {
-          grant, config_projection: b64url(projection),
+          grant: replay.grant, config_projection: b64url(projection),
           expires_at_ms: Number(raced.expires_at_ms), grant_id: raced.grant_id,
         });
       }
