@@ -26,6 +26,7 @@
 // degrading to owned-only after cutover.
 
 import { createHash } from "node:crypto";
+import { configuredPublicOrigin } from "./subscription-public-base.mjs";
 import {
   generateClashProviderSubscription,
   generateClashProxyProvider,
@@ -496,14 +497,11 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
       return yamlResponse(generateClashProxyProvider(scoped, { lifecycle }), tenant, usage);
     }
     if (kind === "profile") {
-      let origin = new URL(request.url).origin;
-      try {
-        const configured = new URL(String(env.SUBSCRIPTION_PUBLIC_BASE_URL || "").trim());
-        if (configured.protocol === "https:" && !configured.username
-            && configured.pathname === "/" && !configured.search && !configured.hash) {
-          origin = configured.origin;
-        }
-      } catch { /* keep request origin */ }
+      // Configured public origin wins (https anywhere; http
+      // loopback only in desktop isolated mode); otherwise the
+      // request origin, as before.
+      const origin = configuredPublicOrigin(env)
+        ?? new URL(request.url).origin;
       const providerUrl = `${origin}/sub/a/${encodeURIComponent(rawArtifact)}/provider.yaml`;
       return yamlResponse(
         generateClashProviderSubscription(scoped, { providerUrl, lifecycle }), tenant, usage);

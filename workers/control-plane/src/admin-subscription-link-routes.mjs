@@ -20,6 +20,7 @@ import {
   fail, first, jsonResponse, nowIso, readJsonBody,
 } from "./admin-backend-shared.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
+import { publicBaseUrl } from "./subscription-public-base.mjs";
 import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import { classifyAuthorityBatchFailure } from "./writer-authority.mjs";
 import { createPortalTotpSecretProtector } from
@@ -65,16 +66,6 @@ function randomSecret() {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-function publicBaseUrl(env) {
-  try {
-    const configured = new URL(String(env?.SUBSCRIPTION_PUBLIC_BASE_URL || "").trim());
-    if (configured.protocol === "https:" && !configured.username
-        && configured.pathname === "/" && !configured.search && !configured.hash) {
-      return configured.origin;
-    }
-  } catch { /* fall through to the production public origin */ }
-  return "https://sub.flinkvpn.com";
-}
 
 async function writeGate(env) {
   let gate;
