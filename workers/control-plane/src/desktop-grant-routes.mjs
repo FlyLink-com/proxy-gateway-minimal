@@ -50,6 +50,7 @@
 
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { resolveEntitledNodeProjection } from "./desktop-grant-node-projection.mjs";
+import { handleDesktopIsoLogin } from "./desktop-iso-auth.mjs";
 
 export const GRANT_ISSUER = "flylink-desktop-grant";
 export const GRANT_AUDIENCE = "windows";
@@ -649,7 +650,8 @@ export function isDesktopGrantPath(pathname) {
   return pathname === "/api/desktop/devices/register"
     || pathname === "/api/desktop/devices/unregister"
     || pathname === "/api/desktop/grants"
-    || pathname === "/api/desktop/grant-keys";
+    || pathname === "/api/desktop/grant-keys"
+    || pathname === "/api/desktop/iso-login";
 }
 export async function handleDesktopGrant(request, env, options) {
   const { pathname } = new URL(request.url);
@@ -664,6 +666,9 @@ export async function handleDesktopGrant(request, env, options) {
   }
   if (pathname === "/api/desktop/grant-keys") {
     return handleDesktopGrantKeys(request, env);
+  }
+  if (pathname === "/api/desktop/iso-login") {
+    return handleDesktopIsoLogin(request, env, options);
   }
   return jsonError(404, "not_found", "not found");
 }

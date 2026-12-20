@@ -16,6 +16,7 @@
 // fabricating an empty result.
 
 import { verifyCognitoAccessToken } from "./cognito-verifier.mjs";
+import { verifyIsoBearer } from "./desktop-iso-auth.mjs";
 import { AccountRepository } from "./repositories/account-repository.mjs";
 import { IdentityBindingRepository } from "./repositories/identity-binding-repository.mjs";
 import { projectOfferRow as projectCatalogOfferRow } from "./write-response-projection.mjs";
@@ -42,6 +43,35 @@ function jsonError(status, code, message) {
 export async function authenticatePortalAccount(request, env, options) {
   if (!env || !env.CONTROL_DB) {
     return { response: jsonError(503, "source_unavailable", "control database binding is not configured") };
+  }
+  // Isolated-only test login (Yi 2026-12-20): inert unless
+  // DESKTOP_GRANT_MODE=isolated with iso bindings present
+  // (verifyIsoBearer fails closed otherwise, production path
+  // below is unchanged). A valid iso token resolves straight to
+  // the configured isolated-database account; no Cognito call,
+  // no identity binding read or written.
+  const iso = await verifyIsoBearer(
+    request, env,
+    Number.isSafeInteger(options?.nowMs) ? options.nowMs : Date.now());
+  if (iso) {
+    let isoAccount;
+    try {
+      isoAccount = await new AccountRepository(env.CONTROL_DB)
+        .findById(iso.accountId);
+    } catch {
+      return { response: jsonError(503, "source_unavailable", "account source is unavailable") };
+    }
+    if (!isoAccount) {
+      return { response: jsonError(403, "identity_not_bound", "identity is not bound to an account") };
+    }
+    if (isoAccount.status !== "active") {
+      return { response: jsonError(403, "account_not_active", "account is not active") };
+    }
+    return {
+      account: isoAccount,
+      actor: { subject: `iso:${iso.username}`, iso: true },
+      bindingId: null,
+    };
   }
   let actor;
   try {
