@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { generateKeyPairSync, webcrypto } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { createPortalTotpSecretProtector } from "../../../shared/domain/security/portal-totp-verifier.mjs";
 import { DatabaseSync } from "node:sqlite";
 import {
   configIntentHash, grantProofPayload, handleDesktopGrant,
@@ -16,12 +17,18 @@ import {
 
 globalThis.crypto ??= webcrypto;
 const NOW = Date.parse("2026-12-19T12:00:00Z");
-const PROJECTION = JSON.stringify({
-  version: 1, endpoint: "203.0.113.7", dns: ["1.1.1.1"],
-  tun: { name: "FlyLinkTun", mode: "engine", address4: "172.19.0.1/30", mtu: 1400 },
-  killSwitch: false, allowLan: true,
-  engineConfig: "tun:\n  enable: true\n  device: FlyLinkTun\n  auto-route: false\n",
+// Synthetic owned node material (isolated): node-1 is entitled via
+// the issued binding below; node-plus exists only in a higher
+// third-party tier, node-unknown nowhere.
+const PROXY_CONFIG = (password = "synthetic-node-pass") => JSON.stringify({
+  servers: [{
+    name: "node-1", id: "node-1", displayName: "Node 1",
+    host: "203.0.113.7", port: 443, protocol: "hysteria2",
+    type: "hysteria2", password, sni: "node-1.example.com",
+    status: "online", lifecycle: "active", channelPool: "stable",
+  }],
 });
+const TP_KEY = Buffer.alloc(32, 9).toString("base64");
 
 function ecKey() {
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -67,7 +74,41 @@ async function makeEnv(t, { mode = "isolated", maxDevices = 2,
       edge_credential_ref TEXT PRIMARY KEY, account_id TEXT NOT NULL,
       entitlement_id TEXT NOT NULL, total_bytes INTEGER NOT NULL DEFAULT 0);
     INSERT INTO platform_accounts VALUES ('acct','active'),('other','active');
+    CREATE TABLE platform_issuance_requests (
+      id TEXT PRIMARY KEY, account_id TEXT, entitlement_id TEXT, status TEXT);
+    CREATE TABLE platform_issued_subscription_links (
+      id TEXT PRIMARY KEY, request_id TEXT, tenant_ref TEXT, status TEXT,
+      created_at TEXT);
+    CREATE TABLE platform_third_party_sources (
+      id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE platform_third_party_source_tiers (
+      source_id TEXT, plan_id TEXT, PRIMARY KEY (source_id, plan_id));
+    CREATE TABLE platform_third_party_nodes (
+      id TEXT PRIMARY KEY, source_id TEXT, fingerprint TEXT,
+      display_name TEXT, country_code TEXT, region TEXT, protocol TEXT,
+      protected_config TEXT, last_seen_at TEXT, active INTEGER DEFAULT 1);
+    CREATE TABLE platform_subscription_distribution_routes (
+      plan_id TEXT PRIMARY KEY, mode TEXT, node_ids_json TEXT, updated_at TEXT);
+    INSERT INTO platform_issuance_requests VALUES ('req1','acct','ent1','issued');
+    INSERT INTO platform_issued_subscription_links
+      VALUES ('link1','req1','tenantref_x','active','2026-01-01T00:00:00.000Z');
   `);
+  const protector = createPortalTotpSecretProtector({ key: TP_KEY });
+  const tpConfig = (name) => protector.protect(JSON.stringify({
+    name, host: "198.51.100.9", port: 443, protocol: "hysteria2",
+    type: "hysteria2", password: "synthetic-tp-pass", sni: "tp.example.com",
+  }));
+  sqlite.exec(`
+    INSERT INTO platform_third_party_sources VALUES ('src-basic',1),('src-plus',1);
+    INSERT INTO platform_third_party_source_tiers VALUES
+      ('src-basic','monthly_basic'),('src-plus','monthly_plus');
+  `);
+  sqlite.prepare("INSERT INTO platform_third_party_nodes VALUES (?,?,?,?,?,?,?,?,?,1)")
+    .run("node-tp", "src-basic", "fp-basic", "TP Basic", "JP", "tokyo",
+      "hysteria2", tpConfig("node-tp"), "2026-12-19T00:00:00.000Z");
+  sqlite.prepare("INSERT INTO platform_third_party_nodes VALUES (?,?,?,?,?,?,?,?,?,1)")
+    .run("node-plus", "src-plus", "fp-plus", "TP Plus", "JP", "tokyo",
+      "hysteria2", tpConfig("node-plus"), "2026-12-19T00:00:00.000Z");
   const validUntil = entitlement === "expired"
     ? "2026-12-01T00:00:00.000Z" : "2027-12-19T00:00:00.000Z";
   sqlite.prepare(`INSERT INTO platform_entitlements VALUES
@@ -94,11 +135,12 @@ async function makeEnv(t, { mode = "isolated", maxDevices = 2,
     CONTROL_DB: db,
     DESKTOP_GRANT_MODE: mode,
     DESKTOP_GRANT_SIGNING_KEYS_JSON: keysJson(),
+    SUBSCRIPTION_PROXY_CONFIG_JSON: PROXY_CONFIG(),
+    THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: TP_KEY,
   };
   const options = {
     nowMs: NOW,
     authenticator: async () => ({ account: { id: "acct", status: "active" } }),
-    projectionBuilder: async () => PROJECTION,
   };
   return { env, options, sqlite, db };
 }
@@ -153,6 +195,10 @@ test("isolation gate: no mode flag fails closed with zero writes", async (t) => 
   assert.equal(res.status, 503);
   assert.equal(sqlite.prepare(
     "SELECT COUNT(*) n FROM platform_desktop_devices").get().n, 0);
+  assert.equal(sqlite.prepare(
+    "SELECT COUNT(*) n FROM platform_desktop_grant_challenges").get().n, 0);
+  assert.equal(sqlite.prepare(
+    "SELECT COUNT(*) n FROM platform_desktop_grant_audit").get().n, 0);
 });
 
 test("register + issue: ES256 Grant shape, TTL, projection hash, audit clean", async (t) => {
@@ -177,7 +223,11 @@ test("register + issue: ES256 Grant shape, TTL, projection hash, audit clean", a
   assert.equal(claims.device_id, device_id);
   assert.equal(claims.device_key_id, device_key_id);
   const projection = Buffer.from(issued.config_projection, "base64url");
-  assert.equal(projection.toString(), PROJECTION);
+  const parsed = JSON.parse(projection.toString());
+  assert.equal(parsed.version, 1);
+  assert.equal(parsed.endpoint, "203.0.113.7");
+  assert.match(parsed.engineConfig, /synthetic-node-pass/);
+  assert.match(parsed.engineConfig, /MATCH,FlyLink/);
   const hash = Buffer.from(await crypto.subtle.digest("SHA-256", projection))
     .toString("hex");
   assert.equal(claims.config_hash, hash);
@@ -195,6 +245,7 @@ test("register + issue: ES256 Grant shape, TTL, projection hash, audit clean", a
     "SELECT * FROM platform_desktop_grant_audit").all());
   assert.ok(!auditText.includes(issued.grant));
   assert.ok(!auditText.includes("203.0.113.7"));
+  assert.ok(!auditText.includes("synthetic-node-pass"));
 });
 
 test("device limit from max_devices; unregister frees slot and bumps epoch", async (t) => {
@@ -263,7 +314,7 @@ test("challenge CAS: idempotent replay same grant, new key replay, conflict (G-1
   const conflict = await applyGrant(env, options, device, device_id, {
     challengeId: first.challenge.challengeId,
     sessionId: first.challenge.sessionId, nonce: first.challenge.nonce,
-    nodeId: "node-2", idempotencyKey: first.idem,
+    mode: "other-mode", idempotencyKey: first.idem,
   });
   assert.equal(conflict.res.status, 409);
   assert.equal((await conflict.res.json()).error.code, "IDEMPOTENCY_CONFLICT");
@@ -326,18 +377,14 @@ test("epoch bump is reflected in next Grant; grant-keys publishes rotation + bla
 
 test("idempotent replay refuses when rebuilt projection differs (P1)", async (t) => {
   const { env, options } = await makeEnv(t);
-  let builds = 0;
-  options.projectionBuilder = async () => {
-    builds++;
-    // Non-deterministic builder: second build differs (rotated
-    // credential / time field). Replay must not return a Grant
-    // whose config_hash binds different bytes than the projection.
-    return PROJECTION.replace("203.0.113.7", `203.0.113.${builds}`);
-  };
   const { res, device } = await register(env, options);
   const { device_id } = await res.json();
   const first = await applyGrant(env, options, device, device_id);
   assert.equal(first.res.status, 200);
+  // Credential rotated between issuance and replay: rebuilt
+  // projection differs, replay must not return a Grant whose
+  // config_hash binds different bytes than the projection.
+  env.SUBSCRIPTION_PROXY_CONFIG_JSON = PROXY_CONFIG("rotated-pass");
   const replay = await applyGrant(env, options, device, device_id, {
     challengeId: first.challenge.challengeId,
     sessionId: first.challenge.sessionId, nonce: first.challenge.nonce,
@@ -374,4 +421,42 @@ test("idempotent replay after key rotation re-signs with original kid", async (t
   const hash = Buffer.from(await crypto.subtle.digest("SHA-256", projection))
     .toString("hex");
   assert.equal(decodePart(p).config_hash, hash);
+});
+
+test("node ownership: entitled third-party ok, unentitled and unknown refused, challenge not burned", async (t) => {
+  const { env, options, sqlite } = await makeEnv(t);
+  const { res, device } = await register(env, options);
+  const { device_id } = await res.json();
+  // Entitled third-party node (monthly_basic tier) issues.
+  const tp = await applyGrant(env, options, device, device_id, { nodeId: "node-tp" });
+  assert.equal(tp.res.status, 200, await tp.res.clone().text());
+  const tpBody = await tp.res.json();
+  const tpProjection = Buffer.from(tpBody.config_projection, "base64url");
+  assert.equal(JSON.parse(tpProjection.toString()).endpoint, "198.51.100.9");
+  const tpHash = Buffer.from(await crypto.subtle.digest("SHA-256", tpProjection))
+    .toString("hex");
+  assert.equal(decodePart(tpBody.grant.split(".")[1]).config_hash, tpHash);
+  // Node in a higher tier than the entitlement: refused.
+  const challengeId = crypto.randomUUID();
+  const sessionId = crypto.randomUUID();
+  const nonce = Buffer.alloc(32, 3).toString("base64url");
+  const denied = await applyGrant(env, options, device, device_id,
+    { nodeId: "node-plus", challengeId, sessionId, nonce });
+  assert.equal(denied.res.status, 403);
+  assert.equal((await denied.res.json()).error.code, "NODE_NOT_ENTITLED");
+  // Unknown node: same refusal, existence not leaked.
+  const unknown = await applyGrant(env, options, device, device_id,
+    { nodeId: "node-unknown" });
+  assert.equal(unknown.res.status, 403);
+  assert.equal((await unknown.res.json()).error.code, "NODE_NOT_ENTITLED");
+  // Refusal did not burn the Challenge: same challenge, entitled
+  // node, fresh idempotency key issues.
+  const retry = await applyGrant(env, options, device, device_id,
+    { nodeId: "node-1", challengeId, sessionId, nonce });
+  assert.equal(retry.res.status, 200, await retry.res.clone().text());
+  const auditText = JSON.stringify(sqlite.prepare(
+    "SELECT * FROM platform_desktop_grant_audit").all());
+  assert.ok(auditText.includes("NODE_NOT_ENTITLED"));
+  assert.ok(!auditText.includes("synthetic-tp-pass"));
+  assert.ok(!auditText.includes("198.51.100.9"));
 });

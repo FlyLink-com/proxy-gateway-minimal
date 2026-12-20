@@ -79,7 +79,12 @@ Grant+投影组合。同键异语义 409
 拒绝：`GRANT_REQUEST_INVALID` 400、`DEVICE_NOT_REGISTERED` 403、
 `DEVICE_PROOF_INVALID` 403、`CONFIG_HASH_MISMATCH` 400、
 `ENTITLEMENT_EXPIRED` / `TRAFFIC_EXHAUSTED` / `ACCOUNT_DISABLED` 403、
-`GRANT_CONFIG_UNAVAILABLE` 503（无投影生成器时拒绝，不编造配置）。
+`NODE_NOT_ENTITLED` 403（节点不存在或不在账号权益范围，统一拒绝
+不泄露存在性；拒绝不烧 Challenge）、`GRANT_CONFIG_UNAVAILABLE` 503
+（节点材料/密钥不可用时拒绝，不编造配置）。投影由服务端真实节点
+材料生成：自有节点取订阅渲染同一材料（per-order 用账号自己的
+edge 凭据材料解密），三方节点取权益档位+分发路由选中的加密
+配置；客户端模板/注入 builder 不能绕过归属校验。
 
 ### GET /api/desktop/grant-keys（公开，无 Bearer）
 200：`{issuer, audience, keys:[{key_id,kty,crv,x,y,not_before,
@@ -92,8 +97,8 @@ not_after,status}], blacklisted_key_ids:[...]}`。双钥轮换：active
 时间。Grant 原文、投影、凭据不进审计与日志。
 
 ## 未证 / 生产接入（M6，单独放行）
-- 投影由真实节点凭据生成（隔离版用注入 builder/模板，生产须接
-  订阅渲染的节点材料且不落盘）。
+- 投影已接真实节点材料路径（隔离模式合成材料验证）；生产开启
+  前须核对自有节点 bundle 收窄口径与客户端 node_id 命名一致。
 - Android 设备同池计数、entitlement_version 真源、连接中失效
   警告后断的服务端通知路径。
 - 生产钥托管（KMS/等价）、migration 0033 上生产 D1、模式开关与

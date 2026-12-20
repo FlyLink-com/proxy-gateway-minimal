@@ -49,6 +49,7 @@
 // logs or error bodies.
 
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
+import { resolveEntitledNodeProjection } from "./desktop-grant-node-projection.mjs";
 
 export const GRANT_ISSUER = "flylink-desktop-grant";
 export const GRANT_AUDIENCE = "windows";
@@ -425,25 +426,11 @@ export async function handleDesktopGrantKeys(request, env) {
   });
 }
 
-// Config projection builder: isolated slice takes an injected
-// builder (tests / synthetic node) or a JSON template env var with
-// a {{node_id}} placeholder. Production projection generation from
-// real node credentials is the M6接入 step and is NOT faked here:
-// without a builder the issuance refuses instead of inventing a
-// config.
-async function buildProjection(env, options, { accountId, nodeId, mode, entitlement }) {
-  if (options?.projectionBuilder) {
-    const out = await options.projectionBuilder(
-      { accountId, nodeId, mode, entitlement });
-    return typeof out === "string" ? enc.encode(out) : out;
-  }
-  const template = env.DESKTOP_GRANT_PROJECTION_TEMPLATE_JSON;
-  if (typeof template !== "string" || !template) return null;
-  const text = template.replaceAll("{{node_id}}", nodeId)
-    .replaceAll("{{mode}}", mode);
-  try { JSON.parse(text); } catch { return null; }
-  return enc.encode(text);
-}
+// Config projection: generated server-side from real node
+// material with ownership validation (desktop-grant-node-
+// projection.mjs). No client template and no injected builder can
+// bypass entitlement: unknown or unentitled nodes refuse with
+// NODE_NOT_ENTITLED before the Challenge is claimed.
 
 // Idempotent replay response: re-sign the stored claims with the
 // ORIGINAL key (header kid must equal claims.key_id even after
@@ -526,11 +513,18 @@ export async function handleDesktopGrantIssue(request, env, options) {
       return refuse(403, ent.code, "entitlement does not allow connection",
         body.device_id);
     }
-    const projection = await buildProjection(env, options, {
+    const resolved = await resolveEntitledNodeProjection(env, {
       accountId, nodeId: body.node_id, mode: body.mode,
       entitlement: ent.entitlement,
     });
-    if (!projection || projection.length === 0 || projection.length > 2 * 1024 * 1024) {
+    if (!resolved.projection) {
+      return refuse(resolved.status, resolved.code,
+        resolved.code === "NODE_NOT_ENTITLED"
+          ? "node is not in this account's entitlement"
+          : "config projection is unavailable", body.device_id);
+    }
+    const projection = resolved.projection;
+    if (projection.length === 0 || projection.length > 2 * 1024 * 1024) {
       return refuse(503, "GRANT_CONFIG_UNAVAILABLE",
         "config projection is unavailable", body.device_id);
     }
