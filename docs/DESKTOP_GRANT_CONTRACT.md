@@ -1,0 +1,93 @@
+# BE-GRANT-01 接口合同 v1（定版，2026-12-19）
+
+Yi 拍板 10 项全按推荐。后端隔离签发（M1）实现于 proxy-gateway-minimal
+`workers/control-plane/src/desktop-grant-routes.mjs` + migration 0033，
+Draft PR，未合并、未部署、不接生产流量。客户端 PR #13 / helper PR #14
+的 CONTRACT-ALIGN 标注以本文件为准收敛。
+
+## 定版值（单一值，不再双认）
+
+| 项 | 定版 |
+|---|---|
+| issuer | `flylink-desktop-grant` |
+| audience | `windows`（helper 双认 `windows-service` 待其收敛删除） |
+| Grant 载体 | JWS compact，header `{alg:"ES256", typ:"FLGRANT", kid:<key_id>}`，低 s |
+| payload | 21 字段，与 helper GRANT_FIELDS 逐字一致（见下） |
+| TTL | 300 秒（issued_at = not_before，expires_at = +300） |
+| device_key_id | `sha256("<x>.<y>")` 小写 hex（x/y 为设备公钥 base64url 坐标） |
+| 请求 config_hash | 意图哈希 `sha256("flylink-config-v1|<node_id>|<mode>")` |
+| Grant config_hash | `sha256(配置投影确切字节)`，helper 对暂存字节自算核对 |
+| config_version | `cfg-v1` |
+| entitlement_version | `1`（隔离版固定，生产接入时接权益版本源） |
+| 三 scope epoch | global/account/device，初值 1，禁用/解绑/换钥递增 |
+
+payload 21 字段：schema_version("1")、signature_format("jws-compact")、
+issuer、subject(account_id)、audience、grant_id、session_id、
+challenge_id、device_id、device_key_id、config_hash、config_version、
+entitlement_version、issued_at、not_before、expires_at、
+challenge_nonce、global_revocation_epoch、account_revocation_epoch、
+device_revocation_epoch、key_id。
+
+## 接口
+
+全部要求 Cognito Bearer（portal 池，账号由 identity binding 解析，
+不取请求体）。隔离开关：`DESKTOP_GRANT_MODE=isolated` 且注入
+`DESKTOP_GRANT_SIGNING_KEYS_JSON`（secret，含私钥 JWK）才工作，
+否则一律 503 `GRANT_SERVICE_UNAVAILABLE`、零写入。
+
+### POST /api/desktop/devices/register
+请求（与 PR #13 现形状一致）：`{platform:"windows",
+audience:"flylink-desktop", alg:"ES256", key_grade:"tpm"|"software",
+public_key:{kty:"EC",crv:"P-256",x,y}, client_nonce, issued_at_ms,
+proof_signature}`。证明为 9 字段 canonical（`k=v` 换行连接，字段序
+v/platform/audience/alg/key_grade/public_key_x/public_key_y/
+client_nonce/issued_at_ms）的 ES256 raw r‖s base64url 签名，
+issued_at_ms ±5 分钟窗。
+响应 200：`{device_id, device_key_id}`。同钥重注册幂等返回同
+device_id 不占新名额；解绑后重注册复活并递增 device epoch。
+拒绝：`DEVICE_REGISTRATION_INVALID` 400、`DEVICE_PROOF_INVALID` 403、
+`DEVICE_REGISTRATION_NONCE_REPLAY` 409、`DEVICE_LIMIT_EXCEEDED` 403
+（按套餐 max_devices 计数桌面已注册设备；Android 同池需设备注册表
+统一，属生产接入项，未证）、权益类拒绝同下。
+
+### POST /api/desktop/devices/unregister
+请求 `{device_id}` → 200 `{device_id, unregistered:true}`，
+递增 device epoch；不存在/非本人 404 `DEVICE_NOT_REGISTERED`。
+
+### POST /api/desktop/grants
+头 `Idempotency-Key` 必填。请求（与 PR #13 一致）：`{device_id,
+session_id, challenge_id, challenge_nonce, config_hash(意图哈希),
+node_id, mode, issued_at_ms, proof_signature}`。证明 canonical
+字段序 v/platform/audience/device_id/session_id/challenge_id/
+challenge_nonce/config_hash/node_id/mode/idempotency_key/
+issued_at_ms。
+响应 200：`{grant, config_projection(base64url 字节), expires_at_ms,
+grant_id}`。投影为 JSON v1（helper 形状：version/endpoint/dns/tun/
+killSwitch/allowLan/engineConfig），随签发生成、不存储、不进日志。
+Challenge 原子 CAS：并发同 Challenge 至多一张；同幂等键+同语义
+重签同一 claims（同 grant_id，TTL 内）；同键异语义 409
+`IDEMPOTENCY_CONFLICT`；已消费 Challenge 新键 409 `CHALLENGE_REPLAY`；
+过期重放 410 `GRANT_EXPIRED`。
+拒绝：`GRANT_REQUEST_INVALID` 400、`DEVICE_NOT_REGISTERED` 403、
+`DEVICE_PROOF_INVALID` 403、`CONFIG_HASH_MISMATCH` 400、
+`ENTITLEMENT_EXPIRED` / `TRAFFIC_EXHAUSTED` / `ACCOUNT_DISABLED` 403、
+`GRANT_CONFIG_UNAVAILABLE` 503（无投影生成器时拒绝，不编造配置）。
+
+### GET /api/desktop/grant-keys
+200：`{issuer, audience, keys:[{key_id,kty,crv,x,y,not_before,
+not_after,status}], blacklisted_key_ids:[...]}`。双钥轮换：active
+新钥签发、retired 旧钥过渡期可验、blacklisted 不发布公钥只列 id。
+私钥永不出现在响应/日志/审计。
+
+## 审计
+注册/解绑/签发/拒绝全记：account/device/event/result_code/grant_id/
+时间。Grant 原文、投影、凭据不进审计与日志。
+
+## 未证 / 生产接入（M6，单独放行）
+- 投影由真实节点凭据生成（隔离版用注入 builder/模板，生产须接
+  订阅渲染的节点材料且不落盘）。
+- Android 设备同池计数、entitlement_version 真源、连接中失效
+  警告后断的服务端通知路径。
+- 生产钥托管（KMS/等价）、migration 0033 上生产 D1、模式开关与
+  relay 白名单、Yi 真账号小步验证。
+- 三线端到端联调：签发→客户端递交→helper 验签→隔离节点流量。

@@ -72,6 +72,7 @@ import { handleAggregatePay } from "./aggregate-pay.mjs";
 import { handleAdminRewardClawback, handleAdminSettlementRate } from "./admin-money-routes.mjs";
 import { handleCreateReferralLink, handleReferralTouch } from "./referral-entry-routes.mjs";
 import { handleRecordMyAdsConsent } from "./ads-consent-routes.mjs";
+import { handleDesktopGrant, isDesktopGrantPath } from "./desktop-grant-routes.mjs";
 import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleMeteringDelta, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleRechargeReconcile, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 import { handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptionToken } from "./subscription-runtime-routes.mjs";
 import { handleGenerateSubscriptionLink, handleMySubscriptionRequests, handleResetSubscriptionLink, handleRevealSubscriptionLink, handleCredentialMaterialSync } from "./portal-subscription-routes.mjs";
@@ -435,6 +436,10 @@ export default {
       if (pathname === "/v1/me/plan-switch/state") return await handleMyPlanSwitchState(request, env);
       if (pathname === "/v1/me/deferred/transitions") return await handleMyDeferredTransitions(request, env);
       if (pathname === "/v1/me/usage") return await handleMyUsage(request, env);
+      // BE-GRANT-01 desktop Grant (isolated slice): handlers fail
+      // closed 503 unless DESKTOP_GRANT_MODE=isolated and a signing
+      // key set is injected; mounting changes no production path.
+      if (isDesktopGrantPath(pathname)) return await handleDesktopGrant(request, env);
       const catalogOfferMatch = /^\/v1\/catalog\/offers\/([^/]+)$/.exec(pathname);
       if (catalogOfferMatch) return await handleCatalogOffer(request, env, undefined, safeDecodeRef(catalogOfferMatch[1]));
       const commerceOrderMatch = /^\/v1\/me\/commerce\/orders\/([^/]+)$/.exec(pathname);
