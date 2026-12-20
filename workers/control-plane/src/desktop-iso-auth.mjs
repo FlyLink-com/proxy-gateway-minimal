@@ -2,7 +2,7 @@
 //
 // Test-account login that never touches production Cognito: the
 // credential lives only in env bindings of an isolated instance
-// (DESKTOP_ISO_LOGIN_JSON = {username, password_sha256, account_id},
+// (DESKTOP_ISO_LOGIN_JSON = {username, password_pbkdf2, account_id},
 // DESKTOP_ISO_AUTH_SECRET = HMAC secret), and the account it maps
 // to exists only in the isolated database.
 //
@@ -49,9 +49,17 @@ function b64urlDecode(text) {
   const bin = atob(norm + "=".repeat((4 - (norm.length % 4)) % 4));
   return Uint8Array.from(bin, (c) => c.charCodeAt(0));
 }
-async function sha256Hex(text) {
-  const digest = await crypto.subtle.digest("SHA-256", enc.encode(text));
-  return [...new Uint8Array(digest)]
+// PBKDF2-HMAC-SHA256 (100k iterations = Workers cap), format
+// "pbkdf2-sha256$<iterations>$<salt_hex>$<hash_hex>".
+const PBKDF2_RE = /^pbkdf2-sha256\$(\d{5,7})\$([0-9a-f]{32,64})\$([0-9a-f]{64})$/;
+async function pbkdf2Hex(password, iterations, saltHex) {
+  const salt = Uint8Array.from(
+    saltHex.match(/../g).map((h) => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey(
+    "raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations }, key, 256);
+  return [...new Uint8Array(bits)]
     .map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 function constantTimeEqual(a, b) {
@@ -63,7 +71,7 @@ function constantTimeEqual(a, b) {
   return diff === 0;
 }
 
-// Returns { username, passwordSha256, accountId, secret } or null
+// Returns { username, passwordPbkdf2, accountId, secret } or null
 // (fail closed) unless isolated mode + well-formed bindings.
 export function parseIsoLoginConfig(env) {
   if (!env || env.DESKTOP_GRANT_MODE !== "isolated") return null;
@@ -75,15 +83,17 @@ export function parseIsoLoginConfig(env) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)
       || typeof raw.username !== "string"
       || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(raw.username)
-      || typeof raw.password_sha256 !== "string"
-      || !/^[0-9a-f]{64}$/.test(raw.password_sha256)
+      || typeof raw.password_pbkdf2 !== "string"
+      || !PBKDF2_RE.test(raw.password_pbkdf2)
+      || Number(PBKDF2_RE.exec(raw.password_pbkdf2)[1]) < 100000
+      || Number(PBKDF2_RE.exec(raw.password_pbkdf2)[1]) > 1000000
       || typeof raw.account_id !== "string"
       || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(raw.account_id)) {
     return null;
   }
   return {
     username: raw.username,
-    passwordSha256: raw.password_sha256,
+    passwordPbkdf2: raw.password_pbkdf2,
     accountId: raw.account_id,
     secret,
   };
@@ -170,8 +180,9 @@ export async function handleDesktopIsoLogin(request, env, options) {
       || body.password.length === 0 || body.password.length > 256) {
     return jsonError(400, "ISO_LOGIN_INVALID", "login request is invalid");
   }
+  const [, iter, saltHex, hashHex] = PBKDF2_RE.exec(config.passwordPbkdf2);
   const passwordOk = constantTimeEqual(
-    await sha256Hex(body.password), config.passwordSha256);
+    await pbkdf2Hex(body.password, Number(iter), saltHex), hashHex);
   const usernameOk = constantTimeEqual(body.username, config.username);
   if (!usernameOk || !passwordOk) {
     return jsonError(401, "invalid_credentials", "invalid username or password");

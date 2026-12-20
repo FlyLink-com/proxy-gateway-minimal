@@ -5,7 +5,7 @@
 // credential only; nothing touches production Cognito or data.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createHash, webcrypto } from "node:crypto";
+import { pbkdf2Sync, webcrypto } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { handleDesktopGrant } from "../src/desktop-grant-routes.mjs";
 import { handleMyEntitlements } from "../src/business-read-routes.mjs";
@@ -17,7 +17,7 @@ const PASSWORD = "synthetic-iso-password";
 const SECRET = "synthetic-iso-secret-0123456789abcdef";
 const LOGIN_JSON = JSON.stringify({
   username: "iso-tester",
-  password_sha256: createHash("sha256").update(PASSWORD).digest("hex"),
+  password_pbkdf2: `pbkdf2-sha256$100000$${"00".repeat(16)}$${pbkdf2Sync(PASSWORD, Buffer.alloc(16), 100000, 32, "sha256").toString("hex")}`,
   account_id: "acct-iso-1",
 });
 
