@@ -444,5 +444,6 @@ test("quota enforcement aggregates all channel rollups of the entitlement", asyn
   assert.equal(metering.cycleUnknown, true);
   assert.equal(metering.legacyHistoryBytes, 1000000);
   assert.equal(metering.rollup.totalBytes, 610);
-  assert.equal(metering.portalUserRef, "acct");
+  # No portal carrier row for req1: owner stays null, never guessed.
+  assert.equal(metering.portalUserRef, null);
 });
