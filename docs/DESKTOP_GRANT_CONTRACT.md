@@ -1,5 +1,15 @@
 # BE-GRANT-01 接口合同 v1（定版，2026-12-19）
 
+```yaml
+document_metadata:
+  doc_type: canonical
+  lifecycle: active
+  authority_scope: desktop_grant_contract
+  superseded_by: null
+  last_verified_at: 2026-12-21
+  production_authority: false
+```
+
 Yi 拍板 10 项全按推荐。后端隔离签发（M1）实现于 proxy-gateway-minimal
 `workers/control-plane/src/desktop-grant-routes.mjs` + migration 0033，
 Draft PR，未合并、未部署、不接生产流量。客户端/helper 整合 PR
