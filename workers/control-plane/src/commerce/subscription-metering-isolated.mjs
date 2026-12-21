@@ -377,13 +377,16 @@ export async function recordDistributionReceiptIsolated({
 // credential against the whole entitlement limit made the
 // effective quota limit x channel count and over-quota supply was
 // never suspended (2026-12-21: display 203/200 GB, nodes usable).
-async function quotaView(db, entitlementId, edgeCredentialRef) {
+async function quotaView(db, accountId, entitlementId, edgeCredentialRef) {
   const entitlement = await db.prepare(
-    "SELECT plan, valid_from, valid_until, traffic_limit_bytes FROM platform_entitlements WHERE id=?")
+    "SELECT account_id, plan, valid_from, valid_until, traffic_limit_bytes FROM platform_entitlements WHERE id=?")
     .bind(entitlementId).first().catch(() => null);
+  // (account_id, entitlement_id) composite index; entitlement alone
+  // would full-scan rollups on every observation.
   const rollups = await db.prepare(
-    "SELECT * FROM platform_usage_rollups WHERE entitlement_id=?")
-    .bind(entitlementId).all().then((r) => r.results).catch(() => null) ?? [];
+    "SELECT * FROM platform_usage_rollups WHERE account_id=? AND entitlement_id=?")
+    .bind(entitlement?.account_id ?? accountId, entitlementId)
+    .all().then((r) => r.results).catch(() => null) ?? [];
   const quotaBytes = entitlement?.traffic_limit_bytes ?? null;
   const binding = {
     plan: entitlement?.plan, validFrom: entitlement?.valid_from,
@@ -652,7 +655,7 @@ export async function recordCumulativeUsageIsolated({
   const finish = async (status, inserted, cursorEpoch, sampleId = null) => ({
     status, inserted, sampleId, cursorEpoch,
     accountId, entitlementId, requestId, portalUserRef: portalUserRef ?? null,
-    ...(await quotaView(db, entitlementId, edgeCredentialRef)),
+    ...(await quotaView(db, accountId, entitlementId, edgeCredentialRef)),
   });
   try {
     if (!cursor) {
@@ -756,7 +759,7 @@ export async function recordDeltaUsageIsolated({
   const finish = async (status, inserted, id = null) => ({
     status, inserted, sampleId: id,
     accountId, entitlementId, requestId, portalUserRef: portalUserRef ?? null,
-    ...(await quotaView(db, entitlementId, edgeCredentialRef)),
+    ...(await quotaView(db, accountId, entitlementId, edgeCredentialRef)),
   });
   const prior = await db.prepare(
     "SELECT id FROM platform_usage_samples WHERE sample_digest=?")
