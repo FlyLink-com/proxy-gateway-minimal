@@ -43,7 +43,7 @@ import { createEpochFencedD1Global } from "../epoch-fenced-d1.mjs";
 import { WriterAuthorityGlobalRepository, WriterAuthorityGlobalError } from "../writer-authority-global.mjs";
 import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import {
-  cycleUsageFromRollup, rollupCycleBaselineForWrite,
+  displayCycleUsageFromRollup, rollupCycleBaselineForWrite,
 } from "../../../../shared/domain/billing/usage-billing-cycle.mjs";
 
 const REF = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -368,19 +368,43 @@ export async function recordDistributionReceiptIsolated({
   return { receiptId, notificationStatus: await notificationOf(), replayed: false };
 }
 
+// Quota is per entitlement, not per channel credential: usage is
+// spread across every channel rollup of the entitlement (vless /
+// hy2 / tuic ...), so enforcement must aggregate all of them with
+// the exact display caliber (/me/usage): per-row current-cycle
+// usage via displayCycleUsageFromRollup, legacy rows without a
+// cycle baseline contributing zero known bytes. Judging a single
+// credential against the whole entitlement limit made the
+// effective quota limit x channel count and over-quota supply was
+// never suspended (2026-12-21: display 203/200 GB, nodes usable).
 async function quotaView(db, entitlementId, edgeCredentialRef) {
   const entitlement = await db.prepare(
     "SELECT plan, valid_from, valid_until, traffic_limit_bytes FROM platform_entitlements WHERE id=?")
     .bind(entitlementId).first().catch(() => null);
-  const rollup = await db.prepare(
-    "SELECT * FROM platform_usage_rollups WHERE edge_credential_ref=?")
-    .bind(edgeCredentialRef).first().catch(() => null);
+  const rollups = await db.prepare(
+    "SELECT * FROM platform_usage_rollups WHERE entitlement_id=?")
+    .bind(entitlementId).all().then((r) => r.results).catch(() => null) ?? [];
   const quotaBytes = entitlement?.traffic_limit_bytes ?? null;
-  const cycleUsage = rollup ? cycleUsageFromRollup(rollup, {
+  const binding = {
     plan: entitlement?.plan, validFrom: entitlement?.valid_from,
     validUntil: entitlement?.valid_until,
-  }, new Date().toISOString()) : null;
-  const usedBytes = cycleUsage?.totalBytes ?? 0;
+  };
+  const nowIso = new Date().toISOString();
+  let usedBytes = 0;
+  let cycleUnknown = false;
+  let legacyHistoryBytes = 0;
+  let rollup = null;
+  let cycleUsage = null;
+  for (const row of rollups) {
+    const cycle = displayCycleUsageFromRollup(row, binding, nowIso);
+    usedBytes += cycle.totalBytes;
+    cycleUnknown ||= cycle.cycleUnknown;
+    legacyHistoryBytes += cycle.legacyHistoryBytes;
+    if (row.edge_credential_ref === edgeCredentialRef) {
+      rollup = row;
+      cycleUsage = cycle;
+    }
+  }
   const exhausted = quotaBytes > 0 ? usedBytes >= quotaBytes : null;
   return {
     quotaBytes,
@@ -394,6 +418,11 @@ async function quotaView(db, entitlementId, edgeCredentialRef) {
       ? (exhausted ? "suspend_required" : "within_quota")
       : "unmetered_no_limit",
     lifecycleAction: exhausted ? "traffic_supply_suspend_required" : null,
+    // Aggregate scope evidence: usedBytes is the entitlement-wide
+    // sum over rollupCount channel rollups, same caliber as display.
+    rollupCount: rollups.length,
+    cycleUnknown,
+    legacyHistoryBytes,
     rollup: rollup ? {
       uploadBytes: cycleUsage.uploadBytes, downloadBytes: cycleUsage.downloadBytes,
       totalBytes: cycleUsage.totalBytes, lastObservedAt: rollup.last_observed_at,
@@ -501,6 +530,7 @@ export async function resolveMeteringBinding(db, {
     JOIN platform_issuance_requests r ON r.id = c.request_id
     JOIN platform_entitlements e ON e.id = r.entitlement_id
     JOIN platform_issued_subscription_links l ON l.request_id = r.id
+    LEFT JOIN platform_portal_access_requests p ON p.id = r.id
     WHERE c.edge_credential_ref = ? AND c.edge_channel_ref = ?
       AND l.status = 'active' AND r.status = 'issued'
       AND e.status = 'active'
@@ -516,17 +546,20 @@ export async function resolveMeteringBinding(db, {
       accountId: row.account_id,
       entitlementId: row.entitlement_id,
       requestId: row.request_id,
+      // Authoritative owner for the collector lifecycle gate; null
+      // when the request has no portal carrier row (e.g. data pack).
+      portalUserRef: row.portal_user_ref ?? null,
     };
   };
   const credentialRows = await db.prepare(
-    `SELECT r.id AS request_id, r.account_id, r.entitlement_id
+    `SELECT r.id AS request_id, r.account_id, r.entitlement_id, p.portal_user_ref
      FROM platform_portal_edge_credentials c ${joins}`)
     .bind(edgeCredentialRef, channelRef).all()
     .then((r) => r.results).catch(() => null);
   const fromCredential = pick(credentialRows);
   if (fromCredential) return fromCredential;
   const accessRows = await db.prepare(
-    `SELECT r.id AS request_id, r.account_id, r.entitlement_id
+    `SELECT r.id AS request_id, r.account_id, r.entitlement_id, p.portal_user_ref
      FROM platform_portal_access_requests c ${joins.replace(
        "c.request_id", "c.id")}`)
     .bind(edgeCredentialRef, channelRef).all()
@@ -543,6 +576,7 @@ export async function resolveMeteringBinding(db, {
     accountId: rollup.account_id,
     entitlementId: rollup.entitlement_id,
     requestId: rollup.request_id,
+    portalUserRef: rollup.account_id,
   } : null;
 }
 
@@ -563,7 +597,10 @@ async function authorizeMeteringScope(db, {
       channelRef, edgeCredentialRef, accountId, entitlementId, requestId,
       gateMode,
     })) reject("metering_scope_denied");
-    return supplied;
+    const portal = await db.prepare(
+      "SELECT portal_user_ref FROM platform_portal_access_requests WHERE id=?")
+      .bind(requestId).first().catch(() => null);
+    return { ...supplied, portalUserRef: portal?.portal_user_ref ?? null };
   }
   const resolved = await resolveMeteringBinding(db, {
     channelRef, edgeCredentialRef, gateMode,
@@ -590,7 +627,8 @@ export async function recordCumulativeUsageIsolated({
   if (typeof observedAt !== "string" || !Number.isFinite(Date.parse(observedAt))) {
     reject("invalid_observed_at");
   }
-  ({ accountId, entitlementId, requestId } = await authorizeMeteringScope(db, {
+  let portalUserRef;
+  ({ accountId, entitlementId, requestId, portalUserRef } = await authorizeMeteringScope(db, {
     channelRef, edgeCredentialRef, accountId, entitlementId, requestId,
     gateMode,
   }));
@@ -613,7 +651,7 @@ export async function recordCumulativeUsageIsolated({
     cumulativeDownloadBytes, observedAt, epochValue, at);
   const finish = async (status, inserted, cursorEpoch, sampleId = null) => ({
     status, inserted, sampleId, cursorEpoch,
-    accountId, entitlementId, requestId,
+    accountId, entitlementId, requestId, portalUserRef: portalUserRef ?? null,
     ...(await quotaView(db, entitlementId, edgeCredentialRef)),
   });
   try {
@@ -706,7 +744,8 @@ export async function recordDeltaUsageIsolated({
       reject("invalid_observed_at");
     }
   }
-  ({ accountId, entitlementId, requestId } = await authorizeMeteringScope(db, {
+  let portalUserRef;
+  ({ accountId, entitlementId, requestId, portalUserRef } = await authorizeMeteringScope(db, {
     channelRef, edgeCredentialRef, accountId, entitlementId, requestId,
     gateMode,
   }));
@@ -716,7 +755,7 @@ export async function recordDeltaUsageIsolated({
   const sampleId = "usage_" + sampleDigest.slice(7, 31);
   const finish = async (status, inserted, id = null) => ({
     status, inserted, sampleId: id,
-    accountId, entitlementId, requestId,
+    accountId, entitlementId, requestId, portalUserRef: portalUserRef ?? null,
     ...(await quotaView(db, entitlementId, edgeCredentialRef)),
   });
   const prior = await db.prepare(

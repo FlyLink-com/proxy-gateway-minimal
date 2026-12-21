@@ -161,6 +161,7 @@ test("local binding missing: forwarded without ids, Worker-resolved binding reco
       return new Response(JSON.stringify({ metering: {
         status: "calculated", inserted: true, sampleId: "usage_y",
         accountId: "acct-d1", entitlementId: "ent-d1", requestId: "req-d1",
+        portalUserRef: "portal-d1",
         quotaBytes: 10000, usedBytes: 1010, remainingBytes: 8990,
         exhausted: false, quotaEnforcement: "within_quota",
         rollup: { uploadBytes: 450, downloadBytes: 560, totalBytes: 1010,
@@ -177,6 +178,7 @@ test("local binding missing: forwarded without ids, Worker-resolved binding reco
   assert.equal(result.accountId, "acct-d1");
   assert.equal(result.entitlementId, "ent-d1");
   assert.equal(result.requestId, "req-d1");
+  assert.equal(result.portalUserRef, "portal-d1");
   assert.equal(result.sampleInserted, true);
   assert.equal(result.quota.trafficLimitBytes, 10000);
   assert.deepEqual(localWrites, []);
