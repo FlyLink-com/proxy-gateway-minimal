@@ -26,6 +26,7 @@
 // degrading to owned-only after cutover.
 
 import { createHash } from "node:crypto";
+import { configuredPublicOrigin } from "./subscription-public-base.mjs";
 import {
   generateClashProviderSubscription,
   generateClashProxyProvider,
@@ -67,7 +68,7 @@ export function subscriptionRuntimeEnabled(env) {
     && env?.SUBSCRIPTION_WRITE_PRODUCTION_ENABLED === "true";
 }
 
-function proxyConfigFromEnv(env) {
+export function proxyConfigFromEnv(env) {
   const raw = env?.SUBSCRIPTION_PROXY_CONFIG_JSON;
   if (typeof raw !== "string" || raw.length === 0 || raw.length > 262144) return null;
   try {
@@ -86,7 +87,7 @@ function tenantStatus(tenant, now = new Date()) {
   return expiry <= now.getTime() + 7 * 86_400_000 ? "expiring" : "active";
 }
 
-function requiresTenantMaterial(server) {
+export function requiresTenantMaterial(server) {
   const mode = String(server.credentialMode || server.dataPlaneCredentialMode || "")
     .trim().toLowerCase().replace(/[\s_]+/g, "-");
   return ["per-order", "per-order-credential", "per-user",
@@ -109,7 +110,7 @@ function protocolFor(server) {
 // still placeholders or whose REALITY key is not a 43-char base64url
 // X25519 public key, instead of emitting an invalid config.
 const PLACEHOLDER = /^\$\{[A-Z0-9_]+\}$/;
-function serverRenderable(server) {
+export function serverRenderable(server) {
   const reality = server.realityOpts || server["reality-opts"] || server.realityOptions || {};
   const fields = [server.host, server.sni, server.serverName, server.servername,
     reality.publicKey, reality["public-key"], reality.shortId, reality["short-id"]];
@@ -121,7 +122,7 @@ function serverRenderable(server) {
   return true;
 }
 
-function applyMaterial(server, material) {  const protocol = protocolFor(server);
+export function applyMaterial(server, material) {  const protocol = protocolFor(server);
   if (protocol === "vless") return { ...server, uuid: material.uuid };
   if (protocol === "hysteria2") {
     return { ...server, password: material.credentialRef
@@ -265,7 +266,7 @@ function protocolServerFromStoredNode(config, row) {
 
 // D1 mirror of BWH listActiveServersForPlan (same row order, paused
 // tombstone name reservations, adminDisabled handling).
-async function thirdPartyServersForPlan(env, planId) {
+export async function thirdPartyServersForPlan(env, planId) {
   const { results: rows } = await env.CONTROL_DB.prepare(
     `SELECT n.id, n.source_id, n.fingerprint, n.display_name, n.country_code,
             n.region, n.protocol, n.protected_config, n.active
@@ -496,14 +497,11 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
       return yamlResponse(generateClashProxyProvider(scoped, { lifecycle }), tenant, usage);
     }
     if (kind === "profile") {
-      let origin = new URL(request.url).origin;
-      try {
-        const configured = new URL(String(env.SUBSCRIPTION_PUBLIC_BASE_URL || "").trim());
-        if (configured.protocol === "https:" && !configured.username
-            && configured.pathname === "/" && !configured.search && !configured.hash) {
-          origin = configured.origin;
-        }
-      } catch { /* keep request origin */ }
+      // Configured public origin wins (https anywhere; http
+      // loopback only in desktop isolated mode); otherwise the
+      // request origin, as before.
+      const origin = configuredPublicOrigin(env)
+        ?? new URL(request.url).origin;
       const providerUrl = `${origin}/sub/a/${encodeURIComponent(rawArtifact)}/provider.yaml`;
       return yamlResponse(
         generateClashProviderSubscription(scoped, { providerUrl, lifecycle }), tenant, usage);

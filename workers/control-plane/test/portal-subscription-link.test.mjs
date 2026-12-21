@@ -107,6 +107,22 @@ test("portal generate mints once, reveal returns same, list carries current URL"
     new Request(url), env, secret, "full");
   assert.equal(rendered.status, 200, await rendered.clone().text());
 
+  // Isolated loopback: profile provider URL stays on the loopback
+  // origin instead of falling back to the production sub domain.
+  const isoEnv = { ...env, DESKTOP_GRANT_MODE: "isolated",
+    SUBSCRIPTION_PUBLIC_BASE_URL: "http://127.0.0.1:18787" };
+  const profile = await handleSubscriptionArtifact(
+    new Request("http://127.0.0.1:18787/sub/a/" + secret + "/profile.yaml"),
+    isoEnv, secret, "profile");
+  assert.equal(profile.status, 200, await profile.clone().text());
+  const profileText = await profile.text();
+  assert.ok(profileText.includes(
+    "http://127.0.0.1:18787/sub/a/" + secret + "/provider.yaml"));
+  const profileUrls = profileText.match(/https?:\/\/[^\s"']+/g) ?? [];
+  assert.ok(profileUrls.length > 0);
+  assert.ok(profileUrls.every(
+    (candidate) => new URL(candidate).hostname !== "sub.flinkvpn.com"));
+
   const revealed = await handleRevealSubscriptionLink(
     post("/v1/me/subscription/reveal", { requestRef: "req1" }),
     env, { authenticator });

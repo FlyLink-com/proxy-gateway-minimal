@@ -23,6 +23,8 @@
 import { createHash } from "node:crypto";
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
+import { isolatedLoopbackOrigin, publicBaseUrl }
+  from "./subscription-public-base.mjs";
 import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import { isWriteAuthorized } from "./auth.mjs";
 import { createPortalTotpSecretProtector } from
@@ -48,16 +50,6 @@ function jsonError(status, code) {
 
 const LEGACY_PUBLIC_ORIGIN = "https://sub.gccwebos.com";
 
-function publicBaseUrl(env) {
-  try {
-    const configured = new URL(String(env?.SUBSCRIPTION_PUBLIC_BASE_URL || "").trim());
-    if (configured.protocol === "https:" && !configured.username
-        && configured.pathname === "/" && !configured.search && !configured.hash) {
-      return configured.origin;
-    }
-  } catch { /* fall through to the production public origin */ }
-  return "https://sub.flinkvpn.com";
-}
 
 // Stored URLs minted under the legacy origin are projected onto the
 // current public origin (env override respected) without touching
@@ -68,8 +60,13 @@ function projectStoredUrl(env, storedUrl) {
   if (!storedUrl) return storedUrl || null;
   try {
     const parsed = new URL(storedUrl);
-    if (parsed.origin === LEGACY_PUBLIC_ORIGIN
-        && parsed.pathname.startsWith("/sub/")) {
+    // Isolated loopback: URLs minted under the production fallback
+    // before the loopback origin was configured still project onto
+    // the loopback origin, or the isolated client whitelist would
+    // refuse its own subscription download.
+    if (parsed.pathname.startsWith("/sub/")
+        && (parsed.origin === LEGACY_PUBLIC_ORIGIN
+          || isolatedLoopbackOrigin(env))) {
       return `${publicBaseUrl(env)}${parsed.pathname}${parsed.search}`;
     }
   } catch { /* unparsable stored value passes through unchanged */ }
