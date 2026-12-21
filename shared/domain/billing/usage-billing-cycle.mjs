@@ -234,8 +234,12 @@ export function cycleUsageFromRollup(row, binding, at) {
 // it as historical/abnormal instead of presenting it as current.
 // A legacy row with zero cumulative is just zero usage (nothing
 // unknown, nothing to annotate). Rows with a baseline are unchanged.
-// Quota enforcement (quotaView) deliberately does NOT use this
-// helper; enforcement semantics are untouched by display isolation.
+// Quota enforcement (quotaView) aggregates every rollup of the
+// entitlement with this same helper, so enforcement and display
+// share one caliber (2026-12-21: per-credential enforcement never
+// suspended an entitlement whose channels summed over quota, and
+// aggregating legacy cumulative would mass-suspend on the
+// historical over-count).
 export function displayCycleUsageFromRollup(row, binding, at) {
   const storedStart = row?.cycle_started_at ?? row?.cycleStartedAt ?? null;
   if (!storedStart) {

@@ -108,6 +108,7 @@ export function createMeteringWorkerRecorder({
           accountId: metering.accountId,
           entitlementId: metering.entitlementId,
           requestId: metering.requestId,
+          portalUserRef: metering.portalUserRef ?? null,
         }
         : null,
       sample: metering.sampleId ? { id: metering.sampleId } : null,
@@ -181,6 +182,7 @@ export function createMeteringWorkerRecorder({
           accountId: metering.accountId,
           entitlementId: metering.entitlementId,
           requestId: metering.requestId,
+          portalUserRef: metering.portalUserRef ?? null,
         }
         : null,
       sample: metering.sampleId ? { id: metering.sampleId } : null,

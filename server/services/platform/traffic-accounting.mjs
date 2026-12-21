@@ -349,7 +349,12 @@ export function createTrafficAccountingService({
             accountId: usage.binding?.accountId ?? binding?.accountId ?? null,
             entitlementId: usage.binding?.entitlementId
               ?? binding?.entitlementId ?? null,
-            portalUserRef: binding?.portalUserRef ?? null,
+            // Worker-resolved owner first: D1-minted credentials
+            // have no local binding (gate would block suspend with
+            // order_owner_resolution_required), and on channel
+            // mismatch the local binding is stale.
+            portalUserRef: usage.binding?.portalUserRef
+              ?? binding?.portalUserRef ?? null,
             trafficLimitBytes: Number(
               usage.quota?.trafficLimitBytes
               ?? binding?.trafficLimitBytes ?? 0)

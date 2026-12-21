@@ -398,3 +398,52 @@ test("production delta metering: sample+rollup once, replay idempotent, scope de
   assert.equal(denied.status, 403);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 1);
 });
+
+test("quota enforcement aggregates all channel rollups of the entitlement", async (t) => {
+  const { db, env } = await setup(t);
+  const now = new Date().toISOString();
+  // Lifetime-cycle plan so stored cycle start is the validity start.
+  // Two channels each under the 1000-byte limit, summing over it;
+  // a legacy row with huge historical cumulative and no baseline
+  // must contribute zero known bytes, not mass-suspend.
+  await db.batch([
+    db.prepare("UPDATE platform_entitlements SET plan='admin_generated_link' WHERE id='ent1'"),
+    db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref,account_id,entitlement_id,request_id,channel_ref,upload_bytes,download_bytes,total_bytes,last_observed_at,updated_at,cycle_started_at,cycle_baseline_upload_bytes,cycle_baseline_download_bytes,cycle_baseline_total_bytes) VALUES
+      ('cred1','acct','ent1','req1','chan1',200,400,600,?,?,'2026-01-01T00:00:00.000Z',0,0,0),
+      ('cred2','acct','ent1','req1','chan2',100,400,500,?,?,'2026-01-01T00:00:00.000Z',0,0,0),
+      ('credLegacy','acct','ent1','req1','chan3',500000,500000,1000000,?, ?,NULL,0,0,0)`)
+      .bind(now, now, now, now, now, now),
+    db.prepare(`INSERT INTO platform_usage_counter_cursors VALUES
+      ('source1','chan1','cred1',200,400,?,0,?)`)
+      .bind("2026-12-08T00:00:00.000Z", now),
+    db.prepare("DELETE FROM checkout_candidate_marker"),
+  ]);
+  const openEnv = {
+    ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true",
+    MONEY_PAYMENT_PROVIDER: "xsd",
+    METERING_WRITE_PRODUCTION_ENABLED: "true",
+  };
+  const res = await handleMeteringCumulative(
+    req("/v1/internal/metering/cumulative", {
+      sourceRef: "source1", channelRef: "chan1", edgeCredentialRef: "cred1",
+      accountId: "acct", entitlementId: "ent1", requestId: "req1",
+      observedAt: "2026-12-08T00:01:00.000Z",
+      cumulativeUploadBytes: 205, cumulativeDownloadBytes: 405,
+    }, "metering-agg-00001"), openEnv);
+  assert.equal(res.status, 200, await res.clone().text());
+  const metering = (await res.json()).metering;
+  // cred1 alone is 610 (< 1000); entitlement aggregate is 1110.
+  assert.equal(metering.usedBytes, 1110);
+  assert.equal(metering.remainingBytes, 0);
+  assert.equal(metering.exhausted, true);
+  assert.equal(metering.quotaEnforcement, "suspend_required");
+  assert.equal(metering.lifecycleAction, "traffic_supply_suspend_required");
+  assert.equal(metering.rollupCount, 3);
+  assert.equal(metering.cycleUnknown, true);
+  assert.equal(metering.legacyHistoryBytes, 1000000);
+  assert.equal(metering.rollup.totalBytes, 610);
+  // No portal carrier row for req1: owner stays null, never guessed.
+  assert.equal(metering.portalUserRef, null);
+});
