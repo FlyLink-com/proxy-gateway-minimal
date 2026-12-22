@@ -73,6 +73,7 @@ import { handleAdminRewardClawback, handleAdminSettlementRate } from "./admin-mo
 import { handleCreateReferralLink, handleReferralTouch } from "./referral-entry-routes.mjs";
 import { handleRecordMyAdsConsent } from "./ads-consent-routes.mjs";
 import { handleDesktopGrant, isDesktopGrantPath } from "./desktop-grant-routes.mjs";
+import { handleDesktopLogin, isDesktopLoginPath } from "./desktop-login-routes.mjs";
 import { handleCancelCheckout, handleConfirmCheckout, handleCreateRechargeOrder, handleIssueQuote, handleRechargeCallback, handleReferralStep, handleMeteringCumulative, handleMeteringDelta, handleRefundCheckout, handleSchedulerTick, handleXsdRechargeCallback, handleRechargeReconcile, handleSubscriptionDistribute, handleSubscriptionLease, handleSubscriptionReceipt } from "./business-write-routes.mjs";
 import { handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptionToken } from "./subscription-runtime-routes.mjs";
 import { handleGenerateSubscriptionLink, handleMySubscriptionRequests, handleResetSubscriptionLink, handleRevealSubscriptionLink, handleCredentialMaterialSync } from "./portal-subscription-routes.mjs";
@@ -440,6 +441,11 @@ export default {
       // closed 503 unless DESKTOP_GRANT_MODE=isolated and a signing
       // key set is injected; mounting changes no production path.
       if (isDesktopGrantPath(pathname)) return await handleDesktopGrant(request, env);
+      // Desktop web-login callback (2026-12-22): confirm/redeem/
+      // refresh/revoke fail closed 503 unless
+      // DESKTOP_WEB_LOGIN_ENABLED=true; mounting changes no
+      // production path and fldt_ bearers are rejected while off.
+      if (isDesktopLoginPath(pathname)) return await handleDesktopLogin(request, env);
       const catalogOfferMatch = /^\/v1\/catalog\/offers\/([^/]+)$/.exec(pathname);
       if (catalogOfferMatch) return await handleCatalogOffer(request, env, undefined, safeDecodeRef(catalogOfferMatch[1]));
       const commerceOrderMatch = /^\/v1\/me\/commerce\/orders\/([^/]+)$/.exec(pathname);

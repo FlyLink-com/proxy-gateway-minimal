@@ -90,7 +90,7 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
     try { origin = new URL(env.WORKER_ORIGIN); } catch { return notFound(); }
     if (origin.protocol !== "https:") return notFound();
     const headers = {
-      ...relayForwardHeaders(route.kind, Object.fromEntries(request.headers)),
+      ...relayForwardHeaders(route.kind, Object.fromEntries(request.headers), route),
       "cf-access-client-id": env.CF_ACCESS_CLIENT_ID,
       "cf-access-client-secret": env.CF_ACCESS_CLIENT_SECRET,
     };
@@ -125,6 +125,7 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
     }
     if (route.kind === "giftcard_write"
         || route.kind === "giftcard_preview"
+        || route.kind === "desktop_login"
         || route.workerPath === "/v1/me/giftcard/redeem"
         || route.workerPath.startsWith("/v1/me/giftcard/")) {
       // Export is CSV with a filename; redeem rate-limit carries

@@ -17,6 +17,7 @@
 
 import { verifyCognitoAccessToken } from "./cognito-verifier.mjs";
 import { verifyIsoBearer } from "./desktop-iso-auth.mjs";
+import { authenticateDesktopWebSession } from "./desktop-login-session.mjs";
 import { AccountRepository } from "./repositories/account-repository.mjs";
 import { IdentityBindingRepository } from "./repositories/identity-binding-repository.mjs";
 import { projectOfferRow as projectCatalogOfferRow } from "./write-response-projection.mjs";
@@ -44,6 +45,18 @@ export async function authenticatePortalAccount(request, env, options) {
   if (!env || !env.CONTROL_DB) {
     return { response: jsonError(503, "source_unavailable", "control database binding is not configured") };
   }
+  // Desktop web-login session (2026-12-22 contract): an fldt_
+  // bearer is the Worker's own revocable desktop session, minted
+  // after a portal-confirmed sign-in. Inert unless
+  // DESKTOP_WEB_LOGIN_ENABLED=true; a malformed/unknown/expired/
+  // revoked fldt_ token is a plain 401 and never falls back to
+  // Cognito. Requests without an fldt_ bearer return null here
+  // and continue down the iso/Cognito path byte-for-byte
+  // unchanged.
+  const desktopWeb = await authenticateDesktopWebSession(
+    request, env,
+    Number.isSafeInteger(options?.nowMs) ? options.nowMs : Date.now());
+  if (desktopWeb) return desktopWeb;
   // Isolated-only test login (Yi 2026-12-20): inert unless
   // DESKTOP_GRANT_MODE=isolated with iso bindings present
   // (verifyIsoBearer fails closed otherwise, production path
