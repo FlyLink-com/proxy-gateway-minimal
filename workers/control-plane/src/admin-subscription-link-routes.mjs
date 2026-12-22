@@ -263,12 +263,19 @@ function projectLink(row, nowMs, usage) {
   // disabled layer wins, then the validity window decides between
   // pending (not yet effective), active (effective) and expired.
   const disabled = row.link_status !== "active"
+    || row.request_status !== "issued"
     || row.entitlement_status !== "active"
     || (row.tenant_status !== null && row.tenant_status !== "active")
     || (row.artifact_status !== null && row.artifact_status !== "active");
+  // Quota exhaustion is a supply state, not "active": current-cycle
+  // usage at/over the limit means rendering refuses and material
+  // sync omits the credential, so Admin must not show 有效.
+  const quotaExhausted = Number(row.traffic_limit_bytes) > 0
+    && (usage?.cycleBytes ?? 0) >= Number(row.traffic_limit_bytes);
   const status = disabled ? "disabled"
     : expiresMs <= nowMs ? "expired"
-    : validFromMs > nowMs ? "pending" : "active";
+    : validFromMs > nowMs ? "pending"
+    : quotaExhausted ? "quota_exhausted" : "active";
   return {
     id: row.link_id,
     label: row.display_name ?? row.account_id,
@@ -707,6 +714,9 @@ async function collectionSelfTest(env, options, linkId) {
   } else if (item.status === "pending") {
     add("link_status", "warn", "链接状态",
       "链接尚未生效（未到生效时间），生效前不会采集。");
+  } else if (item.status === "quota_exhausted") {
+    add("link_status", "fail", "链接状态",
+      "本期流量已用完，停供中，下期恢复后才会再采集新样本。");
   } else if (item.status === "expired") {
     add("link_status", "fail", "链接状态",
       "链接已过期，过期后不会再采集新样本。");

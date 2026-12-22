@@ -1212,6 +1212,14 @@ export function createPortalAccessRequestService(options = {}) {
     clearSubscriptionUrl = true,
     allowQuotaSuspended = false
   } = {}) {
+    // Fence precheck before any local mutation: post-C1 (D1_ACTIVE)
+    // the artifact revoke / tenant disable below would otherwise
+    // half-apply locally before saveRecord is fence-rejected.
+    // Enforcement in that phase is the Worker material set.
+    if (controlStore?.database
+        && typeof controlStore.database.prepare === "function") {
+      assertWritable(controlStore.database);
+    }
     const now = isoNow(nowFn);
     const request = allowQuotaSuspended
       ? getRecord(input.requestRef)

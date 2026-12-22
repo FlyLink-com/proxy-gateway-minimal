@@ -520,3 +520,73 @@ for (const [name, mutate, expected] of [
     });
   });
 }
+
+// Quota gate on material: exhausted entitlement credentials are
+// omitted (sync removes them), shared credential stays while any
+// binding is within quota (OR keep-alive).
+async function quotaSyncSetup(t, { shared }) {
+  const { env, db } = await setup(t);
+  const sql = await readFile(new URL(
+    "../migrations/0012_subscription_credential_materials.sql", import.meta.url), "utf8");
+  await db.batch(splitMigrationStatements(sql).map((x) => db.prepare(x)));
+  const now = new Date().toISOString();
+  const past = new Date(Date.now() - 86_400_000).toISOString();
+  const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
+  await db.batch([
+    db.prepare("UPDATE platform_entitlements SET valid_from=? WHERE id='ent1'").bind(past),
+    db.prepare(`CREATE TABLE platform_portal_edge_credentials (
+      request_id TEXT, edge_channel_ref TEXT, edge_credential_ref TEXT,
+      edge_material_digest TEXT, ordinal INTEGER)`),
+    db.prepare(`INSERT INTO platform_portal_edge_credentials
+      VALUES ('req1','channel-vultr-a-tuic','cred1','sha256:x',0)`),
+    db.prepare(`INSERT INTO subscription_credential_materials VALUES (?,?,?,?,?)`)
+      .bind("cred1", "sha256:x", "v2:aes-256-gcm:synthetic", now, now),
+    // 60 GB current-cycle usage against the 50 GB ent1 limit.
+    db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref, account_id,
+        entitlement_id, request_id, channel_ref, upload_bytes, download_bytes,
+        total_bytes, last_observed_at, updated_at, cycle_started_at,
+        cycle_baseline_upload_bytes, cycle_baseline_download_bytes,
+        cycle_baseline_total_bytes)
+      VALUES ('cred1','acct','ent1','req1','channel-vultr-a-tuic',0,?,?,
+        ?,?,?,0,0,0)`)
+      .bind(60 * 1024 ** 3, 60 * 1024 ** 3, now, now, past),
+  ]);
+  if (shared) {
+    await db.batch([
+      db.prepare(`INSERT INTO platform_entitlements
+        (id,account_id,plan,status,valid_from,valid_until,max_artifacts,
+         max_devices,traffic_limit_bytes,created_at,updated_at)
+        VALUES ('ent2','acct','monthly','active',?,?,1,1,53687091200,?,?)`)
+        .bind(past, future, now, now),
+      db.prepare(`INSERT INTO platform_portal_access_requests VALUES
+        ('req2','acct','monthly','clash',30,1,'delivered','user_can_use_access',
+         ?,?,?,?,'ent2','grant2','tenant1',NULL,NULL)`)
+        .bind(now, now, future, future),
+      db.prepare(`INSERT INTO platform_portal_edge_credentials
+        VALUES ('req2','channel-vultr-a-tuic','cred1','sha256:x',0)`),
+    ]);
+  }
+  const live = { ...env, CONTROL_PLANE_WRITE_TOKEN: "sync-token" };
+  const sync = await handleCredentialMaterialSync(
+    post("/v1/internal/subscription/credential-materials",
+      { channels: ["channel-vultr-a-tuic"] },
+      { authorization: "Bearer sync-token" }), live);
+  assert.equal(sync.status, 200, await sync.clone().text());
+  return sync.json();
+}
+
+test("credential-material sync omits quota-exhausted credential", async (t) => {
+  const payload = await quotaSyncSetup(t, { shared: false });
+  assert.equal(payload.items.length, 0);
+  assert.equal(payload.completeness["channel-vultr-a-tuic"].eligible, 0);
+  assert.deepEqual(payload.completeness["channel-vultr-a-tuic"].excludedRefHashes,
+    [sha256("cred1")]);
+});
+
+test("credential-material sync shared credential OR keep-alive", async (t) => {
+  const payload = await quotaSyncSetup(t, { shared: true });
+  assert.equal(payload.items.length, 1);
+  assert.equal(payload.items[0].ref, "cred1");
+  assert.equal(payload.completeness["channel-vultr-a-tuic"].eligible, 1);
+  assert.deepEqual(payload.completeness["channel-vultr-a-tuic"].excludedRefHashes, []);
+});

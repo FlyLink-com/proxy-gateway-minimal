@@ -262,6 +262,13 @@ test("list covers every platform link with creator, usage and status", async (t)
   assert.equal(item.usageCollected, true);
   assert.equal(item.usageLastCollectedAt, "2026-12-02T08:30:00.000Z");
   assert.equal(item.createdAt, at);
+  // Over-quota current cycle: status is quota_exhausted, not active.
+  await db.prepare(
+    "UPDATE platform_usage_rollups SET total_bytes=? WHERE edge_credential_ref='cred-1'")
+    .bind(120 * 1024 ** 3).run();
+  const over = await call("/api/admin/subscription-links");
+  assert.equal(over.body.items.find((row) => row.id === "link-gift").status,
+    "quota_exhausted");
 
   // Per-account filter for the user-management detail drawer.
   const mine = await call("/api/admin/subscription-links?accountId=user-1");
