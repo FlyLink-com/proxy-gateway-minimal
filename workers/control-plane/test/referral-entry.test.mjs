@@ -127,14 +127,33 @@ test("relay whitelist covers admin money writes, referral link and touch", async
   assert.equal(resolveRelayMoneyRoute("/api/write/v1/referral/touch/short"), null);
   assert.equal(resolveRelayMoneyRoute(
     "/api/write/v1/admin/user-commerce/settlement-rate", "?x=1"), null);
+  // Admin money writes forward Bearer + Idempotency-Key only,
+  // like giftcard/support: the Worker requireAdminMoneySession
+  // reads the Cognito Bearer and there is no cookie session, so
+  // cookie/Origin/referral token must never forward.
   assert.deepEqual(
     relayForwardHeaders("admin_write", {
-      cookie: "session=1", origin: "https://admin.example.test",
-      authorization: "Bearer must-not-forward",
+      cookie: "session=must-not-forward",
+      origin: "https://admin.example.test",
+      authorization: "Bearer synthetic-admin-token",
+      "idempotency-key": "admin-write-key-00000001",
+      "x-referral-token": "A".repeat(32),
     }),
     {
       "content-type": "application/json",
-      cookie: "session=1", origin: "https://admin.example.test",
+      authorization: "Bearer synthetic-admin-token",
+      "idempotency-key": "admin-write-key-00000001",
+    });
+  // No Idempotency-Key sent (current BWH proxy / settlement-rate):
+  // the header stays absent, Bearer still forwards.
+  assert.deepEqual(
+    relayForwardHeaders("admin_write", {
+      authorization: "Bearer synthetic-admin-token",
+      cookie: "session=must-not-forward",
+    }),
+    {
+      "content-type": "application/json",
+      authorization: "Bearer synthetic-admin-token",
     });
 
   const seen = [];
@@ -174,4 +193,32 @@ test("relay whitelist covers admin money writes, referral link and touch", async
       body: "{}",
     }));
   assert.equal(wrongMethod.status, 404);
+
+  // Handler level: an Admin money write reaches the Worker with
+  // Bearer + Idempotency-Key, cookie/Origin/ingress stripped.
+  const adminWrite = await handler(new Request(
+    "https://relay.example.invalid/api/write/v1/admin/user-commerce/reward-clawbacks",
+    {
+      method: "POST",
+      headers: {
+        "x-flylink-ingress-key": "synthetic-ingress-key",
+        authorization: "Bearer synthetic-admin-token",
+        "idempotency-key": "admin-write-key-00000001",
+        cookie: "session=must-not-forward",
+        origin: "https://admin.example.test",
+        "content-type": "application/json",
+      },
+      body: "{}",
+    }));
+  assert.equal(adminWrite.status, 303);
+  assert.equal(seen.at(-1).url,
+    "https://worker.example.invalid/v1/admin/user-commerce/reward-clawbacks");
+  assert.equal(seen.at(-1).init.method, "POST");
+  assert.equal(seen.at(-1).init.headers.authorization,
+    "Bearer synthetic-admin-token");
+  assert.equal(seen.at(-1).init.headers["idempotency-key"],
+    "admin-write-key-00000001");
+  assert.equal(seen.at(-1).init.headers.cookie, undefined);
+  assert.equal(seen.at(-1).init.headers.origin, undefined);
+  assert.equal(seen.at(-1).init.headers["x-flylink-ingress-key"], undefined);
 });

@@ -20,14 +20,16 @@
 // lifecycle response headers pass back.
 // Rules: exact path whitelist only (the referral touch code is the
 // one pattern segment, exactly 32 code characters), the route's
-// own method only, no query string except the subscription token,
-// Authorization/Idempotency-Key
-// forwarded only on user writes, the Admin session cookie + Origin
-// forwarded only on Admin money writes (the Worker verifies the
-// session, fresh MFA and wallet.write scope), callback carries no
-// Authorization (provider signature instead), ingress/Access
-// credentials never forwarded to the browser and never logged.
-// Anything else is 404 at the relay.
+// own method only, no query string except the subscription token
+// and the validated support/giftcard read queries,
+// Authorization/Idempotency-Key forwarded on user writes and on
+// Admin money writes (kind "admin_write": the Worker
+// requireAdminMoneySession verifies the Cognito Bearer, fresh MFA
+// and wallet.write scope; there is no cookie session, so no cookie
+// or Origin forwards — same header rule as giftcard/support),
+// callback carries no Authorization (provider signature instead),
+// ingress/Access credentials never forwarded to the browser and
+// never logged. Anything else is 404 at the relay.
 //
 // Giftcard (batch 2/3/4 follow-up): user redeem is a user_write
 // (POST /api/write/v1/me/giftcard/redeem -> Worker
@@ -43,8 +45,18 @@
 // sends none) — no session cookie, no Origin — because the Worker
 // verifies the Cognito Bearer, giftcard capability, fresh MFA and
 // the default-off giftcard write gate itself. No query string.
-// Admin reads (list/detail) ride the relay Admin handler instead
-// (/api/admin/giftcards[/:ref] -> /v1/admin/giftcards[/:ref]).
+// Admin giftcard reads are an independent kind "giftcard_read"
+// (2026-12-22 Admin migration phase 2; previously no in-repo relay
+// mapping existed and reads depended on an unverified relay Admin
+// handler): GET /api/read/v1/admin/giftcards[/nodes|/:ref] ->
+// Worker /v1/admin/giftcards[/nodes|/:ref], forwarding only the
+// Cognito Bearer (no Idempotency-Key, cookie or Origin). The list
+// entry is the one giftcard route that may carry a query string:
+// kind/audience/status/limit/offset only, validated here against
+// the Worker allowlist and rebuilt in canonical order; detail and
+// nodes carry no query. The Admin BFF translates the frontend
+// /api/admin/giftcards* paths onto this entry; the frontend path
+// itself never resolves at the relay.
 // Face-value preview is kind "giftcard_preview"
 // (POST /api/write/v1/giftcard/preview -> Worker
 // /v1/giftcard/preview): unauthenticated at the browser, but the
@@ -241,6 +253,51 @@ export function resolveRelaySupportRoute(pathname, search = "") {
 
 const GIFTCARD_WRITE_PATH =
   /^\/api\/write\/v1\/admin\/giftcards(?:\/(gft_[a-f0-9]{32})\/(publish|revoke|export\.csv))?$/;
+const GIFTCARD_READ_LIST_PATH = /^\/api\/read\/v1\/admin\/giftcards$/;
+const GIFTCARD_READ_NODES_PATH = /^\/api\/read\/v1\/admin\/giftcards\/nodes$/;
+const GIFTCARD_READ_DETAIL_PATH =
+  /^\/api\/read\/v1\/admin\/giftcards\/(gft_[a-f0-9]{32})$/;
+
+// Validate a giftcard_read list query string against the Worker
+// allowlist (giftcard-routes.mjs handleListGiftcards) and rebuild
+// it in canonical order; returns the rebuilt "?..." string, ""
+// for no query, or null when any key/value is outside the
+// allowlist. Values are stricter than the Worker's Number()
+// parsing (plain decimal integers only) — fail closed at the relay.
+function giftcardReadListQuery(search) {
+  if (search === "") return "";
+  const params = new URLSearchParams(search);
+  const allowed = ["kind", "audience", "status", "limit", "offset"];
+  const keys = [...params.keys()];
+  if (keys.length === 0) return null;
+  for (const key of keys) {
+    if (!allowed.includes(key) || params.getAll(key).length !== 1) return null;
+  }
+  const out = new URLSearchParams();
+  const kind = params.get("kind");
+  if (kind !== null && !["coins", "subscription"].includes(kind)) return null;
+  if (kind !== null) out.set("kind", kind);
+  const audience = params.get("audience");
+  if (audience !== null
+      && !["registered", "unregistered", "all"].includes(audience)) return null;
+  if (audience !== null) out.set("audience", audience);
+  const status = params.get("status");
+  if (status !== null
+      && !["draft", "active", "expired", "exhausted", "revoked"].includes(status)) {
+    return null;
+  }
+  if (status !== null) out.set("status", status);
+  const limit = params.get("limit");
+  if (limit !== null && (!/^[1-9][0-9]{0,2}$/.test(limit)
+      || Number(limit) > 200)) return null;
+  if (limit !== null) out.set("limit", limit);
+  const offset = params.get("offset");
+  if (offset !== null && (!/^(0|[1-9][0-9]{0,14})$/.test(offset)
+      || !Number.isSafeInteger(Number(offset)))) return null;
+  if (offset !== null) out.set("offset", offset);
+  const rebuilt = out.toString();
+  return rebuilt === "" ? "" : `?${rebuilt}`;
+}
 
 export function resolveRelayGiftcardRoute(pathname, search = "") {
   if (search === "" && pathname.includes("?")) {
@@ -248,7 +305,28 @@ export function resolveRelayGiftcardRoute(pathname, search = "") {
     search = pathname.slice(qIndex);
     pathname = pathname.slice(0, qIndex);
   }
+  if (GIFTCARD_READ_LIST_PATH.test(pathname)) {
+    const query = giftcardReadListQuery(search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/admin/giftcards${query}`,
+      kind: "giftcard_read", method: "GET",
+    });
+  }
   if (search !== "") return null;
+  if (GIFTCARD_READ_NODES_PATH.test(pathname)) {
+    return Object.freeze({
+      workerPath: "/v1/admin/giftcards/nodes",
+      kind: "giftcard_read", method: "GET",
+    });
+  }
+  const detail = GIFTCARD_READ_DETAIL_PATH.exec(pathname);
+  if (detail) {
+    return Object.freeze({
+      workerPath: `/v1/admin/giftcards/${detail[1]}`,
+      kind: "giftcard_read", method: "GET",
+    });
+  }
   const match = GIFTCARD_WRITE_PATH.exec(pathname);
   if (!match) return null;
   if (match[2] === undefined) {
@@ -418,9 +496,10 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
       kind: "subscription_public", method: "GET",
     });
   }
-  // Support Center reads are the only routes that may carry a query
-  // string (allowlisted keys, validated in resolveRelaySupportRoute),
-  // so they are resolved before the no-query guard below.
+  // Support Center reads and the giftcard read list are the only
+  // routes that may carry a query string (allowlisted keys,
+  // validated in their resolvers), so they are resolved before the
+  // no-query guard below.
   const support = resolveRelaySupportRoute(pathname, search);
   if (support) return support;
   const assistant = resolveRelayAssistantRoute(pathname, search);
@@ -448,11 +527,12 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
 }
 
 // Headers the relay may forward to the Worker per route kind.
-// Everything else (cookies on user writes, ingress key, Access
-// secrets are added by the relay itself) is stripped. Admin money
-// writes forward only the session cookie and Origin the Worker
-// session check requires; referral touch forwards only the
-// prefetch hints so scanners create no attribution state.
+// Everything else (cookies, ingress key; Access secrets are added
+// by the relay itself) is stripped. Admin money writes forward
+// only the Cognito Bearer (+ Idempotency-Key when present), like
+// giftcard/support — the Worker has no cookie session. Referral
+// touch forwards only the prefetch hints so scanners create no
+// attribution state.
 export function relayForwardHeaders(kind, headers = {}, route = null) {
   const get = (name) => headers[name] ?? headers[name.toLowerCase()] ?? null;
   if (kind === "provider_callback") {
@@ -483,13 +563,6 @@ export function relayForwardHeaders(kind, headers = {}, route = null) {
     return out;
   }
   const out = { "content-type": "application/json" };
-  if (kind === "admin_write") {
-    const cookie = get("cookie");
-    const origin = get("origin");
-    if (typeof cookie === "string" && cookie) out.cookie = cookie;
-    if (typeof origin === "string" && origin) out.origin = origin;
-    return out;
-  }
   if (kind === "giftcard_preview") {
     const clientIp = get("x-flylink-client-ip");
     if (typeof clientIp === "string" && clientIp.length > 0
@@ -498,17 +571,28 @@ export function relayForwardHeaders(kind, headers = {}, route = null) {
     }
     return out;
   }
-  if (kind === "giftcard_write") {
-    // Giftcard Admin traffic: only the Cognito Admin Bearer
-    // (+ Idempotency-Key when the caller sent one). No session
-    // cookie, no Origin, no referral token — the Worker re-checks
-    // capability, fresh MFA and the write gate itself.
+  if (kind === "admin_write" || kind === "giftcard_write") {
+    // Admin money writes and giftcard Admin writes: only the
+    // Cognito Admin Bearer (+ Idempotency-Key when the caller sent
+    // one). No session cookie, no Origin, no referral token — the
+    // Worker re-checks capability/scope, fresh MFA and the domain
+    // write gate itself (requireAdminMoneySession reads Bearer
+    // only; there is no cookie session to forward).
     const authorization = get("authorization");
     const idempotencyKey = get("idempotency-key");
     if (typeof authorization === "string" && authorization) out.authorization = authorization;
     if (typeof idempotencyKey === "string" && idempotencyKey) {
       out["idempotency-key"] = idempotencyKey;
     }
+    return out;
+  }
+  if (kind === "giftcard_read") {
+    // Giftcard Admin reads: only the Cognito Admin Bearer. No
+    // Idempotency-Key (reads are not business writes), no session
+    // cookie, no Origin — the Worker re-checks giftcard.read
+    // itself.
+    const authorization = get("authorization");
+    if (typeof authorization === "string" && authorization) out.authorization = authorization;
     return out;
   }
   if (kind === "desktop_login") {
