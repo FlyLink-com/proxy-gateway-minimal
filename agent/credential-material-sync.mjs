@@ -10,9 +10,10 @@
 // runtime entries with no current material (stale/orphan
 // credentials) are removed so they stop authenticating. Additions
 // and orphan removal share the partial-data guard below. Orphan
-// removal is skipped when a channel
-// returns no material at all, and refused when orphans would be the
-// majority of a config (partial-data guard). No material values are
+// removal is skipped when a channel returns no material at all
+// without an authoritative empty-set proof (see below), and
+// refused when orphans would be the majority of a config
+// (partial-data guard). No material values are
 // logged. One-time retro-rotation of pre-rotation resets is requested
 // by setting CREDENTIAL_SYNC_RETRO_CUTOFF to the rotation ship time.
 //
@@ -118,37 +119,52 @@ function yamlUnscalar(value) {
 // refusal lifts only when EVERY orphan pending deletion is covered
 // by that excluded set, i.e. each orphan is a known credential the
 // entitlement filter deliberately omitted. A proof without the
-// identity set (older Worker) never lifts the guard. The empty-set
-// guard always applies.
+// identity set (older Worker) never lifts the guard.
+// The same proof authorizes an authoritative EMPTY set: when the
+// last eligible credential leaves the set (e.g. quota exhausted),
+// materialCount is 0 and every runtime entry is an orphan. Removal
+// then applies only when the proof says eligible === 0 (matching
+// the empty material set), total covers the entry count, and every
+// orphan identity is covered by the excluded set. No proof, an
+// incomplete proof, or any uncovered orphan keeps the empty-set
+// refusal (fail closed) at any entry count.
 function identityHash(key) {
   return createHash("sha256").update(String(key), "utf8").digest("hex");
 }
 
-function completeSetProof(proof, entries, materialCount, orphanKeys, hashField) {
-  if (!proof || materialCount <= 0
+function completeSetProof(proof, entries, materialCount, orphans, orphanKeys, hashField) {
+  if (!proof
       || Number(proof.eligible) !== materialCount
       || !(Number(proof.total) >= entries)) return false;
   const excluded = proof[hashField];
-  if (!Array.isArray(excluded)) return false;
+  if (!Array.isArray(excluded) || !Array.isArray(orphanKeys)
+      || orphanKeys.length !== orphans) return false;
   const covered = new Set(excluded);
   return orphanKeys.every((key) => typeof key === "string" && key.length > 0
     && covered.has(identityHash(key)));
 }
 
 function orphanRemovals(entries, orphans, materialCount, proof, orphanKeys, hashField) {
-  if (!materialCount || !orphans) return 0;
+  if (!orphans) return 0;
+  if (!materialCount) {
+    return completeSetProof(proof, entries, materialCount, orphans,
+      orphanKeys, hashField) ? orphans : 0;
+  }
   if (entries >= 10 && orphans * 2 > entries
-      && !completeSetProof(proof, entries, materialCount, orphanKeys, hashField)) return 0;
+      && !completeSetProof(proof, entries, materialCount, orphans,
+        orphanKeys, hashField)) return 0;
   return orphans;
 }
 
 // Additions are refused under the same partial-data signal that
 // refuses orphan removal (majority-orphan config = material set is
-// probably not the node's truth); empty material adds nothing.
+// probably not the node's truth); empty material adds nothing,
+// even when an authoritative empty-set proof allows removal.
 function additionsAllowed(entries, orphans, materialCount, proof, orphanKeys, hashField) {
   if (!materialCount) return false;
   if (entries >= 10 && orphans * 2 > entries
-      && !completeSetProof(proof, entries, materialCount, orphanKeys, hashField)) return false;
+      && !completeSetProof(proof, entries, materialCount, orphans,
+        orphanKeys, hashField)) return false;
   return true;
 }
 

@@ -498,17 +498,26 @@ async function quotaExhaustedEntitlements(db, rows, atIso) {
   }
   const exhausted = new Set();
   if (!byId.size) return exhausted;
-  let rollups;
+  const rollups = [];
   try {
+    // D1 caps bound parameters per query at 100; batch the IN list
+    // the same way the admin usage lookup does, or a channel with
+    // more than 100 metered entitlements would throw here, be
+    // swallowed below, and silently un-exhaust every credential.
+    // Any batch failure keeps the established semantics: empty
+    // exhausted set, no false stop on a read fault.
     const ids = [...byId.keys()];
-    const marks = ids.map(() => "?").join(", ");
-    const { results } = await db.prepare(
-      `SELECT entitlement_id, upload_bytes, download_bytes, total_bytes,
-              cycle_started_at, cycle_baseline_upload_bytes,
-              cycle_baseline_download_bytes, cycle_baseline_total_bytes
-         FROM platform_usage_rollups WHERE entitlement_id IN (${marks})`)
-      .bind(...ids).all();
-    rollups = results || [];
+    for (let offset = 0; offset < ids.length; offset += 100) {
+      const chunk = ids.slice(offset, offset + 100);
+      const { results } = await db.prepare(
+        `SELECT entitlement_id, upload_bytes, download_bytes, total_bytes,
+                cycle_started_at, cycle_baseline_upload_bytes,
+                cycle_baseline_download_bytes, cycle_baseline_total_bytes
+           FROM platform_usage_rollups
+          WHERE entitlement_id IN (${chunk.map(() => "?").join(", ")})`)
+        .bind(...chunk).all();
+      rollups.push(...(results || []));
+    }
   } catch { return exhausted; }
   const usedByEntitlement = new Map();
   for (const rollup of rollups) {
@@ -607,8 +616,11 @@ export async function handleCredentialMaterialSync(request, env) {
     // credential on the channel: by credentialRef (hysteria2/xray
     // join key) and by lowercase material uuid (tuic join key).
     // Sync lifts the majority refusal only when every orphan pending
-    // deletion is covered by the excluded set; the empty-set guard
-    // always applies. Hashes only -- no refs/uuids leave in clear.
+    // deletion is covered by the excluded set. The same proof
+    // authorizes an authoritative empty set (eligible 0, every
+    // orphan covered) so the last quota-exhausted credential is
+    // still removed; without full coverage sync fails closed.
+    // Hashes only -- no refs/uuids leave in clear.
     // Quota gate on the material set itself: this set is the
     // runtime truth credential-sync rewrites node configs from.
     // Subscription rendering already refuses exhausted tenants,
