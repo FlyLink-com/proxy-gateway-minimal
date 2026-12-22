@@ -29,6 +29,8 @@ import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import { isWriteAuthorized } from "./auth.mjs";
 import { createPortalTotpSecretProtector } from
   "../../../shared/domain/security/portal-totp-verifier.mjs";
+import { displayCycleUsageFromRollup } from
+  "../../../shared/domain/billing/usage-billing-cycle.mjs";
 
 const MAX_BODY_BYTES = 4096;
 const REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -478,6 +480,55 @@ async function retroRotateMaterials(env, channels, cutoffIso, atIso) {
   };
 }
 
+// Quota-exhausted entitlements among material candidate rows, in
+// the exact display / quotaView caliber: current-cycle usage via
+// displayCycleUsageFromRollup aggregated over every channel rollup
+// of the entitlement; legacy rows without a cycle baseline
+// contribute zero known bytes and never false-stop; an unmetered
+// limit (<= 0) never blocks. Unreadable rollups keep the
+// established material path (mirrors usageForTenant returning
+// null) rather than mass-removing runtime users on a read fault.
+async function quotaExhaustedEntitlements(db, rows, atIso) {
+  const byId = new Map();
+  for (const row of rows) {
+    if (row.entitlement && Number(row.traffic_limit_bytes) > 0
+        && !byId.has(row.entitlement)) {
+      byId.set(row.entitlement, row);
+    }
+  }
+  const exhausted = new Set();
+  if (!byId.size) return exhausted;
+  let rollups;
+  try {
+    const ids = [...byId.keys()];
+    const marks = ids.map(() => "?").join(", ");
+    const { results } = await db.prepare(
+      `SELECT entitlement_id, upload_bytes, download_bytes, total_bytes,
+              cycle_started_at, cycle_baseline_upload_bytes,
+              cycle_baseline_download_bytes, cycle_baseline_total_bytes
+         FROM platform_usage_rollups WHERE entitlement_id IN (${marks})`)
+      .bind(...ids).all();
+    rollups = results || [];
+  } catch { return exhausted; }
+  const usedByEntitlement = new Map();
+  for (const rollup of rollups) {
+    const binding = byId.get(rollup.entitlement_id);
+    if (!binding) continue;
+    const cycle = displayCycleUsageFromRollup(rollup, {
+      plan: binding.plan, validFrom: binding.valid_from,
+      validUntil: binding.valid_until,
+    }, atIso);
+    usedByEntitlement.set(rollup.entitlement_id,
+      (usedByEntitlement.get(rollup.entitlement_id) || 0) + cycle.totalBytes);
+  }
+  for (const [id, binding] of byId) {
+    if ((usedByEntitlement.get(id) || 0) >= Number(binding.traffic_limit_bytes)) {
+      exhausted.add(id);
+    }
+  }
+  return exhausted;
+}
+
 // Owned-node runtime sync (BWH): the node host pulls the current
 // protected credential material for its channels with the Worker
 // write token (same credential as metering) and rewrites its local
@@ -530,7 +581,9 @@ export async function handleCredentialMaterialSync(request, env) {
     const placeholders = body.channels.map(() => "?").join(", ");
     const { results } = await env.CONTROL_DB.prepare(
       `SELECT c.edge_channel_ref AS channel, c.edge_credential_ref AS ref,
-              c.edge_material_digest AS digest, m.protected_material AS protected
+              c.edge_material_digest AS digest, m.protected_material AS protected,
+              e.id AS entitlement, e.plan, e.valid_from, e.valid_until,
+              e.traffic_limit_bytes
          FROM platform_portal_edge_credentials c
          JOIN subscription_credential_materials m
            ON m.credential_ref = c.edge_credential_ref
@@ -556,6 +609,31 @@ export async function handleCredentialMaterialSync(request, env) {
     // Sync lifts the majority refusal only when every orphan pending
     // deletion is covered by the excluded set; the empty-set guard
     // always applies. Hashes only -- no refs/uuids leave in clear.
+    // Quota gate on the material set itself: this set is the
+    // runtime truth credential-sync rewrites node configs from.
+    // Subscription rendering already refuses exhausted tenants,
+    // but issued credentials stayed live because material
+    // eligibility never read usage and the collector-side
+    // suspend writes to the frozen BWH store (writer fence
+    // rejects it post-C1). A credential shared by several
+    // bindings stays live while ANY binding is in-window and
+    // within quota (OR keep-alive); it is omitted only when
+    // every binding is exhausted or otherwise ineligible, so
+    // the next sync removes it and restarts the protocols.
+    const exhausted = await quotaExhaustedEntitlements(
+      env.CONTROL_DB, results || [], atIso);
+    const keptByKey = new Map();
+    for (const row of results || []) {
+      if (exhausted.has(row.entitlement)) continue;
+      const key = `${row.channel}\0${row.ref}`;
+      if (!keptByKey.has(key)) {
+        keptByKey.set(key, {
+          channel: row.channel, ref: row.ref,
+          digest: row.digest, protected: row.protected,
+        });
+      }
+    }
+    const kept = [...keptByKey.values()];
     const all = await env.CONTROL_DB.prepare(
       `SELECT c.edge_channel_ref AS channel,
               c.edge_credential_ref AS ref,
@@ -586,11 +664,14 @@ export async function handleCredentialMaterialSync(request, env) {
         excludedRefHashes: [], excludedUuidHashes: [],
       };
       entry.total += 1;
-      if (Number(row.eligible) === 1) {
-        entry.eligible += 1;
-        continue;
+      // Kept (in-window, within quota, OR keep-alive) credentials
+      // are eligible; quota-exhausted ones join the excluded set
+      // so the orphan guard lets sync remove them.
+      if (keptByKey.has(`${row.channel}\0${row.ref}`)) continue;
+      const refHash = sha256Hex(row.ref);
+      if (!entry.excludedRefHashes.includes(refHash)) {
+        entry.excludedRefHashes.push(refHash);
       }
-      entry.excludedRefHashes.push(sha256Hex(row.ref));
       // Tuic joins on uuid, which lives inside the protected
       // material. If it cannot be read, omit the hash: sync then
       // keeps the guard for that orphan (fail closed), while
@@ -599,13 +680,22 @@ export async function handleCredentialMaterialSync(request, env) {
         const material = protector
           ? JSON.parse(protector.unprotect(row.protected)) : null;
         if (material?.uuid) {
-          entry.excludedUuidHashes.push(
-            sha256Hex(String(material.uuid).toLowerCase()));
+          const uuidHash = sha256Hex(String(material.uuid).toLowerCase());
+          if (!entry.excludedUuidHashes.includes(uuidHash)) {
+            entry.excludedUuidHashes.push(uuidHash);
+          }
         }
       } catch { /* omitted hash keeps the tuic guard closed */ }
     }
+    for (const item of kept) {
+      const entry = completeness[item.channel] ??= {
+        total: 0, eligible: 0,
+        excludedRefHashes: [], excludedUuidHashes: [],
+      };
+      entry.eligible += 1;
+    }
     return jsonResponse(200, {
-      items: results || [], completeness,
+      items: kept, completeness,
       ...(retro ? { retro } : {}) });
   } catch {
     return jsonError(503, "subscription_unavailable");

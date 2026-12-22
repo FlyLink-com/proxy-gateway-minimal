@@ -189,11 +189,39 @@ export function createOrderUsageQuotaLifecycleGate({
       };
     }
 
-    const suspendedOrder = suspendTrafficSupply({
-      requestRef,
-      portalUserRef,
-      reviewedByRef: safeRef(options.reviewedByRef) || "usage_quota_gate"
-    });
+    let suspendedOrder;
+    try {
+      suspendedOrder = suspendTrafficSupply({
+        requestRef,
+        portalUserRef,
+        reviewedByRef: safeRef(options.reviewedByRef) || "usage_quota_gate"
+      });
+    } catch (error) {
+      // Post-C1 the write authority is D1: the BWH-local suspend
+      // store is fenced (writer_authority_not_bwh) and D1-minted
+      // requests have no local row (not_found). Enforcement now
+      // lives in the Worker credential-material set, which omits
+      // quota-exhausted credentials; the next credential-sync
+      // removes them from the node. Report pending material-sync
+      // enforcement instead of a failed suspend every cycle.
+      if (["writer_authority_not_bwh", "not_found"].includes(error?.code)) {
+        return {
+          ...resultBase,
+          portalUserRef,
+          ok: true,
+          status: "controlled_traffic_supply_suspend_pending",
+          nextAction: "wait_for_credential_material_sync",
+          mutation: false,
+          execution: {
+            trafficSupplySuspendRequired: true,
+            trafficSupplySuspendExecuted: false,
+            accountMutationRequired: false,
+            enforcement: "worker_credential_material_set"
+          }
+        };
+      }
+      throw error;
+    }
     const runtimeEnforcementState = text(suspendedOrder?.runtimeEnforcement?.state);
     const runtimeEnforcementApplied = runtimeEnforcementState === "applied";
     const runtimeEnforcementFailed = runtimeEnforcementState === "failed";

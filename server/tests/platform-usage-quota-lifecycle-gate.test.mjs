@@ -476,3 +476,25 @@ test("usage quota lifecycle gate suspend is idempotent and preserves the origina
     ]);
   });
 });
+
+test("usage quota lifecycle gate defers to Worker material set when BWH store is fenced", () => {
+  withStore((store) => {
+    const overQuota = recordOverQuotaUsage(store);
+    const gate = createOrderUsageQuotaLifecycleGate({
+      orderLifecycleService: {
+        suspendTrafficSupply() {
+          const error = new Error("writer authority is D1");
+          error.code = "writer_authority_not_bwh";
+          throw error;
+        }
+      }
+    });
+    const result = gate.handleUsageDecision(overQuota, {
+      executeControlledTrafficSupplySuspend: true,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.status, "controlled_traffic_supply_suspend_pending");
+    assert.equal(result.nextAction, "wait_for_credential_material_sync");
+    assert.equal(result.execution.enforcement, "worker_credential_material_set");
+  });
+});
