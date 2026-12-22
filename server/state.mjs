@@ -1473,6 +1473,16 @@ function resolveTenantCredentialMaterialFromStores({ controlStore, materialStore
   if (!binding) {
     return null;
   }
+  // Entitlement window is the expiry truth (mirror of the Worker
+  // render gate): a tenant vehicle extended past the bound
+  // entitlement's end must not resolve live credential material.
+  const validFromMs = Date.parse(binding.validFrom);
+  const validUntilMs = Date.parse(binding.validUntil);
+  const nowMs = Date.now();
+  if (!Number.isFinite(validFromMs) || !Number.isFinite(validUntilMs)
+      || validFromMs > nowMs || validUntilMs <= nowMs) {
+    return null;
+  }
   for (const credentialRef of edgeCredentialRefCandidatesForRequestId(binding.requestId, nodeId)) {
     if (credentialRef === edgeCredentialRefForRequestId(binding.requestId) && String(binding.nodeId || "") !== String(nodeId || "")) {
       continue;

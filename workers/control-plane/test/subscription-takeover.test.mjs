@@ -101,7 +101,7 @@ test("artifact rendering: active yaml, expired notice, revoked 410, unknown 404"
 
   const expired = await handleSubscriptionArtifact(
     get("/sub/a/expired-artifact-secret"), env, "expired-artifact-secret", "full");
-  assert.equal(expired.status, 403);
+  assert.equal(expired.status, 200);
   assert.equal(expired.headers.get("x-subscription-status"), "expired");
   assert.equal(expired.headers.get("profile-title"), "FLINK VPN");
   assert.match(expired.headers.get("content-disposition") || "",
@@ -464,7 +464,7 @@ test("quota exhausted: full/profile/provider return reject notice, no owned or t
     const res = await handleSubscriptionArtifact(
       get("/sub/a/synthetic-artifact-secret"), withSecret,
       "synthetic-artifact-secret", kind);
-    assert.equal(res.status, 403, kind);
+    assert.equal(res.status, 200, kind);
     assert.equal(res.headers.get("x-subscription-status"), "quota_exhausted", kind);
     assert.match(res.headers.get("subscription-userinfo") || "",
       new RegExp(`^upload=${30 * 1024 ** 3}; download=${25 * 1024 ** 3}; total=${limit}; expire=\\d+$`), kind);
@@ -478,7 +478,7 @@ test("quota exhausted: full/profile/provider return reject notice, no owned or t
   // Token form is the same full rendering path.
   const token = await handleSubscriptionToken(
     get("/sub/clash.yaml?token=pgsub_synthetic-token"), withSecret);
-  assert.equal(token.status, 403);
+  assert.equal(token.status, 200);
   assert.equal(token.headers.get("x-subscription-status"), "quota_exhausted");
   assert.doesNotMatch(await token.text(), /node-a\.example\.com|tp\.example\.com/);
 });
@@ -509,4 +509,44 @@ test("quota gate: legacy rollup without baseline and under-quota usage do not st
   assert.equal(under.status, 200, await under.clone().text());
   assert.match(await under.text(), /node-a\.example\.com/);
   assert.equal(under.headers.get("x-subscription-status"), null);
+});
+
+// Entitlement-window expiry: tenant vehicle still in date (queued
+// plan extension / drift) but the bound entitlement already ended.
+// Refresh must return the 200 expired reject notice (so clients
+// replace stale owned + third-party nodes), not live nodes. A queued
+// renewal already in window on the account must not false-stop.
+test("entitlement expired but tenant in date: expired notice, no nodes", async (t) => {
+  const { db, env } = await setup(t);
+  const limit = 50 * 1024 ** 3;
+  await seedQuotaBinding(db, {
+    limitBytes: limit,
+    rollups: [{ upload: 1000, download: 2000, baselined: true }],
+  });
+  const past = new Date(Date.now() - 86_400_000).toISOString();
+  await db.prepare(
+    "UPDATE platform_entitlements SET valid_until=? WHERE id='ent-q'")
+    .bind(past).run();
+  for (const kind of ["full", "profile", "provider"]) {
+    const res = await handleSubscriptionArtifact(
+      get("/sub/a/synthetic-artifact-secret"), env,
+      "synthetic-artifact-secret", kind);
+    assert.equal(res.status, 200, kind);
+    assert.equal(res.headers.get("x-subscription-status"), "expired", kind);
+    const yaml = await res.text();
+    assert.match(yaml, /type: reject/, kind);
+    assert.doesNotMatch(yaml, /node-a\.example\.com/, kind);
+  }
+  // Queued renewal in window on the same account: renders again.
+  const now = new Date().toISOString();
+  const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
+  await db.prepare(`INSERT INTO platform_entitlements VALUES
+    ('ent-next','acct','offerv_plan_30d_50gb_monthly_v1','active',?,?,?)`)
+    .bind(now, future, limit).run();
+  const renewed = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env,
+    "synthetic-artifact-secret", "full");
+  assert.equal(renewed.status, 200, await renewed.clone().text());
+  assert.equal(renewed.headers.get("x-subscription-status"), null);
+  assert.match(await renewed.text(), /node-a\.example\.com/);
 });
