@@ -236,3 +236,118 @@ test("relay giftcard preview: ingress required, only client IP forwards, retry-a
   }
   assert.equal(seen.length, 1);
 });
+
+test("relay giftcard_read routes resolve list/nodes/detail, frontend path never resolves", () => {
+  assert.deepEqual(resolveRelayMoneyRoute("/api/read/v1/admin/giftcards"), {
+    workerPath: "/v1/admin/giftcards", kind: "giftcard_read", method: "GET",
+  });
+  assert.deepEqual(resolveRelayMoneyRoute("/api/read/v1/admin/giftcards/nodes"), {
+    workerPath: "/v1/admin/giftcards/nodes", kind: "giftcard_read", method: "GET",
+  });
+  assert.deepEqual(resolveRelayMoneyRoute(`/api/read/v1/admin/giftcards/${REF}`), {
+    workerPath: `/v1/admin/giftcards/${REF}`, kind: "giftcard_read", method: "GET",
+  });
+  // List query: Worker allowlist only, rebuilt in canonical order.
+  assert.deepEqual(
+    resolveRelayMoneyRoute(
+      "/api/read/v1/admin/giftcards",
+      "?offset=50&limit=20&status=active&audience=all&kind=coins"),
+    {
+      workerPath: "/v1/admin/giftcards?kind=coins&audience=all&status=active&limit=20&offset=50",
+      kind: "giftcard_read", method: "GET",
+    });
+  // Embedded-query form resolves identically.
+  assert.equal(
+    resolveRelayMoneyRoute("/api/read/v1/admin/giftcards?limit=200").workerPath,
+    "/v1/admin/giftcards?limit=200");
+  for (const [path, search] of [
+    // Frontend path is the BFF's to translate; never a relay entry.
+    ["/api/admin/giftcards", ""],
+    [`/api/admin/giftcards/${REF}`, ""],
+    ["/api/read/v1/admin/giftcards/not-a-ref", ""],
+    [`/api/read/v1/admin/giftcards/${REF}/export.csv`, ""],
+    ["/api/read/v1/admin/giftcards", "?unknown=1"],
+    ["/api/read/v1/admin/giftcards", "?kind=other"],
+    ["/api/read/v1/admin/giftcards", "?audience=some"],
+    ["/api/read/v1/admin/giftcards", "?status=pending"],
+    ["/api/read/v1/admin/giftcards", "?limit=0"],
+    ["/api/read/v1/admin/giftcards", "?limit=201"],
+    ["/api/read/v1/admin/giftcards", "?limit=1e2"],
+    ["/api/read/v1/admin/giftcards", "?offset=-1"],
+    ["/api/read/v1/admin/giftcards", "?limit=20&limit=30"],
+    // Detail/nodes carry no query string.
+    [`/api/read/v1/admin/giftcards/${REF}`, "?limit=1"],
+    ["/api/read/v1/admin/giftcards/nodes", "?limit=1"],
+  ]) {
+    assert.equal(resolveRelayMoneyRoute(path, search), null, `${path}${search}`);
+  }
+});
+
+test("relay giftcard_read forward headers keep bearer only", () => {
+  assert.deepEqual(
+    relayForwardHeaders("giftcard_read", {
+      authorization: BEARER,
+      "idempotency-key": "giftcard-key-0000000001",
+      cookie: "session=must-not-forward",
+      origin: "https://admin.example.test",
+      "x-referral-token": "A".repeat(32),
+    }),
+    { "content-type": "application/json", authorization: BEARER });
+});
+
+test("relay handler forwards giftcard_read with ingress, rejects wrong method/no ingress/bad query", async () => {
+  const seen = [];
+  const handler = createRelayMoneyHandler({
+    env,
+    fetchImpl: async (url, init) => {
+      seen.push({ url: String(url), init });
+      return Response.json({ items: [] });
+    },
+  });
+  const base = "https://relay.example.invalid";
+  const headers = {
+    "x-flylink-ingress-key": env.AGENT_FRONT_SECRET,
+    authorization: BEARER,
+    "idempotency-key": "giftcard-key-0000000001",
+    cookie: "session=must-not-forward",
+    origin: "https://admin.example.test",
+  };
+  let res = await handler(new Request(
+    `${base}/api/read/v1/admin/giftcards?status=active&limit=20`,
+    { method: "GET", headers }));
+  assert.equal(res.status, 200);
+  assert.equal(seen.at(-1).url,
+    "https://worker.example.invalid/v1/admin/giftcards?status=active&limit=20");
+  assert.equal(seen.at(-1).init.method, "GET");
+  assert.equal(seen.at(-1).init.body, undefined);
+  assert.equal(seen.at(-1).init.headers.authorization, BEARER);
+  assert.equal(seen.at(-1).init.headers["idempotency-key"], undefined);
+  assert.equal(seen.at(-1).init.headers.cookie, undefined);
+  assert.equal(seen.at(-1).init.headers.origin, undefined);
+  assert.equal(seen.at(-1).init.headers["x-flylink-ingress-key"], undefined);
+  assert.equal(seen.at(-1).init.headers["cf-access-client-id"], env.CF_ACCESS_CLIENT_ID);
+
+  res = await handler(new Request(
+    `${base}/api/read/v1/admin/giftcards/${REF}`, { method: "GET", headers }));
+  assert.equal(res.status, 200);
+  assert.equal(seen.at(-1).url, `https://worker.example.invalid/v1/admin/giftcards/${REF}`);
+
+  res = await handler(new Request(
+    `${base}/api/read/v1/admin/giftcards/nodes`, { method: "GET", headers }));
+  assert.equal(res.status, 200);
+  assert.equal(seen.at(-1).url, "https://worker.example.invalid/v1/admin/giftcards/nodes");
+
+  const calls = seen.length;
+  for (const [url, init, expected] of [
+    [`${base}/api/read/v1/admin/giftcards`, { method: "POST", headers, body: "{}" }, 404],
+    [`${base}/api/read/v1/admin/giftcards?unknown=1`, { method: "GET", headers }, 404],
+    [`${base}/api/admin/giftcards`, { method: "GET", headers }, 404],
+    // Browser-direct (no BFF ingress key): 401.
+    [`${base}/api/read/v1/admin/giftcards`,
+      { method: "GET", headers: { authorization: BEARER } }, 401],
+  ]) {
+    const rejected = await handler(new Request(url, init));
+    assert.equal(rejected.status, expected, url);
+  }
+  assert.equal(seen.length, calls);
+});
