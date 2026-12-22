@@ -468,9 +468,15 @@ function yamlResponse(yaml, tenant, usage) {
   return new Response(yaml, { status: 200, headers });
 }
 
+// Expired / quota notices must be HTTP 200, mirroring the BWH YAML
+// routes: clients only replace their downloaded nodes on a successful
+// refresh, so a 403 keeps the stale node list alive and cached
+// third-party nodes (whose credentials cannot be revoked server-side)
+// keep connecting after expiry. The 200 reject notice overwrites
+// them on the next refresh.
 function expiredResponse(providerOnly) {
   return new Response(generateSubscriptionExpiryNotice({ providerOnly }), {
-    status: 403,
+    status: 200,
     headers: {
       "content-type": "application/x-yaml; charset=utf-8",
       "cache-control": "no-cache, no-store, must-revalidate",
@@ -506,15 +512,105 @@ function quotaExhaustedResponse(providerOnly, tenant, usage) {
     headers["x-subscription-valid-until"] = new Date(expiry).toISOString();
   }
   return new Response(generateSubscriptionQuotaExhaustedNotice({ providerOnly }), {
-    status: 403,
+    status: 200,
     headers,
   });
+}
+
+// Entitlement-window gate: tenant.expires_at alone is not the
+// expiry truth. A queued plan extends the tenant vehicle past the
+// bound entitlement's end, and Admin/giftcard vehicles can drift the
+// other way, so a tenant that still looks active can sit on an
+// entitlement that already ended (material sync and third-party
+// selection already key off the entitlement window; rendering did
+// not, so refresh kept handing out nodes). When the tenant has a
+// bound entitlement (issued link or portal request) and none of them
+// — nor any other in-window subscription entitlement on the account
+// (queued renewal awaiting rebind) — is currently in window, the
+// subscription is expired for distribution. Tenants with no binding
+// at all (legacy) keep the tenant-expiry gate only; unreadable
+// binding tables also fall back to it rather than false-stopping.
+async function boundEntitlementExpired(db, tenant) {
+  const id = String(tenant.id || "").trim();
+  if (!id || id.length > 512 || !db) return false;
+  const refs = [...new Set([id, safeTenantRef(id)])];
+  const placeholders = refs.map(() => "?").join(", ");
+  const atMs = Date.now();
+  const inWindow = (row) => {
+    const fromMs = Date.parse(row.valid_from);
+    const untilMs = Date.parse(row.valid_until);
+    return row.entitlement_status === "active"
+      && Number.isFinite(fromMs) && Number.isFinite(untilMs)
+      && fromMs <= atMs && atMs < untilMs;
+  };
+  let bound = [];
+  try {
+    const { results } = await db.prepare(
+      `SELECT r.account_id, e.account_id AS entitlement_account_id,
+              e.status AS entitlement_status, e.valid_from, e.valid_until,
+              l.status AS link_status, r.status AS request_status,
+              a.status AS account_status, p.status AS portal_status
+         FROM platform_issued_subscription_links l
+         LEFT JOIN platform_issuance_requests r ON r.id = l.request_id
+         LEFT JOIN platform_entitlements e ON e.id = r.entitlement_id
+         LEFT JOIN platform_accounts a ON a.id = r.account_id
+         LEFT JOIN platform_portal_access_requests p ON p.id = r.id
+        WHERE l.tenant_ref IN (${placeholders})`).bind(...refs).all();
+    bound = results || [];
+  } catch { bound = []; }
+  let portalBound = [];
+  try {
+    const { results } = await db.prepare(
+      `SELECT p.portal_user_ref AS account_id,
+              e.account_id AS entitlement_account_id,
+              e.status AS entitlement_status, e.valid_from, e.valid_until,
+              p.status AS portal_status
+         FROM platform_portal_access_requests p
+         LEFT JOIN platform_entitlements e ON e.id = p.entitlement_ref
+        WHERE p.tenant_id = ?`).bind(id).all();
+    portalBound = results || [];
+  } catch { portalBound = []; }
+  if (!bound.length && !portalBound.length) return false;
+  const live = bound.some((row) => row.link_status === "active"
+      && row.request_status === "issued"
+      && row.account_id === row.entitlement_account_id
+      && row.account_status === "active"
+      && (row.portal_status == null
+        || ["delivered", "issued"].includes(row.portal_status))
+      && inWindow(row))
+    || portalBound.some((row) => ["delivered", "issued"].includes(row.portal_status)
+      && row.account_id === row.entitlement_account_id
+      && inWindow(row));
+  if (live) return false;
+  // Queued renewal already in window on the account but not yet
+  // rebound by the scheduler: do not expired-notice a paying user.
+  // Technical far-future entitlements (data packs) do not count.
+  const accountIds = [...new Set(
+    [...bound, ...portalBound].map((row) => row.account_id).filter(Boolean))];
+  if (accountIds.length) {
+    try {
+      const marks = accountIds.map(() => "?").join(", ");
+      const { results } = await db.prepare(
+        `SELECT valid_from, valid_until, status AS entitlement_status
+           FROM platform_entitlements
+          WHERE account_id IN (${marks}) AND status = 'active'
+            AND plan <> 'admin_generated_link'`).bind(...accountIds).all();
+      if ((results || []).some((row) => inWindow(row)
+          && Date.parse(row.valid_until) < Date.UTC(2100, 0, 1))) {
+        return false;
+      }
+    } catch { /* fall through to expired */ }
+  }
+  return true;
 }
 
 async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   const status = tenantStatus(tenant);
   if (status === "disabled") return jsonError(403, "subscription_disabled", "Subscription disabled");
   if (status === "expired") return expiredResponse(kind === "provider");
+  if (await boundEntitlementExpired(env.CONTROL_DB, tenant)) {
+    return expiredResponse(kind === "provider");
+  }
   // Quota gate before any rendering: current-cycle usage in the same
   // caliber as the display / quotaView (displayCycleUsageFromRollup
   // aggregated over the entitlement; legacy rows without a cycle
