@@ -676,3 +676,108 @@ test("interval cycle alerts unresolved counts instead of discarding the report",
   assert.equal(status.lastUnresolvedReasonCounts.bindingMissing, 1);
   assert.equal(status.lastError, null);
 });
+
+test("runtime usage accounting retries over-quota suspend on duplicate samples", async () => {
+  // First cycle inserts the sample but the suspend fails; the next
+  // cycle's duplicate sample inserts nothing, yet the suspend must be
+  // attempted again instead of waiting for a fresh sample forever.
+  let cycle = 0;
+  const gateCalls = [];
+  const service = createRuntimeUsageAccountingService({
+    collectors: [{
+      channelRef: "channel-good",
+      collect: async () => ({
+        ok: true,
+        status: "collected",
+        observations: [observation()],
+        nextAction: "record_usage_observations_with_control_plane_accounting"
+      })
+    }],
+    accounting: {
+      recordUsageObservation(input) {
+        cycle += 1;
+        return {
+          ok: true,
+          status: "over_quota_disable_required",
+          lifecycleAction: "traffic_supply_suspend_required",
+          trafficSupply: {
+            status: "suspend_required",
+            scope: "order_resource",
+            reason: "quota_exhausted",
+            accountMutationRequired: false
+          },
+          requestId: "pareq_good",
+          portalUserRef: "portal_user_good",
+          channelRef: input.channelRef,
+          edgeCredentialRef: input.edgeCredentialRef,
+          sampleInserted: cycle === 1,
+          nextAction: "suspend_traffic_supply_through_controlled_gate"
+        };
+      }
+    },
+    trafficSupplyLifecycleGate: {
+      handleUsageDecision(decision, options) {
+        gateCalls.push({ sampleInserted: decision.sampleInserted, options });
+        if (gateCalls.length === 1) throw new Error("synthetic suspend failure");
+        return {
+          ok: true,
+          status: "controlled_traffic_supply_suspend_completed",
+          mutation: true,
+          nextAction: "traffic_supply_suspended_review_edge_lifecycle",
+          execution: {
+            trafficSupplySuspendRequired: true,
+            trafficSupplySuspendExecuted: true,
+            accountMutationRequired: false
+          }
+        };
+      }
+    }
+  });
+
+  const first = await service.collectAndRecord();
+  assert.equal(first.trafficSupplySuspendAttemptedCount, 1);
+  assert.equal(first.trafficSupplySuspendFailedCount, 1);
+  assert.equal(first.ok, false);
+
+  const second = await service.collectAndRecord();
+  assert.equal(second.insertedCount, 0, "duplicate sample inserts nothing");
+  assert.equal(second.trafficSupplySuspendAttemptedCount, 1, "suspend retried without a fresh sample");
+  assert.equal(second.trafficSupplySuspendExecutedCount, 1);
+  assert.equal(second.ok, true);
+  assert.deepEqual(gateCalls.map((call) => call.sampleInserted), [true, false]);
+});
+
+test("runtime usage accounting reports missing suspend gate on duplicate samples too", async () => {
+  const service = createRuntimeUsageAccountingService({
+    collectors: [{
+      channelRef: "channel-good",
+      collect: async () => ({
+        ok: true,
+        status: "collected",
+        observations: [observation()],
+        nextAction: "record_usage_observations_with_control_plane_accounting"
+      })
+    }],
+    accounting: {
+      recordUsageObservation(input) {
+        return {
+          ok: true,
+          status: "over_quota_disable_required",
+          lifecycleAction: "traffic_supply_suspend_required",
+          trafficSupply: { status: "suspend_required", scope: "order_resource",
+            reason: "quota_exhausted", accountMutationRequired: false },
+          channelRef: input.channelRef,
+          edgeCredentialRef: input.edgeCredentialRef,
+          sampleInserted: false,
+          nextAction: "suspend_traffic_supply_through_controlled_gate"
+        };
+      }
+    }
+  });
+
+  const report = await service.collectAndRecord();
+  assert.equal(report.ok, false);
+  assert.equal(report.trafficSupplySuspendPendingCount, 1);
+  assert.equal(report.reports[0].recorded[0].trafficSupplyLifecycle.status,
+    "traffic_supply_suspend_gate_missing");
+});

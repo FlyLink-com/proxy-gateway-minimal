@@ -417,3 +417,62 @@ test("legacy lifecycle services do not expose an unavailable rollover sweep", ()
   assert.equal("sweepQuotaCycleRollovers" in gate, false);
   assert.equal(typeof gate.handleUsageDecision, "function");
 });
+
+test("usage quota lifecycle gate suspend is idempotent and preserves the original suspension event", () => {
+  withStore((store) => {
+    const runtimeCalls = [];
+    let now = "2026-06-06T00:10:00.000Z";
+    const requests = createPortalAccessRequestService({
+      nowFn: () => now,
+      controlStore: store,
+      runtimeCore: {
+        revokeSubscriptionArtifact(id) {
+          runtimeCalls.push(["revokeSubscriptionArtifact", id]);
+          return { id, status: "revoked" };
+        },
+        disableTenant(id) {
+          runtimeCalls.push(["disableTenant", id]);
+          return { id, status: "disabled" };
+        }
+      },
+      edgeLifecycleService: {
+        reconcileOrderLifecycle() {
+          return { ok: true, mutation: false, redacted: true, nextAction: "review_apply_gate" };
+        }
+      }
+    });
+    const overQuota = recordOverQuotaUsage(store);
+    const gate = createOrderUsageQuotaLifecycleGate({ orderLifecycleService: requests });
+    const options = { executeControlledTrafficSupplySuspend: true, reviewedByRef: "usage_quota_gate" };
+
+    const first = gate.handleUsageDecision(overQuota, options);
+    assert.equal(first.ok, true);
+    assert.equal(first.status, "controlled_traffic_supply_suspend_pending");
+    const afterFirst = store.getPortalAccessRequest("pareq_usage_gate_1");
+    assert.equal(afterFirst.status, "disabled");
+    assert.equal(afterFirst.event.type, "traffic_supply_suspended");
+    assert.equal(afterFirst.event.previousStatus, "delivered");
+    assert.equal(afterFirst.event.occurredAt, "2026-06-06T00:10:00.000Z");
+
+    // Retry on a later over-quota cycle (duplicate sample): must not
+    // throw "not active", must re-run enforcement, and must preserve
+    // previousStatus/occurredAt so rollover resume stays eligible.
+    now = "2026-06-06T00:20:00.000Z";
+    const second = gate.handleUsageDecision(overQuota, options);
+    assert.equal(second.ok, true);
+    assert.equal(second.status, "controlled_traffic_supply_suspend_pending");
+    const afterSecond = store.getPortalAccessRequest("pareq_usage_gate_1");
+    assert.equal(afterSecond.status, "disabled");
+    assert.equal(afterSecond.nextAction, "traffic_supply_suspended_quota");
+    assert.equal(afterSecond.event.type, "traffic_supply_suspended");
+    assert.equal(afterSecond.event.previousStatus, "delivered");
+    assert.equal(afterSecond.event.occurredAt, "2026-06-06T00:10:00.000Z");
+    assert.equal(afterSecond.event.lifecycleRevisionRef, afterFirst.event.lifecycleRevisionRef);
+    assert.deepEqual(runtimeCalls, [
+      ["revokeSubscriptionArtifact", "artifact_usage_gate_1"],
+      ["disableTenant", "tenant_usage_gate_1"],
+      ["revokeSubscriptionArtifact", "artifact_usage_gate_1"],
+      ["disableTenant", "tenant_usage_gate_1"]
+    ]);
+  });
+});

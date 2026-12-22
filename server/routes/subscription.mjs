@@ -17,6 +17,7 @@ import {
 } from "../../shared/domain/billing/usage-billing-cycle.mjs";
 import {
   generateSubscriptionExpiryNotice,
+  generateSubscriptionQuotaExhaustedNotice,
   SUBSCRIPTION_RENEWAL_URL
 } from "../../shared/domain/subscription/subscription-expiry-notice.mjs";
 import { applyThirdPartyProxyConfig } from "../services/platform/third-party-subscription-render.mjs";
@@ -166,6 +167,35 @@ export function subscriptionRoutes(state, options = {}) {
     res.status(resolved.status).json({ error: resolved.error });
   }
 
+  // Quota gate before any rendering (mirror of the Worker route):
+  // current-cycle usage in the same caliber as the displayed
+  // subscription-userinfo (cycle samples; a legacy rollup without a
+  // cycle baseline never enters that usage, so it cannot false-stop).
+  // Returning the reject notice here, before third-party selection,
+  // cuts third-party nodes too: their traffic is not metered, so the
+  // distribution layer is the only place they can be stopped. The
+  // notice mirrors this path's expired form (200 so a refresh
+  // replaces the client's endpoints) and carries the real
+  // subscription-userinfo. Missing usage or an unmetered limit
+  // (total 0) never blocks.
+  function sendQuotaExhaustedIfNeeded(res, lifecycle, { providerOnly = false } = {}) {
+    const usage = lifecycle?.usage;
+    if (!usage) return false;
+    const totalBytes = nonNegativeInteger(usage.totalBytes);
+    const usedBytes = nonNegativeInteger(usage.uploadBytes)
+      + nonNegativeInteger(usage.downloadBytes);
+    if (totalBytes <= 0 || usedBytes < totalBytes) return false;
+    applySubscriptionLifecycleHeaders(res, lifecycle);
+    res
+      .set("Cache-Control", "no-cache, no-store, must-revalidate")
+      .set("Pragma", "no-cache")
+      .set("Profile-Web-Page-Url", SUBSCRIPTION_RENEWAL_URL)
+      .set("X-Subscription-Status", "quota_exhausted")
+      .type("application/x-yaml; charset=utf-8")
+      .send(generateSubscriptionQuotaExhaustedNotice({ providerOnly }));
+    return true;
+  }
+
   async function resolveArtifact(req, res, options) {
     const resolved = await resolver.resolveArtifact({
       artifact: req.params.artifact,
@@ -191,6 +221,7 @@ export function subscriptionRoutes(state, options = {}) {
       host: req.get("host")
     })}/sub/a/${encodeURIComponent(resolved.rawArtifact)}/provider.yaml`;
     const lifecycle = await subscriptionLifecycle(resolved.result);
+    if (sendQuotaExhaustedIfNeeded(res, lifecycle)) return;
     const proxyConfig = applyThirdPartyProxyConfig(state, resolved.result);
     sendSubscriptionYaml(
       res,
@@ -206,6 +237,7 @@ export function subscriptionRoutes(state, options = {}) {
     }
 
     const lifecycle = await subscriptionLifecycle(resolved.result);
+    if (sendQuotaExhaustedIfNeeded(res, lifecycle, { providerOnly: true })) return;
     const proxyConfig = applyThirdPartyProxyConfig(state, resolved.result);
     sendSubscriptionYaml(
       res,
@@ -221,6 +253,7 @@ export function subscriptionRoutes(state, options = {}) {
     }
 
     const lifecycle = await subscriptionLifecycle(resolved.result);
+    if (sendQuotaExhaustedIfNeeded(res, lifecycle)) return;
     const proxyConfig = applyThirdPartyProxyConfig(state, resolved.result);
     sendSubscriptionYaml(
       res,
@@ -244,6 +277,7 @@ export function subscriptionRoutes(state, options = {}) {
     }
 
     const lifecycle = await subscriptionLifecycle(result.result);
+    if (sendQuotaExhaustedIfNeeded(res, lifecycle)) return;
     const proxyConfig = applyThirdPartyProxyConfig(state, result.result);
     sendSubscriptionYaml(
       res,

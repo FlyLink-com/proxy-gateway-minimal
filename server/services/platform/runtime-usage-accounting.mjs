@@ -307,7 +307,12 @@ export function createRuntimeUsageAccountingService({
           if (scope) {
             trafficSupplySuspendDeferredCount += 1;
             trafficSupplyLifecycle = deferredLifecycleResult();
-          } else if (result.sampleInserted === true && lifecycleGate) {
+          } else if (lifecycleGate) {
+            // Attempt the suspend on every over-quota cycle, not only
+            // when this cycle inserted a sample: if the first attempt
+            // failed, later duplicate samples insert nothing and the
+            // suspend would never be retried. The gate is idempotent
+            // for an already-suspended supply.
             trafficSupplySuspendAttemptedCount += 1;
             try {
               trafficSupplyLifecycle = await lifecycleGate.handleUsageDecision(result, {
@@ -324,7 +329,7 @@ export function createRuntimeUsageAccountingService({
             } else {
               trafficSupplySuspendPendingCount += 1;
             }
-          } else if (result.sampleInserted === true) {
+          } else {
             trafficSupplySuspendPendingCount += 1;
             trafficSupplyLifecycle = trafficSupplyLifecycleMissingResult();
           }
