@@ -116,6 +116,7 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
       for (const name of ["content-type", "subscription-userinfo",
         "x-subscription-expires-at", "x-subscription-valid-until",
         "x-subscription-status", "profile-web-page-url", "profile-title",
+        "profile-update-interval",
         "content-disposition", "pragma"]) {
         const value = upstream.headers.get(name);
         if (value) responseHeaders[name] = value;

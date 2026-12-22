@@ -90,6 +90,7 @@ test("artifact rendering: active yaml, expired notice, revoked 410, unknown 404"
   assert.match(yaml, /proxies:/);
   assert.match(ok.headers.get("subscription-userinfo") || "", /expire=\d+/);
   assert.equal(ok.headers.get("profile-title"), "FLINK VPN");
+  assert.equal(ok.headers.get("profile-update-interval"), "1");
   assert.match(ok.headers.get("content-disposition") || "",
     /attachment; filename="FLINK VPN\.yaml"/);
 
@@ -104,6 +105,7 @@ test("artifact rendering: active yaml, expired notice, revoked 410, unknown 404"
   assert.equal(expired.status, 200);
   assert.equal(expired.headers.get("x-subscription-status"), "expired");
   assert.equal(expired.headers.get("profile-title"), "FLINK VPN");
+  assert.equal(expired.headers.get("profile-update-interval"), "1");
   assert.match(expired.headers.get("content-disposition") || "",
     /attachment; filename="FLINK VPN\.yaml"/);
   assert.doesNotMatch(await expired.text(), /node-a\.example\.com/);
@@ -466,6 +468,7 @@ test("quota exhausted: full/profile/provider return reject notice, no owned or t
       "synthetic-artifact-secret", kind);
     assert.equal(res.status, 200, kind);
     assert.equal(res.headers.get("x-subscription-status"), "quota_exhausted", kind);
+    assert.equal(res.headers.get("profile-update-interval"), "1", kind);
     assert.match(res.headers.get("subscription-userinfo") || "",
       new RegExp(`^upload=${30 * 1024 ** 3}; download=${25 * 1024 ** 3}; total=${limit}; expire=\\d+$`), kind);
     const yaml = await res.text();
@@ -480,6 +483,7 @@ test("quota exhausted: full/profile/provider return reject notice, no owned or t
     get("/sub/clash.yaml?token=pgsub_synthetic-token"), withSecret);
   assert.equal(token.status, 200);
   assert.equal(token.headers.get("x-subscription-status"), "quota_exhausted");
+  assert.equal(token.headers.get("profile-update-interval"), "1");
   assert.doesNotMatch(await token.text(), /node-a\.example\.com|tp\.example\.com/);
 });
 

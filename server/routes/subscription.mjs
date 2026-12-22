@@ -149,6 +149,7 @@ export function subscriptionRoutes(state, options = {}) {
     applySubscriptionLifecycleHeaders(res, lifecycle);
     res
       .set("Profile-Web-Page-Url", "https://flinkvpn.com/")
+      .set("Profile-Update-Interval", "1")
       .type("application/x-yaml; charset=utf-8")
       .send(yaml);
   }
@@ -159,6 +160,7 @@ export function subscriptionRoutes(state, options = {}) {
         .set("Cache-Control", "no-cache, no-store, must-revalidate")
         .set("Pragma", "no-cache")
         .set("Profile-Web-Page-Url", SUBSCRIPTION_RENEWAL_URL)
+        .set("Profile-Update-Interval", "1")
         .set("X-Subscription-Status", "expired")
         .type("application/x-yaml; charset=utf-8")
         .send(generateSubscriptionExpiryNotice({ providerOnly }));
@@ -190,6 +192,7 @@ export function subscriptionRoutes(state, options = {}) {
       .set("Cache-Control", "no-cache, no-store, must-revalidate")
       .set("Pragma", "no-cache")
       .set("Profile-Web-Page-Url", SUBSCRIPTION_RENEWAL_URL)
+        .set("Profile-Update-Interval", "1")
       .set("X-Subscription-Status", "quota_exhausted")
       .type("application/x-yaml; charset=utf-8")
       .send(generateSubscriptionQuotaExhaustedNotice({ providerOnly }));

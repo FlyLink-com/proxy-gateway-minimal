@@ -69,6 +69,7 @@ test("quota exhausted: all BWH YAML forms return reject notice, no owned or thir
     // client's endpoints with the reject notice.
     assert.equal(response.status, 200, path);
     assert.equal(response.headers.get("x-subscription-status"), "quota_exhausted", path);
+    assert.equal(response.headers.get("profile-update-interval"), "1", path);
     assert.equal(response.headers.get("subscription-userinfo"),
       `upload=${upload}; download=${download}; total=${LIMIT}; expire=${Date.parse(tenant.expiresAt) / 1000}`, path);
     const yaml = await response.text();
@@ -94,6 +95,7 @@ test("quota gate: legacy rollup history and under-quota cycle usage do not stop 
     const response = await fetch(legacy.baseUrl + path);
     assert.equal(response.status, 200, path);
     assert.equal(response.headers.get("x-subscription-status"), null, path);
+    assert.equal(response.headers.get("profile-update-interval"), "1", path);
     assert.equal(response.headers.get("subscription-userinfo"),
       `upload=1000; download=2000; total=${LIMIT}; expire=${Date.parse(tenant.expiresAt) / 1000}`, path);
     const yaml = await response.text();
