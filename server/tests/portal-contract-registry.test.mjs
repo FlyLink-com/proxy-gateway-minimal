@@ -44,10 +44,18 @@ test("registry writes match the write proxy routes and visibility", () => {
     assert.equal(
       route.kind,
       write.visibility === "admin" ? "admin_write"
-        : write.visibility === "public" ? "giftcard_preview" : "user_write",
+        : write.visibility === "public" ? "giftcard_preview"
+          : write.visibility === "desktop" ? "desktop_login" : "user_write",
       write.path);
     if (write.visibility === "user" || write.visibility === "public") {
       assert.equal(write.path.includes("/admin/"), false, write.path);
+    }
+    // Desktop-login entries are never user-visible BFF writes:
+    // only confirm may be allowlisted by the portal, and
+    // redeem/refresh/revoke belong to the desktop client alone.
+    if (write.visibility === "desktop") {
+      assert.equal(write.path.startsWith("/api/write/v1/desktop-login/"), true,
+        write.path);
     }
   }
 });

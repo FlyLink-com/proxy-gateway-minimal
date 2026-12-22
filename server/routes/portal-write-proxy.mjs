@@ -61,6 +61,17 @@
 // Idempotency-Key + ingress key; the Worker re-checks the six
 // support.* capabilities itself. The relay maps these origin paths
 // to Worker /v1/admin/support/tickets/* (relay-money-entry.mjs).
+//
+// Desktop web-login callback (2026-12-22): four entries ride this
+// proxy as an independent kind "desktop_login", gated by their
+// own flag DESKTOP_WEB_LOGIN_ENABLED="true" (default off,
+// independent of the money flag; the Worker carries the
+// same-named flag). Confirm forwards the portal's Cognito Bearer
+// + Idempotency-Key; redeem/refresh/revoke authenticate by the
+// code/refresh in the body, so no Bearer or cookie forwards on
+// those three even if the caller sent one. The relay maps these
+// origin paths to Worker /v1/desktop-login/*
+// (relay-money-entry.mjs).
 
 export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
   "/api/write/v1/me/checkout/quote": Object.freeze({
@@ -125,6 +136,26 @@ export const PORTAL_WRITE_PROXY_ROUTES = Object.freeze({
     kind: "admin_write", method: "POST",
     fields: ["accountId", "coins", "reason"],
     optionalFields: ["idempotencyKey"],
+  }),
+  // Desktop web-login callback: `action` selects the body
+  // validator + header rule below. Confirm is the only entry a
+  // browser (portal BFF) may call; the other three are the
+  // desktop client's, credential in body.
+  "/api/write/v1/desktop-login/confirm": Object.freeze({
+    kind: "desktop_login", method: "POST", action: "confirm",
+    fields: ["state", "codeChallenge", "redirectPort", "email"],
+  }),
+  "/api/write/v1/desktop-login/redeem": Object.freeze({
+    kind: "desktop_login", method: "POST", action: "redeem",
+    fields: ["code", "codeVerifier", "state"],
+  }),
+  "/api/write/v1/desktop-login/refresh": Object.freeze({
+    kind: "desktop_login", method: "POST", action: "refresh",
+    fields: ["refreshToken"],
+  }),
+  "/api/write/v1/desktop-login/revoke": Object.freeze({
+    kind: "desktop_login", method: "POST", action: "revoke",
+    fields: ["refreshToken"],
   }),
 });
 
@@ -364,6 +395,39 @@ function plausibleEmail(value) {
   return dot > 0 && dot < domain.length - 1 && !domain.startsWith("-");
 }
 
+// Desktop-login body validator (BFF-side whitelist, mirroring
+// the Worker contract in
+// workers/control-plane/src/desktop-login-routes.mjs). The Worker
+// re-validates everything; this layer rejects stray keys and
+// gross shape errors so they never reach the relay. Codes,
+// verifiers and refresh tokens are forwarded verbatim, never
+// logged here.
+const B64URL_43 = /^[A-Za-z0-9_-]{43}$/;
+function validDesktopLoginBody(route, parsed) {
+  const keys = Object.keys(parsed);
+  if (keys.length !== route.fields.length
+      || !route.fields.every((field) => keys.includes(field))) return false;
+  if (route.action === "confirm") {
+    return B64URL_43.test(parsed.state ?? "")
+      && B64URL_43.test(parsed.codeChallenge ?? "")
+      && Number.isSafeInteger(parsed.redirectPort)
+      && parsed.redirectPort >= 1024 && parsed.redirectPort <= 65535
+      && typeof parsed.email === "string"
+      && parsed.email.trim().length >= 3
+      && parsed.email.trim().length <= 254
+      && plausibleEmail(parsed.email.trim());
+  }
+  if (route.action === "redeem") {
+    return B64URL_43.test(parsed.code ?? "")
+      && typeof parsed.codeVerifier === "string"
+      && /^[A-Za-z0-9\-._~]{43,128}$/.test(parsed.codeVerifier)
+      && B64URL_43.test(parsed.state ?? "");
+  }
+  // refresh / revoke
+  return typeof parsed.refreshToken === "string"
+    && /^fldtr_[A-Za-z0-9_-]{43}$/.test(parsed.refreshToken);
+}
+
 export function createPortalWriteProxyHandler({
   env = process.env,
   fetchImpl = fetch,
@@ -381,14 +445,20 @@ export function createPortalWriteProxyHandler({
       return;
     }
     const ingressKey = env.PORTAL_WRITE_RELAY_INGRESS_KEY || "";
-    // Support writes have their own flag, independent of the money flag.
+    // Support writes and desktop-login have their own flags,
+    // independent of the money flag.
     const supportWrite = route.kind === "support_write";
+    const desktopLogin = route.kind === "desktop_login";
     const enabled = supportWrite
       ? env.PORTAL_SUPPORT_WRITE_ENABLED === "true"
-      : env.PORTAL_MONEY_WRITE_ENABLED === "true";
+      : desktopLogin
+        ? env.DESKTOP_WEB_LOGIN_ENABLED === "true"
+        : env.PORTAL_MONEY_WRITE_ENABLED === "true";
     if (!enabled || !ingressKey) {
       sendJson(res, 503, {
-        error: supportWrite ? "support_write_proxy_not_configured" : "write_proxy_not_configured",
+        error: supportWrite ? "support_write_proxy_not_configured"
+          : desktopLogin ? "desktop_login_proxy_not_configured"
+            : "write_proxy_not_configured",
       });
       return;
     }
@@ -440,6 +510,25 @@ export function createPortalWriteProxyHandler({
         }
         upstreamHeaders.authorization = authorization;
         upstreamHeaders["idempotency-key"] = idempotencyKey;
+      } else if (route.kind === "desktop_login") {
+        // Confirm: portal Cognito Bearer + Idempotency-Key only.
+        // Redeem/refresh/revoke: credential is in the body, so
+        // no Bearer, cookie or idempotency key forwards even if
+        // the desktop sent one.
+        if (route.action === "confirm") {
+          const authorization = req.headers?.authorization || "";
+          if (!/^Bearer [A-Za-z0-9._-]+$/.test(authorization)) {
+            sendJson(res, 401, { error: "unauthorized" });
+            return;
+          }
+          const idempotencyKey = req.headers?.["idempotency-key"] || "";
+          if (!IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
+            sendJson(res, 400, { error: "invalid_idempotency_key" });
+            return;
+          }
+          upstreamHeaders.authorization = authorization;
+          upstreamHeaders["idempotency-key"] = idempotencyKey;
+        }
       } else if (route.kind === "giftcard_preview") {
         // Unauthenticated preview: forward no Bearer, cookie or
         // idempotency key. Only the BFF-resolved client IP rides
@@ -540,6 +629,14 @@ export function createPortalWriteProxyHandler({
           email: parsed.email.trim(),
           ...(parsed.message !== undefined ? { message: parsed.message } : {}),
         };
+      } else if (route.kind === "desktop_login") {
+        if (!validDesktopLoginBody(route, parsed)) {
+          sendJson(res, 400, { error: "invalid_body" });
+          return;
+        }
+        upstreamBody = Object.fromEntries(
+          route.fields.map((field) => [field,
+            field === "email" ? parsed[field].trim() : parsed[field]]));
       } else if (route.kind === "giftcard_preview") {
         // Same generic surface as the Worker: malformed shape is
         // indistinguishable from an unknown/ineligible code.

@@ -347,6 +347,30 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
     workerPath: "/v1/internal/telegram/webhook",
     kind: "telegram_webhook", method: "POST",
   }),
+  // Desktop web-login callback (2026-12-22): independent kind
+  // "desktop_login" (never "user_write"). Confirm carries the
+  // portal's Cognito Bearer + Idempotency-Key; redeem/refresh/
+  // revoke authenticate by the code/refresh in the body, so no
+  // Authorization or cookie forwards on those three (see
+  // relayForwardHeaders). The Worker + BWH proxy flags
+  // (DESKTOP_WEB_LOGIN_ENABLED, default off) gate the surface;
+  // the relay whitelist alone enables nothing.
+  "/api/write/v1/desktop-login/confirm": Object.freeze({
+    workerPath: "/v1/desktop-login/confirm",
+    kind: "desktop_login", method: "POST",
+  }),
+  "/api/write/v1/desktop-login/redeem": Object.freeze({
+    workerPath: "/v1/desktop-login/redeem",
+    kind: "desktop_login", method: "POST",
+  }),
+  "/api/write/v1/desktop-login/refresh": Object.freeze({
+    workerPath: "/v1/desktop-login/refresh",
+    kind: "desktop_login", method: "POST",
+  }),
+  "/api/write/v1/desktop-login/revoke": Object.freeze({
+    workerPath: "/v1/desktop-login/revoke",
+    kind: "desktop_login", method: "POST",
+  }),
 });
 
 // Aggregate recharge QR landing (2026-12-16): public GET, the
@@ -429,7 +453,7 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
 // writes forward only the session cookie and Origin the Worker
 // session check requires; referral touch forwards only the
 // prefetch hints so scanners create no attribution state.
-export function relayForwardHeaders(kind, headers = {}) {
+export function relayForwardHeaders(kind, headers = {}, route = null) {
   const get = (name) => headers[name] ?? headers[name.toLowerCase()] ?? null;
   if (kind === "provider_callback") {
     return { "content-type": "application/x-www-form-urlencoded" };
@@ -484,6 +508,23 @@ export function relayForwardHeaders(kind, headers = {}) {
     if (typeof authorization === "string" && authorization) out.authorization = authorization;
     if (typeof idempotencyKey === "string" && idempotencyKey) {
       out["idempotency-key"] = idempotencyKey;
+    }
+    return out;
+  }
+  if (kind === "desktop_login") {
+    // Only confirm forwards Authorization + Idempotency-Key (the
+    // portal's Cognito session). Redeem/refresh/revoke carry
+    // their credential in the body, so they forward content-type
+    // only — a stray Bearer/cookie from the desktop must not
+    // reach the Worker. Without route context, fail closed to
+    // content-type only.
+    if (route?.workerPath === "/v1/desktop-login/confirm") {
+      const authorization = get("authorization");
+      const idempotencyKey = get("idempotency-key");
+      if (typeof authorization === "string" && authorization) out.authorization = authorization;
+      if (typeof idempotencyKey === "string" && idempotencyKey) {
+        out["idempotency-key"] = idempotencyKey;
+      }
     }
     return out;
   }
