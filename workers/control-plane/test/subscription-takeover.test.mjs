@@ -385,3 +385,128 @@ test("unresolved placeholder REALITY key node dropped, valid key renders", async
   assert.equal(ok.status, 200, await ok.clone().text());
   assert.match(await ok.text(), /public-key: "?A{43}"?/);
 });
+
+// Quota-exhausted distribution stop: rendering must cut owned AND
+// third-party nodes (third-party traffic is unmetered, so distribution
+// is the only stop), in full/profile/provider forms, with the real
+// subscription-userinfo. Legacy rollups without a cycle baseline
+// contribute zero known bytes and must not false-stop.
+async function seedQuotaBinding(db, { limitBytes, rollups }) {
+  const now = new Date().toISOString();
+  const past = new Date(Date.now() - 10 * 86_400_000).toISOString();
+  const future = new Date(Date.now() + 355 * 86_400_000).toISOString();
+  const safeRef = "tenantref_" + sha256("tenant1").slice(0, 16);
+  await db.batch([
+    db.prepare(`CREATE TABLE platform_entitlements (
+      id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT NOT NULL,
+      status TEXT NOT NULL, valid_from TEXT NOT NULL, valid_until TEXT NOT NULL,
+      traffic_limit_bytes INTEGER NOT NULL DEFAULT 0)`),
+    db.prepare(`CREATE TABLE platform_portal_access_requests (
+      id TEXT PRIMARY KEY, status TEXT, tenant_id TEXT,
+      edge_credential_ref TEXT)`),
+  ]);
+  await db.batch([
+    db.prepare(`INSERT OR IGNORE INTO platform_accounts (id,status) VALUES ('acct','active')`),
+    db.prepare(`INSERT INTO platform_entitlements VALUES
+      ('ent-q','acct','offerv_plan_30d_50gb_monthly_v1','active',?,?,?)`)
+      .bind(past, future, limitBytes),
+    db.prepare(`INSERT INTO platform_issuance_requests
+      (id,account_id,entitlement_id,approval_ref,status,quantity,node_id,purpose,requested_by_ref,created_at,updated_at)
+      VALUES ('req-q','acct','ent-q','appr','issued',1,'node-a','subscription','fixture',?,?)`)
+      .bind(now, now),
+    db.prepare(`INSERT INTO platform_issued_subscription_links
+      (id,request_id,tenant_ref,artifact_ref,status,created_at,updated_at)
+      VALUES ('link-q','req-q',?,'art1','active',?,?)`).bind(safeRef, now, now),
+    db.prepare(`INSERT INTO platform_portal_access_requests VALUES
+      ('req-q','delivered','tenant1','cred-q')`),
+    ...rollups.map((r, i) => db.prepare(`INSERT INTO platform_usage_rollups
+      (edge_credential_ref,account_id,entitlement_id,request_id,channel_ref,
+       upload_bytes,download_bytes,total_bytes,last_observed_at,updated_at,
+       cycle_started_at,cycle_baseline_upload_bytes,
+       cycle_baseline_download_bytes,cycle_baseline_total_bytes)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .bind(`cred-q-${i}`, "acct", "ent-q", "req-q", `chan${i}`,
+        r.upload, r.download, r.upload + r.download, now, now,
+        r.baselined ? past : null, 0, 0, 0)),
+  ]);
+  return { past, future, now };
+}
+
+test("quota exhausted: full/profile/provider return reject notice, no owned or third-party nodes", async (t) => {
+  const { db, env } = await setup(t);
+  const { createPortalTotpSecretProtector } = await import(
+    "../../../shared/domain/security/portal-totp-verifier.mjs");
+  const key = "ab".repeat(32);
+  const protector = createPortalTotpSecretProtector({ key });
+  const limit = 50 * 1024 ** 3;
+  const { now } = await seedQuotaBinding(db, {
+    limitBytes: limit,
+    rollups: [{ upload: 30 * 1024 ** 3, download: 25 * 1024 ** 3, baselined: true }],
+  });
+  const nodeConfig = JSON.stringify({
+    name: "tp-one", displayName: "TP One", host: "tp.example.com", port: 443,
+    protocol: "hysteria2", type: "hysteria2", password: "synthetic-tp-pass",
+    sni: "tp.example.com",
+  });
+  await db.batch([
+    db.prepare(`INSERT INTO platform_third_party_sources
+      (id,name,protected_url,enabled,status,created_at,updated_at)
+      VALUES ('src1','Source One','v2:synthetic',1,'ready',?,?)`).bind(now, now),
+    db.prepare(`INSERT INTO platform_third_party_source_tiers VALUES ('src1','monthly_basic')`),
+    db.prepare(`INSERT INTO platform_third_party_nodes
+      (id,source_id,fingerprint,display_name,country_code,region,protocol,protected_config,last_seen_at,active)
+      VALUES ('tpnode_00000000000000000000000000000001','src1','fp1','TP One','JP','JP','hysteria2',?,?,1)`)
+      .bind(protector.protect(nodeConfig), now),
+  ]);
+  const withSecret = { ...env, THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: key,
+    SUBSCRIPTION_PUBLIC_BASE_URL: "https://sub.example.com" };
+  for (const kind of ["full", "profile", "provider"]) {
+    const res = await handleSubscriptionArtifact(
+      get("/sub/a/synthetic-artifact-secret"), withSecret,
+      "synthetic-artifact-secret", kind);
+    assert.equal(res.status, 403, kind);
+    assert.equal(res.headers.get("x-subscription-status"), "quota_exhausted", kind);
+    assert.match(res.headers.get("subscription-userinfo") || "",
+      new RegExp(`^upload=${30 * 1024 ** 3}; download=${25 * 1024 ** 3}; total=${limit}; expire=\\d+$`), kind);
+    const yaml = await res.text();
+    assert.match(yaml, /当前订阅流量已用完/, kind);
+    assert.match(yaml, /type: reject/, kind);
+    assert.doesNotMatch(yaml, /node-a\.example\.com|tp\.example\.com|synthetic-pass|synthetic-tp-pass/, kind);
+    if (kind === "provider") assert.doesNotMatch(yaml, /proxy-groups:|rules:/);
+    else assert.match(yaml, /MATCH,REJECT/);
+  }
+  // Token form is the same full rendering path.
+  const token = await handleSubscriptionToken(
+    get("/sub/clash.yaml?token=pgsub_synthetic-token"), withSecret);
+  assert.equal(token.status, 403);
+  assert.equal(token.headers.get("x-subscription-status"), "quota_exhausted");
+  assert.doesNotMatch(await token.text(), /node-a\.example\.com|tp\.example\.com/);
+});
+
+test("quota gate: legacy rollup without baseline and under-quota usage do not stop rendering", async (t) => {
+  const { db, env } = await setup(t);
+  const limit = 50 * 1024 ** 3;
+  // Legacy row: TB-scale cumulative, no cycle baseline -> zero known
+  // current-cycle bytes, must render normally.
+  await seedQuotaBinding(db, {
+    limitBytes: limit,
+    rollups: [{ upload: 4_000_000_000_000, download: 16_000_000_000_000 }],
+  });
+  const legacy = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env, "synthetic-artifact-secret", "full");
+  assert.equal(legacy.status, 200, await legacy.clone().text());
+  assert.match(await legacy.text(), /node-a\.example\.com/);
+  assert.match(legacy.headers.get("subscription-userinfo") || "",
+    new RegExp(`^upload=0; download=0; total=${limit}; expire=\\d+$`));
+
+  // Baselined but under quota: renders, userinfo carries real usage.
+  const past = new Date(Date.now() - 10 * 86_400_000).toISOString();
+  await db.prepare(`UPDATE platform_usage_rollups
+      SET cycle_started_at=?, upload_bytes=1000, download_bytes=2000, total_bytes=3000
+      WHERE entitlement_id='ent-q'`).bind(past).run();
+  const under = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env, "synthetic-artifact-secret", "full");
+  assert.equal(under.status, 200, await under.clone().text());
+  assert.match(await under.text(), /node-a\.example\.com/);
+  assert.equal(under.headers.get("x-subscription-status"), null);
+});

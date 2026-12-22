@@ -36,6 +36,7 @@ import {
 import { createNodeRegistry } from "../../../server/services/subscriptions/node-registry.mjs";
 import {
   generateSubscriptionExpiryNotice,
+  generateSubscriptionQuotaExhaustedNotice,
   SUBSCRIPTION_RENEWAL_URL,
 } from "../../../shared/domain/subscription/subscription-expiry-notice.mjs";
 import { createPortalTotpSecretProtector } from "../../../shared/domain/security/portal-totp-verifier.mjs";
@@ -387,7 +388,7 @@ async function usageForTenant(db, tenantId) {
       .bind(binding.entitlement_id).all();
     if (rollupRows.length > 0) {
       const nowIso = new Date().toISOString();
-      let uploadBytes = 0, downloadBytes = 0;
+      let uploadBytes = 0, downloadBytes = 0, usedBytes = 0;
       for (const row of rollupRows) {
         const cycle = displayCycleUsageFromRollup(row, {
           plan: binding.plan, validFrom: binding.valid_from,
@@ -395,8 +396,9 @@ async function usageForTenant(db, tenantId) {
         }, nowIso);
         uploadBytes += cycle.uploadBytes;
         downloadBytes += cycle.downloadBytes;
+        usedBytes += cycle.totalBytes;
       }
-      return { uploadBytes, downloadBytes, totalBytes };
+      return { uploadBytes, downloadBytes, usedBytes, totalBytes };
     }
     const cycle = usageCycleFiltersForBinding({
       plan: binding.plan, validFrom: binding.valid_from,
@@ -412,9 +414,12 @@ async function usageForTenant(db, tenantId) {
          FROM platform_usage_samples WHERE ${clauses.join(" AND ")}`)
       .bind(...params).first();
     if (samples && Number(samples.c) > 0) {
+      const uploadBytes = Number(samples.up) || 0;
+      const downloadBytes = Number(samples.down) || 0;
       return {
-        uploadBytes: Number(samples.up) || 0,
-        downloadBytes: Number(samples.down) || 0,
+        uploadBytes,
+        downloadBytes,
+        usedBytes: uploadBytes + downloadBytes,
         totalBytes,
       };
     }
@@ -433,11 +438,12 @@ async function usageForTenant(db, tenantId) {
         return {
           uploadBytes: cycle.uploadBytes,
           downloadBytes: cycle.downloadBytes,
+          usedBytes: cycle.totalBytes,
           totalBytes,
         };
       }
     }
-    return { uploadBytes: 0, downloadBytes: 0, totalBytes };
+    return { uploadBytes: 0, downloadBytes: 0, usedBytes: 0, totalBytes };
   } catch { return null; }
 }
 
@@ -478,10 +484,50 @@ function expiredResponse(providerOnly) {
   });
 }
 
+// Quota exhausted mirrors the expired reject notice (no owned or
+// third-party endpoints) but carries the real subscription-userinfo so
+// clients show the exhausted quota instead of inventing zero usage.
+function quotaExhaustedResponse(providerOnly, tenant, usage) {
+  const headers = {
+    "content-type": "application/x-yaml; charset=utf-8",
+    "cache-control": "no-cache, no-store, must-revalidate",
+    pragma: "no-cache",
+    "profile-web-page-url": SUBSCRIPTION_RENEWAL_URL,
+    "profile-title": "FLINK VPN",
+    "content-disposition":
+      "attachment; filename=\"FLINK VPN.yaml\"; filename*=UTF-8''FLINK%20VPN.yaml",
+    "x-subscription-status": "quota_exhausted",
+  };
+  const expiry = Date.parse(tenant.expires_at);
+  if (Number.isFinite(expiry)) {
+    headers["subscription-userinfo"] =
+      `upload=${usage.uploadBytes}; download=${usage.downloadBytes}; total=${usage.totalBytes}; expire=${Math.floor(expiry / 1000)}`;
+    headers["x-subscription-expires-at"] = new Date(expiry).toISOString();
+    headers["x-subscription-valid-until"] = new Date(expiry).toISOString();
+  }
+  return new Response(generateSubscriptionQuotaExhaustedNotice({ providerOnly }), {
+    status: 403,
+    headers,
+  });
+}
+
 async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   const status = tenantStatus(tenant);
   if (status === "disabled") return jsonError(403, "subscription_disabled", "Subscription disabled");
   if (status === "expired") return expiredResponse(kind === "provider");
+  // Quota gate before any rendering: current-cycle usage in the same
+  // caliber as the display / quotaView (displayCycleUsageFromRollup
+  // aggregated over the entitlement; legacy rows without a cycle
+  // baseline contribute zero known bytes and never false-stop).
+  // Checking here, before owned scoping and third-party selection,
+  // cuts third-party nodes too: their traffic is not metered, so the
+  // distribution layer is the only place they can be stopped. A
+  // missing binding / unreadable usage (null) keeps the established
+  // rendering path; an unmetered limit (total 0) never blocks.
+  const usage = await usageForTenant(env.CONTROL_DB, tenant.id);
+  if (usage && usage.totalBytes > 0 && usage.usedBytes >= usage.totalBytes) {
+    return quotaExhaustedResponse(kind === "provider", tenant, usage);
+  }
   const proxyConfig = proxyConfigFromEnv(env);
   if (!proxyConfig) return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
   const owned = await scopedProxyConfig(env, proxyConfig, tenant);
@@ -490,7 +536,6 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   if (!scoped || !scoped.servers.length) {
     return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
   }
-  const usage = await usageForTenant(env.CONTROL_DB, tenant.id);
   const lifecycle = { status, expiresAt: tenant.expires_at, validUntil: tenant.expires_at, usage };
   try {
     if (kind === "provider") {

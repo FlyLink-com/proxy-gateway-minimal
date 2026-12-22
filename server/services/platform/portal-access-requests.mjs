@@ -1239,9 +1239,23 @@ export function createPortalAccessRequestService(options = {}) {
         throw platformError("validation_error", "subscription order is not active");
       }
     }
-    const previousStatus = request.status;
+    // Re-suspending an already quota-suspended supply (the usage
+    // gate retries every over-quota cycle) must preserve the original
+    // suspension event: quota resume eligibility keys off
+    // event.previousStatus and the cycle containing event.occurredAt,
+    // so overwriting them with "disabled" / the retry time would
+    // permanently block the rollover resume. Enforcement itself
+    // (artifact revoke, tenant disable, edge notify) still re-runs.
+    const alreadyQuotaSuspended = eventType === "traffic_supply_suspended"
+      && request.status === "disabled"
+      && request.event?.type === "traffic_supply_suspended";
+    const previousStatus = alreadyQuotaSuspended
+      ? request.event.previousStatus
+      : request.status;
     const lifecycleRevisionRef = eventType === "traffic_supply_suspended"
-      ? newLifecycleRevisionRef()
+      ? (alreadyQuotaSuspended && request.event.lifecycleRevisionRef
+        ? request.event.lifecycleRevisionRef
+        : newLifecycleRevisionRef())
       : null;
 
     if (revokeArtifact && request.artifactId) {
@@ -1258,7 +1272,9 @@ export function createPortalAccessRequestService(options = {}) {
     }
     request.event = {
       type: eventType,
-      occurredAt: now,
+      occurredAt: alreadyQuotaSuspended && request.event.occurredAt
+        ? request.event.occurredAt
+        : now,
       previousStatus,
       ...(lifecycleRevisionRef ? { lifecycleRevisionRef } : {})
     };
@@ -2611,7 +2627,11 @@ export function createPortalAccessRequestService(options = {}) {
         eventType: "traffic_supply_suspended",
         edgeReason: "traffic_supply_suspended",
         revokeArtifact: !rolloverManaged,
-        clearSubscriptionUrl: !rolloverManaged
+        clearSubscriptionUrl: !rolloverManaged,
+        // Idempotent retry: an already quota-suspended supply
+        // re-runs enforcement instead of throwing "not active", so a
+        // failed first suspend is retried on later over-quota cycles.
+        allowQuotaSuspended: true
       });
     },
 
