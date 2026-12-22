@@ -454,6 +454,7 @@ function yamlResponse(yaml, tenant, usage) {
     pragma: "no-cache",
     "profile-web-page-url": "https://flinkvpn.com/",
     "profile-title": "FLINK VPN",
+    "profile-update-interval": "1",
     "content-disposition":
       "attachment; filename=\"FLINK VPN.yaml\"; filename*=UTF-8''FLINK%20VPN.yaml",
   };
@@ -483,6 +484,7 @@ function expiredResponse(providerOnly) {
       pragma: "no-cache",
       "profile-web-page-url": SUBSCRIPTION_RENEWAL_URL,
       "profile-title": "FLINK VPN",
+    "profile-update-interval": "1",
       "content-disposition":
         "attachment; filename=\"FLINK VPN.yaml\"; filename*=UTF-8''FLINK%20VPN.yaml",
       "x-subscription-status": "expired",
@@ -500,6 +502,7 @@ function quotaExhaustedResponse(providerOnly, tenant, usage) {
     pragma: "no-cache",
     "profile-web-page-url": SUBSCRIPTION_RENEWAL_URL,
     "profile-title": "FLINK VPN",
+    "profile-update-interval": "1",
     "content-disposition":
       "attachment; filename=\"FLINK VPN.yaml\"; filename*=UTF-8''FLINK%20VPN.yaml",
     "x-subscription-status": "quota_exhausted",
