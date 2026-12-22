@@ -238,6 +238,7 @@ test("relay public subscription forwards without ingress and passes lifecycle he
         "content-type": "application/x-yaml; charset=utf-8",
         "subscription-userinfo": "upload=1; download=2; total=3; expire=4",
         "profile-title": "FLINK VPN",
+        "profile-update-interval": "1",
         "content-disposition": 'attachment; filename="FLINK VPN.yaml"',
         "cache-control": "no-cache, no-store, must-revalidate",
       } });
@@ -249,6 +250,7 @@ test("relay public subscription forwards without ingress and passes lifecycle he
   assert.equal(artifact.status, 200);
   assert.match(artifact.headers.get("subscription-userinfo") || "", /expire=4/);
   assert.equal(artifact.headers.get("profile-title"), "FLINK VPN");
+  assert.equal(artifact.headers.get("profile-update-interval"), "1");
   assert.equal(artifact.headers.get("content-disposition"),
     'attachment; filename="FLINK VPN.yaml"');
   assert.equal(seen[0].url, "https://worker.example.com/sub/a/synthetic-artifact/provider.yaml");

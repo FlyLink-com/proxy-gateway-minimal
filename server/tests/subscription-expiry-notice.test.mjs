@@ -65,6 +65,7 @@ test("expiry boundary returns fixed credential-free notice on all YAML routes an
     assert.equal(response.headers.get("pragma"), "no-cache");
     assert.equal(response.headers.get("profile-web-page-url"), PORTAL);
     assert.equal(response.headers.get("x-subscription-status"), "expired");
+    assert.equal(response.headers.get("profile-update-interval"), "1");
     assert.equal(response.headers.get("subscription-userinfo"), null, "do not invent zero usage");
     const yaml = await response.text();
     assert.match(yaml, /当前订阅已过期/);
