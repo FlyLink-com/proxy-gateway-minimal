@@ -590,3 +590,120 @@ test("credential-material sync shared credential OR keep-alive", async (t) => {
   assert.equal(payload.completeness["channel-vultr-a-tuic"].eligible, 1);
   assert.deepEqual(payload.completeness["channel-vultr-a-tuic"].excludedRefHashes, []);
 });
+
+// D1 caps bound parameters per query at 100 (PR #1164 review P1):
+// the quota rollup lookup must batch entitlement ids, or a channel
+// with >100 metered entitlements throws, the catch returns an
+// empty exhausted set, and quota-exhausted credentials come back.
+// The wrapped db records rollup-query bind counts and enforces the
+// D1 limit; even-numbered entitlements are exhausted, odd kept.
+async function quotaBatchSetup(t, count, { failOnBatch = 0 } = {}) {
+  const { env, db } = await setup(t);
+  const sql = await readFile(new URL(
+    "../migrations/0012_subscription_credential_materials.sql", import.meta.url), "utf8");
+  await db.batch(splitMigrationStatements(sql).map((x) => db.prepare(x)));
+  const now = new Date().toISOString();
+  const past = new Date(Date.now() - 86_400_000).toISOString();
+  const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
+  const statements = [
+    db.prepare(`CREATE TABLE platform_portal_edge_credentials (
+      request_id TEXT, edge_channel_ref TEXT, edge_credential_ref TEXT,
+      edge_material_digest TEXT, ordinal INTEGER)`),
+    db.prepare(`UPDATE platform_entitlements
+      SET valid_from=?, traffic_limit_bytes=1000 WHERE id='ent1'`).bind(past),
+  ];
+  for (let i = 1; i <= count; i += 1) {
+    if (i > 1) {
+      statements.push(
+        db.prepare(`INSERT INTO platform_entitlements
+          (id,account_id,plan,status,valid_from,valid_until,max_artifacts,
+           max_devices,traffic_limit_bytes,created_at,updated_at)
+          VALUES (?,'acct','monthly','active',?,?,1,1,1000,?,?)`)
+          .bind(`ent${i}`, past, future, now, now),
+        db.prepare(`INSERT INTO platform_portal_access_requests VALUES
+          (?,'acct','monthly','clash',30,1,'delivered','user_can_use_access',
+           ?,?,?,?,?,'grant1','tenant1',NULL,NULL)`)
+          .bind(`req${i}`, now, now, future, future, `ent${i}`),
+      );
+    }
+    statements.push(
+      db.prepare(`INSERT INTO platform_portal_edge_credentials
+        VALUES (?,'channel-vultr-a-tuic',?,'sha256:x',0)`)
+        .bind(`req${i}`, `cred${i}`),
+      db.prepare(`INSERT INTO subscription_credential_materials VALUES (?,?,?,?,?)`)
+        .bind(`cred${i}`, "sha256:x", "v2:aes-256-gcm:synthetic", now, now),
+    );
+    if (i % 2 === 0) {
+      statements.push(db.prepare(
+        `INSERT INTO platform_usage_rollups(edge_credential_ref, account_id,
+            entitlement_id, request_id, channel_ref, upload_bytes, download_bytes,
+            total_bytes, last_observed_at, updated_at, cycle_started_at,
+            cycle_baseline_upload_bytes, cycle_baseline_download_bytes,
+            cycle_baseline_total_bytes)
+          VALUES (?,'acct',?,?,'channel-vultr-a-tuic',0,2000,2000,?,?,?,0,0,0)`)
+        .bind(`cred${i}`, `ent${i}`, `req${i}`, now, now, past));
+    }
+  }
+  for (let offset = 0; offset < statements.length; offset += 200) {
+    await db.batch(statements.slice(offset, offset + 200));
+  }
+  const bindCounts = [];
+  const wrappedDb = {
+    prepare(query) {
+      const statement = db.prepare(query);
+      if (!query.includes("platform_usage_rollups")) return statement;
+      return {
+        bind(...args) {
+          bindCounts.push(args.length);
+          if (args.length > 100) {
+            throw new Error("too many bound parameters");
+          }
+          if (bindCounts.length === failOnBatch) {
+            throw new Error("synthetic rollup read failure");
+          }
+          return statement.bind(...args);
+        },
+      };
+    },
+  };
+  const live = { ...env, CONTROL_DB: wrappedDb,
+    CONTROL_PLANE_WRITE_TOKEN: "sync-token" };
+  const sync = await handleCredentialMaterialSync(
+    post("/v1/internal/subscription/credential-materials",
+      { channels: ["channel-vultr-a-tuic"] },
+      { authorization: "Bearer sync-token" }), live);
+  assert.equal(sync.status, 200, await sync.clone().text());
+  return { payload: await sync.json(), bindCounts };
+}
+
+for (const [count, expectedBatches] of [[101, [100, 1]], [250, [100, 100, 50]]]) {
+  test(`credential-material sync quota lookup batches at 100: ${count} entitlements`,
+    async (t) => {
+      const { payload, bindCounts } = await quotaBatchSetup(t, count);
+      assert.deepEqual(bindCounts, expectedBatches);
+      assert.ok(bindCounts.every((n) => n <= 100));
+      const keptRefs = payload.items.map((item) => item.ref).sort();
+      const expectedKept = Array.from({ length: count }, (_, i) => i + 1)
+        .filter((i) => i % 2 === 1).map((i) => `cred${i}`).sort();
+      assert.deepEqual(keptRefs, expectedKept);
+      const proof = payload.completeness["channel-vultr-a-tuic"];
+      assert.equal(proof.total, count);
+      assert.equal(proof.eligible, expectedKept.length);
+      const expectedExcluded = Array.from({ length: count }, (_, i) => i + 1)
+        .filter((i) => i % 2 === 0).map((i) => sha256(`cred${i}`)).sort();
+      assert.deepEqual([...proof.excludedRefHashes].sort(), expectedExcluded);
+    });
+}
+
+test("credential-material sync quota batch failure keeps all (no false stop)",
+  async (t) => {
+    // Second rollup batch fails: established semantics return an
+    // empty exhausted set rather than mass-removing on a read fault.
+    const { payload, bindCounts } = await quotaBatchSetup(t, 101,
+      { failOnBatch: 2 });
+    assert.deepEqual(bindCounts, [100, 1]);
+    assert.equal(payload.items.length, 101);
+    assert.equal(payload.completeness["channel-vultr-a-tuic"].eligible, 101);
+    assert.deepEqual(
+      payload.completeness["channel-vultr-a-tuic"].excludedRefHashes, []);
+  });

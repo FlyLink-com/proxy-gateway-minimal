@@ -182,7 +182,9 @@ test("tuic material merge updates rotated material, never deletes", () => {
 // entries; the Worker's completeness proof lifts the majority
 // refusal only when every orphan pending deletion is identity-
 // covered by the excluded set (hashes of excluded credentialRefs /
-// uuids). Counts alone never lift it. Empty set always refused.
+// uuids). Counts alone never lift it. An empty set is refused
+// unless the proof authorizes it (see authoritative empty-set
+// tests below).
 test("complete-set proof lifts majority guard for removal and addition", () => {
   const entries = Array.from({ length: 12 }, (_, i) =>
     `    cred${i}: pass${i}`).join("\n");
@@ -306,3 +308,107 @@ test("complete-set proof mismatch keeps majority guard", () => {
   assert.equal(empty.removed, 0);
   assert.equal(empty.text, text);
 });
+
+// Authoritative empty set (PR #1164 review P1): when the last
+// eligible credential leaves the material set (quota exhausted),
+// materialCount is 0 and every runtime entry is an orphan. Removal
+// applies only when the proof says eligible === 0 and EVERY orphan
+// identity is covered by the excluded set -- at small entry counts
+// (below the majority guard) and large ones alike. No proof, an
+// incomplete proof, or one uncovered orphan keeps the refusal, and
+// empty material never adds.
+const emptySetCases = [
+  {
+    name: "hysteria",
+    sync: syncHysteria,
+    hashField: "excludedRefHashes",
+    keys: (n) => Array.from({ length: n }, (_, i) => `cred${i}`),
+    text: (keys) => "auth:\n  userpass:\n"
+      + keys.map((k) => `    ${k}: pass`).join("\n")
+      + "\ntrafficStats:\n  listen: 127.0.0.1:9999\n",
+    emptied: (out, keys) => {
+      assert.ok(!keys.some((k) => out.text.includes(`${k}:`)));
+      assert.match(out.text, /userpass:/);
+      assert.match(out.text, /listen: 127\.0\.0\.1:9999/);
+    },
+  },
+  {
+    name: "tuic",
+    sync: syncTuic,
+    hashField: "excludedUuidHashes",
+    keys: (n) => Array.from({ length: n }, (_, i) =>
+      `aaaaaaaa-bbbb-4ccc-8ddd-${String(i).padStart(12, "0")}`),
+    text: (keys) => "listeners:\n  - name: tuic-in\n    users:\n"
+      + keys.map((k) => `      ${k}: pass`).join("\n")
+      + "\n    certificate: /etc/mihomo/cert.pem\n",
+    emptied: (out, keys) => {
+      assert.ok(!keys.some((k) => out.text.includes(k)));
+      assert.match(out.text, /certificate:/);
+    },
+  },
+  {
+    name: "xray",
+    sync: syncXray,
+    hashField: "excludedRefHashes",
+    keys: (n) => Array.from({ length: n }, (_, i) => `cred${i}`),
+    text: (keys) => JSON.stringify({ inbounds: [{ settings: {
+      clients: keys.map((k, i) => ({
+        id: `uuid-${i}`, email: k, flow: "xtls-rprx-vision" })),
+    } }] }),
+    emptied: (out) => {
+      assert.deepEqual(
+        JSON.parse(out.text).inbounds[0].settings.clients, []);
+    },
+  },
+];
+
+for (const { name, sync, hashField, keys, text, emptied } of emptySetCases) {
+  for (const count of [1, 3, 12]) {
+    test(`authoritative empty set removes all orphans: ${name} x${count}`, () => {
+      const orphanKeys = keys(count);
+      const proof = {
+        total: count, eligible: 0,
+        excludedRefHashes: [], excludedUuidHashes: [],
+        [hashField]: orphanKeys.map(idHash),
+      };
+      const out = sync(text(orphanKeys), new Map(), proof);
+      assert.equal(out.removed, count);
+      assert.equal(out.orphans, count);
+      assert.equal(out.added, 0);
+      emptied(out, orphanKeys);
+    });
+
+    test(`empty set refused without full proof: ${name} x${count}`, () => {
+      const orphanKeys = keys(count);
+      const covered = orphanKeys.map(idHash);
+      const input = text(orphanKeys);
+      for (const proof of [
+        undefined,
+        null,
+        // Counts only, no identity set (older Worker).
+        { total: count, eligible: 0 },
+        // One orphan not covered by the excluded set.
+        { total: count, eligible: 0,
+          excludedRefHashes: [], excludedUuidHashes: [],
+          [hashField]: covered.slice(1) },
+        // Proof claims an eligible credential the empty set lacks.
+        { total: count, eligible: 1,
+          excludedRefHashes: [], excludedUuidHashes: [],
+          [hashField]: covered },
+        // Total does not cover the runtime entry count.
+        { total: count - 1, eligible: 0,
+          excludedRefHashes: [], excludedUuidHashes: [],
+          [hashField]: covered },
+        // Coverage in the wrong identity field does not count.
+        { total: count, eligible: 0,
+          excludedRefHashes: hashField === "excludedRefHashes" ? [] : covered,
+          excludedUuidHashes: hashField === "excludedUuidHashes" ? [] : covered },
+      ]) {
+        const out = sync(input, new Map(), proof);
+        assert.equal(out.removed, 0);
+        assert.equal(out.added, 0);
+        assert.equal(out.text, input);
+      }
+    });
+  }
+}
