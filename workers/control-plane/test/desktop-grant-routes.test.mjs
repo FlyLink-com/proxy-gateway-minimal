@@ -126,6 +126,29 @@ async function makeEnv(t, { mode = "isolated", maxDevices = 2,
     .run("tp-hk-3", "src-basic", "fp-hk3", "Hong Kong 03",
       "HK", "hongkong", "hysteria2",
       tpConfig("hk-03-internal"), "2026-12-19T00:00:00.000Z");
+  // Real third-party shape: domain host (not an IP literal),
+  // vless + TLS + REALITY, no servername. The helper refuses a
+  // domain endpoint, so the server must DoH-resolve and pin an IP
+  // while keeping the domain as TLS identity. hk04/hk05 are the
+  // resolution-failure / private-answer variants (distinct hosts
+  // so the isolate DNS cache cannot leak between cases).
+  const tpDomainConfig = (name, host) => protector.protect(JSON.stringify({
+    name, host, port: 443, protocol: "vless", type: "vless",
+    uuid: "22222222-3333-4444-5555-666666666666",
+    tls: true, network: "tcp", flow: "xtls-rprx-vision",
+    "packet-encoding": "xudp", "client-fingerprint": "chrome",
+    "reality-opts": { "public-key": "synthetic-reality-key", "short-id": "abcd" },
+  }));
+  for (const [id, display, host] of [
+    ["tp-sg-domain", "Singapore 01", "hk03.example.net"],
+    ["tp-sg-nodns", "Singapore 02", "hk04.example.net"],
+    ["tp-sg-private", "Singapore 03", "hk05.example.net"],
+  ]) {
+    sqlite.prepare("INSERT INTO platform_third_party_nodes VALUES (?,?,?,?,?,?,?,?,?,1)")
+      .run(id, "src-basic", `fp-${id}`, display, "SG", "singapore",
+        "vless", tpDomainConfig(`${id}-internal`, host),
+        "2026-12-19T00:00:00.000Z");
+  }
   const validUntil = entitlement === "expired"
     ? "2026-12-01T00:00:00.000Z" : "2027-12-19T00:00:00.000Z";
   sqlite.prepare(`INSERT INTO platform_entitlements VALUES
@@ -249,6 +272,10 @@ test("register + issue: ES256 Grant shape, TTL, projection hash, audit clean", a
   // group (default DIRECT) and ignores MATCH, egressing direct.
   assert.match(parsed.engineConfig, /^mode: rule$/m);
   assert.doesNotMatch(parsed.engineConfig, /^mode: global$/m);
+  // Mihomo must not fall back to the system resolver in the TUN.
+  assert.match(parsed.engineConfig, /^dns:$/m);
+  assert.match(parsed.engineConfig, /enhanced-mode: fake-ip/);
+  assert.match(parsed.engineConfig, /fake-ip-range: 198\.18\.0\.1\/16/);
   const hash = Buffer.from(await crypto.subtle.digest("SHA-256", projection))
     .toString("hex");
   assert.equal(claims.config_hash, hash);
@@ -530,4 +557,52 @@ test("node_id as full node name: Chinese and [3P] names issue; control chars and
   ]);
   assert.ok(!stored.includes("专线优化"));
   assert.ok(!stored.includes("Hong Kong"));
+});
+
+test("third-party domain host: DoH-pinned IP endpoint, TLS identity kept", async (t) => {
+  const { env, options } = await makeEnv(t);
+  const opts = { ...options,
+    resolveHostname: async (host) =>
+      host === "hk03.example.net" ? ["93.184.216.34"] : null };
+  const { res, device } = await register(env, opts);
+  const { device_id } = await res.json();
+  const grant = await applyGrant(env, opts, device, device_id,
+    { nodeId: "[3P] SG 1 | Singapore 01" });
+  assert.equal(grant.res.status, 200, await grant.res.clone().text());
+  const body = await grant.res.json();
+  const projection = Buffer.from(body.config_projection, "base64url");
+  const parsed = JSON.parse(projection.toString());
+  // Helper requires an IP-literal endpoint; domain is pinned away.
+  assert.equal(parsed.endpoint, "93.184.216.34");
+  assert.match(parsed.engineConfig, /server: "93\.184\.216\.34"/);
+  assert.doesNotMatch(parsed.engineConfig, /server: "hk03\.example\.net"/);
+  // TLS/REALITY identity survives as servername.
+  assert.match(parsed.engineConfig, /servername: "hk03\.example\.net"/);
+  assert.match(parsed.engineConfig, /reality-opts:/);
+  // Proxy group references the decorated display name.
+  assert.ok(parsed.engineConfig.includes(
+    'proxies: ["[3P] SG 1 | Singapore 01"]'), parsed.engineConfig);
+  assert.match(parsed.engineConfig, /^dns:$/m);
+  const hash = Buffer.from(await crypto.subtle.digest("SHA-256", projection))
+    .toString("hex");
+  assert.equal(decodePart(body.grant.split(".")[1]).config_hash, hash);
+});
+
+test("third-party domain host: resolution failure and private answer fail closed", async (t) => {
+  const { env, options } = await makeEnv(t);
+  const { res, device } = await register(env, options);
+  const { device_id } = await res.json();
+  // No DNS answer: never issue a domain-endpoint projection.
+  const noDns = await applyGrant(env,
+    { ...options, resolveHostname: async () => null },
+    device, device_id, { nodeId: "tp-sg-nodns" });
+  assert.equal(noDns.res.status, 503);
+  assert.equal((await noDns.res.json()).error.code, "GRANT_CONFIG_UNAVAILABLE");
+  // Private/loopback answers are refused (DNS poisoning guard),
+  // even mixed after a private first answer a public one is used.
+  const priv = await applyGrant(env,
+    { ...options, resolveHostname: async () => ["192.168.1.1", "127.0.0.1"] },
+    device, device_id, { nodeId: "tp-sg-private" });
+  assert.equal(priv.res.status, 503);
+  assert.equal((await priv.res.json()).error.code, "GRANT_CONFIG_UNAVAILABLE");
 });

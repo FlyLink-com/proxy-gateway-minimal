@@ -107,6 +107,125 @@ function nodeMatches(server, nodeId, index = 0) {
     || displayNameOf(server, index) === nodeId;
 }
 
+// The desktop helper requires the projection endpoint (and the
+// Mihomo proxy server) to be an IP literal; a domain endpoint is
+// refused as CONFIG_PROJECTION_INVALID. Owned nodes carry IP
+// hosts, but third-party nodes carry domain hosts (the desktop
+// latency probe resolves them via DoH, which masked this). The
+// Grant config_hash binds the projection bytes, so the client
+// cannot rewrite them — the server resolves the domain via DoH
+// and pins the IP into both endpoint and engineConfig, keeping
+// the original domain as the TLS identity (servername/sni) when
+// the node does not already carry one. Resolution failure fails
+// closed (null -> GRANT_CONFIG_UNAVAILABLE); a domain endpoint
+// projection is never issued. (Yi true-machine finding,
+// 2026-12-23: third-party nodes could not connect.)
+const DNS_CACHE_TTL_MS = 5 * 60 * 1000;
+const dnsCache = new Map(); // hostname -> { ip, expiresAtMs }
+
+function ipv4Octets(value) {
+  const parts = String(value).split(".");
+  if (parts.length !== 4) return null;
+  const octets = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : NaN));
+  return octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)
+    ? octets : null;
+}
+function isIpLiteral(host) {
+  const bare = host.replace(/^\[(.*)\]$/, "$1");
+  return ipv4Octets(bare) !== null || bare.includes(":");
+}
+// Reject private/loopback/link-local/CGNAT/benchmark/documentation/
+// multicast/reserved answers so a poisoned or split-horizon DNS
+// answer cannot pin the desktop tunnel at an internal address.
+function isPublicIpv4(value) {
+  const o = ipv4Octets(value);
+  if (!o) return false;
+  const [a, b, c] = o;
+  if (a === 0 || a === 10 || a === 127) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
+  if (a === 192 && b === 88 && c === 99) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 198 && (b === 18 || b === 19)) return false;
+  if (a === 198 && b === 51 && c === 100) return false;
+  if (a === 203 && b === 0 && c === 113) return false;
+  if (a >= 224) return false;
+  return true;
+}
+
+async function dohResolveA(hostname) {
+  const urls = [
+    `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(hostname)}&type=A`,
+    `https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=A`,
+  ];
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, {
+        headers: { accept: "application/dns-json" },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) continue;
+      const body = await res.json();
+      const answers = (body.Answer || [])
+        .filter((a) => a.type === 1 && typeof a.data === "string")
+        .map((a) => a.data.trim());
+      if (answers.length) return answers;
+    } catch { /* try the next resolver */ }
+  }
+  return null;
+}
+
+// resolveHostname is injectable for tests; it returns candidate
+// IPv4 strings (or null). Only public answers are pinned.
+async function resolvePublicIpv4(hostname, resolveHostname) {
+  const cached = dnsCache.get(hostname);
+  if (cached && cached.expiresAtMs > Date.now()) return cached.ip;
+  let answers = null;
+  try { answers = await (resolveHostname || dohResolveA)(hostname); }
+  catch { answers = null; }
+  const ip = (Array.isArray(answers) ? answers : [answers])
+    .find((candidate) => candidate && isPublicIpv4(String(candidate).trim()));
+  if (!ip) return null;
+  const pinned = String(ip).trim();
+  dnsCache.set(hostname, { ip: pinned, expiresAtMs: Date.now() + DNS_CACHE_TTL_MS });
+  return pinned;
+}
+
+function truthyField(server, ...keys) {
+  return keys.some((k) => server[k] === true || server[k] === "true");
+}
+function textField(server, ...keys) {
+  for (const k of keys) {
+    const v = String(server[k] ?? "").trim();
+    if (v) return v;
+  }
+  return "";
+}
+
+// Pin a resolved IP into the server material, preserving the
+// original domain as TLS identity where the protocol has one and
+// none is set yet.
+function pinEndpointIp(server, domain, ip) {
+  const pinned = { ...server, host: ip, server: ip };
+  const protocol = String(server.protocol || server.type || "").toLowerCase();
+  if (protocol === "vless") {
+    const hasReality = Boolean(server.realityOpts || server["reality-opts"]
+      || server.realityOptions);
+    if ((truthyField(server, "tls") || hasReality)
+      && !textField(server, "serverName", "servername", "sni")) {
+      pinned.servername = domain;
+    }
+  } else if (protocol === "hysteria2" || protocol === "tuic") {
+    if (!truthyField(server, "disableSni", "disable-sni")
+      && !textField(server, "sni", "servername", "serverName")) {
+      pinned.sni = domain;
+    }
+  }
+  return pinned;
+}
+
 // Deterministic projection bytes (helper JSON v1 shape). The
 // engine config is a single-proxy Mihomo document rendered by the
 // same Clash generator as subscriptions; TUN is helper-owned
@@ -115,10 +234,20 @@ function nodeMatches(server, nodeId, index = 0) {
 // GLOBAL group (default DIRECT) and ignores the MATCH rule, so
 // traffic silently egresses direct despite a connected TUN
 // (lucky true-machine finding, 2026-12-20).
-export function projectionBytesForServer(server, mode) {
-  const endpoint = String(server.host || server.server || "").trim();
-  if (!endpoint) return null;
-  const proxies = generateClashProxyProvider({ servers: [server] });
+// The dns block mirrors the desktop local projection shape so
+// Mihomo never falls back to the system resolver inside the TUN.
+export async function projectionBytesForServer(server, mode, options = {}) {
+  const host = String(server.host || server.server || "").trim();
+  if (!host) return null;
+  let endpoint = host.replace(/^\[(.*)\]$/, "$1");
+  let effective = server;
+  if (!isIpLiteral(host)) {
+    const ip = await resolvePublicIpv4(host, options.resolveHostname);
+    if (!ip) return null;
+    endpoint = ip;
+    effective = pinEndpointIp(server, host, ip);
+  }
+  const proxies = generateClashProxyProvider({ servers: [effective] });
   if (!proxies.includes("- name:")) return null;
   const engineConfig = [
     "tun:",
@@ -126,6 +255,15 @@ export function projectionBytesForServer(server, mode) {
     "  device: FlyLinkTun",
     "  auto-route: false",
     "mode: rule",
+    "dns:",
+    "  enable: true",
+    "  ipv6: false",
+    "  enhanced-mode: fake-ip",
+    "  fake-ip-range: 198.18.0.1/16",
+    "  default-nameserver: [1.1.1.1, 8.8.8.8]",
+    "  nameserver:",
+    "    - https://cloudflare-dns.com/dns-query",
+    "    - https://dns.google/dns-query",
     proxies.trimEnd(),
     "proxy-groups:",
     "  - name: FlyLink",
@@ -150,7 +288,7 @@ export function projectionBytesForServer(server, mode) {
 // Refusals happen before Challenge claim, so a refused application
 // does not burn the Challenge.
 export async function resolveEntitledNodeProjection(
-  env, { accountId, entitlement, nodeId, mode },
+  env, { accountId, entitlement, nodeId, mode, resolveHostname },
 ) {
   const db = env.CONTROL_DB;
   let bound;
@@ -182,7 +320,7 @@ export async function resolveEntitledNodeProjection(
           if (!material) return UNAVAILABLE;
           resolved = applyMaterial(server, material);
         }
-        const projection = projectionBytesForServer(resolved, mode);
+        const projection = await projectionBytesForServer(resolved, mode, { resolveHostname });
         return projection ? { projection } : UNAVAILABLE;
       }
     }
@@ -206,7 +344,7 @@ export async function resolveEntitledNodeProjection(
       nodes, route?.mode === "third-party" ? [] : ownedServers);
     const server = decorated.find((s, i) => nodeMatches(s, nodeId, i));
     if (server) {
-      const projection = projectionBytesForServer(server, mode);
+      const projection = await projectionBytesForServer(server, mode, { resolveHostname });
       return projection ? { projection } : UNAVAILABLE;
     }
   }
