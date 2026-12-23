@@ -27,10 +27,12 @@ const PROXY_CONFIG = (password = "synthetic-node-pass") => JSON.stringify({
     type: "hysteria2", password, sni: "node-1.example.com",
     status: "online", lifecycle: "active", channelPool: "stable",
   }, {
-    // Real owned nodes are named like this and subscription
-    // artifacts may carry no explicit id, so the desktop sends
-    // the full name as node_id; matching is by exact name.
-    name: "US-专线优化-vless", id: "us-opt-1", displayName: "US-专线优化-vless",
+    // Real owned nodes: internal channel name, rendered label in
+    // subscriptionDisplayName. The artifact (and desktop) only
+    // ever sees the label, so grant must match the label
+    // (Yi 2026-12-23 NODE_NOT_ENTITLED on the US node).
+    name: "channel-vultr-a-vless-reality-tcp", id: "us-opt-1",
+    subscriptionDisplayName: "US-专线优化-vless",
     host: "203.0.113.8", port: 443, protocol: "vless",
     type: "vless", uuid: "11111111-2222-3333-4444-555555555555",
     status: "online", lifecycle: "active", channelPool: "stable",
@@ -117,12 +119,13 @@ async function makeEnv(t, { mode = "isolated", maxDevices = 2,
   sqlite.prepare("INSERT INTO platform_third_party_nodes VALUES (?,?,?,?,?,?,?,?,?,1)")
     .run("node-plus", "src-plus", "fp-plus", "TP Plus", "JP", "tokyo",
       "hysteria2", tpConfig("node-plus"), "2026-12-19T00:00:00.000Z");
-  // Real third-party names carry brackets/pipes/spaces; the
-  // desktop sends the full name as node_id.
+  // Real third-party labels are decorated at render time
+  // ("[3P] HK 1 | Hong Kong 03" from display_name "Hong Kong 03");
+  // the desktop sends that decorated label as node_id.
   sqlite.prepare("INSERT INTO platform_third_party_nodes VALUES (?,?,?,?,?,?,?,?,?,1)")
-    .run("tp-hk-3", "src-basic", "fp-hk3", "[3P] HK 1 | Hong Kong 03",
+    .run("tp-hk-3", "src-basic", "fp-hk3", "Hong Kong 03",
       "HK", "hongkong", "hysteria2",
-      tpConfig("[3P] HK 1 | Hong Kong 03"), "2026-12-19T00:00:00.000Z");
+      tpConfig("hk-03-internal"), "2026-12-19T00:00:00.000Z");
   const validUntil = entitlement === "expired"
     ? "2026-12-01T00:00:00.000Z" : "2027-12-19T00:00:00.000Z";
   sqlite.prepare(`INSERT INTO platform_entitlements VALUES
@@ -490,6 +493,11 @@ test("node_id as full node name: Chinese and [3P] names issue; control chars and
   const cnProjection = Buffer.from(
     (await cn.res.json()).config_projection, "base64url");
   assert.equal(JSON.parse(cnProjection.toString()).endpoint, "203.0.113.8");
+  // Engine config proxy name and group reference both use the
+  // rendered label, never the internal channel name.
+  const cnEngine = JSON.parse(cnProjection.toString()).engineConfig;
+  assert.ok(cnEngine.includes("US-专线优化-vless"), cnEngine);
+  assert.ok(!cnEngine.includes("channel-vultr"), cnEngine);
   // Third-party node addressed by its bracket/pipe display name.
   const tp = await applyGrant(env, options, device, device_id,
     { nodeId: "[3P] HK 1 | Hong Kong 03" });
