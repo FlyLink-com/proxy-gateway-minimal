@@ -449,6 +449,30 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
     workerPath: "/v1/desktop-login/revoke",
     kind: "desktop_login", method: "POST",
   }),
+  // Desktop Grant (2026-12-23, Yi approved production opening):
+  // independent kind "desktop_grant". The desktop client calls
+  // these public paths directly (no BFF, so no ingress key — see
+  // relay-money-handler NO_INGRESS_KEY_KINDS); authenticity is the
+  // portal Cognito Bearer plus the device proof the Worker
+  // verifies, and grant-keys publishes public halves only. Worker
+  // paths are identical to the public paths. iso-login is NOT
+  // whitelisted: it stays isolated-only and 404s at the relay.
+  "/api/desktop/devices/register": Object.freeze({
+    workerPath: "/api/desktop/devices/register",
+    kind: "desktop_grant", method: "POST",
+  }),
+  "/api/desktop/devices/unregister": Object.freeze({
+    workerPath: "/api/desktop/devices/unregister",
+    kind: "desktop_grant", method: "POST",
+  }),
+  "/api/desktop/grants": Object.freeze({
+    workerPath: "/api/desktop/grants",
+    kind: "desktop_grant", method: "POST",
+  }),
+  "/api/desktop/grant-keys": Object.freeze({
+    workerPath: "/api/desktop/grant-keys",
+    kind: "desktop_grant", method: "GET",
+  }),
 });
 
 // Aggregate recharge QR landing (2026-12-16): public GET, the
@@ -609,6 +633,20 @@ export function relayForwardHeaders(kind, headers = {}, route = null) {
       if (typeof idempotencyKey === "string" && idempotencyKey) {
         out["idempotency-key"] = idempotencyKey;
       }
+    }
+    return out;
+  }
+  if (kind === "desktop_grant") {
+    // Desktop Grant: only the portal Cognito Bearer (+ the
+    // Idempotency-Key grants require). No cookie, no Origin, no
+    // referral token — the Worker verifies Bearer, device proof
+    // and entitlement itself. grant-keys is a public GET and
+    // normally carries neither header.
+    const authorization = get("authorization");
+    const idempotencyKey = get("idempotency-key");
+    if (typeof authorization === "string" && authorization) out.authorization = authorization;
+    if (typeof idempotencyKey === "string" && idempotencyKey) {
+      out["idempotency-key"] = idempotencyKey;
     }
     return out;
   }
