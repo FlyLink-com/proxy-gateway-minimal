@@ -528,6 +528,7 @@ export async function handleDesktopGrantIssue(request, env, options) {
     const resolved = await resolveEntitledNodeProjection(env, {
       accountId, nodeId: body.node_id, mode: body.mode,
       entitlement: ent.entitlement,
+      resolveHostname: options?.resolveHostname,
     });
     if (!resolved.projection) {
       return refuse(resolved.status, resolved.code,
