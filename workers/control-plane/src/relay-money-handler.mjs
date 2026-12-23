@@ -43,6 +43,10 @@ function timingSafeEqual(a, b) {
 const NO_INGRESS_KEY_KINDS = new Set([
   "provider_callback", "subscription_public", "telegram_webhook",
   "aggregate_pay",
+  // Desktop Grant: the desktop client has no BFF ingress key;
+  // the Worker verifies the Cognito Bearer + device proof
+  // (grant-keys is public halves only).
+  "desktop_grant",
 ]);
 
 const notFound = () => Response.json(
@@ -127,6 +131,7 @@ export function createRelayMoneyHandler({ env, fetchImpl = fetch } = {}) {
     if (route.kind === "giftcard_write"
         || route.kind === "giftcard_preview"
         || route.kind === "desktop_login"
+        || route.kind === "desktop_grant"
         || route.workerPath === "/v1/me/giftcard/redeem"
         || route.workerPath.startsWith("/v1/me/giftcard/")) {
       // Export is CSV with a filename; redeem rate-limit carries

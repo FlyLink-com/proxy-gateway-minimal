@@ -95,6 +95,17 @@ async function sha256Hex(data) {
 const isHex64 = (v) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
 const isId = (v) =>
   typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(v);
+// node_id carries the explicit node id OR the node's full display
+// name verbatim (subscription artifacts do not always carry an id,
+// and real names look like "US-专线优化-vless" or
+// "[3P] HK 1 | Hong Kong 03"). Entitlement matching is exact
+// (s.id === nodeId || s.name === nodeId) server-side, so the only
+// validation needed is shape safety: 1-128 chars, non-blank, and
+// no control characters — a newline in particular would break the
+// line-joined canonical proof payload (field injection).
+const isNodeName = (v) =>
+  typeof v === "string" && v.length >= 1 && v.length <= 128
+  && v.trim().length > 0 && !/[\u0000-\u001F\u007F-\u009F]/.test(v);
 const isUuid = (v) => typeof v === "string" &&
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v);
 const isNonce = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(v);
@@ -478,7 +489,7 @@ export async function handleDesktopGrantIssue(request, env, options) {
         "issued_at_ms", "proof_signature"])
       || !isId(body.device_id) || !isUuid(body.session_id)
       || !isUuid(body.challenge_id) || !isNonce(body.challenge_nonce)
-      || !isHex64(body.config_hash) || !isId(body.node_id)
+      || !isHex64(body.config_hash) || !isNodeName(body.node_id)
       || !isId(body.mode) || !freshProof(body.issued_at_ms, nowMs)
       || typeof body.proof_signature !== "string"
       || !isId(idempotencyKey)) {

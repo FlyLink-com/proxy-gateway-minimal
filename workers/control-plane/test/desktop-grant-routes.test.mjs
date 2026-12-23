@@ -26,6 +26,14 @@ const PROXY_CONFIG = (password = "synthetic-node-pass") => JSON.stringify({
     host: "203.0.113.7", port: 443, protocol: "hysteria2",
     type: "hysteria2", password, sni: "node-1.example.com",
     status: "online", lifecycle: "active", channelPool: "stable",
+  }, {
+    // Real owned nodes are named like this and subscription
+    // artifacts may carry no explicit id, so the desktop sends
+    // the full name as node_id; matching is by exact name.
+    name: "US-专线优化-vless", id: "us-opt-1", displayName: "US-专线优化-vless",
+    host: "203.0.113.8", port: 443, protocol: "vless",
+    type: "vless", uuid: "11111111-2222-3333-4444-555555555555",
+    status: "online", lifecycle: "active", channelPool: "stable",
   }],
 });
 const TP_KEY = Buffer.alloc(32, 9).toString("base64");
@@ -109,6 +117,12 @@ async function makeEnv(t, { mode = "isolated", maxDevices = 2,
   sqlite.prepare("INSERT INTO platform_third_party_nodes VALUES (?,?,?,?,?,?,?,?,?,1)")
     .run("node-plus", "src-plus", "fp-plus", "TP Plus", "JP", "tokyo",
       "hysteria2", tpConfig("node-plus"), "2026-12-19T00:00:00.000Z");
+  // Real third-party names carry brackets/pipes/spaces; the
+  // desktop sends the full name as node_id.
+  sqlite.prepare("INSERT INTO platform_third_party_nodes VALUES (?,?,?,?,?,?,?,?,?,1)")
+    .run("tp-hk-3", "src-basic", "fp-hk3", "[3P] HK 1 | Hong Kong 03",
+      "HK", "hongkong", "hysteria2",
+      tpConfig("[3P] HK 1 | Hong Kong 03"), "2026-12-19T00:00:00.000Z");
   const validUntil = entitlement === "expired"
     ? "2026-12-01T00:00:00.000Z" : "2027-12-19T00:00:00.000Z";
   sqlite.prepare(`INSERT INTO platform_entitlements VALUES
@@ -463,4 +477,49 @@ test("node ownership: entitled third-party ok, unentitled and unknown refused, c
   assert.ok(auditText.includes("NODE_NOT_ENTITLED"));
   assert.ok(!auditText.includes("synthetic-tp-pass"));
   assert.ok(!auditText.includes("198.51.100.9"));
+});
+
+test("node_id as full node name: Chinese and [3P] names issue; control chars and overlong refused", async (t) => {
+  const { env, options, sqlite } = await makeEnv(t);
+  const { res, device } = await register(env, options);
+  const { device_id } = await res.json();
+  // Owned node addressed by its Chinese display name (not its id).
+  const cn = await applyGrant(env, options, device, device_id,
+    { nodeId: "US-专线优化-vless" });
+  assert.equal(cn.res.status, 200, await cn.res.clone().text());
+  const cnProjection = Buffer.from(
+    (await cn.res.json()).config_projection, "base64url");
+  assert.equal(JSON.parse(cnProjection.toString()).endpoint, "203.0.113.8");
+  // Third-party node addressed by its bracket/pipe display name.
+  const tp = await applyGrant(env, options, device, device_id,
+    { nodeId: "[3P] HK 1 | Hong Kong 03" });
+  assert.equal(tp.res.status, 200, await tp.res.clone().text());
+  const tpProjection = Buffer.from(
+    (await tp.res.json()).config_projection, "base64url");
+  assert.equal(JSON.parse(tpProjection.toString()).endpoint, "198.51.100.9");
+  // Shape-safety refusals: control characters (incl. the newline
+  // that would inject fields into the canonical proof payload),
+  // overlong, blank and empty node_id are 400 before proof checks.
+  for (const nodeId of [
+    "node-1\nmode=global", "node-1\r\nx", "node\u0000-1", "node\u007f-1",
+    "专".repeat(129), "   ", "",
+  ]) {
+    const denied = await applyGrant(env, options, device, device_id, { nodeId });
+    assert.equal(denied.res.status, 400, JSON.stringify(nodeId));
+    assert.equal((await denied.res.json()).error.code, "GRANT_REQUEST_INVALID");
+  }
+  // A well-shaped but unknown Chinese name is the same
+  // NODE_NOT_ENTITLED as any unknown node (no existence leak).
+  const unknown = await applyGrant(env, options, device, device_id,
+    { nodeId: "不存在的节点" });
+  assert.equal(unknown.res.status, 403);
+  assert.equal((await unknown.res.json()).error.code, "NODE_NOT_ENTITLED");
+  // Raw node names are not persisted: audit/challenge rows carry
+  // no node_id column, only the request digest hash.
+  const stored = JSON.stringify([
+    ...sqlite.prepare("SELECT * FROM platform_desktop_grant_audit").all(),
+    ...sqlite.prepare("SELECT * FROM platform_desktop_grant_challenges").all(),
+  ]);
+  assert.ok(!stored.includes("专线优化"));
+  assert.ok(!stored.includes("Hong Kong"));
 });
