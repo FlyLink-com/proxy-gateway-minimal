@@ -26,6 +26,8 @@ import { generateClashProxyProvider } from "../../../server/services/clash-subsc
 import { createNodeRegistry } from "../../../server/services/subscriptions/node-registry.mjs";
 import { createPortalTotpSecretProtector } from "../../../shared/domain/security/portal-totp-verifier.mjs";
 import { resolveThirdPartyPlanIdFromBinding } from "../../../server/services/platform/third-party-subscription-tier.mjs";
+import { proxyDisplayName } from "../../../shared/domain/subscription/proxy-display-name.mjs";
+import { decorateThirdPartyServers } from "../../../server/services/platform/third-party-subscription-render.mjs";
 import {
   applyMaterial, proxyConfigFromEnv, requiresTenantMaterial,
   serverRenderable, thirdPartyServersForPlan,
@@ -87,6 +89,24 @@ async function distributionRoute(db, planId) {
   } catch { return null; }
 }
 
+// The subscription artifact renders proxyDisplayName(server)
+// (subscriptionDisplayName alias for owned nodes, decorated
+// "[3P] HK 1 | ..." label for third-party nodes) — that label is
+// the only node identity the desktop client ever sees, so it sends
+// it verbatim as node_id. Internal server.name / channel refs
+// never reach the client. Match the rendered label exactly like
+// rendering produces it, plus id/internal name for compatibility.
+// (Yi 2026-12-23: owned US node refused NODE_NOT_ENTITLED because
+// only the internal name was matched.)
+function displayNameOf(server, index = 0) {
+  try { return proxyDisplayName(server, index); }
+  catch { return String(server?.name || ""); }
+}
+function nodeMatches(server, nodeId, index = 0) {
+  return server.id === nodeId || server.name === nodeId
+    || displayNameOf(server, index) === nodeId;
+}
+
 // Deterministic projection bytes (helper JSON v1 shape). The
 // engine config is a single-proxy Mihomo document rendered by the
 // same Clash generator as subscriptions; TUN is helper-owned
@@ -110,7 +130,7 @@ export function projectionBytesForServer(server, mode) {
     "proxy-groups:",
     "  - name: FlyLink",
     "    type: select",
-    `    proxies: [${JSON.stringify(String(server.name))}]`,
+    `    proxies: [${JSON.stringify(displayNameOf(server))}]`,
     "rules:",
     "  - MATCH,FlyLink",
     "",
@@ -146,13 +166,14 @@ export async function resolveEntitledNodeProjection(
 
   // Owned nodes (skipped when the distribution route is
   // third-party-only, mirroring subscription rendering).
+  let ownedServers = [];
   if (route?.mode !== "third-party") {
     const proxyConfig = proxyConfigFromEnv(env);
     if (proxyConfig) {
       const registry = createNodeRegistry({ proxyConfig });
-      const server = registry.subscriptionEligibleServers()
-        .filter(serverRenderable)
-        .find((s) => s.id === nodeId || s.name === nodeId);
+      ownedServers = registry.subscriptionEligibleServers()
+        .filter(serverRenderable);
+      const server = ownedServers.find((s, i) => nodeMatches(s, nodeId, i));
       if (server) {
         let resolved = server;
         if (requiresTenantMaterial(server)) {
@@ -179,7 +200,11 @@ export async function resolveEntitledNodeProjection(
       catch { return UNAVAILABLE; }
       nodes = nodes.filter((n) => selected.has(n.id));
     }
-    const server = nodes.find((s) => s.id === nodeId || s.name === nodeId);
+    // Decorate exactly like subscription rendering so the
+    // "[3P] HK 1 | Hong Kong 03" label the client sends matches.
+    const decorated = decorateThirdPartyServers(
+      nodes, route?.mode === "third-party" ? [] : ownedServers);
+    const server = decorated.find((s, i) => nodeMatches(s, nodeId, i));
     if (server) {
       const projection = projectionBytesForServer(server, mode);
       return projection ? { projection } : UNAVAILABLE;
