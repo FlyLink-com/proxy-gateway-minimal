@@ -12,7 +12,7 @@ import { resolveRelayMoneyRoute, relayForwardHeaders } from "../src/relay-money-
 import { createRelayMoneyHandler } from "../src/relay-money-handler.mjs";
 import { syntheticCallbackSignature } from "../src/commerce/recharge-referral-refund-isolated.mjs";
 import { legacyLoadDigest } from "../src/money-digest-construction.mjs";
-import { xsdEntryUrl } from "../src/xsd-create-client.mjs";
+import { xsdEntryUrl, xsdEntryFailureShape } from "../src/xsd-create-client.mjs";
 
 globalThis.crypto ??= webcrypto;
 
@@ -747,4 +747,12 @@ test("xsdEntryUrl: wechat payload only for wechat_pay, hosted https on xsd host 
     assert.equal(xsdEntryUrl(bad, "wechat_pay"), null, String(bad));
     assert.equal(xsdEntryUrl(bad, "alipay"), null, String(bad));
   }
+});
+
+test("xsdEntryFailureShape carries provider error text hex-encoded", () => {
+  const shape = xsdEntryFailureShape("provider",
+    { code: "400", error: "商户号不对" }, null);
+  assert.match(shape, /^diag-provider-code400-none-none-none-qnone-len0-e[0-9a-f]+$/);
+  const hex = shape.split("-e").at(-1);
+  assert.equal(Buffer.from(hex, "hex").toString("utf8"), "商户号不对");
 });
