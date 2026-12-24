@@ -704,28 +704,40 @@ test("relay aggregate pay handler: no ingress key, page + redirect headers pass"
   assert.equal(jumpRes.headers.get("referrer-policy"), "no-referrer");
 });
 
-test("xsdEntryUrl: strict wechat payload only for wechat_pay, hosted https pinned", () => {
+test("xsdEntryUrl: wechat payload only for wechat_pay, hosted https on xsd host family", () => {
   const wechat = "weixin://wxpay/bizpayurl?pr=AbC123._~%=-xyz";
   assert.equal(xsdEntryUrl(wechat, "wechat_pay"), wechat);
   assert.equal(xsdEntryUrl(wechat, "alipay"), null);
   assert.equal(xsdEntryUrl(wechat, undefined), null);
+  // Production payload differs from the first fix's assumed
+  // exact shape (2026-12-24: still 12/12 rejected after #1170):
+  // extra parameters, broader token charset, fragment, and
+  // cashier subdomains are accepted within safety bounds.
+  for (const ok of [
+    "weixin://wxpay/bizpayurl?pr=abc&extra=1",
+    "weixin://wxpay/bizpayurl?pr=ab+cd/ef==",
+    "weixin://wxpay/bizpayurl?pr=abc#frag",
+    "https://pay.xsd8866.com/cashier/1",
+    "https://www.xsd8866.com/pay/1#/route",
+  ]) {
+    assert.equal(xsdEntryUrl(ok, "wechat_pay"), ok, ok);
+  }
   const hosted = "https://www.xsd8866.com/pay/synthetic-1";
   assert.equal(xsdEntryUrl(hosted, "alipay"), hosted);
   assert.equal(xsdEntryUrl(hosted, "wechat_pay"), hosted);
   for (const bad of [
     "weixin://wxpay/bizpayurl",
     "weixin://wxpay/bizpayurl?pr=",
-    "weixin://wxpay/bizpayurl?pr=abc&extra=1",
     "weixin://wxpay/bizpayurl?x=abc",
     "weixin://wxpay/other?pr=abc",
     "weixin://evil.example/bizpayurl?pr=abc",
     "weixin://user@wxpay/bizpayurl?pr=abc",
     "weixin://wxpay:443/bizpayurl?pr=abc",
-    "weixin://wxpay/bizpayurl?pr=abc#frag",
     "weixin://wxpay/bizpayurl?pr=ab c",
     "weixin://wxpay/bizpayurl?pr=ab\"c",
     "https://evil.example/pay/1",
-    "https://sub.www.xsd8866.com/pay/1",
+    "https://xsd8866.com.evil.example/pay/1",
+    "https://evilxsd8866.com/pay/1",
     "http://www.xsd8866.com/pay/1",
     "javascript:alert(1)",
     "",

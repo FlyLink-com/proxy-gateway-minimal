@@ -54,36 +54,82 @@ function httpsUrl(value) {
   return url.toString();
 }
 
-// Strict WeChat native payload: exactly
-// weixin://wxpay/bizpayurl?pr=<token>, single pr parameter, no
-// credentials/port/fragment/extra parameters. The token charset
-// excludes whitespace and URL/markup delimiters so the value is
-// safe to render as a QR payload and to use as a redirect target
-// inside the WeChat webview, and nothing else rides along.
-const WECHAT_PR_RE = /^[A-Za-z0-9][A-Za-z0-9._~%=-]{0,1023}$/;
+// WeChat native payload: weixin://wxpay/bizpayurl?... with a
+// non-empty pr parameter. The first fix (2026-12-24, #1170)
+// pinned the exact single-parameter shape with a narrow token
+// charset, and production WeChat creates STILL all rejected
+// (12/12 'created', alipay entry_ready) — the real XSD payload
+// differs from that assumed shape in some detail (extra
+// parameters and/or token characters outside the narrow set).
+// Accept the provider payload as-is within hard safety bounds:
+// wxpay host only, bizpayurl path only, no credentials/port,
+// no whitespace/control/markup delimiters, bounded length.
+// The value is only ever rendered as a QR payload (aggregate
+// cashier preferred) or handed to WeChat; it is never fetched
+// or navigated to by a desktop browser.
+const UNSAFE_ENTRY_CHARS = /[\s\u0000-\u001f\u007f<>"'`\\]/u;
 function wechatEntryUrl(value) {
-  if (typeof value !== "string" || value.length > 2048) return null;
+  if (typeof value !== "string" || value.length > 2048
+      || UNSAFE_ENTRY_CHARS.test(value)) return null;
   let url;
   try { url = new URL(value); } catch { return null; }
   if (url.protocol !== "weixin:" || url.hostname !== "wxpay"
-      || url.pathname !== "/bizpayurl"
-      || url.username || url.password || url.port || url.hash) return null;
-  const keys = [...url.searchParams.keys()];
-  if (keys.length !== 1 || keys[0] !== "pr") return null;
-  if (!WECHAT_PR_RE.test(url.searchParams.get("pr") ?? "")) return null;
-  return url.toString();
+      || !url.pathname.startsWith("/bizpayurl")
+      || url.username || url.password || url.port) return null;
+  const pr = url.searchParams.get("pr");
+  if (!pr) return null;
+  return value;
+}
+
+// XSD-hosted https entry: the apex action origin or any
+// *.xsd8866.com subdomain (cashier hosts differ per channel),
+// fragment allowed (SPA cashier routes ride in the fragment;
+// frontends accept it only on this trusted host family).
+function xsdHostedUrl(value) {
+  if (typeof value !== "string" || value.length > 2048
+      || UNSAFE_ENTRY_CHARS.test(value)) return null;
+  let url;
+  try { url = new URL(value); } catch { return null; }
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+  if (url.hostname !== "xsd8866.com" && !url.hostname.endsWith(".xsd8866.com")) return null;
+  return value;
 }
 
 // Shared entry-URL validation (create client + recharge order
 // obtain-entry): XSD-hosted https page for either channel, plus
-// the strict WeChat native payload for wechat_pay only. An
-// alipay order can never carry a weixin:// entry and no other
+// the WeChat native payload for wechat_pay only. An alipay
+// order can never carry a weixin:// entry and no other
 // scheme/host is ever accepted.
 export function xsdEntryUrl(value, paymentMethod) {
-  const hosted = httpsUrl(value);
-  if (hosted && new URL(hosted).origin === XSD_ACTION_ORIGIN) return hosted;
+  const hosted = xsdHostedUrl(value);
+  if (hosted) return hosted;
   if (paymentMethod === "wechat_pay") return wechatEntryUrl(value);
   return null;
+}
+
+// Sanitized failure shape for diagnostics: stage + provider
+// code + entry scheme/host/first-path-segment/query-keys/length
+// bucket. Never the entry value or its token. Worker logs are
+// not readable with the current token scopes, so the caller
+// persists this shape on the failed order row (provider ref)
+// where it can be read back from D1.
+export function xsdEntryFailureShape(stage, body, codeUrl) {
+  const clean = (v, n = 24) => typeof v === "string"
+    ? v.replace(/[^A-Za-z0-9._:-]/gu, "_").slice(0, n) : "none";
+  let scheme = "none"; let host = "none"; let path = "none"; let keys = "none";
+  let len = 0;
+  if (typeof codeUrl === "string") {
+    len = codeUrl.length;
+    try {
+      const u = new URL(codeUrl);
+      scheme = clean(u.protocol.replace(/:$/, ""), 12);
+      host = clean(u.hostname, 40);
+      path = clean(u.pathname.split("/").filter(Boolean)[0] ?? "root", 24);
+      keys = clean([...u.searchParams.keys()].join(".") || "none", 40);
+    } catch { scheme = "unparseable"; }
+  }
+  return `diag-${clean(stage, 16)}-code${clean(body?.code, 12)}`
+    + `-${scheme}-${host}-${path}-q${keys}-len${len}`.slice(0, 127);
 }
 
 // Returns a createEntry function or null when config is absent or
@@ -145,21 +191,39 @@ export function xsdCreateEntryFromEnv(env, fetchImpl = fetch) {
       });
     } catch (error) {
       logEntryFailure("fetch", { code: error?.name, error: error?.message });
-      reject("recharge_order_not_created");
+      throw Object.assign(new Error("recharge_order_not_created"), {
+        code: "recharge_order_not_created",
+        diagShape: xsdEntryFailureShape("fetch", { code: error?.name }, null),
+      });
     }
     if (!response || response.status < 200 || response.status > 299) {
       logEntryFailure(`http_${response?.status ?? "none"}`, null);
-      reject("recharge_order_not_created");
+      throw Object.assign(new Error("recharge_order_not_created"), {
+        code: "recharge_order_not_created",
+        diagShape: xsdEntryFailureShape(`http${response?.status ?? "none"}`, null, null),
+      });
     }
     let body;
     try { body = await response.json(); } catch {
       logEntryFailure("invalid_json", null);
-      reject("recharge_order_not_created");
+      throw Object.assign(new Error("recharge_order_not_created"), {
+        code: "recharge_order_not_created",
+        diagShape: xsdEntryFailureShape("invalid_json", null, null),
+      });
     }
-    const url = xsdEntryUrl(body?.datas?.code_url, method);
+    // Entry field name is code_url in the documented contract;
+    // accept the common aliases too, each still passing the
+    // same strict scheme/host validation above.
+    const datas = body?.datas ?? {};
+    const rawEntry = datas.code_url ?? datas.pay_url ?? datas.payUrl
+      ?? datas.qrcode_url ?? datas.qr_code_url ?? datas.url ?? null;
+    const url = xsdEntryUrl(rawEntry, method);
     if (body?.code !== "200" || !url) {
-      logEntryFailure("provider_rejected", body, body?.datas?.code_url);
-      reject("recharge_order_not_created");
+      logEntryFailure("provider_rejected", body, rawEntry);
+      throw Object.assign(new Error("recharge_order_not_created"), {
+        code: "recharge_order_not_created",
+        diagShape: xsdEntryFailureShape("provider", body, rawEntry),
+      });
     }
     return { url };
   };

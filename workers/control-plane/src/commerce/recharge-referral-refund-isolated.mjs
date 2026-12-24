@@ -167,10 +167,38 @@ async function obtainEntryAndMarkReady({
   db, epoch, gateMode, createEntry, row,
 }) {
   const paymentOrderRef = row.payment_order_ref;
-  const entry = await createEntry({
-    paymentOrderRef, amountMinor: Number(row.amount_minor),
-    paymentMethod: row.payment_method,
-  });
+  let entry;
+  try {
+    entry = await createEntry({
+      paymentOrderRef, amountMinor: Number(row.amount_minor),
+      paymentMethod: row.payment_method,
+    });
+  } catch (error) {
+    // Persist the sanitized failure shape (stage/provider code/
+    // entry scheme-host-path-querykeys-length, never the entry
+    // value) on the still-'created' order so the rejection
+    // layer is readable from D1; Worker logs are not readable
+    // with current token scopes. Best-effort: a diag write
+    // failure must not mask the original rejection. A later
+    // successful recovery overwrites provider_order_ref.
+    const shape = typeof error?.diagShape === "string"
+      && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,126}$/.test(error.diagShape)
+      ? error.diagShape : null;
+    if (shape) {
+      try {
+        const f = createEpochFencedD1Global(db, epoch);
+        await f.batch([
+          f.prepare(
+            `UPDATE platform_payment_orders SET provider_order_ref=?
+             WHERE payment_order_ref=? AND status='created'
+               AND (provider_order_ref IS NULL
+                    OR provider_order_ref LIKE 'diag-%')`,
+          ).bind(shape, paymentOrderRef),
+        ]);
+      } catch { /* diag only */ }
+    }
+    throw error;
+  }
   // Shared strict validation: XSD-hosted https for either
   // channel, weixin://wxpay/bizpayurl?pr=... for wechat_pay
   // only. A bare https:// prefix check rejected every WeChat
