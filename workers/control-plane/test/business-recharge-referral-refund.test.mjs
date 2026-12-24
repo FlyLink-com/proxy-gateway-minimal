@@ -12,6 +12,7 @@ import { resolveRelayMoneyRoute, relayForwardHeaders } from "../src/relay-money-
 import { createRelayMoneyHandler } from "../src/relay-money-handler.mjs";
 import { syntheticCallbackSignature } from "../src/commerce/recharge-referral-refund-isolated.mjs";
 import { legacyLoadDigest } from "../src/money-digest-construction.mjs";
+import { xsdEntryUrl } from "../src/xsd-create-client.mjs";
 
 globalThis.crypto ??= webcrypto;
 
@@ -582,10 +583,17 @@ test("wechat recharge: channel 1923, aggregate QR page + sibling jump, bad metho
     MONEY_DIGEST_HMAC_KEY: "synthetic-money-digest-key-00000001",
   };
   const bodies = [];
+  // Real provider shapes: alipay returns an XSD-hosted https
+  // page, WeChat native returns a weixin:// QR payload. The
+  // old fixture returned https for both, which hid the
+  // production rejection of every WeChat entry.
   const fetchImpl = async (url, init) => {
     bodies.push(init.body);
+    const codeUrl = init.body.includes("channel=1923")
+      ? "weixin://wxpay/bizpayurl?pr=synthetic-pr-token-1"
+      : "https://www.xsd8866.com/pay/synthetic-agg";
     return new Response(JSON.stringify({ code: "200", error: "ok",
-      datas: { code_url: "https://www.xsd8866.com/pay/synthetic-agg" } }),
+      datas: { code_url: codeUrl } }),
       { headers: { "content-type": "application/json" } });
   };
   const bad = await handleCreateRechargeOrder(
@@ -600,6 +608,9 @@ test("wechat recharge: channel 1923, aggregate QR page + sibling jump, bad metho
   assert.equal(created.status, 201);
   const order = (await created.json()).recharge.order;
   assert.equal(order.paymentMethod, "wechat_pay");
+  assert.equal(order.status, "entry_ready");
+  assert.equal(order.nextAction.url,
+    "weixin://wxpay/bizpayurl?pr=synthetic-pr-token-1");
   assert.match(bodies.at(-1), /channel=1923/);
   assert.ok(order.nextAction.aggregateUrl.startsWith("https://agent-control.flinkvpn.com/pay/recharge/" + order.orderRef + "?t="));
   const agg = new URL(order.nextAction.aggregateUrl);
@@ -614,12 +625,14 @@ test("wechat recharge: channel 1923, aggregate QR page + sibling jump, bad metho
     new Request("https://worker.test" + agg.pathname + "?t=" + "0".repeat(40)),
     prod, order.orderRef, { fetchImpl });
   assert.equal(forged.status, 403);
-  // WeChat scan on a wechat order: direct entry redirect.
+  // WeChat scan on a wechat order: direct entry redirect to
+  // the strict weixin:// native payload.
   const jump = await handleAggregatePay(
     new Request("https://worker.test" + agg.pathname + agg.search + "&m=wechat_pay"),
     prod, order.orderRef, { fetchImpl });
   assert.equal(jump.status, 302);
-  assert.equal(jump.headers.get("location"), "https://www.xsd8866.com/pay/synthetic-agg");
+  assert.equal(jump.headers.get("location"),
+    "weixin://wxpay/bizpayurl?pr=synthetic-pr-token-1");
   // Alipay scan: sibling alipay order created once, channel 1917.
   const cross = await handleAggregatePay(
     new Request("https://worker.test" + agg.pathname + agg.search + "&m=alipay"),
@@ -689,4 +702,37 @@ test("relay aggregate pay handler: no ingress key, page + redirect headers pass"
   assert.equal(jumpRes.headers.get("location"),
     "https://www.xsd8866.com/pay/synthetic-agg");
   assert.equal(jumpRes.headers.get("referrer-policy"), "no-referrer");
+});
+
+test("xsdEntryUrl: strict wechat payload only for wechat_pay, hosted https pinned", () => {
+  const wechat = "weixin://wxpay/bizpayurl?pr=AbC123._~%=-xyz";
+  assert.equal(xsdEntryUrl(wechat, "wechat_pay"), wechat);
+  assert.equal(xsdEntryUrl(wechat, "alipay"), null);
+  assert.equal(xsdEntryUrl(wechat, undefined), null);
+  const hosted = "https://www.xsd8866.com/pay/synthetic-1";
+  assert.equal(xsdEntryUrl(hosted, "alipay"), hosted);
+  assert.equal(xsdEntryUrl(hosted, "wechat_pay"), hosted);
+  for (const bad of [
+    "weixin://wxpay/bizpayurl",
+    "weixin://wxpay/bizpayurl?pr=",
+    "weixin://wxpay/bizpayurl?pr=abc&extra=1",
+    "weixin://wxpay/bizpayurl?x=abc",
+    "weixin://wxpay/other?pr=abc",
+    "weixin://evil.example/bizpayurl?pr=abc",
+    "weixin://user@wxpay/bizpayurl?pr=abc",
+    "weixin://wxpay:443/bizpayurl?pr=abc",
+    "weixin://wxpay/bizpayurl?pr=abc#frag",
+    "weixin://wxpay/bizpayurl?pr=ab c",
+    "weixin://wxpay/bizpayurl?pr=ab\"c",
+    "https://evil.example/pay/1",
+    "https://sub.www.xsd8866.com/pay/1",
+    "http://www.xsd8866.com/pay/1",
+    "javascript:alert(1)",
+    "",
+    null,
+    42,
+  ]) {
+    assert.equal(xsdEntryUrl(bad, "wechat_pay"), null, String(bad));
+    assert.equal(xsdEntryUrl(bad, "alipay"), null, String(bad));
+  }
 });

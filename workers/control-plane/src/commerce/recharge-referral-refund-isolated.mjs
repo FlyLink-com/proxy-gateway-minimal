@@ -29,6 +29,7 @@ import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import { CommerceRepository } from "../repositories/commerce-repository.mjs";
 import { WalletRepository } from "../repositories/wallet-repository.mjs";
 import { ReferralRepository } from "../repositories/referral-repository.mjs";
+import { xsdEntryUrl } from "../xsd-create-client.mjs";
 
 const digest = (kind, value) => createHmac("sha256", "isolated fixtures only: not a migration key")
   .update(kind + "\0" + value).digest("hex");
@@ -170,7 +171,12 @@ async function obtainEntryAndMarkReady({
     paymentOrderRef, amountMinor: Number(row.amount_minor),
     paymentMethod: row.payment_method,
   });
-  if (!entry || typeof entry.url !== "string" || !entry.url.startsWith("https://")) {
+  // Shared strict validation: XSD-hosted https for either
+  // channel, weixin://wxpay/bizpayurl?pr=... for wechat_pay
+  // only. A bare https:// prefix check rejected every WeChat
+  // native entry here even after the create client accepted it.
+  const entryUrl = xsdEntryUrl(entry?.url, row.payment_method);
+  if (!entryUrl) {
     reject("recharge_order_not_created");
   }
   const f = createEpochFencedD1Global(db, epoch);
@@ -197,7 +203,7 @@ async function obtainEntryAndMarkReady({
     .bind(paymentOrderRef).first();
   if (readyRow?.status !== "entry_ready") reject("recharge_order_not_created");
   return orderProjection(readyRow,
-    { type: "redirect", url: entry.url, expiresAt: row.expires_at });
+    { type: "redirect", url: entryUrl, expiresAt: row.expires_at });
 }
 
 // POST-equivalent: create a recharge payment order. Synthetic mode
