@@ -182,7 +182,7 @@ async function obtainEntryAndMarkReady({
     // failure must not mask the original rejection. A later
     // successful recovery overwrites provider_order_ref.
     const shape = typeof error?.diagShape === "string"
-      && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,126}$/.test(error.diagShape)
+      && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(error.diagShape)
       ? error.diagShape : null;
     if (shape) {
       try {

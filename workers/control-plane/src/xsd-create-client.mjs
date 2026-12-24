@@ -128,8 +128,16 @@ export function xsdEntryFailureShape(stage, body, codeUrl) {
       keys = clean([...u.searchParams.keys()].join(".") || "none", 40);
     } catch { scheme = "unparseable"; }
   }
+  // Provider error text (e.g. 商户号不对) is the decisive layer
+  // evidence; hex-encode a bounded prefix so it survives the
+  // diag charset without carrying any credential material.
+  let errHex = "none";
+  if (typeof body?.error === "string" && body.error) {
+    errHex = [...new TextEncoder().encode(body.error.slice(0, 24))]
+      .map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 64);
+  }
   return `diag-${clean(stage, 16)}-code${clean(body?.code, 12)}`
-    + `-${scheme}-${host}-${path}-q${keys}-len${len}`.slice(0, 127);
+    + `-${scheme}-${host}-${path}-q${keys}-len${len}-e${errHex}`.slice(0, 200);
 }
 
 // Returns a createEntry function or null when config is absent or
