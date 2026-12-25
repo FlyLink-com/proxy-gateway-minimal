@@ -337,8 +337,11 @@ export async function projectionBytesForServer(server, mode, options = {}) {
     // networks (lucky v166 retest: auto domestic DIRECT rules
     // matched but every lookup died "dns resolve failed", while
     // proxied domains never needed a local answer). Resolve
-    // direct-policy domains via domestic resolvers instead;
-    // follow-policy keeps that scoped to DIRECT matches only.
+    // direct-policy domains via domestic resolvers instead.
+    // (follow-policy only inherits nameserver-policy into the
+    // direct resolver; with none configured it is a no-op kept
+    // for parity. Plain UDP: DIRECT domains are domestic
+    // suffixes already visible via SNI on the direct path.)
     "  direct-nameserver: [223.5.5.5, 119.29.29.29]",
     "  direct-nameserver-follow-policy: true",
     // Sniffer: a reconnect inside the OS DNS cache TTL hands
@@ -354,6 +357,10 @@ export async function projectionBytesForServer(server, mode, options = {}) {
     "  parse-pure-ip: true",
     "  force-dns-mapping: true",
     "  override-destination: true",
+    // Never sniff LAN destinations: override clears DstIP, which
+    // would make the LAN DIRECT IP-CIDR safety layer unmatchable
+    // and leak intranet hostnames to the node (review P1).
+    `  skip-dst-address: [${LAN_DIRECT_CIDRS.join(", ")}]`,
     "  sniff:",
     "    HTTP:",
     "      ports: [80, 8080-8880]",

@@ -87,6 +87,8 @@ test("every mode: sniffer recovers domain for cached-IP reconnects", async () =>
     assert.match(p.engineConfig, /parse-pure-ip: true/, mode);
     assert.match(p.engineConfig, /override-destination: true/, mode);
     assert.match(p.engineConfig, /TLS:\n\s+ports: \[443, 8443\]/, mode);
+    assert.match(p.engineConfig,
+      /skip-dst-address: \[127\.0\.0\.0\/8, 10\.0\.0\.0\/8, 172\.16\.0\.0\/12, 192\.168\.0\.0\/16/, mode);
   }
 });
 
