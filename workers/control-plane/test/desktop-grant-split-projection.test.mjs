@@ -79,3 +79,25 @@ test("every mode: mihomo mode rule + dns-hijack + fake-ip DoH", async () => {
 test("unknown mode: no projection (fail closed)", async () => {
   assert.equal(await projection("bogus-mode"), null);
 });
+
+test("every mode: sniffer recovers domain for cached-IP reconnects", async () => {
+  for (const mode of ["global", "rule", "auto"]) {
+    const p = await projection(mode);
+    assert.match(p.engineConfig, /^sniffer:$/m, mode);
+    assert.match(p.engineConfig, /parse-pure-ip: true/, mode);
+    assert.match(p.engineConfig, /override-destination: true/, mode);
+    assert.match(p.engineConfig, /TLS:\n\s+ports: \[443, 8443\]/, mode);
+    assert.match(p.engineConfig,
+      /skip-dst-address: \[127\.0\.0\.0\/8, 10\.0\.0\.0\/8, 172\.16\.0\.0\/12, 192\.168\.0\.0\/16/, mode);
+  }
+});
+
+test("every mode: DIRECT domains resolve via domestic direct-nameserver", async () => {
+  for (const mode of ["global", "rule", "auto"]) {
+    const p = await projection(mode);
+    assert.match(p.engineConfig,
+      /direct-nameserver: \[223\.5\.5\.5, 119\.29\.29\.29\]/, mode);
+    assert.match(p.engineConfig,
+      /direct-nameserver-follow-policy: true/, mode);
+  }
+});
