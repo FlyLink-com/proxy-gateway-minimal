@@ -37,15 +37,15 @@ describe("shared recharge offers", () => {
   });
   test("preserves multi-method and non-Alipay method information in compact cards", () => {
     const current = model();
-    current.offers[0].paymentMethods = ["alipay", "wechat_pay"];
-    current.offers[1].paymentMethods = ["paypal"];
+    current.offers[1].paymentMethods = ["alipay", "wechat_pay"];
+    current.offers[2].paymentMethods = ["paypal"];
     render(<recharge.PortalRechargeOffers compact locale="en" model={current} />);
     const cards = screen.getAllByRole("listitem");
-    expect(within(cards[0]).getByText("Alipay", { exact: true })).toBeVisible();
-    expect(within(cards[0]).getByText("WeChat Pay", { exact: true })).toBeVisible();
-    expect(within(cards[1]).getByText("PayPal", { exact: true })).toBeVisible();
-    expect(within(cards[0]).getByRole("button")).toHaveTextContent("Create order and pay");
+    expect(within(cards[1]).getByText("Alipay", { exact: true })).toBeVisible();
+    expect(within(cards[1]).getByText("WeChat Pay", { exact: true })).toBeVisible();
+    expect(within(cards[2]).getByText("PayPal", { exact: true })).toBeVisible();
     expect(within(cards[1]).getByRole("button")).toHaveTextContent("Create order and pay");
+    expect(within(cards[2]).getByRole("button")).toHaveTextContent("Create order and pay");
   });
   test("renders the six server denominations inline and delegates selection without creating twice", () => {
     const current = model(); const onChoose = vi.fn();
@@ -61,14 +61,31 @@ describe("shared recharge offers", () => {
     expect(current.createOrder).not.toHaveBeenCalled();
   });
   test("keeps default model dispatch and generic labels for multi-method offers", () => {
-    const current = model(); current.offers[0].paymentMethods = ["alipay", "wechat_pay"];
+    const current = model(); current.offers[1].paymentMethods = ["alipay", "wechat_pay"];
     render(<recharge.PortalRechargeOffers locale="zh" model={current} />);
-    const first = screen.getAllByRole("listitem")[0];
+    const first = screen.getAllByRole("listitem")[1];
     const button = within(first).getByRole("button");
     expect(button).toHaveTextContent("创建订单并支付");
     expect(button.querySelector("img")).toBeNull();
     fireEvent.click(button);
-    expect(current.createOrder).toHaveBeenCalledExactlyOnceWith("layout_coins_10");
+    expect(current.createOrder).toHaveBeenCalledExactlyOnceWith("layout_coins_30");
+  });
+  test("wechat only on 30/50: other amounts alipay-only with bilingual note", () => {
+    const current = model();
+    for (const offer of current.offers) offer.paymentMethods = ["alipay", "wechat_pay"];
+    const { rerender } = render(<recharge.PortalRechargeOffers compact locale="zh" model={current} />);
+    expect(screen.getByText("微信支付仅支持30/50元，其他金额请使用支付宝。")).toBeVisible();
+    const cards = screen.getAllByRole("listitem");
+    // 10/100/200/300: no WeChat chip, Alipay action; 30/50 keep WeChat.
+    for (const index of [0, 3, 4, 5]) {
+      expect(within(cards[index]).queryByText("微信支付", { exact: true })).toBeNull();
+      expect(within(cards[index]).getByRole("button")).toHaveTextContent("支付宝支付");
+    }
+    for (const index of [1, 2]) {
+      expect(within(cards[index]).getByText("微信支付", { exact: true })).toBeVisible();
+    }
+    rerender(<recharge.PortalRechargeOffers compact locale="en" model={current} />);
+    expect(screen.getByText(/WeChat Pay is available for ¥30 \/ ¥50 only/)).toBeVisible();
   });
   test("cannot start another denomination while the original create result is unresolved", () => {
     const current = { ...model(), unresolvedCreateOfferRef: "layout_coins_30", error: "create_unknown" as const };

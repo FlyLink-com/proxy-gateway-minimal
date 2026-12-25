@@ -1,6 +1,6 @@
 import { LoaderCircle } from "lucide-react";
 
-import { formatPortalRechargeAmount, portalRechargePaymentMethodLabel } from "./portal-recharge-presentation";
+import { formatPortalRechargeAmount, portalRechargeEffectivePaymentMethods, portalRechargePaymentMethodLabel } from "./portal-recharge-presentation";
 import type { PortalRechargeModel, PortalRechargeOffersState } from "./use-portal-recharge";
 import { portalAssetPath } from "../portal-entry";
 
@@ -55,11 +55,21 @@ export function PortalRechargeOffers({ locale, model, compact = false, onChoose 
   if (model.offersState.status !== "ready") {
     return <RechargeOffersState locale={locale} onRetry={model.retryOffers} state={model.offersState} />;
   }
+  const showWechatNote = model.offers.some((offer) =>
+    portalRechargeEffectivePaymentMethods(offer).includes("wechat_pay"));
   return (
+    <>
+    {showWechatNote ? (
+      <p className="portal-recharge-wechat-note" role="note">
+        {zh ? "微信支付仅支持30/50元，其他金额请使用支付宝。"
+          : "WeChat Pay is available for ¥30 / ¥50 only. Use Alipay for other amounts."}
+      </p>
+    ) : null}
     <ul className="portal-recharge-offers" aria-label={zh ? "Coins 充值档位" : "Coins recharge denominations"}>
       {model.offers.map((offer, index) => {
         const amount = formatPortalRechargeAmount(offer);
-        const alipayOnly = offer.paymentMethods.length === 1 && offer.paymentMethods[0] === "alipay";
+        const paymentMethods = portalRechargeEffectivePaymentMethods(offer);
+        const alipayOnly = paymentMethods.length === 1 && paymentMethods[0] === "alipay";
         const actionLabel = alipayOnly ? zh ? "支付宝支付" : "Pay with Alipay"
           : zh ? "创建订单并支付" : "Create order and pay";
         const paymentLabel = zh
@@ -79,7 +89,7 @@ export function PortalRechargeOffers({ locale, model, compact = false, onChoose 
               </div>
               {!compact || !alipayOnly ? (
                 <div className="portal-recharge-payment-methods" aria-label={zh ? "支付方式" : "Payment methods"}>
-                  {offer.paymentMethods.map(method => <span key={method}>{portalRechargePaymentMethodLabel(method, locale)}</span>)}
+                  {paymentMethods.map(method => <span key={method}>{portalRechargePaymentMethodLabel(method, locale)}</span>)}
                 </div>
               ) : null}
             </div>
@@ -95,5 +105,6 @@ export function PortalRechargeOffers({ locale, model, compact = false, onChoose 
         );
       })}
     </ul>
+    </>
   );
 }

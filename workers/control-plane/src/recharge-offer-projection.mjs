@@ -5,6 +5,8 @@
 // malformed catalog fails closed 503. Only safe display fields are
 // projected: no provider credentials, no checkout URLs.
 
+import { isWechatAmountSupported } from "./wechat-amount-policy.mjs";
+
 const OFFER_REF = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 export function projectRechargeOffers(rawCatalog) {
@@ -26,10 +28,12 @@ export function projectRechargeOffers(rawCatalog) {
     offers.push({
       offerRef, coinUnits, currency, amountMinor, provider,
       // Portal client contract fields (quoteVersion/currencyExponent are
-      // the production recharge constants used at order creation; XSD
-      // production payment methods are alipay + wechat_pay).
+      // the production recharge constants used at order creation).
+      // XSD WeChat (1923) only accepts 30/50 CNY, so other amounts
+      // are Alipay-only and must never advertise WeChat.
       quoteVersion: 1, paidCoinUnits: coinUnits, currencyExponent: 2,
-      paymentMethods: ["alipay", "wechat_pay"],
+      paymentMethods: isWechatAmountSupported(amountMinor)
+        ? ["alipay", "wechat_pay"] : ["alipay"],
     });
   }
   return offers;

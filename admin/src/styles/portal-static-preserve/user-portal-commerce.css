@@ -865,8 +865,24 @@
   padding: 20px;
 }
 
+.portal-v2-shell .portal-recharge-dialog > .portal-recharge-wechat-note {
+  margin: 0;
+  padding: 20px 20px 0;
+}
+
+.portal-v2-shell .portal-recharge-dialog > .portal-recharge-wechat-note + .portal-recharge-offers {
+  padding-top: 12px;
+}
+
 .portal-v2-shell .portal-recharge-dialog > .portal-recharge-state {
   color: var(--portal-wallet-text);
+}
+
+.portal-v2-shell .portal-recharge-wechat-note {
+  margin: 0 0 12px;
+  color: var(--portal-wallet-muted);
+  font-size: 13px;
+  line-height: 1.5;
 }
 
 .portal-v2-shell .portal-recharge-offers {

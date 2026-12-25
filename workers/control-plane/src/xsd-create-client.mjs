@@ -12,6 +12,11 @@
 // written. Secret values never logged.
 
 import { xsdFormSignature } from "./xsd-callback.mjs";
+import {
+  isWechatAmountSupported,
+  WECHAT_AMOUNT_NOT_SUPPORTED_CODE,
+  WECHAT_AMOUNT_NOT_SUPPORTED_MESSAGE,
+} from "./wechat-amount-policy.mjs";
 
 const SAFE_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const CHANNELS = Object.freeze({ alipay: "1917", wechat_pay: "1923" });
@@ -169,6 +174,13 @@ export function xsdCreateEntryFromEnv(env, fetchImpl = fetch) {
         || !Object.hasOwn(CHANNELS, method ?? "")
         || !Number.isSafeInteger(amountMinor) || amountMinor <= 0) {
       reject("payment_config_invalid");
+    }
+    // Provider constraint, enforced before any XSD call so a
+    // doomed WeChat order never reaches channel 1923.
+    if (method === "wechat_pay" && !isWechatAmountSupported(amountMinor)) {
+      throw Object.assign(
+        new Error(WECHAT_AMOUNT_NOT_SUPPORTED_MESSAGE),
+        { code: WECHAT_AMOUNT_NOT_SUPPORTED_CODE });
     }
     const fields = {
       mch_order_no: paymentOrderRef,

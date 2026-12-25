@@ -520,7 +520,7 @@ for (const method of ["alipay", "wechat_pay"]) {
       BUSINESS_WRITE_ISOLATION_MODE: "production",
       BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
       RECHARGE_OFFER_CATALOG_JSON: JSON.stringify([
-        { offerRef: "coins_10", coinUnits: 10, currency: "CNY", amountMinor: 1000, provider: "xsd" }]),
+        { offerRef: "coins_30", coinUnits: 30, currency: "CNY", amountMinor: 3000, provider: "xsd" }]),
       XSD_MERCHANT_ID: "synthetic-merchant-1",
       XSD_CALLBACK_SECRET: "synthetic-xsd-secret-0001",
       XSD_MERCHANT_SCOPE_DIGEST: "d".repeat(64),
@@ -550,7 +550,7 @@ for (const method of ["alipay", "wechat_pay"]) {
         { headers: { "content-type": "application/json" } });
     };
     const key = `recharge-prod-recovery-suffix-${method}`;
-    const body = { offerRef: "coins_10", paymentMethod: method };
+    const body = { offerRef: "coins_30", paymentMethod: method };
     const first = await handleCreateRechargeOrder(
       userRequest("/v1/me/recharge/orders", body, key),
       prod, { ...options, fetchImpl });
@@ -593,7 +593,7 @@ for (const method of ["alipay", "wechat_pay"]) {
     const callback = (mchOrderNo, partnerOrderId) => {
       const fields = {
         mch_order_no: mchOrderNo, partnerorderid: partnerOrderId,
-        status: "1", mchId: "synthetic-merchant-1", amount: "10.00",
+        status: "1", mchId: "synthetic-merchant-1", amount: "30.00",
       };
       fields.sign = xsdFormSignature(fields, "synthetic-xsd-secret-0001");
       return handleXsdRechargeCallback(new Request(
@@ -616,7 +616,7 @@ for (const method of ["alipay", "wechat_pay"]) {
     const paidAfter = (await db.prepare(
       `SELECT coalesce(sum(available_units),0) AS units FROM platform_coin_lots
        WHERE wallet_ref='wallet' AND coin_type='paid_coins'`).first()).units;
-    assert.equal(paidAfter, paidBefore + 10);
+    assert.equal(paidAfter, paidBefore + 30);
     // Duplicate callback replay-hits, no double credit.
     const dup = await callback(mchRefs[2], `evt-suffix-ok-${method}`);
     assert.equal(dup.status, 200);
@@ -696,7 +696,7 @@ test("wechat recharge: channel 1923, aggregate QR page + sibling jump, bad metho
     BUSINESS_WRITE_ISOLATION_MODE: "production",
     BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
     RECHARGE_OFFER_CATALOG_JSON: JSON.stringify([
-      { offerRef: "coins_10", coinUnits: 10, currency: "CNY", amountMinor: 1000, provider: "xsd" }]),
+      { offerRef: "coins_30", coinUnits: 30, currency: "CNY", amountMinor: 3000, provider: "xsd" }]),
     XSD_MERCHANT_ID: "synthetic-merchant-1",
     XSD_CALLBACK_SECRET: "synthetic-xsd-secret-0001",
     XSD_PAYMENT_METHOD: "alipay",
@@ -720,12 +720,12 @@ test("wechat recharge: channel 1923, aggregate QR page + sibling jump, bad metho
   };
   const bad = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders",
-      { offerRef: "coins_10", paymentMethod: "paypal" }, "recharge-wechat-bad"),
+      { offerRef: "coins_30", paymentMethod: "paypal" }, "recharge-wechat-bad"),
     prod, { ...options, fetchImpl });
   assert.equal(bad.status, 400);
   const created = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders",
-      { offerRef: "coins_10", paymentMethod: "wechat_pay" }, "recharge-wechat-001"),
+      { offerRef: "coins_30", paymentMethod: "wechat_pay" }, "recharge-wechat-001"),
     prod, { ...options, fetchImpl });
   assert.equal(created.status, 201);
   const order = (await created.json()).recharge.order;
@@ -947,4 +947,85 @@ test("callback still conflicts on a real mismatched provider ref", async (t) => 
     .bind(paymentOrder.orderRef).first();
   assert.equal(row.status, "created");
   assert.equal(row.provider_order_ref, "payorder_someone_else");
+});
+
+test("wechat amount policy: 10/100 rejected before order row + provider, alipay 10 ok, aggregate hides wechat", async (t) => {
+  const { env, db } = await setup(t);
+  await db.prepare("DELETE FROM checkout_candidate_marker").run();
+  const prod = { ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
+    RECHARGE_OFFER_CATALOG_JSON: JSON.stringify([10, 30, 50, 100].map((units) => ({
+      offerRef: `coins_${units}`, coinUnits: units, currency: "CNY",
+      amountMinor: units * 100, provider: "xsd" }))),
+    XSD_MERCHANT_ID: "synthetic-merchant-1",
+    XSD_CALLBACK_SECRET: "synthetic-xsd-secret-0001",
+    XSD_PAYMENT_METHOD: "alipay",
+    XSD_NOTIFY_URL: "https://agent-control.example.test/api/callback/v1/recharge/xsd",
+    XSD_RETURN_URL: "https://portal.example.test/wallet",
+    MONEY_DIGEST_HMAC_KEY: "synthetic-money-digest-key-00000001",
+  };
+  const bodies = [];
+  const fetchImpl = async (url, init) => {
+    bodies.push(init.body);
+    const codeUrl = init.body.includes("channel=1923")
+      ? "weixin://wxpay/bizpayurl?pr=synthetic-pr-token-2"
+      : "https://www.xsd8866.com/pay/synthetic-agg-2";
+    return new Response(JSON.stringify({ code: "200", error: "ok",
+      datas: { code_url: codeUrl } }),
+      { headers: { "content-type": "application/json" } });
+  };
+  for (const units of [10, 100]) {
+    const rejected = await handleCreateRechargeOrder(
+      userRequest("/v1/me/recharge/orders",
+        { offerRef: `coins_${units}`, paymentMethod: "wechat_pay" },
+        `recharge-wechat-amount-${units}`),
+      prod, { ...options, fetchImpl });
+    assert.equal(rejected.status, 400);
+    const body = await rejected.json();
+    assert.equal(body.error.code, "wechat_amount_not_supported");
+    assert.match(body.error.message, /微信支付仅支持30\/50元/);
+  }
+  // Zero order rows, zero provider calls for the rejected amounts.
+  assert.equal((await db.prepare(
+    "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 0);
+  assert.equal(bodies.length, 0);
+  // WeChat 30/50 and Alipay 10 all pass.
+  for (const [units, method] of [[30, "wechat_pay"], [50, "wechat_pay"], [10, "alipay"]]) {
+    const created = await handleCreateRechargeOrder(
+      userRequest("/v1/me/recharge/orders",
+        { offerRef: `coins_${units}`, paymentMethod: method },
+        `recharge-amount-ok-${units}-${method}`),
+      prod, { ...options, fetchImpl });
+    assert.equal(created.status, 201, `${method} ${units}`);
+    assert.equal((await created.json()).recharge.order.status, "entry_ready");
+  }
+  // Aggregate page of the 10 CNY Alipay order: no WeChat button,
+  // no WeChat auto-jump, direct wechat jump refused readably.
+  const alipayOrder = await db.prepare(
+    "SELECT payment_order_ref FROM platform_payment_orders WHERE amount_minor=1000").first();
+  const { aggregatePayUrl } = await import("../src/aggregate-pay.mjs");
+  const row = await db.prepare(
+    "SELECT expires_at FROM platform_payment_orders WHERE payment_order_ref=?")
+    .bind(alipayOrder.payment_order_ref).first();
+  const aggUrl = await aggregatePayUrl(prod, "https://agent-control.flinkvpn.com", {
+    orderRef: alipayOrder.payment_order_ref, expiresAt: row.expires_at,
+    status: "entry_ready", nextAction: { url: "https://www.xsd8866.com/pay/x" } });
+  const agg = new URL(aggUrl);
+  const pageRes = await handleAggregatePay(
+    new Request("https://worker.test" + agg.pathname + agg.search),
+    prod, alipayOrder.payment_order_ref, { fetchImpl });
+  assert.equal(pageRes.status, 200);
+  const html = await pageRes.text();
+  assert.match(html, /支付宝支付/);
+  assert.match(html, /微信支付仅支持30\/50元/);
+  assert.doesNotMatch(html, /m=wechat_pay/);
+  const jump = await handleAggregatePay(
+    new Request("https://worker.test" + agg.pathname + agg.search + "&m=wechat_pay"),
+    prod, alipayOrder.payment_order_ref, { fetchImpl });
+  assert.equal(jump.status, 400);
+  assert.match(await jump.text(), /微信支付仅支持30\/50元/);
+  // No sibling WeChat order was created by the refused jump.
+  assert.equal((await db.prepare(
+    "SELECT count(*) AS n FROM platform_payment_orders WHERE amount_minor=1000 AND payment_method='wechat_pay'").first()).n, 0);
 });
