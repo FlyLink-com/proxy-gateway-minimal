@@ -57,6 +57,11 @@ import { WriterAuthorityGlobalError } from "./writer-authority-global.mjs";
 import { BusinessWriteGateError, resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { projectOfferRow, projectOrderRow, projectQuoteResponse } from "./write-response-projection.mjs";
 import { moneyReceiptCodecFromEnv } from "./money-digest-construction.mjs";
+import {
+  isWechatAmountSupported,
+  WECHAT_AMOUNT_NOT_SUPPORTED_CODE,
+  WECHAT_AMOUNT_NOT_SUPPORTED_MESSAGE,
+} from "./wechat-amount-policy.mjs";
 
 // The commerce confirm module (and the shared server domain modules it
 // imports) uses node:crypto, which the Worker runtime cannot evaluate
@@ -439,6 +444,14 @@ export async function handleCreateRechargeOrder(request, env, options) {
       if (!catalogOffer || !createEntry || !xsdPaymentConfig(env, gate.optionalValue)) {
         return jsonError(503, "payment_config_invalid",
           "production recharge is not configured");
+      }
+      // XSD WeChat only accepts 30/50 CNY: refuse before any
+      // order row exists, with a readable reason, instead of
+      // creating an order the provider will reject.
+      if (xsdPaymentConfig(env, gate.optionalValue).paymentMethod === "wechat_pay"
+          && !isWechatAmountSupported(catalogOffer.amountMinor)) {
+        return jsonError(400, WECHAT_AMOUNT_NOT_SUPPORTED_CODE,
+          WECHAT_AMOUNT_NOT_SUPPORTED_MESSAGE);
       }
     }
     const { createRechargeOrderIsolated } = await import(

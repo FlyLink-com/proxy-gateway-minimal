@@ -19,6 +19,10 @@
 
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { moneyReceiptCodecFromEnv } from "./money-digest-construction.mjs";
+import {
+  isWechatAmountSupported,
+  WECHAT_AMOUNT_NOT_SUPPORTED_MESSAGE,
+} from "./wechat-amount-policy.mjs";
 
 const REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const METHODS = ["alipay", "wechat_pay"];
@@ -46,7 +50,7 @@ export async function aggregatePayUrl(env, origin, order) {
   return `${origin}/pay/recharge/${encodeURIComponent(order.orderRef)}?t=${token}`;
 }
 
-function page({ amountYuan, coins, token, orderRef }) {
+function page({ amountYuan, coins, token, orderRef, wechatSupported }) {
   const base = `/pay/recharge/${encodeURIComponent(orderRef)}?t=${token}`;
   return new Response(`<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -61,11 +65,15 @@ color:#fff;text-decoration:none;font-size:17px;font-weight:600}
 <div class="amount">¥${amountYuan}</div>
 <div class="sub">到账 ${coins} Coins · 请选择支付方式</div>
 <a class="btn alipay" href="${base}&m=alipay">支付宝支付</a>
-<a class="btn wechat" href="${base}&m=wechat_pay">微信支付</a>
+${wechatSupported
+    ? `<a class="btn wechat" href="${base}&m=wechat_pay">微信支付</a>`
+    : `<div class="sub">微信支付仅支持30/50元，本金额请使用支付宝。</div>`}
 <script>
 var ua=navigator.userAgent||"";
-if(/MicroMessenger/i.test(ua))location.replace("${base}&m=wechat_pay");
-else if(/AlipayClient/i.test(ua))location.replace("${base}&m=alipay");
+${wechatSupported
+    ? `if(/MicroMessenger/i.test(ua))location.replace("${base}&m=wechat_pay");
+else `
+    : ""}if(/AlipayClient/i.test(ua))location.replace("${base}&m=alipay");
 </script></body></html>`, {
     headers: {
       "content-type": "text/html; charset=utf-8",
@@ -114,7 +122,15 @@ export async function handleAggregatePay(request, env, orderRef, options) {
       amountYuan: (Number(order.amount_minor) / 100).toFixed(2),
       coins: Number(order.expected_paid_coin_units),
       token, orderRef,
+      wechatSupported: isWechatAmountSupported(Number(order.amount_minor)),
     });
+  }
+  // Direct ?m=wechat_pay on a non-30/50 order (stale QR, manual
+  // link): refuse readably before creating a sibling order the
+  // provider would reject. Alipay is never affected.
+  if (method === "wechat_pay"
+      && !isWechatAmountSupported(Number(order.amount_minor))) {
+    return fail(400, WECHAT_AMOUNT_NOT_SUPPORTED_MESSAGE);
   }
   try {
     const gate = await resolveMoneyWriteGate(env, { allowProduction: true });
