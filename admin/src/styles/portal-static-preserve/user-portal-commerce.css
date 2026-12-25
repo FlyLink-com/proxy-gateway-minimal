@@ -1200,6 +1200,12 @@
   transform: rotate(180deg);
 }
 
+/* Panel flipped upward: the chevron flips back with it, pointing
+   down toward the trigger the panel will collapse into. */
+.portal-v2-shell .portal-recharge-checkout__order-details-chevron--open-above {
+  transform: rotate(0deg);
+}
+
 .portal-v2-shell .portal-recharge-checkout__order-details-panel {
   position: absolute;
   top: calc(100% + 6px);
@@ -1214,6 +1220,20 @@
   box-shadow: 0 16px 40px rgba(21, 60, 140, 0.18);
   color: #0f172a;
   padding: 14px 16px;
+  /* Fallback cap only: the component sets an inline max-height
+     from the actual space in the chosen direction (viewport ∩
+     modal bounds) and the panel scrolls inside it, rather than
+     running off-screen or stretching the dialog. */
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+}
+
+/* Upward placement (not enough room below, more above): anchor to
+   the trigger's top edge instead of its bottom edge. */
+.portal-v2-shell .portal-recharge-checkout__order-details-panel--above {
+  top: auto;
+  bottom: calc(100% + 6px);
+  box-shadow: 0 -16px 40px rgba(21, 60, 140, 0.18);
 }
 
 .portal-v2-shell .portal-recharge-checkout__order-details-panel .portal-recharge-checkout__details {

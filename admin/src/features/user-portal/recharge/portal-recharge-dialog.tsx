@@ -1,5 +1,5 @@
 import { AlertTriangle, CheckCircle2, ChevronDown, Clock3, Circle, LoaderCircle } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { ModalFrame } from "../../../shared/public/modal-frame";
 
@@ -16,6 +16,39 @@ import type { PortalRechargeOffer } from "./portal-recharge-client";
 import { portalAssetPath } from "../portal-entry";
 
 type RechargeStatusTone = "neutral" | "pending" | "success" | "attention";
+
+export type PortalRechargeOrderDetailsPlacement = "below" | "above";
+
+// Direction-adaptive order-details panel (Yi 2026-12-25): the panel
+// opens downward by default, but when the space below the trigger
+// cannot fit it and there is more room above, it opens upward
+// instead of running off the bottom of the screen. Pure so the
+// boundary cases are unit-testable without a layout engine.
+export function portalRechargeOrderDetailsPlacement({
+  boundsBottom,
+  boundsTop = 0,
+  gap = 6,
+  margin = 12,
+  panelHeight,
+  triggerBottom,
+  triggerTop,
+  viewportHeight,
+}: {
+  // Visible clipping bounds: the viewport intersected with the
+  // modal panel (which scrolls and clips). Defaults to viewport.
+  boundsBottom?: number;
+  boundsTop?: number;
+  gap?: number;
+  margin?: number;
+  panelHeight: number;
+  triggerBottom: number;
+  triggerTop: number;
+  viewportHeight: number;
+}): PortalRechargeOrderDetailsPlacement {
+  const spaceBelow = (boundsBottom ?? viewportHeight) - triggerBottom - margin;
+  const spaceAbove = triggerTop - boundsTop - margin;
+  return spaceBelow < panelHeight + gap && spaceAbove > spaceBelow ? "above" : "below";
+}
 
 type RechargeStatusMeta = {
   description: string;
@@ -179,7 +212,56 @@ export function PortalRechargeDialog({
   const order = model.activeOrder;
   const [detailsOpenFor, setDetailsOpenFor] = useState<string | null>(null);
   const detailsOpen = Boolean(order && detailsOpenFor === order.orderRef);
+  const [detailsPlacement, setDetailsPlacement] =
+    useState<PortalRechargeOrderDetailsPlacement>("below");
+  const [detailsMaxHeight, setDetailsMaxHeight] = useState<number | null>(null);
   const detailsRef = useRef<HTMLDivElement | null>(null);
+  const detailsPanelRef = useRef<HTMLDivElement | null>(null);
+  // Measure the real trigger/panel against the visible bounds
+  // (viewport ∩ modal panel, which clips). The panel is absolutely
+  // positioned either way, so flipping direction never stretches
+  // or shifts the main dialog. Its height is capped to the actual
+  // space in the chosen direction — on a short screen neither side
+  // may fit it whole, and a viewport-wide cap would let an upward
+  // panel run past the modal's top edge and hide details.
+  const measureDetailsPlacement = useCallback(() => {
+    const trigger = detailsRef.current;
+    const panel = detailsPanelRef.current;
+    if (!trigger || !panel) return;
+    const triggerRect = trigger.getBoundingClientRect();
+    const modalRect = trigger.closest(".modal-panel")?.getBoundingClientRect();
+    const boundsTop = Math.max(0, modalRect?.top ?? 0);
+    const boundsBottom = Math.min(window.innerHeight, modalRect?.bottom ?? window.innerHeight);
+    // Natural (uncapped) height: scrollHeight stays whole even
+    // when a previous cap shrank the rendered box.
+    const panelHeight = Math.max(panel.scrollHeight, panel.getBoundingClientRect().height);
+    const placement = portalRechargeOrderDetailsPlacement({
+      boundsBottom,
+      boundsTop,
+      panelHeight,
+      triggerBottom: triggerRect.bottom,
+      triggerTop: triggerRect.top,
+      viewportHeight: window.innerHeight,
+    });
+    const space = placement === "above"
+      ? triggerRect.top - boundsTop - 12
+      : boundsBottom - triggerRect.bottom - 12;
+    setDetailsPlacement(placement);
+    setDetailsMaxHeight(Math.max(0, space - 6));
+  }, []);
+  // Layout effect: runs before paint, so an upward flip on open is
+  // never seen as a downward flash first. Resize/scroll (capture,
+  // to catch the modal's own scroller) re-measure while open.
+  useLayoutEffect(() => {
+    if (!detailsOpen) return;
+    measureDetailsPlacement();
+    window.addEventListener("resize", measureDetailsPlacement);
+    window.addEventListener("scroll", measureDetailsPlacement, true);
+    return () => {
+      window.removeEventListener("resize", measureDetailsPlacement);
+      window.removeEventListener("scroll", measureDetailsPlacement, true);
+    };
+  }, [detailsOpen, measureDetailsPlacement]);
   useEffect(() => {
     if (!detailsOpen) return;
     const onPointerDown = (event: PointerEvent) => {
@@ -306,23 +388,44 @@ export function PortalRechargeDialog({
           {/* Order details as a dropdown (Yi 2026-12-25): blue
               thin-line rounded trigger, translucent-white floating
               panel. The panel is absolutely positioned so expanding
-              it never stretches or shifts the main dialog. */}
-          <div className="portal-recharge-checkout__order-details" ref={detailsRef}>
+              it never stretches or shifts the main dialog, and it
+              flips upward when the screen below cannot fit it. */}
+          <div
+            className="portal-recharge-checkout__order-details"
+            data-placement={detailsOpen ? detailsPlacement : undefined}
+            ref={detailsRef}
+          >
             <button
               aria-controls="portal-recharge-order-details-panel"
               aria-expanded={detailsOpen}
               aria-haspopup="true"
               className="portal-recharge-checkout__order-details-trigger"
               type="button"
-              onClick={() => setDetailsOpenFor(detailsOpen ? null : order.orderRef)}
+              onClick={() => {
+                // Reset to the default direction on every toggle;
+                // the layout effect re-measures before paint.
+                setDetailsPlacement("below");
+                setDetailsMaxHeight(null);
+                setDetailsOpenFor(detailsOpen ? null : order.orderRef);
+              }}
             >
               <span>{zh ? "订单详情" : "Order details"}</span>
               <ChevronDown aria-hidden="true" className={detailsOpen
-                ? "portal-recharge-checkout__order-details-chevron portal-recharge-checkout__order-details-chevron--open"
+                ? detailsPlacement === "above"
+                  ? "portal-recharge-checkout__order-details-chevron portal-recharge-checkout__order-details-chevron--open portal-recharge-checkout__order-details-chevron--open-above"
+                  : "portal-recharge-checkout__order-details-chevron portal-recharge-checkout__order-details-chevron--open"
                 : "portal-recharge-checkout__order-details-chevron"} />
             </button>
             {detailsOpen ? (
-              <div className="portal-recharge-checkout__order-details-panel" id="portal-recharge-order-details-panel">
+              <div
+                className={detailsPlacement === "above"
+                  ? "portal-recharge-checkout__order-details-panel portal-recharge-checkout__order-details-panel--above"
+                  : "portal-recharge-checkout__order-details-panel"}
+                data-placement={detailsPlacement}
+                id="portal-recharge-order-details-panel"
+                ref={detailsPanelRef}
+                style={detailsMaxHeight === null ? undefined : { maxHeight: detailsMaxHeight }}
+              >
                 <dl className="portal-recharge-checkout__details">
                   <div><dt>{zh ? "支付方式" : "Payment method"}</dt><dd>{portalRechargePaymentMethodLabel(order.paymentMethod, locale)}</dd></div>
                   <div><dt>{zh ? "支付金额" : "Payment amount"}</dt><dd>{formatPortalRechargeAmount(order)}</dd></div>

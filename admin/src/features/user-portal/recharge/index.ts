@@ -11,7 +11,11 @@ export type {
   PortalRechargeOrderStatus,
   PortalRechargeTrustedActionOriginsByAdapter,
 } from "./portal-recharge-client";
-export { PortalRechargeDialog } from "./portal-recharge-dialog";
+export {
+  PortalRechargeDialog,
+  portalRechargeOrderDetailsPlacement,
+} from "./portal-recharge-dialog";
+export type { PortalRechargeOrderDetailsPlacement } from "./portal-recharge-dialog";
 export { PortalRechargeOffers } from "./portal-recharge-offers";
 export type { PortalRechargeOffersProps } from "./portal-recharge-offers";
 export {
