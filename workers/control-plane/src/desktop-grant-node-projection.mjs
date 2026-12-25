@@ -326,8 +326,12 @@ export async function projectionBytesForServer(server, mode, options = {}) {
     "  fake-ip-range: 198.18.0.1/16",
     "  default-nameserver: [1.1.1.1, 8.8.8.8]",
     "  nameserver:",
-    "    - https://cloudflare-dns.com/dns-query",
-    "    - https://dns.google/dns-query",
+    // IP-form DoH (SubLinkLocal parity): domain-form endpoints
+    // would need a plaintext bootstrap lookup through
+    // default-nameserver, which dns-hijack turns into the
+    // load-bearing path for all DNS.
+    "    - https://1.1.1.1/dns-query",
+    "    - https://8.8.8.8/dns-query",
     proxies.trimEnd(),
     "proxy-groups:",
     "  - name: FlyLink",
@@ -343,7 +347,7 @@ export async function projectionBytesForServer(server, mode, options = {}) {
     endpoint,
     dns: ["1.1.1.1"],
     tun: { name: "FlyLinkTun", mode: "engine", address4: "172.19.0.1/30", mtu: 1400 },
-    killSwitch: mode === "kill-switch",
+    killSwitch: String(mode ?? "").trim().toLowerCase() === "kill-switch",
     allowLan: true,
     engineConfig,
   }));
