@@ -525,6 +525,27 @@ export async function handleDesktopGrantIssue(request, env, options) {
       return refuse(403, ent.code, "entitlement does not allow connection",
         body.device_id);
     }
+    const requestDigest = await sha256Hex(JSON.stringify([
+      accountId, body.device_id, body.session_id, body.challenge_id,
+      await sha256Hex(body.challenge_nonce), body.config_hash,
+      body.node_id, body.mode,
+    ]));
+    // Idempotent replay / replay / conflict classification happens
+    // on the existing row before claiming a fresh Challenge — and
+    // before projection, so a conflicting retry is classified
+    // 409 even if its (different) mode would not project.
+    const existing = await db.prepare(
+      "SELECT * FROM platform_desktop_grant_challenges WHERE challenge_id = ?",
+    ).bind(body.challenge_id).first();
+    const exactReplay = existing
+      && existing.idempotency_key === idempotencyKey
+      && existing.request_digest === requestDigest
+      && existing.account_id === accountId;
+    if (existing && !exactReplay) {
+      const code = existing.idempotency_key === idempotencyKey
+        ? "IDEMPOTENCY_CONFLICT" : "CHALLENGE_REPLAY";
+      return refuse(409, code, "challenge was already used", body.device_id);
+    }
     const resolved = await resolveEntitledNodeProjection(env, {
       accountId, nodeId: body.node_id, mode: body.mode,
       entitlement: ent.entitlement,
@@ -541,39 +562,22 @@ export async function handleDesktopGrantIssue(request, env, options) {
       return refuse(503, "GRANT_CONFIG_UNAVAILABLE",
         "config projection is unavailable", body.device_id);
     }
-    const requestDigest = await sha256Hex(JSON.stringify([
-      accountId, body.device_id, body.session_id, body.challenge_id,
-      await sha256Hex(body.challenge_nonce), body.config_hash,
-      body.node_id, body.mode,
-    ]));
-    // Idempotent replay / replay / conflict classification happens
-    // on the existing row before claiming a fresh Challenge.
-    const existing = await db.prepare(
-      "SELECT * FROM platform_desktop_grant_challenges WHERE challenge_id = ?",
-    ).bind(body.challenge_id).first();
-    if (existing) {
-      if (existing.idempotency_key === idempotencyKey
-          && existing.request_digest === requestDigest
-          && existing.account_id === accountId) {
-        const replay = await replayGrant(keys, existing, projection, nowMs);
-        if (!replay.grant) {
-          return refuse(replay.status, replay.code,
-            "idempotent replay cannot reproduce the issued grant",
-            body.device_id);
-        }
-        await audit(db, { accountId, deviceId: body.device_id,
-          event: "grant_issue", code: "OK_IDEMPOTENT_REPLAY",
-          grantId: existing.grant_id, at: nowMs });
-        return jsonResponse(200, {
-          grant: replay.grant,
-          config_projection: b64url(projection),
-          expires_at_ms: Number(existing.expires_at_ms),
-          grant_id: existing.grant_id,
-        });
+    if (exactReplay) {
+      const replay = await replayGrant(keys, existing, projection, nowMs);
+      if (!replay.grant) {
+        return refuse(replay.status, replay.code,
+          "idempotent replay cannot reproduce the issued grant",
+          body.device_id);
       }
-      const code = existing.idempotency_key === idempotencyKey
-        ? "IDEMPOTENCY_CONFLICT" : "CHALLENGE_REPLAY";
-      return refuse(409, code, "challenge was already used", body.device_id);
+      await audit(db, { accountId, deviceId: body.device_id,
+        event: "grant_issue", code: "OK_IDEMPOTENT_REPLAY",
+        grantId: existing.grant_id, at: nowMs });
+      return jsonResponse(200, {
+        grant: replay.grant,
+        config_projection: b64url(projection),
+        expires_at_ms: Number(existing.expires_at_ms),
+        grant_id: existing.grant_id,
+      });
     }
     const ep = await epochs(db, accountId, device);
     const grantId = `grant_${crypto.randomUUID()}`;

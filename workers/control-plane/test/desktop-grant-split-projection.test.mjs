@@ -1,0 +1,81 @@
+// Split-mode projection regression (lucky true-machine split
+// test, 2026-12-25): the backend must project the Grant mode
+// into Mihomo rules per desktop docs/SPLIT-ROUTING.md. Before
+// this fix every mode got a bare MATCH,FlyLink with no
+// dns-hijack, so split semantics never reached the engine.
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  projectionBytesForServer, splitModeOf, splitRuleLines,
+} from "../src/desktop-grant-node-projection.mjs";
+
+const SERVER = {
+  name: "node-1", id: "node-1", displayName: "Node 1",
+  host: "203.0.113.7", port: 443, protocol: "hysteria2",
+  type: "hysteria2", password: "synthetic-node-pass",
+  sni: "node-1.example.com", status: "online",
+  lifecycle: "active", channelPool: "stable",
+};
+
+async function projection(mode) {
+  const bytes = await projectionBytesForServer(SERVER, mode);
+  return bytes ? JSON.parse(new TextDecoder().decode(bytes)) : null;
+}
+
+test("splitModeOf: wire values and legacy aliases, unknown fails closed", () => {
+  assert.equal(splitModeOf("global"), "global");
+  assert.equal(splitModeOf("rule"), "rule");
+  assert.equal(splitModeOf("auto"), "auto");
+  assert.equal(splitModeOf("default"), "auto");
+  assert.equal(splitModeOf("kill-switch"), "auto");
+  assert.equal(splitModeOf("bogus"), null);
+  assert.equal(splitModeOf(""), null);
+  assert.equal(splitRuleLines("bogus"), null);
+});
+
+test("global: single MATCH,FlyLink, no direct rules", async () => {
+  const p = await projection("global");
+  assert.equal(p.splitMode, "global");
+  const rules = p.engineConfig.split("rules:\n")[1].trim().split("\n");
+  assert.deepEqual(rules, ["- MATCH,FlyLink"]);
+  assert.doesNotMatch(p.engineConfig, /DIRECT/);
+});
+
+test("auto: LAN direct first, domestic direct, google/youtube via node", async () => {
+  const p = await projection("auto");
+  assert.equal(p.splitMode, "auto");
+  const cfg = p.engineConfig;
+  assert.match(cfg, /IP-CIDR,192\.168\.0\.0\/16,DIRECT,no-resolve/);
+  assert.match(cfg, /DOMAIN-SUFFIX,taobao\.com,DIRECT/);
+  assert.match(cfg, /DOMAIN-SUFFIX,cn,DIRECT/);
+  assert.match(cfg, /DOMAIN-SUFFIX,google\.com,FlyLink/);
+  assert.match(cfg, /DOMAIN-SUFFIX,youtube\.com,FlyLink/);
+  // LAN safety layer precedes domestic rules; MATCH last.
+  assert.ok(cfg.indexOf("192.168.0.0/16") < cfg.indexOf("taobao.com"));
+  assert.ok(cfg.trimEnd().endsWith("- MATCH,FlyLink"));
+});
+
+test("rule: domestic direct, google/youtube via node, LAN direct", async () => {
+  const p = await projection("rule");
+  assert.equal(p.splitMode, "rule");
+  const cfg = p.engineConfig;
+  assert.match(cfg, /DOMAIN-SUFFIX,baidu\.com,DIRECT/);
+  assert.match(cfg, /DOMAIN-SUFFIX,google\.com,FlyLink/);
+  assert.match(cfg, /DOMAIN-SUFFIX,youtube\.com,FlyLink/);
+  assert.match(cfg, /IP-CIDR,10\.0\.0\.0\/8,DIRECT,no-resolve/);
+  assert.ok(cfg.trimEnd().endsWith("- MATCH,FlyLink"));
+});
+
+test("every mode: mihomo mode rule + dns-hijack + fake-ip DoH", async () => {
+  for (const mode of ["global", "rule", "auto", "default"]) {
+    const p = await projection(mode);
+    assert.match(p.engineConfig, /^mode: rule$/m, mode);
+    assert.doesNotMatch(p.engineConfig, /^mode: global$/m, mode);
+    assert.match(p.engineConfig, /dns-hijack: \['any:53'\]/, mode);
+    assert.match(p.engineConfig, /enhanced-mode: fake-ip/, mode);
+  }
+});
+
+test("unknown mode: no projection (fail closed)", async () => {
+  assert.equal(await projection("bogus-mode"), null);
+});
