@@ -1045,3 +1045,9 @@ th {
 .dashboard-safety-note {
   font-weight: 700;
 }
+
+/* The dialog title receives programmatic focus on open; it is not a
+   keyboard target, so it never draws a focus box. */
+.modal-header h3:focus {
+  outline: none;
+}
