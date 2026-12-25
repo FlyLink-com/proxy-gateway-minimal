@@ -601,6 +601,8 @@ describe("Portal commerce desktop style contract", () => {
     expect(baseDeclaration(commerceStyles, ".portal-v2-shell .portal-recharge-checkout__qr-card", "background"))
       .toBe("transparent");
     expect(commerceStyles).not.toContain("portal-recharge-pay-button__external");
+    expect(baseDeclaration(commerceStyles, ".portal-v2-shell .portal-recharge-checkout__qr-title", "color"))
+      .toBe("var(--portal-wallet-text)");
     expect(baseDeclaration(commerceStyles, '.portal-v2-shell[data-portal-theme] button.portal-recharge-pay-button--alipay', "border-radius"))
       .toBe("999px");
     expect(baseDeclaration(commerceStyles, ".portal-v2-shell .modal-backdrop .portal-recharge-dialog--checkout", "border-radius"))
