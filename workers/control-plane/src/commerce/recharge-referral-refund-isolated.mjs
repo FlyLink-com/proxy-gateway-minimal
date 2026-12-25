@@ -95,6 +95,15 @@ function quoteDigest(offer, gateMode) {
 const attemptRefFor = (orderRef) =>
   "attempt_callback:" + sha256(JSON.stringify(orderRef)).slice(0, 48);
 
+// Failure diagnostics persist a sanitized "diag-*" shape in
+// provider_order_ref (see obtainEntryAndMarkReady) because Worker
+// logs are not readable with current token scopes. A diag value is
+// NOT a provider identity: it must never block a later legitimate
+// callback, never be projected as providerOrderRef, and settlement
+// overwrites it with the real provider ref (#1171 P1).
+const isDiagProviderRef = (value) =>
+  typeof value === "string" && value.startsWith("diag-");
+
 async function assertIsolated(db, epoch, gateMode = "synthetic") {
   try { await assertGateMarker(db, gateMode); }
   catch (error) { reject(error?.code ?? "checkout_isolation_required"); }
@@ -148,7 +157,9 @@ function orderProjection(row, nextAction = null) {
     amountMinor: Number(row.amount_minor), currency: row.currency,
     currencyExponent: Number(row.currency_exponent),
     adapterKey: row.adapter_key, paymentMethod: row.payment_method,
-    status: expired ? "expired" : row.status, providerOrderRef: row.provider_order_ref ?? null,
+    status: expired ? "expired" : row.status,
+    providerOrderRef: isDiagProviderRef(row.provider_order_ref)
+      ? null : row.provider_order_ref ?? null,
     nextAction: expired ? null : nextAction, walletOperationRef: row.wallet_operation_ref ?? null,
     walletLotRef: row.wallet_lot_ref ?? null, expiresAt: row.expires_at,
     createdAt: row.created_at, updatedAt: row.updated_at,
@@ -433,6 +444,7 @@ export async function acceptRechargeCallbackIsolated({
     };
   }
   if (order.provider_order_ref
+      && !isDiagProviderRef(order.provider_order_ref)
       && order.provider_order_ref !== fact.providerOrderRef) {
     reject("payment_event_conflict");
   }
@@ -510,7 +522,9 @@ export async function acceptRechargeCallbackIsolated({
         at, paymentOrderRef),
       s(`UPDATE platform_payment_orders SET status='credited',latest_receipt_ref=?,
         wallet_operation_ref=?,wallet_lot_ref=?,
-        provider_order_ref=COALESCE(provider_order_ref,?),updated_at=?
+        provider_order_ref=CASE WHEN provider_order_ref IS NULL
+          OR provider_order_ref LIKE 'diag-%' THEN ?
+          ELSE provider_order_ref END,updated_at=?
         WHERE payment_order_ref=?`,
         receiptRef, credit.operationRef, credit.lotRef,
         fact.providerOrderRef, at, paymentOrderRef),

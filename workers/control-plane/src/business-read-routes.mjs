@@ -492,7 +492,11 @@ function projectRechargeRow(r) {
     amountMinor: num(r.amount_minor), currency: r.currency,
     currencyExponent: num(r.currency_exponent),
     adapterKey: r.adapter_key, paymentMethod: r.payment_method,
-    status: expired ? "expired" : r.status, providerOrderRef: r.provider_order_ref ?? null,
+    status: expired ? "expired" : r.status,
+    // diag-* is failure diagnostics, not a provider identity (#1171 P1).
+    providerOrderRef: typeof r.provider_order_ref === "string"
+      && r.provider_order_ref.startsWith("diag-")
+      ? null : r.provider_order_ref ?? null,
     nextAction: null, walletOperationRef: r.wallet_operation_ref ?? null,
     walletLotRef: r.wallet_lot_ref ?? null,
     expiresAt: r.expires_at, createdAt: r.created_at, updatedAt: r.updated_at,

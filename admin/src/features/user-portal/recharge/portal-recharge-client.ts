@@ -313,13 +313,24 @@ function nextActionProjection(
   ) return invalidProjection();
   let url: URL;
   try { url = new URL(action.url); } catch { return invalidProjection(); }
+  // Worker xsd-create-client accepts XSD-hosted https entries on
+  // the apex or any *.xsd8866.com cashier subdomain, fragment
+  // included (SPA cashier routes). Mirror that exactly, scoped to
+  // the xsd_v1 adapter only; every other adapter (and any
+  // configured non-XSD origin) keeps the strict origin allowlist
+  // and no-fragment rule (#1171 P1).
+  const isXsdHostFamily = adapterKey === "xsd_v1"
+    && (url.hostname === "xsd8866.com"
+      || url.hostname.endsWith(".xsd8866.com"));
   if (
     url.protocol !== "https:"
     || url.username !== ""
     || url.password !== ""
-    || url.hash !== ""
+    || (url.hash !== "" && !isXsdHostFamily)
+    || (isXsdHostFamily && url.port !== "")
     || isUnsafeActionHost(url.hostname)
-    || !trustedOrigins.get(adapterKey)?.has(url.origin)
+    || (!isXsdHostFamily
+      && !trustedOrigins.get(adapterKey)?.has(url.origin))
   ) return invalidProjection();
   const projected: PortalRechargeNextAction = {
     type: "redirect",
