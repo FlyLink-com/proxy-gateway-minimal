@@ -756,3 +756,73 @@ test("xsdEntryFailureShape carries provider error text hex-encoded", () => {
   const hex = shape.split("-e").at(-1);
   assert.equal(Buffer.from(hex, "hex").toString("utf8"), "商户号不对");
 });
+
+// #1171 P1: a diag-* failure shape stored in provider_order_ref is
+// diagnostics, not provider identity. A legitimate callback after a
+// local create timeout/parse failure must still credit, settlement
+// must overwrite the diag value with the real provider ref, and the
+// diag value must never be projected as providerOrderRef. A real
+// mismatched provider ref still conflicts.
+for (const diagRef of [
+  "diag-provider-code400-weixin-wxpay-bizpayurl-qpr-len42-enone",
+  "diag-fetch-codeTypeError-none-none-none-qnone-len0-enone",
+]) {
+  test(`callback credits despite stored diag provider ref (${diagRef.slice(0, 24)}...)`, async (t) => {
+    const { env, db } = await setup(t);
+    const key = `recharge-key-diag-${diagRef.length}`;
+    const created = await handleCreateRechargeOrder(
+      userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, key),
+      env, options);
+    assert.equal(created.status, 201);
+    const paymentOrder = (await created.json()).recharge.order;
+    await db.prepare(
+      "UPDATE platform_payment_orders SET provider_order_ref=? WHERE payment_order_ref=?")
+      .bind(diagRef, paymentOrder.orderRef).run();
+    const replay = await handleCreateRechargeOrder(
+      userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" }, key),
+      env, options);
+    assert.equal(replay.status, 201);
+    assert.equal((await replay.json()).recharge.order.providerOrderRef, null);
+    const fields = {
+      paymentOrderRef: paymentOrder.orderRef,
+      providerEventRef: `evt-diag-${diagRef.length}`,
+      amountMinor: 1000, currency: "CNY",
+    };
+    const good = await handleRechargeCallback(
+      callbackRequest(fields, syntheticCallbackSignature(SECRET, fields)), env);
+    assert.equal(good.status, 200);
+    assert.equal((await good.json()).paymentOrder.status, "credited");
+    const row = await db.prepare(
+      "SELECT status, provider_order_ref FROM platform_payment_orders WHERE payment_order_ref=?")
+      .bind(paymentOrder.orderRef).first();
+    assert.equal(row.status, "credited");
+    assert.equal(row.provider_order_ref, paymentOrder.orderRef);
+    const paid = await db.prepare(
+      `SELECT sum(available_units) AS units FROM platform_coin_lots
+       WHERE wallet_ref='wallet' AND coin_type='paid_coins'`).first();
+    assert.equal(paid.units, 130);
+  });
+}
+
+test("callback still conflicts on a real mismatched provider ref", async (t) => {
+  const { env, db } = await setup(t);
+  const created = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "recharge100" },
+      "recharge-key-diag-mismatch"), env, options);
+  const paymentOrder = (await created.json()).recharge.order;
+  await db.prepare(
+    "UPDATE platform_payment_orders SET provider_order_ref=? WHERE payment_order_ref=?")
+    .bind("payorder_someone_else", paymentOrder.orderRef).run();
+  const fields = {
+    paymentOrderRef: paymentOrder.orderRef, providerEventRef: "evt-diag-mismatch",
+    amountMinor: 1000, currency: "CNY",
+  };
+  const conflict = await handleRechargeCallback(
+    callbackRequest(fields, syntheticCallbackSignature(SECRET, fields)), env);
+  assert.equal(conflict.status, 409);
+  const row = await db.prepare(
+    "SELECT status, provider_order_ref FROM platform_payment_orders WHERE payment_order_ref=?")
+    .bind(paymentOrder.orderRef).first();
+  assert.equal(row.status, "created");
+  assert.equal(row.provider_order_ref, "payorder_someone_else");
+});

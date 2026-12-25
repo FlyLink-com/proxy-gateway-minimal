@@ -218,6 +218,80 @@ describe("Portal recharge client", () => {
     })).resolves.toEqual(xsdOrder);
   });
 
+  // #1171 P1: Worker accepts XSD-hosted https entries on the apex
+  // or any *.xsd8866.com cashier subdomain, fragment included.
+  // Portal must consume exactly those shapes for xsd_v1 only.
+  test.each([
+    "https://pay.xsd8866.com/cashier/1",
+    "https://xsd8866.com/pay/1",
+    "https://www.xsd8866.com/pay/1#/route",
+    "https://pay.xsd8866.com/cashier/1?token=synthetic#/route",
+  ])("accepts XSD host-family entry without build config (%s)", async (url) => {
+    const xsdOrder = {
+      ...rechargeOrder("entry_ready"),
+      currency: "CNY",
+      adapterKey: "xsd_v1",
+      paymentMethod: "wechat_pay",
+      providerOrderRef: "xsd_order_host_family_1",
+      nextAction: {
+        type: "redirect",
+        url,
+        expiresAt: "2026-08-01T00:10:00.000Z",
+      },
+    };
+    const fetchFn = vi.fn(async () => new Response(
+      JSON.stringify({ recharge: { order: xsdOrder } }),
+      { status: 201, headers: { "Content-Type": "application/json" } },
+    ));
+    const client = createHttpUserPortalClient({ fetchFn });
+    await expect(client.recharge.createOrder({
+      sessionRef: "session_recharge_1",
+      offerRef: "coins_10",
+      idempotencyKey: "create_xsd_host_family_1",
+    })).resolves.toEqual(xsdOrder);
+  });
+
+  test.each([
+    ["lookalike suffix", "xsd_v1", "https://xsd8866.com.evil.example/pay/1"],
+    ["lookalike prefix", "xsd_v1", "https://evilxsd8866.com/pay/1"],
+    ["http", "xsd_v1", "http://pay.xsd8866.com/cashier/1"],
+    ["non-default port", "xsd_v1", "https://pay.xsd8866.com:8443/cashier/1"],
+    ["userinfo", "xsd_v1", "https://user:pass@pay.xsd8866.com/cashier/1"],
+    ["xsd host on other adapter", "paypal_v1", "https://pay.xsd8866.com/cashier/1"],
+    ["fragment on other adapter", "paypal_v1",
+      "https://www.sandbox.paypal.com/checkoutnow?token=synthetic#/route"],
+    ["fragment on configured xsd origin", "xsd_v1",
+      "https://cashier.example.com/checkout?token=synthetic#/route"],
+  ])("rejects entry outside the XSD host family (%s)", async (_case, adapterKey, url) => {
+    const order = {
+      ...rechargeOrder("entry_ready"),
+      currency: "CNY",
+      adapterKey,
+      paymentMethod: adapterKey === "xsd_v1" ? "alipay" : "paypal",
+      providerOrderRef: "xsd_order_host_family_reject_1",
+      nextAction: {
+        type: "redirect",
+        url,
+        expiresAt: "2026-08-01T00:10:00.000Z",
+      },
+    };
+    const fetchFn = vi.fn(async () => new Response(
+      JSON.stringify({ recharge: { order } }),
+      { status: 201, headers: { "Content-Type": "application/json" } },
+    ));
+    const client = createHttpUserPortalClient({
+      fetchFn,
+      rechargeTrustedActionOriginsByAdapter: {
+        xsd_v1: ["https://cashier.example.com"],
+      },
+    });
+    await expect(client.recharge.createOrder({
+      sessionRef: "session_recharge_1",
+      offerRef: "coins_10",
+      idempotencyKey: "create_xsd_host_family_reject_1",
+    })).rejects.toBeInstanceOf(PortalRechargeClientError);
+  });
+
   test("accepts a server-issued aggregateUrl beside the direct entry", async () => {
     const aggregateUrl =
       `https://agent-control.flinkvpn.com/pay/recharge/payment_order_1?t=${"a".repeat(40)}`;
