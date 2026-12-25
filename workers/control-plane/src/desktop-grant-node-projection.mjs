@@ -332,6 +332,35 @@ export async function projectionBytesForServer(server, mode, options = {}) {
     // load-bearing path for all DNS.
     "    - https://1.1.1.1/dns-query",
     "    - https://8.8.8.8/dns-query",
+    // DIRECT-matched domains need a real-IP resolution, and the
+    // DoH nameservers above are unreachable direct from CN
+    // networks (lucky v166 retest: auto domestic DIRECT rules
+    // matched but every lookup died "dns resolve failed", while
+    // proxied domains never needed a local answer). Resolve
+    // direct-policy domains via domestic resolvers instead;
+    // follow-policy keeps that scoped to DIRECT matches only.
+    "  direct-nameserver: [223.5.5.5, 119.29.29.29]",
+    "  direct-nameserver-follow-policy: true",
+    // Sniffer: a reconnect inside the OS DNS cache TTL hands
+    // Mihomo cached real IPs (possibly poisoned pre-connect
+    // answers) with no domain attached, so DOMAIN-SUFFIX rules
+    // never match and everything falls to MATCH — the v166
+    // retest "old projection on reconnect" symptom. Recover the
+    // domain from TLS SNI / HTTP Host / QUIC and let it drive
+    // rule matching (override-destination) so split semantics
+    // hold regardless of resolver cache state.
+    "sniffer:",
+    "  enable: true",
+    "  parse-pure-ip: true",
+    "  force-dns-mapping: true",
+    "  override-destination: true",
+    "  sniff:",
+    "    HTTP:",
+    "      ports: [80, 8080-8880]",
+    "    TLS:",
+    "      ports: [443, 8443]",
+    "    QUIC:",
+    "      ports: [443, 8443]",
     proxies.trimEnd(),
     "proxy-groups:",
     "  - name: FlyLink",
