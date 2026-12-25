@@ -5,8 +5,9 @@ import { fixture } from "./fixtures/checkout-fixture.mjs";
 import { resetCognitoJwksCacheForTests } from "../src/cognito-verifier.mjs";
 import {
   handleCreateRechargeOrder, handleRechargeCallback, handleReferralStep,
-  handleRefundCheckout,
+  handleRefundCheckout, handleXsdRechargeCallback,
 } from "../src/business-write-routes.mjs";
+import { xsdFormSignature } from "../src/xsd-callback.mjs";
 import { handleAggregatePay } from "../src/aggregate-pay.mjs";
 import { resolveRelayMoneyRoute, relayForwardHeaders } from "../src/relay-money-entry.mjs";
 import { createRelayMoneyHandler } from "../src/relay-money-handler.mjs";
@@ -504,6 +505,127 @@ test("production recharge recovery: failed XSD entry leaves created, same-key re
   assert.equal((await db.prepare(
     "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 1);
 });
+
+// Recovery retry must use a fresh suffixed provider ref (XSD
+// answers a same-mch_order_no retry with 重复订单 and no entry),
+// the FIRST failure diag must survive later retry failures, and
+// the suffixed callback must map back to the internal order and
+// credit exactly once. A callback naming the first attempt's ref
+// (real mismatch against the stored recovery ref) still conflicts.
+for (const method of ["alipay", "wechat_pay"]) {
+  test(`production recharge recovery (${method}): suffixed provider ref, first diag kept, callback credits once`, async (t) => {
+    const { env, db } = await setup(t);
+    await db.prepare("DELETE FROM checkout_candidate_marker").run();
+    const prod = { ...env,
+      BUSINESS_WRITE_ISOLATION_MODE: "production",
+      BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
+      RECHARGE_OFFER_CATALOG_JSON: JSON.stringify([
+        { offerRef: "coins_10", coinUnits: 10, currency: "CNY", amountMinor: 1000, provider: "xsd" }]),
+      XSD_MERCHANT_ID: "synthetic-merchant-1",
+      XSD_CALLBACK_SECRET: "synthetic-xsd-secret-0001",
+      XSD_MERCHANT_SCOPE_DIGEST: "d".repeat(64),
+      XSD_PAYMENT_METHOD: method,
+      XSD_NOTIFY_URL: "https://agent-control.example.test/api/callback/v1/recharge/xsd",
+      XSD_RETURN_URL: "https://portal.example.test/wallet",
+    };
+    const mchRefs = [];
+    let calls = 0;
+    const fetchImpl = async (url, init) => {
+      calls += 1;
+      mchRefs.push(new URLSearchParams(init.body).get("mch_order_no"));
+      if (calls === 1) {
+        return new Response(JSON.stringify(
+          { code: "400", error: "首次失败原因甲", datas: {} }),
+          { headers: { "content-type": "application/json" } });
+      }
+      if (calls === 2) {
+        return new Response(JSON.stringify(
+          { code: "400", error: "重复订单", datas: {} }),
+          { headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ code: "200", error: "ok",
+        datas: { code_url: method === "wechat_pay"
+          ? "weixin://wxpay/bizpayurl?pr=synthetic-recovery"
+          : "https://www.xsd8866.com/pay/synthetic-recovery" } }),
+        { headers: { "content-type": "application/json" } });
+    };
+    const key = `recharge-prod-recovery-suffix-${method}`;
+    const body = { offerRef: "coins_10", paymentMethod: method };
+    const first = await handleCreateRechargeOrder(
+      userRequest("/v1/me/recharge/orders", body, key),
+      prod, { ...options, fetchImpl });
+    assert.notEqual(first.status, 201);
+    const stuck1 = await db.prepare(
+      "SELECT payment_order_ref, status, provider_order_ref FROM platform_payment_orders").first();
+    assert.equal(stuck1.status, "created");
+    assert.match(stuck1.provider_order_ref, /^diag-provider-code400-/);
+    const firstDiag = stuck1.provider_order_ref;
+    const second = await handleCreateRechargeOrder(
+      userRequest("/v1/me/recharge/orders", body, key),
+      prod, { ...options, fetchImpl });
+    assert.notEqual(second.status, 201);
+    const stuck2 = await db.prepare(
+      "SELECT status, provider_order_ref FROM platform_payment_orders").first();
+    assert.equal(stuck2.status, "created");
+    // First diag survives the retry failure.
+    assert.equal(stuck2.provider_order_ref, firstDiag);
+    const third = await handleCreateRechargeOrder(
+      userRequest("/v1/me/recharge/orders", body, key),
+      prod, { ...options, fetchImpl });
+    assert.equal(third.status, 201);
+    const order = (await third.json()).recharge.order;
+    assert.equal(order.status, "entry_ready");
+    // First attempt used the internal ref; each recovery used a
+    // distinct suffixed ref.
+    assert.equal(mchRefs[0], stuck1.payment_order_ref);
+    const suffixRe = new RegExp(
+      `^${stuck1.payment_order_ref}-r[a-f0-9]{8}$`);
+    assert.match(mchRefs[1], suffixRe);
+    assert.match(mchRefs[2], suffixRe);
+    assert.notEqual(mchRefs[1], mchRefs[2]);
+    const ready = await db.prepare(
+      "SELECT provider_order_ref FROM platform_payment_orders").first();
+    assert.equal(ready.provider_order_ref, mchRefs[2]);
+    assert.equal(order.providerOrderRef, mchRefs[2]);
+    const paidBefore = (await db.prepare(
+      `SELECT coalesce(sum(available_units),0) AS units FROM platform_coin_lots
+       WHERE wallet_ref='wallet' AND coin_type='paid_coins'`).first()).units;
+    const callback = (mchOrderNo, partnerOrderId) => {
+      const fields = {
+        mch_order_no: mchOrderNo, partnerorderid: partnerOrderId,
+        status: "1", mchId: "synthetic-merchant-1", amount: "10.00",
+      };
+      fields.sign = xsdFormSignature(fields, "synthetic-xsd-secret-0001");
+      return handleXsdRechargeCallback(new Request(
+        "https://agent-control.example.test/v1/internal/recharge/callback/xsd",
+        { method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams(fields).toString() }), prod);
+    };
+    // Callback for the first attempt's ref: real mismatch, zero credit.
+    const mismatch = await callback(mchRefs[0], `evt-suffix-mismatch-${method}`);
+    assert.equal(mismatch.status, 409);
+    // Callback for the recovery ref credits the internal order once.
+    const ok = await callback(mchRefs[2], `evt-suffix-ok-${method}`);
+    assert.equal(ok.status, 200);
+    assert.equal(await ok.text(), "SUCCESS");
+    const credited = await db.prepare(
+      "SELECT status, provider_order_ref FROM platform_payment_orders").first();
+    assert.equal(credited.status, "credited");
+    assert.equal(credited.provider_order_ref, mchRefs[2]);
+    const paidAfter = (await db.prepare(
+      `SELECT coalesce(sum(available_units),0) AS units FROM platform_coin_lots
+       WHERE wallet_ref='wallet' AND coin_type='paid_coins'`).first()).units;
+    assert.equal(paidAfter, paidBefore + 10);
+    // Duplicate callback replay-hits, no double credit.
+    const dup = await callback(mchRefs[2], `evt-suffix-ok-${method}`);
+    assert.equal(dup.status, 200);
+    const paidDup = (await db.prepare(
+      `SELECT coalesce(sum(available_units),0) AS units FROM platform_coin_lots
+       WHERE wallet_ref='wallet' AND coin_type='paid_coins'`).first()).units;
+    assert.equal(paidDup, paidAfter);
+  });
+}
 
 test("production refund gate: flag closed zero writes, flag open refunds once", async (t) => {
   const { env, db } = await setup(t);

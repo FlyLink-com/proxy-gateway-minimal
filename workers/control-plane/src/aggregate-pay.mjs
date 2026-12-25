@@ -8,7 +8,8 @@
 // as nextAction.aggregateUrl; the token is never stored.
 //
 // Same method as the order: re-obtain the provider entry for the
-// same mch_order_no (provider idempotency key) and redirect.
+// stored provider mch_order_no (the internal ref, or its suffixed
+// recovery ref) and redirect.
 // Other method: create a sibling order for the same account and
 // offer on that channel (idempotency key derived from the token,
 // so repeat scans reuse it) and redirect to its entry. The
@@ -123,8 +124,12 @@ export async function handleAggregatePay(request, env, orderRef, options) {
     if (!createEntry) return fail(503, "支付暂不可用，请稍后重试。");
     let entryUrl;
     if (method === order.payment_method) {
+      const providerRef = typeof order.provider_order_ref === "string"
+        && order.provider_order_ref
+        && !order.provider_order_ref.startsWith("diag-")
+        ? order.provider_order_ref : orderRef;
       entryUrl = (await createEntry({
-        paymentOrderRef: orderRef,
+        paymentOrderRef: providerRef,
         amountMinor: Number(order.amount_minor),
         paymentMethod: method,
       })).url;
@@ -147,7 +152,7 @@ export async function handleAggregatePay(request, env, orderRef, options) {
         catalogOffer, createEntry,
       });
       entryUrl = sibling.order?.nextAction?.url ?? (await createEntry({
-        paymentOrderRef: sibling.paymentOrderRef,
+        paymentOrderRef: sibling.order?.providerOrderRef ?? sibling.paymentOrderRef,
         amountMinor: Number(order.amount_minor),
         paymentMethod: method,
       })).url;
