@@ -109,7 +109,7 @@ describe("compact recharge checkout", () => {
     render(<recharge.PortalRechargeDialog locale="zh" model={current} />);
     expect(screen.getByText("CNY 30.00")).toHaveClass("portal-recharge-checkout__amount");
     expect(screen.getByText("30 Coins")).toBeVisible();
-    expect(screen.getByText("请扫码付款，或点下方按钮继续")).toBeVisible();
+    expect(screen.getByText("请使用支付宝扫描二维码完成支付")).toBeVisible();
     expect(screen.queryByText(/第三方收银台/)).toBeNull();
     expect(screen.queryByText(active.orderRef)).toBeNull();
     const reveal = screen.getByRole("button", { name: "查看订单号" });
@@ -124,15 +124,16 @@ describe("compact recharge checkout", () => {
     render(<recharge.PortalRechargeDialog locale="zh" model={current} />);
     const qr = await screen.findByRole("img", { name: "支付宝收款码" });
     expect(qr).toHaveAttribute("src", "data:image/png;base64,cXJjb2Rl");
-    expect(screen.getByText("请用支付宝扫码付款")).toBeVisible();
-    expect(screen.getByRole("button", { name: "支付宝支付，继续本次充值" })).toBeVisible();
+    expect(screen.getByText("支付宝扫码支付")).toBeVisible();
+    expect(screen.getByText("打开支付宝，使用「扫一扫」完成付款")).toBeVisible();
+    expect(screen.getByRole("button", { name: "打开支付宝支付，继续本次充值" })).toBeVisible();
     expect(current.continueOrderPayment).not.toHaveBeenCalled();
   });
   test("continues the exact existing Alipay order without creating or settling an order", () => {
     const active = order(); const current = model(active);
     render(<recharge.PortalRechargeDialog locale="zh" model={current} />);
-    const pay = screen.getByRole("button", { name: "支付宝支付，继续本次充值" });
-    expect(pay).toHaveTextContent("支付宝支付");
+    const pay = screen.getByRole("button", { name: "打开支付宝支付，继续本次充值" });
+    expect(pay).toHaveTextContent("打开支付宝支付");
     expect(pay.querySelector("img")).toHaveAttribute("src", "/payment-alipay-icon.png");
     expect(current.continueOrderPayment).not.toHaveBeenCalled();
     fireEvent.click(pay);
@@ -142,7 +143,7 @@ describe("compact recharge checkout", () => {
   test("busy keeps both existing-order payment and close controls disabled", () => {
     const current = { ...model(order()), busy: true };
     render(<recharge.PortalRechargeDialog locale="zh" model={current} />);
-    const pay = screen.getByRole("button", { name: "支付宝支付，继续本次充值" });
+    const pay = screen.getByRole("button", { name: "打开支付宝支付，继续本次充值" });
     expect(pay).toBeDisabled();
     expect(pay).toHaveAttribute("aria-busy", "true");
     expect(screen.getByRole("button", { name: "关闭" })).toBeDisabled();
@@ -181,5 +182,27 @@ describe("compact recharge checkout", () => {
     expect(current.retryCreateOrder).toHaveBeenCalledOnce();
     expect(current.createOrder).not.toHaveBeenCalled();
     expect(screen.queryByRole("list")).toBeNull();
+  });
+
+  test("an Alipay order with an aggregate QR never mentions WeChat anywhere", async () => {
+    const aggregateUrl =
+      "https://agent-control.flinkvpn.com/pay/recharge/layout_payment_order_002?t=synthetic-hmac";
+    const active: PortalRechargeOrder = {
+      ...order(), amountMinor: 1000, expectedPaidCoinUnits: 10,
+      nextAction: { ...order().nextAction!, aggregateUrl },
+    };
+    render(<recharge.PortalRechargeDialog locale="zh" model={model(active)} />);
+    expect(await screen.findByRole("img", { name: "支付宝收款码" })).toBeVisible();
+    expect(screen.getByText("支付宝扫码支付")).toBeVisible();
+    expect(screen.getByRole("dialog").textContent).not.toContain("微信");
+  });
+  test("a WeChat order never mentions Alipay anywhere", async () => {
+    const active: PortalRechargeOrder = { ...order(), paymentMethod: "wechat_pay" };
+    render(<recharge.PortalRechargeDialog locale="zh" model={model(active)} />);
+    expect(await screen.findByRole("img", { name: "微信收款码" })).toBeVisible();
+    expect(screen.getByText("微信扫码支付")).toBeVisible();
+    expect(screen.getByText("请使用微信扫描二维码完成支付")).toBeVisible();
+    expect(screen.getByRole("button", { name: "打开微信支付，继续本次充值" })).toBeVisible();
+    expect(screen.getByRole("dialog").textContent).not.toContain("支付宝");
   });
 });

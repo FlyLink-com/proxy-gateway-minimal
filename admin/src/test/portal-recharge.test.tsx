@@ -1908,7 +1908,7 @@ describe("Portal recharge interaction", () => {
       }));
       await act(async () => { await Promise.resolve(); });
       expect(screen.getByRole("button", {
-        name: "Pay with Alipay, continue this recharge",
+        name: "Open Alipay to pay, continue this recharge",
       })).toBeInTheDocument();
 
       await act(async () => { await vi.advanceTimersByTimeAsync(4_100); });
@@ -1918,7 +1918,7 @@ describe("Portal recharge interaction", () => {
       // The QR code is gated on the same canPay entry; it must not
       // vanish (or degrade to "start a new recharge") after polling.
       expect(screen.getByRole("button", {
-        name: "Pay with Alipay, continue this recharge",
+        name: "Open Alipay to pay, continue this recharge",
       })).toBeInTheDocument();
       expect(screen.queryByRole("button", {
         name: "Start a new recharge",
@@ -2163,7 +2163,7 @@ describe("Portal recharge interaction", () => {
       expect(client.captureOrder).not.toHaveBeenCalled();
       expect(paymentRedirect).not.toHaveBeenCalled();
       expect(screen.getByRole("button", {
-        name: "Pay with Alipay, continue this recharge",
+        name: "Open Alipay to pay, continue this recharge",
       })).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
