@@ -576,7 +576,7 @@ describe("Portal commerce desktop style contract", () => {
     expect(commerceStyles).not.toContain("portal-wallet-funding-row");
   });
 
-  test("keeps the payment summary compact and the pay action a white logo capsule", () => {
+  test("keeps the payment summary compact and the pay action a same-background thin-line logo capsule", () => {
     const paymentIcon = ".portal-v2-shell .portal-recharge-pay-button img";
     expect(baseDeclaration(commerceStyles, paymentIcon, "background")).toBe("#ffffff");
     expect(baseDeclaration(commerceStyles, paymentIcon, "padding")).toBe("2px");
@@ -593,9 +593,14 @@ describe("Portal commerce desktop style contract", () => {
     expect(baseDeclaration(commerceStyles, ".portal-v2-shell .portal-recharge-checkout .portal-recharge-status-card", "grid-template-columns"))
       .toBe("32px minmax(0, 1fr)");
     expect(baseDeclaration(commerceStyles, '.portal-v2-shell[data-portal-theme] button.portal-recharge-pay-button--alipay', "background"))
-      .toBe("#ffffff");
+      .toBe("transparent");
+    expect(baseDeclaration(commerceStyles, '.portal-v2-shell[data-portal-theme] button.portal-recharge-pay-button--alipay', "border"))
+      .toBe("1px solid #5b8cff");
     expect(baseDeclaration(commerceStyles, '.portal-v2-shell[data-portal-theme] button.portal-recharge-pay-button--alipay', "color"))
-      .toBe("#0f2a52");
+      .toBe("var(--portal-wallet-text)");
+    expect(baseDeclaration(commerceStyles, ".portal-v2-shell .portal-recharge-checkout__qr-card", "background"))
+      .toBe("transparent");
+    expect(commerceStyles).not.toContain("portal-recharge-pay-button__external");
     expect(baseDeclaration(commerceStyles, '.portal-v2-shell[data-portal-theme] button.portal-recharge-pay-button--alipay', "border-radius"))
       .toBe("999px");
     expect(baseDeclaration(commerceStyles, ".portal-v2-shell .modal-backdrop .portal-recharge-dialog--checkout", "border-radius"))

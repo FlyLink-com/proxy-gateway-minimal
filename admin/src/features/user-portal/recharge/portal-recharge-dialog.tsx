@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, Clock3, Circle, ExternalLink, LoaderCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Clock3, Circle, LoaderCircle } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { ModalFrame } from "../../../shared/public/modal-frame";
@@ -312,7 +312,7 @@ export function PortalRechargeDialog({
               <span className="portal-recharge-pay-button__label">
                 {isQrMethod ? openMethodLabel : zh ? "继续支付" : "Continue payment"}
               </span>
-              {isQrMethod ? <ExternalLink aria-hidden="true" className="portal-recharge-pay-button__external" /> : null}
+              {isQrMethod ? <span aria-hidden="true" className="portal-recharge-pay-button__spacer" /> : null}
             </button>
           ) : null}
           {!canPay && (order.status === "expired"
