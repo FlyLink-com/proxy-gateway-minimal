@@ -226,17 +226,80 @@ function pinEndpointIp(server, domain, ip) {
   return pinned;
 }
 
+// Split-routing projection (desktop docs/SPLIT-ROUTING.md
+// contract): the client sends only the split mode in the Grant
+// request; custom rules never travel to the backend, so the
+// backend projects the mode with the shared default rule set
+// (shared-core SplitRouting.kt / WinUI SplitRules.cs parity).
+//   global: single MATCH,FlyLink — everything via the node.
+//   rule:   domestic-direct suffixes, named foreign services via
+//           the node, LAN direct, MATCH,FlyLink fallback.
+//   auto:   LAN direct first (safety layer), domestic-direct,
+//           named foreign via the node, MATCH,FlyLink fallback.
+// Legacy wire values: "default" reads as auto (pre-split
+// clients); "kill-switch" was the old mode slot and also reads
+// as auto with the kill switch armed. Unknown modes fail
+// closed (null projection) instead of silently picking one.
+const DOMESTIC_DIRECT_SUFFIXES = [
+  "cn", "qq.com", "tencent.com", "alipay.com", "aliyun.com",
+  "taobao.com", "tmall.com", "jd.com", "baidu.com", "bilibili.com",
+  "douyin.com", "kuaishou.com", "weibo.com", "zhihu.com",
+  "netease.com", "163.com", "sina.com", "xiaomi.com", "huawei.com",
+  "pinduoduo.com", "meituan.com", "ctrip.com", "iqiyi.com",
+  "youku.com",
+];
+const FOREIGN_PROXY_SUFFIXES = [
+  "google.com", "youtube.com", "chatgpt.com", "openai.com",
+];
+const LAN_DIRECT_CIDRS = [
+  "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+  "169.254.0.0/16", "100.64.0.0/10", "224.0.0.0/4",
+];
+
+export function splitModeOf(mode) {
+  switch (String(mode ?? "").trim().toLowerCase()) {
+    case "global": return "global";
+    case "rule": return "rule";
+    case "auto":
+    case "default":
+    case "kill-switch": return "auto";
+    default: return null;
+  }
+}
+
+export function splitRuleLines(splitMode) {
+  const domestic = DOMESTIC_DIRECT_SUFFIXES.map(
+    (s) => `DOMAIN-SUFFIX,${s},DIRECT`);
+  const foreign = FOREIGN_PROXY_SUFFIXES.map(
+    (s) => `DOMAIN-SUFFIX,${s},FlyLink`);
+  const lan = LAN_DIRECT_CIDRS.map(
+    (c) => `IP-CIDR,${c},DIRECT,no-resolve`);
+  switch (splitMode) {
+    case "global": return ["MATCH,FlyLink"];
+    case "rule": return [...domestic, ...foreign, ...lan, "MATCH,FlyLink"];
+    case "auto": return [...lan, ...domestic, ...foreign, "MATCH,FlyLink"];
+    default: return null;
+  }
+}
+
 // Deterministic projection bytes (helper JSON v1 shape). The
 // engine config is a single-proxy Mihomo document rendered by the
 // same Clash generator as subscriptions; TUN is helper-owned
 // (auto-route false), matching the helper session contract.
-// Mode must be "rule": in "global" mode Mihomo routes via the
-// GLOBAL group (default DIRECT) and ignores the MATCH rule, so
+// Mihomo mode must stay "rule" even for split-global (expressed
+// as a single MATCH rule): Mihomo's native "global" mode routes
+// via the GLOBAL group (default DIRECT) and ignores MATCH, so
 // traffic silently egresses direct despite a connected TUN
 // (lucky true-machine finding, 2026-12-20).
-// The dns block mirrors the desktop local projection shape so
-// Mihomo never falls back to the system resolver inside the TUN.
+// The dns block + dns-hijack mirror the desktop local
+// projection (SubLinkLocal) so Mihomo never falls back to the
+// system resolver inside the TUN — without hijack, a poisoned
+// local resolver answer bypasses the domain rules entirely
+// (lucky split test, 2026-12-25: Google/YouTube timed out in
+// auto/global while rule mode worked).
 export async function projectionBytesForServer(server, mode, options = {}) {
+  const splitMode = splitModeOf(mode);
+  if (!splitMode) return null;
   const host = String(server.host || server.server || "").trim();
   if (!host) return null;
   let endpoint = host.replace(/^\[(.*)\]$/, "$1");
@@ -254,6 +317,7 @@ export async function projectionBytesForServer(server, mode, options = {}) {
     "  enable: true",
     "  device: FlyLinkTun",
     "  auto-route: false",
+    "  dns-hijack: ['any:53']",
     "mode: rule",
     "dns:",
     "  enable: true",
@@ -262,23 +326,28 @@ export async function projectionBytesForServer(server, mode, options = {}) {
     "  fake-ip-range: 198.18.0.1/16",
     "  default-nameserver: [1.1.1.1, 8.8.8.8]",
     "  nameserver:",
-    "    - https://cloudflare-dns.com/dns-query",
-    "    - https://dns.google/dns-query",
+    // IP-form DoH (SubLinkLocal parity): domain-form endpoints
+    // would need a plaintext bootstrap lookup through
+    // default-nameserver, which dns-hijack turns into the
+    // load-bearing path for all DNS.
+    "    - https://1.1.1.1/dns-query",
+    "    - https://8.8.8.8/dns-query",
     proxies.trimEnd(),
     "proxy-groups:",
     "  - name: FlyLink",
     "    type: select",
     `    proxies: [${JSON.stringify(displayNameOf(server))}]`,
     "rules:",
-    "  - MATCH,FlyLink",
+    ...splitRuleLines(splitMode).map((line) => `  - ${line}`),
     "",
   ].join("\n");
   return enc.encode(JSON.stringify({
     version: 1,
+    splitMode,
     endpoint,
     dns: ["1.1.1.1"],
     tun: { name: "FlyLinkTun", mode: "engine", address4: "172.19.0.1/30", mtu: 1400 },
-    killSwitch: mode === "kill-switch",
+    killSwitch: String(mode ?? "").trim().toLowerCase() === "kill-switch",
     allowLan: true,
     engineConfig,
   }));
