@@ -40,6 +40,25 @@ export function xsdFormSignature(fields, merchantSecret) {
   return hash.update(`${text}${merchantSecret}`, "utf8").digest("hex");
 }
 
+// Recovery retries obtain the entry under a suffixed provider
+// order ref ("<paymentOrderRef>-r<8 hex>") because XSD rejects a
+// second unifiedorder with the same mch_order_no as 重复订单
+// (2026-12-25: wechat 44 orders, 0 entry_ready). The callback
+// therefore names the suffixed ref; map it back to the internal
+// order while keeping the full ref as the provider identity, so
+// the stored provider_order_ref must match exactly. Anything
+// that does not match the strict suffix shape is its own
+// internal ref (legacy / first-attempt orders).
+const RECOVERY_PROVIDER_REF_RE = /^(payorder_[a-f0-9]{32})-r[a-f0-9]{8}$/;
+export function xsdProviderOrderRefMapping(mchOrderNo) {
+  const match = typeof mchOrderNo === "string"
+    ? RECOVERY_PROVIDER_REF_RE.exec(mchOrderNo) : null;
+  return {
+    paymentOrderRef: match ? match[1] : mchOrderNo,
+    providerOrderRef: mchOrderNo,
+  };
+}
+
 export function parseXsdAmountMinor(value) {
   if (typeof value !== "string" || !/^(?:0|[1-9][0-9]*)\.[0-9]{2}$/.test(value)) {
     reject("callback_amount_invalid");
@@ -92,7 +111,9 @@ export function verifyXsdCallback({ rawBody, merchantId, merchantSecret, merchan
     reject(fields.status === "-1" ? "payment_not_succeeded" : "payment_reconciliation_required");
   }
   // Verified fact mirrors BWH decodeVerifiedXsdCallback: provider
-  // order ref is our order ref, capture ref is partnerorderid,
+  // order ref is the mch_order_no we sent (the internal ref, or
+  // its suffixed recovery ref mapped back above), capture ref is
+  // partnerorderid,
   // event dedupe key is xsd_sha256(scope + NUL + capture) so a
   // pre-switch loaded receipt replay-hits under the legacy digest,
   // payload digest is sha256 of the raw form body. The merchant
@@ -103,9 +124,10 @@ export function verifyXsdCallback({ rawBody, merchantId, merchantSecret, merchan
       || !/^[a-f0-9]{64}$/.test(merchantScopeDigest)) {
     reject("callback_secret_required");
   }
+  const mapping = xsdProviderOrderRefMapping(fields.mch_order_no);
   return {
-    paymentOrderRef: fields.mch_order_no,
-    providerOrderRef: fields.mch_order_no,
+    paymentOrderRef: mapping.paymentOrderRef,
+    providerOrderRef: mapping.providerOrderRef,
     providerCaptureRef: fields.partnerorderid,
     providerEventRef: fields.partnerorderid,
     eventDedupeKey: "xsd_" + createHash("sha256")

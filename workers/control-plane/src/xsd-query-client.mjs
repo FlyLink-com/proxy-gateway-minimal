@@ -16,7 +16,9 @@
 // extra. Secret values never logged.
 
 import { createHash, timingSafeEqual } from "node:crypto";
-import { parseXsdAmountMinor, xsdFormSignature } from "./xsd-callback.mjs";
+import {
+  parseXsdAmountMinor, xsdFormSignature, xsdProviderOrderRefMapping,
+} from "./xsd-callback.mjs";
 import { XSD_ACTION_ORIGIN } from "./xsd-create-client.mjs";
 
 const SAFE_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -36,6 +38,10 @@ export function xsdQueryOrderFromEnv(env, fetchImpl = fetch) {
       || typeof fetchImpl !== "function") {
     return null;
   }
+  // paymentOrderRef here is the provider mch_order_no to query:
+  // the internal ref, or its suffixed recovery ref when the entry
+  // was obtained on a retry. The returned fact maps it back to
+  // the internal order (providerOrderRef keeps the full ref).
   return async function queryXsdOrder({ paymentOrderRef }) {
     if (!SAFE_REF_RE.test(paymentOrderRef ?? "")) {
       reject("payment_config_invalid");
@@ -87,15 +93,16 @@ export function xsdQueryOrderFromEnv(env, fetchImpl = fetch) {
       reject("callback_signature_invalid");
     }
     const amountMinor = parseXsdAmountMinor(amount);
+    const mapping = xsdProviderOrderRefMapping(orderRef);
     if (status !== "3") {
       return {
-        paymentOrderRef, providerStatus: status,
+        paymentOrderRef: mapping.paymentOrderRef, providerStatus: status,
         state: status === "00" ? "pending" : "reconciliation_required",
         amountMinor,
       };
     }
     return {
-      paymentOrderRef,
+      paymentOrderRef: mapping.paymentOrderRef,
       providerStatus: status,
       state: "succeeded",
       providerOrderRef: orderRef,

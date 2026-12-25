@@ -171,17 +171,30 @@ function orderProjection(row, nextAction = null) {
 // first create and by same-key recovery: if the first entry call
 // failed, the order sits in 'created' with no receipt and no payment
 // entry, so returning it as-is wedges the user on "confirm this
-// order" forever. Re-calling with the same paymentOrderRef is the
-// provider idempotency key (mch_order_no), so recovery cannot create
-// a second provider order.
+// order" forever. Recovery must NOT re-call with the same
+// mch_order_no: XSD registered the first attempt and answers a
+// same-number retry with code 400 重复订单 and no entry (wechat
+// 2026-12-24/25: every order stuck 'created', provider success
+// 0/44). Recovery therefore obtains the entry under a fresh
+// suffixed provider ref ("<paymentOrderRef>-r<8 hex>"); the failed
+// attempts never handed the user an entry, so no second payable
+// entry exists. The callback/query mapping strips the suffix back
+// to the internal order (xsdProviderOrderRefMapping) while the
+// full suffixed ref is stored as provider_order_ref and must
+// match exactly before crediting.
 async function obtainEntryAndMarkReady({
-  db, epoch, gateMode, createEntry, row,
+  db, epoch, gateMode, createEntry, row, recovery = false,
 }) {
   const paymentOrderRef = row.payment_order_ref;
+  const providerOrderRef = recovery
+    ? `${paymentOrderRef}-r${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`
+    : paymentOrderRef;
   let entry;
   try {
     entry = await createEntry({
-      paymentOrderRef, amountMinor: Number(row.amount_minor),
+      // The create client sends this as mch_order_no.
+      paymentOrderRef: providerOrderRef,
+      amountMinor: Number(row.amount_minor),
       paymentMethod: row.payment_method,
     });
   } catch (error) {
@@ -190,8 +203,12 @@ async function obtainEntryAndMarkReady({
     // value) on the still-'created' order so the rejection
     // layer is readable from D1; Worker logs are not readable
     // with current token scopes. Best-effort: a diag write
-    // failure must not mask the original rejection. A later
-    // successful recovery overwrites provider_order_ref.
+    // failure must not mask the original rejection. FIRST diag
+    // only: a recovery retry's failure (e.g. 重复订单) must never
+    // overwrite the first failure's shape, which is the decisive
+    // evidence for why the entry was not obtained. A later
+    // successful recovery overwrites provider_order_ref with the
+    // real provider ref.
     const shape = typeof error?.diagShape === "string"
       && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(error.diagShape)
       ? error.diagShape : null;
@@ -202,8 +219,7 @@ async function obtainEntryAndMarkReady({
           f.prepare(
             `UPDATE platform_payment_orders SET provider_order_ref=?
              WHERE payment_order_ref=? AND status='created'
-               AND (provider_order_ref IS NULL
-                    OR provider_order_ref LIKE 'diag-%')`,
+               AND provider_order_ref IS NULL`,
           ).bind(shape, paymentOrderRef),
         ]);
       } catch { /* diag only */ }
@@ -230,6 +246,7 @@ async function obtainEntryAndMarkReady({
   // re-reads the order below and fails closed unless entry_ready.
   await new CommerceRepository(f).markOrderEntryReady({
     paymentOrderRef,
+    providerOrderRef,
     amountMinor: Number(row.amount_minor),
     currency: row.currency,
     expectedPaidCoinUnits: Number(row.expected_paid_coin_units),
@@ -240,7 +257,15 @@ async function obtainEntryAndMarkReady({
   const readyRow = await db.prepare(
     "SELECT * FROM platform_payment_orders WHERE payment_order_ref=?")
     .bind(paymentOrderRef).first();
-  if (readyRow?.status !== "entry_ready") reject("recharge_order_not_created");
+  // The stored provider ref must be the one this entry was
+  // obtained under; a concurrent recovery that won the
+  // 'created'->'entry_ready' transition stored its own suffixed
+  // ref, and handing out this entry would give the user a QR
+  // whose callback conflicts instead of crediting.
+  if (readyRow?.status !== "entry_ready"
+      || readyRow.provider_order_ref !== providerOrderRef) {
+    reject("recharge_order_not_created");
+  }
   return orderProjection(readyRow,
     { type: "redirect", url: entryUrl, expiresAt: row.expires_at });
 }
@@ -302,7 +327,7 @@ export async function createRechargeOrderIsolated({
         && Date.parse(existing.expires_at) > Date.now()
         && typeof createEntry === "function") {
       const order = await obtainEntryAndMarkReady({
-        db, epoch, gateMode, createEntry, row: existing,
+        db, epoch, gateMode, createEntry, row: existing, recovery: true,
       });
       return { paymentOrderRef: existing.payment_order_ref,
         status: order.status, order, replayed: true };

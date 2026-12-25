@@ -150,6 +150,7 @@ export class CommerceRepository {
   // fails closed unless it is entry_ready.
   async markOrderEntryReady({
     paymentOrderRef,
+    providerOrderRef = paymentOrderRef,
     amountMinor,
     currency,
     expectedPaidCoinUnits,
@@ -159,6 +160,14 @@ export class CommerceRepository {
   }) {
     if (typeof paymentOrderRef !== "string" || paymentOrderRef.length === 0) {
       throw new TypeError("markOrderEntryReady requires a paymentOrderRef");
+    }
+    // The provider ref is the mch_order_no the entry was obtained
+    // under: the internal ref on first create, a suffixed recovery
+    // ref after a failed first attempt. It is stored verbatim so
+    // the callback/query identity check matches exactly.
+    if (typeof providerOrderRef !== "string"
+      || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(providerOrderRef)) {
+      throw new TypeError("markOrderEntryReady requires a providerOrderRef");
     }
     if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0
       || !Number.isSafeInteger(expectedPaidCoinUnits) || expectedPaidCoinUnits <= 0) {
@@ -173,7 +182,7 @@ export class CommerceRepository {
     }
     const receiptRef = ref("payreceipt");
     const attemptRef = "attempt_create:" + sha256Hex(JSON.stringify(paymentOrderRef)).slice(0, 48);
-    const providerRequestRef = "provider_create:" + sha256Hex(JSON.stringify(paymentOrderRef)).slice(0, 48);
+    const providerRequestRef = "provider_create:" + sha256Hex(JSON.stringify(providerOrderRef)).slice(0, 48);
     await this.db.batch([
       this.db
         .prepare(
@@ -192,7 +201,7 @@ export class CommerceRepository {
         )
         .bind(
           receiptRef, paymentOrderRef, attemptRef, providerRequestRef,
-          paymentOrderRef, amountMinor, currency,
+          providerOrderRef, amountMinor, currency,
           expectedPaidCoinUnits, acceptedAt, paymentOrderRef,
         ),
       this.db
@@ -201,7 +210,7 @@ export class CommerceRepository {
             latest_receipt_ref=?,provider_order_ref=?,updated_at=?
           WHERE payment_order_ref=? AND status='created'`,
         )
-        .bind(receiptRef, paymentOrderRef, acceptedAt, paymentOrderRef),
+        .bind(receiptRef, providerOrderRef, acceptedAt, paymentOrderRef),
     ]);
     return { receiptRef };
   }

@@ -25,12 +25,14 @@ export async function runRechargeReconcileTick({
     ? Math.min(Math.max(limit, 1), 50) : 10;
   const rows = paymentOrderRef
     ? (await db.prepare(
-      `SELECT payment_order_ref FROM platform_payment_orders
+      `SELECT payment_order_ref, provider_order_ref
+         FROM platform_payment_orders
         WHERE payment_order_ref=?
           AND status IN ('entry_ready','pending','payment_verified')`)
       .bind(paymentOrderRef).all()).results ?? []
     : (await db.prepare(
-      `SELECT payment_order_ref FROM platform_payment_orders
+      `SELECT payment_order_ref, provider_order_ref
+         FROM platform_payment_orders
         WHERE status IN ('entry_ready','pending','payment_verified')
           AND adapter_key='xsd_v1'
           AND created_at>=? AND created_at<=?
@@ -43,7 +45,15 @@ export async function runRechargeReconcileTick({
   for (const row of rows) {
     summary.checked += 1;
     try {
-      const fact = await queryOrder({ paymentOrderRef: row.payment_order_ref });
+      // Query by the provider mch_order_no the entry was obtained
+      // under (suffixed recovery ref when present); a diag-* value
+      // is diagnostics, not a provider identity, so fall back to
+      // the internal ref for legacy rows.
+      const providerRef = typeof row.provider_order_ref === "string"
+        && row.provider_order_ref
+        && !row.provider_order_ref.startsWith("diag-")
+        ? row.provider_order_ref : row.payment_order_ref;
+      const fact = await queryOrder({ paymentOrderRef: providerRef });
       if (fact.state !== "succeeded") {
         summary.pending += 1;
         continue;
