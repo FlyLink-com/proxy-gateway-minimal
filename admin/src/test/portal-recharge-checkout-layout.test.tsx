@@ -268,8 +268,9 @@ describe("order-details panel placement (direction-adaptive)", () => {
     Object.defineProperty(window, "innerHeight", { configurable: true, value: viewportHeight });
     const spy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
       const isPanel = this.id === "portal-recharge-order-details-panel";
-      const top = isPanel ? 0 : state.triggerTop;
-      const height = isPanel ? panelHeight : 44;
+      const isModal = this.classList.contains("modal-panel");
+      const top = isPanel || isModal ? 0 : state.triggerTop;
+      const height = isPanel ? panelHeight : isModal ? viewportHeight : 44;
       return {
         bottom: top + height, height, left: 0, right: 320, top, width: 320, x: 0, y: top,
         toJSON: () => ({}),
@@ -290,6 +291,8 @@ describe("order-details panel placement (direction-adaptive)", () => {
       expect(panel?.parentElement).toHaveAttribute("data-placement", "above");
       expect(reveal.querySelector("svg")).toHaveClass(
         "portal-recharge-checkout__order-details-chevron--open-above");
+      // Height capped to the actual space above: 600 - 12 margin - 6 gap.
+      expect(panel).toHaveStyle({ maxHeight: "582px" });
       expect(screen.getByText(order().orderRef)).toBeVisible();
     } finally {
       layout.restore();
@@ -314,6 +317,22 @@ describe("order-details panel placement (direction-adaptive)", () => {
       layout.state.triggerTop = 100;
       fireEvent(window, new Event("scroll"));
       expect(panel).toHaveAttribute("data-placement", "below");
+    } finally {
+      layout.restore();
+    }
+  });
+
+  test("short viewport: upward panel is capped to the space above, not the viewport", () => {
+    // Neither side fits 200px in a 300px viewport; above (158px)
+    // beats below (74px), and the cap must be 158 - 6 gap = 152px
+    // so the panel cannot run past the modal's top edge.
+    const layout = mockLayout(170, 200, 300);
+    try {
+      render(<recharge.PortalRechargeDialog locale="zh" model={model(order())} />);
+      fireEvent.click(screen.getByRole("button", { name: "订单详情" }));
+      const panel = document.getElementById("portal-recharge-order-details-panel");
+      expect(panel).toHaveAttribute("data-placement", "above");
+      expect(panel).toHaveStyle({ maxHeight: "152px" });
     } finally {
       layout.restore();
     }

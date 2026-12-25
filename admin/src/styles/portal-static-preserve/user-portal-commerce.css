@@ -1220,9 +1220,10 @@
   box-shadow: 0 16px 40px rgba(21, 60, 140, 0.18);
   color: #0f172a;
   padding: 14px 16px;
-  /* Even in the roomier direction a short screen may not fit the
-     whole panel; cap it to the viewport and scroll inside rather
-     than running off-screen or stretching the dialog. */
+  /* Fallback cap only: the component sets an inline max-height
+     from the actual space in the chosen direction (viewport ∩
+     modal bounds) and the panel scrolls inside it, rather than
+     running off-screen or stretching the dialog. */
   max-height: calc(100dvh - 24px);
   overflow-y: auto;
 }
