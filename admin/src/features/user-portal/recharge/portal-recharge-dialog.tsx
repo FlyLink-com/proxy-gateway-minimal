@@ -1,5 +1,5 @@
-import { AlertTriangle, CheckCircle2, Clock3, Circle, LoaderCircle } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, CheckCircle2, ChevronDown, Clock3, Circle, LoaderCircle } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ModalFrame } from "../../../shared/public/modal-frame";
 
@@ -112,7 +112,9 @@ function PortalRechargeQr({ url, zh, paymentMethod }: {
     setDataUri(null);
     import("qrcode")
       .then(({ default: QRCode }) => QRCode.toDataURL(url, {
-        errorCorrectionLevel: "M",
+        // Q (not M): the centre carries the real brand mark below,
+        // so keep extra error correction for scan reliability.
+        errorCorrectionLevel: "Q",
         margin: 1,
         width: 224,
       }))
@@ -121,16 +123,29 @@ function PortalRechargeQr({ url, zh, paymentMethod }: {
     return () => { cancelled = true; };
   }, [url]);
   if (!dataUri) return null;
+  // Real brand assets already shipped in admin/public (same files the
+  // capsule button and QR title use) — never a hand-drawn stand-in.
+  const brandIcon = portalRechargePaymentMethodIconAsset(paymentMethod);
   return (
     <figure className="portal-recharge-checkout__qr">
-      <img
-        alt={paymentMethod === "wechat_pay"
-          ? zh ? "微信收款码" : "WeChat payment QR code"
-          : zh ? "支付宝收款码" : "Alipay payment QR code"}
-        height={224}
-        src={dataUri}
-        width={224}
-      />
+      <span className="portal-recharge-checkout__qr-media">
+        <img
+          alt={paymentMethod === "wechat_pay"
+            ? zh ? "微信收款码" : "WeChat payment QR code"
+            : zh ? "支付宝收款码" : "Alipay payment QR code"}
+          height={224}
+          src={dataUri}
+          width={224}
+        />
+        {brandIcon ? (
+          <img
+            alt=""
+            aria-hidden="true"
+            className="portal-recharge-checkout__qr-logo"
+            src={portalAssetPath(brandIcon)}
+          />
+        ) : null}
+      </span>
       <figcaption>{paymentMethod === "wechat_pay"
         ? zh ? "打开微信，使用「扫一扫」完成付款" : "Open WeChat and scan to complete payment"
         : zh ? "打开支付宝，使用「扫一扫」完成付款" : "Open Alipay and scan to complete payment"}</figcaption>
@@ -162,8 +177,26 @@ export function PortalRechargeDialog({
 }) {
   const zh = locale === "zh";
   const order = model.activeOrder;
-  const [visibleOrderRef, setVisibleOrderRef] = useState<string | null>(null);
-  const orderRefVisible = Boolean(order && visibleOrderRef === order.orderRef);
+  const [detailsOpenFor, setDetailsOpenFor] = useState<string | null>(null);
+  const detailsOpen = Boolean(order && detailsOpenFor === order.orderRef);
+  const detailsRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!detailsOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (detailsRef.current && !detailsRef.current.contains(event.target as Node)) {
+        setDetailsOpenFor(null);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setDetailsOpenFor(null);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [detailsOpen]);
   const canPay = Boolean(order && canContinuePortalRechargeOrder(order));
   const meta = order ? statusMeta(order.status, zh, order.expectedPaidCoinUnits, order.paymentMethod) : null;
   const Icon = meta ? statusIcon(meta.tone) : null;
@@ -270,15 +303,36 @@ export function PortalRechargeDialog({
               </span>
             ) : null}
           </div>
-          <dl className="portal-recharge-checkout__details">
-            <div><dt>{zh ? "支付方式" : "Payment method"}</dt><dd>{portalRechargePaymentMethodLabel(order.paymentMethod, locale)}</dd></div>
-          </dl>
-          <div className="portal-recharge-checkout__reference">
-            <button aria-expanded={orderRefVisible} aria-controls="portal-recharge-order-reference" type="button"
-              onClick={() => setVisibleOrderRef(orderRefVisible ? null : order.orderRef)}>
-              {orderRefVisible ? zh ? "收起订单号" : "Hide order number" : zh ? "查看订单号" : "View order number"}
+          {/* Order details as a dropdown (Yi 2026-12-25): blue
+              thin-line rounded trigger, translucent-white floating
+              panel. The panel is absolutely positioned so expanding
+              it never stretches or shifts the main dialog. */}
+          <div className="portal-recharge-checkout__order-details" ref={detailsRef}>
+            <button
+              aria-controls="portal-recharge-order-details-panel"
+              aria-expanded={detailsOpen}
+              aria-haspopup="true"
+              className="portal-recharge-checkout__order-details-trigger"
+              type="button"
+              onClick={() => setDetailsOpenFor(detailsOpen ? null : order.orderRef)}
+            >
+              <span>{zh ? "订单详情" : "Order details"}</span>
+              <ChevronDown aria-hidden="true" className={detailsOpen
+                ? "portal-recharge-checkout__order-details-chevron portal-recharge-checkout__order-details-chevron--open"
+                : "portal-recharge-checkout__order-details-chevron"} />
             </button>
-            {orderRefVisible ? <p id="portal-recharge-order-reference">{order.orderRef}</p> : null}
+            {detailsOpen ? (
+              <div className="portal-recharge-checkout__order-details-panel" id="portal-recharge-order-details-panel">
+                <dl className="portal-recharge-checkout__details">
+                  <div><dt>{zh ? "支付方式" : "Payment method"}</dt><dd>{portalRechargePaymentMethodLabel(order.paymentMethod, locale)}</dd></div>
+                  <div><dt>{zh ? "支付金额" : "Payment amount"}</dt><dd>{formatPortalRechargeAmount(order)}</dd></div>
+                  <div><dt>{zh ? "到账" : "Coins"}</dt><dd>{order.expectedPaidCoinUnits} Coins</dd></div>
+                  <div className="portal-recharge-checkout__details-reference">
+                    <dt>{zh ? "订单号" : "Order number"}</dt><dd>{order.orderRef}</dd>
+                  </div>
+                </dl>
+              </div>
+            ) : null}
           </div>
           {canPay && isQrMethod && order.nextAction ? (
             <div className="portal-recharge-checkout__qr-card">
