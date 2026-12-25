@@ -329,13 +329,17 @@ export function PortalRechargeDialog({
           ) : null}
         </section>
       ) : model.busy && selectedOffer ? (
-        <section className="portal-recharge-order portal-recharge-checkout" aria-label={zh ? "充值摘要" : "Recharge summary"}>
+        <section className="portal-recharge-order portal-recharge-checkout portal-recharge-checkout--loading" aria-label={zh ? "充值摘要" : "Recharge summary"}>
           <div className="portal-recharge-checkout__summary">
             <span className="portal-recharge-offer-label">{zh ? "支付金额" : "Payment amount"}</span>
             <strong className="portal-recharge-checkout__amount">{formatPortalRechargeAmount(selectedOffer)}</strong>
             <p className="portal-recharge-checkout__product">{selectedOffer.paidCoinUnits} Coins</p>
           </div>
-          <p role="status" aria-live="polite">{zh ? "正在创建充值订单…" : "Creating recharge order…"}</p>
+          <div className="portal-recharge-loading" role="status" aria-live="polite">
+            <span className="portal-recharge-loading__dots" aria-hidden="true"><i /><i /><i /></span>
+            <p className="portal-recharge-loading__text">{zh ? "正在创建充值订单…" : "Creating recharge order…"}</p>
+            <p className="portal-recharge-loading__hint">{zh ? "请稍候，支付二维码即将生成" : "Please wait, your payment QR code is on its way"}</p>
+          </div>
         </section>
       ) : (
         <PortalRechargeOffers locale={locale} model={model} />
