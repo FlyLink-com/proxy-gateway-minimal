@@ -3129,17 +3129,17 @@
   display: grid;
   justify-items: center;
   gap: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.7);
+  border: 0;
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.88);
+  background: transparent;
   padding: 18px 16px 14px;
-  box-shadow: 0 1px 2px rgba(21, 60, 120, 0.05);
+  box-shadow: none;
 }
 .portal-v2-shell .portal-recharge-checkout__qr-title {
   display: flex;
   align-items: center;
   gap: 8px;
-  color: #0f2a52;
+  color: var(--portal-wallet-text);
   font-size: 15px;
   font-weight: 700;
 }
@@ -3153,28 +3153,28 @@
   grid-template-columns: 32px minmax(0, 1fr) 32px;
   align-items: center;
   min-height: 52px;
-  border: 1px solid #bcd6fb;
+  border: 1px solid #5b8cff;
   border-radius: 999px;
-  background: #ffffff;
-  color: #0f2a52;
+  background: transparent;
+  color: var(--portal-wallet-text);
   padding: 6px 14px;
   font-size: 16px;
   font-weight: 650;
-  box-shadow: 0 1px 3px rgba(21, 60, 120, 0.08);
+  box-shadow: none;
   transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease, transform 80ms ease;
 }
 .portal-v2-shell[data-portal-theme] button.portal-recharge-pay-button--wechat_pay {
-  border-color: #b7e4c7;
+  border-color: #07c160;
 }
 .portal-v2-shell[data-portal-theme] button.portal-recharge-pay-button--alipay:hover:not(:disabled) {
   border-color: #155cff;
-  background: #f4f9ff;
-  box-shadow: 0 2px 8px rgba(21, 92, 255, 0.16);
+  background: rgba(21, 92, 255, 0.06);
+  box-shadow: none;
 }
 .portal-v2-shell[data-portal-theme] button.portal-recharge-pay-button--wechat_pay:hover:not(:disabled) {
   border-color: #07c160;
-  background: #f3fbf6;
-  box-shadow: 0 2px 8px rgba(7, 193, 96, 0.16);
+  background: rgba(7, 193, 96, 0.06);
+  box-shadow: none;
 }
 .portal-v2-shell[data-portal-theme] button.portal-recharge-pay-button--alipay:active:not(:disabled),
 .portal-v2-shell[data-portal-theme] button.portal-recharge-pay-button--wechat_pay:active:not(:disabled) {
@@ -3202,11 +3202,9 @@
 .portal-v2-shell .portal-recharge-pay-button__label {
   text-align: center;
 }
-.portal-v2-shell .portal-recharge-pay-button__external {
-  justify-self: end;
-  width: 16px;
-  height: 16px;
-  color: #8aa6cc;
+.portal-v2-shell .portal-recharge-pay-button__spacer {
+  width: 32px;
+  height: 32px;
 }
 .portal-v2-shell[data-portal-theme] button.portal-recharge-pay-button--primary {
   min-height: 52px;
@@ -3233,4 +3231,56 @@
 .portal-v2-shell .modal-backdrop .modal-header h3:focus,
 .portal-v2-shell .modal-backdrop .modal-header h3:focus-visible {
   outline: none;
+}
+
+/* Loading skeleton (Yi 2026-12-24): same cashier surface and centred
+   amount as the QR state, elegant pulsing dots instead of a lone
+   left-aligned line. No QR card yet, so single centred column. */
+.portal-v2-shell .portal-recharge-dialog--checkout > .portal-recharge-checkout--loading {
+  justify-items: center;
+  text-align: center;
+  padding: 28px 0 20px;
+  gap: 22px;
+}
+.portal-v2-shell .portal-recharge-checkout--loading .portal-recharge-checkout__summary {
+  justify-items: center;
+  text-align: center;
+}
+.portal-v2-shell .portal-recharge-loading {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  margin: 0;
+}
+.portal-v2-shell .portal-recharge-loading__dots {
+  display: inline-flex;
+  gap: 8px;
+}
+.portal-v2-shell .portal-recharge-loading__dots i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #155cff;
+  opacity: 0.25;
+  animation: portal-recharge-loading-pulse 1.2s ease-in-out infinite;
+}
+.portal-v2-shell .portal-recharge-loading__dots i:nth-child(2) { animation-delay: 0.18s; }
+.portal-v2-shell .portal-recharge-loading__dots i:nth-child(3) { animation-delay: 0.36s; }
+@keyframes portal-recharge-loading-pulse {
+  0%, 100% { opacity: 0.25; transform: translateY(0); }
+  50% { opacity: 1; transform: translateY(-3px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .portal-v2-shell .portal-recharge-loading__dots i { animation: none; opacity: 0.7; }
+}
+.portal-v2-shell .portal-recharge-loading__text {
+  margin: 0;
+  color: var(--portal-wallet-text);
+  font-size: 15px;
+  font-weight: 600;
+}
+.portal-v2-shell .portal-recharge-loading__hint {
+  margin: 0;
+  color: var(--portal-wallet-muted);
+  font-size: 13px;
 }
