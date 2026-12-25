@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { portalRechargeOrderDetailsPlacement } from "../features/user-portal/recharge";
 import * as recharge from "../features/user-portal/recharge";
 import type { PortalRechargeModel, PortalRechargeOrder } from "../features/user-portal/recharge";
 
@@ -231,5 +232,90 @@ describe("compact recharge checkout", () => {
     expect(screen.getByText("请使用微信扫描二维码完成支付")).toBeVisible();
     expect(screen.getByRole("button", { name: "打开微信支付，继续本次充值" })).toBeVisible();
     expect(screen.getByRole("dialog").textContent).not.toContain("支付宝");
+  });
+});
+
+describe("order-details panel placement (direction-adaptive)", () => {
+  test("opens below when the space below fits the panel, including an exact fit", () => {
+    expect(portalRechargeOrderDetailsPlacement({
+      panelHeight: 200, triggerBottom: 144, triggerTop: 100, viewportHeight: 768,
+    })).toBe("below");
+    // spaceBelow = 768 - 550 - 12 = 206 = panelHeight + gap exactly.
+    expect(portalRechargeOrderDetailsPlacement({
+      panelHeight: 200, triggerBottom: 550, triggerTop: 506, viewportHeight: 768,
+    })).toBe("below");
+  });
+  test("opens above when below cannot fit it and above is roomier", () => {
+    expect(portalRechargeOrderDetailsPlacement({
+      panelHeight: 200, triggerBottom: 644, triggerTop: 600, viewportHeight: 768,
+    })).toBe("above");
+  });
+  test("stays below when below cannot fit it but above is not roomier", () => {
+    // Short viewport, trigger near the top: above has less room.
+    expect(portalRechargeOrderDetailsPlacement({
+      panelHeight: 200, triggerBottom: 144, triggerTop: 100, viewportHeight: 300,
+    })).toBe("below");
+    // Equal room both ways is not "roomier above".
+    expect(portalRechargeOrderDetailsPlacement({
+      panelHeight: 200, triggerBottom: 212, triggerTop: 168, viewportHeight: 380,
+    })).toBe("below");
+  });
+
+  // jsdom has no layout: drive the component's measurement with
+  // mocked rects keyed by the trigger wrapper / panel identity.
+  function mockLayout(triggerTop: number, panelHeight = 200, viewportHeight = 768) {
+    const state = { triggerTop };
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: viewportHeight });
+    const spy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      const isPanel = this.id === "portal-recharge-order-details-panel";
+      const top = isPanel ? 0 : state.triggerTop;
+      const height = isPanel ? panelHeight : 44;
+      return {
+        bottom: top + height, height, left: 0, right: 320, top, width: 320, x: 0, y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+    return { state, restore: () => spy.mockRestore() };
+  }
+
+  test("flips upward with placement marker and flipped chevron when the trigger sits low", () => {
+    const layout = mockLayout(600);
+    try {
+      render(<recharge.PortalRechargeDialog locale="zh" model={model(order())} />);
+      const reveal = screen.getByRole("button", { name: "订单详情" });
+      fireEvent.click(reveal);
+      const panel = document.getElementById("portal-recharge-order-details-panel");
+      expect(panel).toHaveAttribute("data-placement", "above");
+      expect(panel).toHaveClass("portal-recharge-checkout__order-details-panel--above");
+      expect(panel?.parentElement).toHaveAttribute("data-placement", "above");
+      expect(reveal.querySelector("svg")).toHaveClass(
+        "portal-recharge-checkout__order-details-chevron--open-above");
+      expect(screen.getByText(order().orderRef)).toBeVisible();
+    } finally {
+      layout.restore();
+    }
+  });
+  test("opens downward when there is room below, and re-measures on resize/scroll", () => {
+    const layout = mockLayout(100);
+    try {
+      render(<recharge.PortalRechargeDialog locale="zh" model={model(order())} />);
+      const reveal = screen.getByRole("button", { name: "订单详情" });
+      fireEvent.click(reveal);
+      const panel = document.getElementById("portal-recharge-order-details-panel");
+      expect(panel).toHaveAttribute("data-placement", "below");
+      expect(panel).not.toHaveClass("portal-recharge-checkout__order-details-panel--above");
+      expect(reveal.querySelector("svg")).not.toHaveClass(
+        "portal-recharge-checkout__order-details-chevron--open-above");
+      // Screen shrinks / content scrolls so the trigger ends up low:
+      // the open panel re-measures and flips instead of clipping.
+      layout.state.triggerTop = 600;
+      fireEvent(window, new Event("resize"));
+      expect(panel).toHaveAttribute("data-placement", "above");
+      layout.state.triggerTop = 100;
+      fireEvent(window, new Event("scroll"));
+      expect(panel).toHaveAttribute("data-placement", "below");
+    } finally {
+      layout.restore();
+    }
   });
 });
