@@ -112,11 +112,20 @@ describe("compact recharge checkout", () => {
     expect(screen.getByText("请使用支付宝扫描二维码完成支付")).toBeVisible();
     expect(screen.queryByText(/第三方收银台/)).toBeNull();
     expect(screen.queryByText(active.orderRef)).toBeNull();
-    const reveal = screen.getByRole("button", { name: "查看订单号" });
+    // Order details is a dropdown: floating panel, collapsed by
+    // default, expanding reveals method/amount/order number.
+    const reveal = screen.getByRole("button", { name: "订单详情" });
     expect(reveal).toHaveAttribute("aria-expanded", "false");
+    expect(reveal).toHaveClass("portal-recharge-checkout__order-details-trigger");
     fireEvent.click(reveal);
+    expect(reveal).toHaveAttribute("aria-expanded", "true");
+    const panel = document.getElementById("portal-recharge-order-details-panel");
+    expect(panel).toHaveClass("portal-recharge-checkout__order-details-panel");
     expect(screen.getByText(active.orderRef)).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "收起订单号" }));
+    expect(panel).toHaveTextContent("支付方式");
+    expect(panel).toHaveTextContent("支付宝");
+    fireEvent.click(reveal);
+    expect(reveal).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText(active.orderRef)).toBeNull();
   });
   test("shows the payment QR code directly in the dialog with the button as fallback", async () => {
@@ -124,10 +133,28 @@ describe("compact recharge checkout", () => {
     render(<recharge.PortalRechargeDialog locale="zh" model={current} />);
     const qr = await screen.findByRole("img", { name: "支付宝收款码" });
     expect(qr).toHaveAttribute("src", "data:image/png;base64,cXJjb2Rl");
+    // QR centre and capsule both use the real shipped brand asset,
+    // never a hand-drawn stand-in.
+    const qrLogo = qr.parentElement?.querySelector(".portal-recharge-checkout__qr-logo");
+    expect(qrLogo).toHaveAttribute("src", "/payment-alipay-icon.png");
+    const capsule = screen.getByRole("button", { name: "打开支付宝支付，继续本次充值" });
+    expect(capsule.querySelector(".portal-recharge-pay-button__logo img"))
+      .toHaveAttribute("src", "/payment-alipay-icon.png");
     expect(screen.getByText("支付宝扫码支付")).toBeVisible();
     expect(screen.getByText("打开支付宝，使用「扫一扫」完成付款")).toBeVisible();
     expect(screen.getByRole("button", { name: "打开支付宝支付，继续本次充值" })).toBeVisible();
     expect(current.continueOrderPayment).not.toHaveBeenCalled();
+  });
+  test("wechat QR centre and capsule use the real WeChat Pay brand asset", async () => {
+    const active = { ...order(), paymentMethod: "wechat_pay" as const };
+    render(<recharge.PortalRechargeDialog locale="zh" model={model(active)} />);
+    const qr = await screen.findByRole("img", { name: "微信收款码" });
+    const qrLogo = qr.parentElement?.querySelector(".portal-recharge-checkout__qr-logo");
+    expect(qrLogo).toHaveAttribute("src", "/payment-wechat-pay-icon.svg");
+    const capsule = screen.getByRole("button", { name: /打开微信支付/ });
+    expect(capsule.querySelector(".portal-recharge-pay-button__logo img"))
+      .toHaveAttribute("src", "/payment-wechat-pay-icon.svg");
+    expect(screen.queryByText(/支付宝/)).toBeNull();
   });
   test("continues the exact existing Alipay order without creating or settling an order", () => {
     const active = order(); const current = model(active);
