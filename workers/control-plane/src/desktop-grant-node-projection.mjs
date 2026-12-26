@@ -247,6 +247,13 @@ const DOMESTIC_DIRECT_SUFFIXES = [
   "netease.com", "163.com", "sina.com", "xiaomi.com", "huawei.com",
   "pinduoduo.com", "meituan.com", "ctrip.com", "iqiyi.com",
   "youku.com",
+  // Domestic IP-lookup / DDNS sites (lucky split test
+  // 2026-12-26): without these, auto/rule fell through to
+  // MATCH,FlyLink and users saw the node IP on a domestic
+  // lookup page, misreading split routing as broken. Foreign
+  // lookup sites (ipify/ip-api) deliberately stay on MATCH so
+  // users can verify the node egress.
+  "ipip.net", "3322.net", "cip.cc", "oray.com",
 ];
 const FOREIGN_PROXY_SUFFIXES = [
   "google.com", "youtube.com", "chatgpt.com", "openai.com",
@@ -317,7 +324,10 @@ export async function projectionBytesForServer(server, mode, options = {}) {
     "  enable: true",
     "  device: FlyLinkTun",
     "  auto-route: false",
-    "  dns-hijack: ['any:53']",
+    // UDP + TCP: TCP 53 queries (large-response retries, some
+    // apps) entering the TUN must be hijacked too, or they
+    // resolve outside fake-ip.
+    "  dns-hijack: ['any:53', 'tcp://any:53']",
     "mode: rule",
     "dns:",
     "  enable: true",
@@ -344,6 +354,25 @@ export async function projectionBytesForServer(server, mode, options = {}) {
     // suffixes already visible via SNI on the direct path.)
     "  direct-nameserver: [223.5.5.5, 119.29.29.29]",
     "  direct-nameserver-follow-policy: true",
+    // Intranet names must not get fake-ips, and must not leak
+    // to the public DoH nameservers either: filter them out of
+    // fake-ip and refuse them in nameserver-policy so they
+    // fail fast locally. LAN access by IP and mDNS discovery
+    // are unaffected (neither uses unicast DNS here). NTP /
+    // STUN / NCSI / app-callback domains deliberately stay out
+    // of the filter until there is capture evidence for them:
+    // the filter only controls the answer form, not the route.
+    "  fake-ip-filter:",
+    "    - '+.lan'",
+    "    - '+.local'",
+    "    - '+.home.arpa'",
+    "  nameserver-policy:",
+    "    '+.lan':",
+    "      - rcode://refused",
+    "    '+.local':",
+    "      - rcode://refused",
+    "    '+.home.arpa':",
+    "      - rcode://refused",
     // Sniffer: a reconnect inside the OS DNS cache TTL hands
     // Mihomo cached real IPs (possibly poisoned pre-connect
     // answers) with no domain attached, so DOMAIN-SUFFIX rules

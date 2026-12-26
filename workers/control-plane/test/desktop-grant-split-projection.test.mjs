@@ -71,7 +71,8 @@ test("every mode: mihomo mode rule + dns-hijack + fake-ip DoH", async () => {
     const p = await projection(mode);
     assert.match(p.engineConfig, /^mode: rule$/m, mode);
     assert.doesNotMatch(p.engineConfig, /^mode: global$/m, mode);
-    assert.match(p.engineConfig, /dns-hijack: \['any:53'\]/, mode);
+    assert.match(p.engineConfig,
+      /dns-hijack: \['any:53', 'tcp:\/\/any:53'\]/, mode);
     assert.match(p.engineConfig, /enhanced-mode: fake-ip/, mode);
   }
 });
@@ -99,5 +100,43 @@ test("every mode: DIRECT domains resolve via domestic direct-nameserver", async 
       /direct-nameserver: \[223\.5\.5\.5, 119\.29\.29\.29\]/, mode);
     assert.match(p.engineConfig,
       /direct-nameserver-follow-policy: true/, mode);
+  }
+});
+
+test("auto/rule: domestic IP-lookup sites direct, foreign lookup stays MATCH", async () => {
+  for (const mode of ["auto", "rule"]) {
+    const rules = splitRuleLines(mode);
+    for (const site of ["ipip.net", "3322.net", "cip.cc", "oray.com"]) {
+      assert.ok(rules.includes(`DOMAIN-SUFFIX,${site},DIRECT`),
+        `${mode} ${site} must be DIRECT`);
+    }
+    // Counter-example: foreign IP-lookup sites are how users
+    // verify the node egress; they must not gain a DIRECT rule.
+    for (const site of ["ipify.org", "ip-api.com"]) {
+      assert.ok(!rules.some((r) => r.includes(site)),
+        `${mode} ${site} must stay on MATCH`);
+    }
+    assert.equal(rules[rules.length - 1], "MATCH,FlyLink");
+  }
+  // Global is untouched: single MATCH, lookup sites via node.
+  assert.deepEqual(splitRuleLines("global"), ["MATCH,FlyLink"]);
+});
+
+test("every mode: intranet names filtered from fake-ip and refused", async () => {
+  for (const mode of ["global", "rule", "auto"]) {
+    const p = await projection(mode);
+    assert.match(p.engineConfig, /fake-ip-filter:/, mode);
+    for (const suffix of ["+.lan", "+.local", "+.home.arpa"]) {
+      assert.ok(p.engineConfig.includes(`- '${suffix}'`),
+        `${mode} filter ${suffix}`);
+      assert.ok(p.engineConfig.includes(`'${suffix}':`),
+        `${mode} policy ${suffix}`);
+    }
+    assert.match(p.engineConfig, /nameserver-policy:/, mode);
+    assert.equal(
+      (p.engineConfig.match(/rcode:\/\/refused/g) || []).length, 3, mode);
+    // No unproven filter entries (NTP/STUN/NCSI) sneak in.
+    assert.doesNotMatch(p.engineConfig,
+      /pool\.ntp\.org|msftconnecttest|msftncsi|stun/, mode);
   }
 });
