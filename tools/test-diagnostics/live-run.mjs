@@ -21,11 +21,12 @@ import { mkdtemp, open, readFile, realpath, stat, writeFile } from "node:fs/prom
 import { tmpdir } from "node:os";
 import { execFileSync, spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { SOURCE_VALIDATION_EMPTY_ENV_RELATIVE_PATH, sanitizeSourceValidationChildEnvironment } from "../../scripts/source-validation-test-runner.mjs";
-import { DEFAULT_PROFILE, MODULES, PROFILES, inspectTap } from "./diagnose.mjs";
+import { DEFAULT_PROFILE, MODULES, PROFILES, diagnosticTapSections, inspectTap } from "./diagnose.mjs";
 import { createTapParser } from "./tap-events.mjs";
 import { applyTapEvent, applyTick, createLiveState, cycleViewedModule, finishLiveState, moveRowSelection } from "./tui-state.mjs";
-import { ALT_SCREEN_ENTER, ALT_SCREEN_EXIT, CURSOR_HOME, HIDE_CURSOR, SHOW_CURSOR, renderFrame, supportsTrueColor } from "./tui-render.mjs";
+import { ALT_SCREEN_ENTER, ALT_SCREEN_EXIT, CURSOR_HOME, ERASE_TO_END, HIDE_CURSOR, SHOW_CURSOR, renderFrame, supportsTrueColor } from "./tui-render.mjs";
 
 const SHAS = /^[a-f0-9]{40}$/;
 const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
@@ -39,7 +40,7 @@ function commandReceipt(steps) {
 }
 
 export async function runModuleLive(module, {
-  root = resolve(dirname(import.meta.filename), "../.."),
+  root = resolve(dirname(fileURLToPath(import.meta.url)), "../.."),
   temporaryRoot = tmpdir(),
   stdout = process.stdout,
   stderr = process.stderr,
@@ -49,7 +50,8 @@ export async function runModuleLive(module, {
 } = {}) {
   if (!Object.hasOwn(DEFAULT_PROFILE, module)) throw new Error("module_not_runnable");
   const profile = DEFAULT_PROFILE[module];
-  const { steps, sections } = PROFILES[module][profile];
+  const { steps } = PROFILES[module][profile];
+  const sections = diagnosticTapSections(module, profile, root);
   const dir = await mkdtemp(join(temporaryRoot, `flylink-diagnostics-${module}-`));
   const logName = "run.log";
   const env = {
@@ -67,7 +69,7 @@ export async function runModuleLive(module, {
   const startedAt = new Date().toISOString();
   const startedMs = Date.parse(startedAt);
   const state = createLiveState({ module, label: MODULES[module].label, command: MODULES[module].command,
-    branch: branch || sha.slice(0, 7), sha, node: process.version, startedAtMs: startedMs });
+    branch: branch || sha.slice(0, 7), sha, node: process.version, startedAtMs: startedMs, expectedSections: sections });
   const parser = createTapParser({ onEvent: (event) => applyTapEvent(state, event) });
   const log = await open(join(dir, logName), "wx", 0o600);
 
@@ -77,7 +79,7 @@ export async function runModuleLive(module, {
   const render = () => {
     if (!liveEnabled) return;
     applyTick(state);
-    stdout.write(`${CURSOR_HOME}${renderFrame(state, { columns: stdout.columns ?? 100, rows: stdout.rows ?? 30, colors: true, trueColor })}`);
+    stdout.write(`${CURSOR_HOME}${renderFrame(state, { columns: stdout.columns ?? 100, rows: stdout.rows ?? 30, colors: true, trueColor })}${ERASE_TO_END}`);
   };
   let renderTimer = null;
   let rawMode = false;
@@ -202,8 +204,7 @@ export async function runModuleLive(module, {
   }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
   finishLiveState(state, { exitCode: result.exitCode, signal, verdict: status === "not_run" ? "failed" : parsed.status });
   if (liveEnabled) {
-    applyTick(state);
-    stdout.write(`${CURSOR_HOME}${renderFrame(state, { columns: stdout.columns ?? 100, rows: stdout.rows ?? 30, colors: true, trueColor })}`);
+    render();
     stdout.write(ALT_SCREEN_EXIT + SHOW_CURSOR);
   }
   return { dir, receipt, state };

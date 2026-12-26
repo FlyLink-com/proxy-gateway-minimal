@@ -1,6 +1,6 @@
 # Test diagnostics (local / offline evidence)
 
-This is a read-only index and evidence viewer, not a runner or a health probe.
+This tool runs supported local test modules and summarizes test evidence.
 It does not request credentials, fetch CI, connect to hosts, call Worker/Agent,
 or access SQLite/D1. It never changes CI, release gates, or runtime state.
 Treat the result as a summary of the supplied evidence, not a live certification.
@@ -31,14 +31,20 @@ node tools/test-diagnostics/diagnose.mjs --bundle path/to/bundle.json --json
 ### Run one local module
 
 Install the repository's normal dependencies first. The runner does not install
-anything. `server` runs the existing server validation, C2 tests and C2 policy
-check in order, stopping on a failing phase. `worker` uses the existing Worker
+anything. `server` runs the existing server validation, C2 tests, C2 policy
+check, and C1 pre-deploy tests in order, stopping on a failing phase. `worker` uses the existing Worker
 test globs (including the Agent contract), in the Worker directory. `agent`
 runs only the Agent contract, a focused check. Each Node test command uses TAP;
 the tool never runs a shell command supplied by the caller. Migration and
 integration remain pinned runbook work, not executable modules.
 
 ### Live terminal (`--live`)
+
+From a local interactive terminal, `npm test` opens the live Server panel
+and leaves a short result and log path when it finishes. Use `npm run test:server`
+for the full streamed output. CI, redirected output, source exports without
+a Git checkout, and `npm test` with extra arguments use the streamed command
+automatically.
 
 On an interactive terminal, `--live` renders the same run as a full-screen
 live panel while it executes, then prints the same report, receipt, and exit
@@ -100,7 +106,9 @@ node tools/test-diagnostics/diagnose.mjs --bundle bundle.json
 ```
 
 For full local Server or Worker evidence, use the generated bundle with the
-fixed command list and a verified clean worktree. Manual Server, Worker and
+fixed command list and a verified clean worktree. Read a full Server bundle
+using the same test inventory and runner, because the suite is split into
+TAP batches based on the command length. Manual Server, Worker and
 Agent evidence may be labeled `focused`, with one TAP section. Migration and
 integration must be labeled `manual` and supply the expected count explicitly.
 Bundles without a matching test module and profile are unverified. Include the actual
