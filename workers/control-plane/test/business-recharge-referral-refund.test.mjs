@@ -705,12 +705,23 @@ test("wechat recharge: channel 1923, aggregate QR page + sibling jump, bad metho
     MONEY_DIGEST_HMAC_KEY: "synthetic-money-digest-key-00000001",
   };
   const bodies = [];
+  const seenMchOrderNos = new Set();
   // Real provider shapes: alipay returns an XSD-hosted https
   // page, WeChat native returns a weixin:// QR payload. The
   // old fixture returned https for both, which hid the
-  // production rejection of every WeChat entry.
+  // production rejection of every WeChat entry. XSD also
+  // registers each mch_order_no: a second unifiedorder with
+  // the same number answers code 400 重复订单 with no entry
+  // (2026-12-26 aggregate same-method white screen). The old
+  // fixture always succeeded, which hid that too.
   const fetchImpl = async (url, init) => {
     bodies.push(init.body);
+    const mchOrderNo = new URLSearchParams(init.body).get("mch_order_no");
+    if (seenMchOrderNos.has(mchOrderNo)) {
+      return new Response(JSON.stringify({ code: "400", error: "重复订单" }),
+        { headers: { "content-type": "application/json" } });
+    }
+    seenMchOrderNos.add(mchOrderNo);
     const codeUrl = init.body.includes("channel=1923")
       ? "weixin://wxpay/bizpayurl?pr=synthetic-pr-token-1"
       : "https://www.xsd8866.com/pay/synthetic-agg";
@@ -747,31 +758,44 @@ test("wechat recharge: channel 1923, aggregate QR page + sibling jump, bad metho
     new Request("https://worker.test" + agg.pathname + "?t=" + "0".repeat(40)),
     prod, order.orderRef, { fetchImpl });
   assert.equal(forged.status, 403);
-  // WeChat scan on a wechat order: direct entry redirect to
-  // the strict weixin:// native payload.
+  // WeChat scan on a wechat order: same-method must NOT
+  // re-call XSD with the registered mch_order_no (重复订单);
+  // a sibling wechat order carries a fresh number and the
+  // redirect is the strict weixin:// native payload.
   const jump = await handleAggregatePay(
     new Request("https://worker.test" + agg.pathname + agg.search + "&m=wechat_pay"),
     prod, order.orderRef, { fetchImpl });
   assert.equal(jump.status, 302);
   assert.equal(jump.headers.get("location"),
     "weixin://wxpay/bizpayurl?pr=synthetic-pr-token-1");
-  // Alipay scan: sibling alipay order created once, channel 1917.
+  // Alipay scan: sibling alipay order, channel 1917.
   const cross = await handleAggregatePay(
     new Request("https://worker.test" + agg.pathname + agg.search + "&m=alipay"),
     prod, order.orderRef, { fetchImpl });
   assert.equal(cross.status, 302);
   assert.match(bodies.at(-1), /channel=1917/);
   const sibling = await db.prepare(
-    "SELECT payment_method, status FROM platform_payment_orders WHERE payment_order_ref<>?")
+    `SELECT payment_method, status FROM platform_payment_orders
+     WHERE payment_order_ref<>? AND payment_method='alipay'`)
     .bind(order.orderRef).first();
   assert.equal(sibling.payment_method, "alipay");
   assert.equal(sibling.status, "entry_ready");
+  // Repeat scan: the replayed sibling has no stored entry URL,
+  // so it chains to a fresh sibling instead of re-calling XSD
+  // with a registered number. Still 302, never 支付暂不可用.
   const crossAgain = await handleAggregatePay(
     new Request("https://worker.test" + agg.pathname + agg.search + "&m=alipay"),
     prod, order.orderRef, { fetchImpl });
   assert.equal(crossAgain.status, 302);
+  assert.equal(crossAgain.headers.get("location"),
+    "https://www.xsd8866.com/pay/synthetic-agg");
+  // Original + wechat sibling + alipay sibling + chained
+  // alipay sibling; every XSD call carried a distinct
+  // mch_order_no (the mock 400s duplicates, so reaching here
+  // proves none was reused).
   assert.equal((await db.prepare(
-    "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 2);
+    "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 4);
+  assert.equal(seenMchOrderNos.size, bodies.length);
 });
 
 test("relay aggregate pay route: token query canonical, junk rejected", () => {

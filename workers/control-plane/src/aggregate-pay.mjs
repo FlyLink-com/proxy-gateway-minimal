@@ -7,15 +7,19 @@
 // expiresAt) minted at order creation and returned transiently
 // as nextAction.aggregateUrl; the token is never stored.
 //
-// Same method as the order: re-obtain the provider entry for the
-// stored provider mch_order_no (the internal ref, or its suffixed
-// recovery ref) and redirect.
-// Other method: create a sibling order for the same account and
-// offer on that channel (idempotency key derived from the token,
-// so repeat scans reuse it) and redirect to its entry. The
-// original order simply expires unpaid. If a user somehow pays
-// both orders, both credit: money in equals Coins out, and each
-// callback still credits exactly once per order.
+// Either method: create a sibling order for the same account and
+// offer on that channel and redirect to its entry. Re-obtaining
+// the original order's entry is impossible: XSD registered the
+// first unifiedorder and answers a same mch_order_no retry with
+// code 400 重复订单 and no entry (2026-12-26: Android alipay
+// aggregate jump white-screened 支付暂不可用; wechat same-method
+// had the same latent failure). The entry URL is transient and
+// never stored, so a repeat scan whose sibling is already
+// entry_ready cannot replay its URL either; it chains to a fresh
+// sibling instead of re-calling XSD with a registered number.
+// Superseded orders simply expire unpaid. If a user somehow pays
+// more than one, each credits: money in equals Coins out, and
+// each callback still credits exactly once per order.
 
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { moneyReceiptCodecFromEnv } from "./money-digest-construction.mjs";
@@ -138,26 +142,22 @@ export async function handleAggregatePay(request, env, orderRef, options) {
     const { xsdCreateEntryFromEnv } = await import("./xsd-create-client.mjs");
     const createEntry = xsdCreateEntryFromEnv(env, options?.fetchImpl ?? fetch);
     if (!createEntry) return fail(503, "支付暂不可用，请稍后重试。");
-    let entryUrl;
-    if (method === order.payment_method) {
-      const providerRef = typeof order.provider_order_ref === "string"
-        && order.provider_order_ref
-        && !order.provider_order_ref.startsWith("diag-")
-        ? order.provider_order_ref : orderRef;
-      entryUrl = (await createEntry({
-        paymentOrderRef: providerRef,
-        amountMinor: Number(order.amount_minor),
-        paymentMethod: method,
-      })).url;
-    } else {
-      const { projectRechargeOffers } = await import("./recharge-offer-projection.mjs");
-      const catalogOffer = projectRechargeOffers(env.RECHARGE_OFFER_CATALOG_JSON)
-        ?.find((offer) => offer.offerRef === order.offer_ref) ?? null;
-      if (!catalogOffer) return fail(503, "支付暂不可用，请稍后重试。");
-      const { createRechargeOrderIsolated } = await import(
-        "./commerce/recharge-referral-refund-isolated.mjs");
-      const siblingKey = "agg-" + (await hmacHex(key,
-        `aggregate-sibling\0${orderRef}\0${method}`)).slice(0, 40);
+    const { projectRechargeOffers } = await import("./recharge-offer-projection.mjs");
+    const catalogOffer = projectRechargeOffers(env.RECHARGE_OFFER_CATALOG_JSON)
+      ?.find((offer) => offer.offerRef === order.offer_ref) ?? null;
+    if (!catalogOffer) return fail(503, "支付暂不可用，请稍后重试。");
+    const { createRechargeOrderIsolated } = await import(
+      "./commerce/recharge-referral-refund-isolated.mjs");
+    let entryUrl = null;
+    let siblingKey = "agg-" + (await hmacHex(key,
+      `aggregate-sibling\0${orderRef}\0${method}`)).slice(0, 40);
+    // First scan creates the sibling and returns its entry. A
+    // repeat scan replays that sibling entry_ready with no URL
+    // (transient, never stored); chain to a fresh sibling keyed
+    // off the replayed one rather than re-calling XSD with its
+    // registered mch_order_no. Bounded: the token dies with the
+    // original order's expiry.
+    for (let attempt = 0; attempt < 4 && !entryUrl; attempt += 1) {
       const sibling = await createRechargeOrderIsolated({
         db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
         accountId: order.account_id, offerRef: order.offer_ref,
@@ -167,12 +167,14 @@ export async function handleAggregatePay(request, env, orderRef, options) {
           merchantBindingRef: "xsd_production_primary" },
         catalogOffer, createEntry,
       });
-      entryUrl = sibling.order?.nextAction?.url ?? (await createEntry({
-        paymentOrderRef: sibling.order?.providerOrderRef ?? sibling.paymentOrderRef,
-        amountMinor: Number(order.amount_minor),
-        paymentMethod: method,
-      })).url;
+      if (sibling.order?.status === "credited") {
+        return fail(200, "已支付到账，请返回钱包查看。");
+      }
+      entryUrl = sibling.order?.nextAction?.url ?? null;
+      siblingKey = "agg-" + (await hmacHex(key,
+        `aggregate-sibling\0${sibling.paymentOrderRef}\0${method}`)).slice(0, 40);
     }
+    if (!entryUrl) return fail(503, "支付暂不可用，请稍后重试。");
     return new Response(null, {
       status: 302,
       headers: { location: entryUrl, "cache-control": "no-store",
