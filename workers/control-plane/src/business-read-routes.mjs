@@ -23,6 +23,7 @@ import { IdentityBindingRepository } from "./repositories/identity-binding-repos
 import { projectOfferRow as projectCatalogOfferRow } from "./write-response-projection.mjs";
 import { displayCycleUsageFromRollup } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import { currentReferralPolicy } from "./referral-policy.mjs";
+import { findCreditedAggregateSibling } from "./aggregate-pay.mjs";
 
 function jsonResponse(status, body) {
   return new Response(JSON.stringify(body), {
@@ -527,6 +528,20 @@ export async function handleMyRechargeOrder(request, env, options, orderRef) {
           WHERE account_id = ? AND payment_order_ref = ?`,
       ).bind(auth.account.id, orderRef).first();
     if (!row) return jsonError(404, "order_not_found", "order not found");
+    // Aggregate QR scans pay a sibling order, not this one; the
+    // Portal polls this detail read for credited. Report a
+    // credited exact-chain sibling under the tracked orderRef
+    // (sibling payment method / wallet refs, same offer) so
+    // settlement feedback completes (#1182 P1). No sibling or
+    // none credited: the original row, unchanged.
+    if (row.status !== "credited") {
+      const sibling = await findCreditedAggregateSibling(
+        env, auth.account.id, orderRef);
+      if (sibling) {
+        return jsonResponse(200, { recharge: { order: projectRechargeRow(
+          { ...sibling, payment_order_ref: orderRef }) } });
+      }
+    }
     return jsonResponse(200, { recharge: { order: projectRechargeRow(row) } });
   });
 }

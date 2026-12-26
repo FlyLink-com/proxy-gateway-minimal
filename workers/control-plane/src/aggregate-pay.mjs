@@ -19,7 +19,10 @@
 // sibling instead of re-calling XSD with a registered number.
 // Superseded orders simply expire unpaid. If a user somehow pays
 // more than one, each credits: money in equals Coins out, and
-// each callback still credits exactly once per order.
+// each callback still credits exactly once per order. The
+// original order's detail read resolves this sibling chain
+// (findCreditedAggregateSibling) so Portal polling sees the
+// credited sibling instead of waiting on the unpaid original.
 
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { moneyReceiptCodecFromEnv } from "./money-digest-construction.mjs";
@@ -44,6 +47,48 @@ async function hmacHex(key, message) {
 function tokenKey(env) {
   const key = env?.MONEY_DIGEST_HMAC_KEY;
   return typeof key === "string" && key.length >= 32 ? key : null;
+}
+
+const MAX_SIBLING_CHAIN = 12;
+
+async function siblingKeyFor(key, orderRef, method) {
+  return "agg-" + (await hmacHex(key,
+    `aggregate-sibling\0${orderRef}\0${method}`)).slice(0, 40);
+}
+
+// The Portal tracks the original order it created, but an
+// aggregate scan pays a sibling. Resolve the exact sibling
+// chain (same deterministic keys creation used, looked up by
+// the stored idempotency digest) so a credited sibling can be
+// reported back on the original order's detail read (#1182
+// P1). Exact linkage only: no amount/offer/time heuristics, so
+// an unrelated credited order never marks this one paid.
+// Additive feedback only -- any failure returns null and the
+// caller serves the original row unchanged.
+export async function findCreditedAggregateSibling(env, accountId, orderRef) {
+  try {
+    const key = tokenKey(env);
+    const codec = moneyReceiptCodecFromEnv(env);
+    if (!key || !codec || !env?.CONTROL_DB) return null;
+    for (const method of METHODS) {
+      let ref = orderRef;
+      for (let link = 0; link < MAX_SIBLING_CHAIN; link += 1) {
+        const siblingKey = await siblingKeyFor(key, ref, method);
+        const keys = await codec.paymentOrder(
+          "portal:" + accountId, siblingKey);
+        const row = await env.CONTROL_DB.prepare(
+          `SELECT * FROM platform_payment_orders WHERE account_id=?
+             AND create_idempotency_key_digest IN (SELECT value FROM json_each(?))`)
+          .bind(accountId, JSON.stringify(keys.read)).first();
+        if (!row) break;
+        if (row.status === "credited") return row;
+        ref = row.payment_order_ref;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export async function aggregatePayUrl(env, origin, order) {
@@ -149,8 +194,7 @@ export async function handleAggregatePay(request, env, orderRef, options) {
     const { createRechargeOrderIsolated } = await import(
       "./commerce/recharge-referral-refund-isolated.mjs");
     let entryUrl = null;
-    let siblingKey = "agg-" + (await hmacHex(key,
-      `aggregate-sibling\0${orderRef}\0${method}`)).slice(0, 40);
+    let siblingKey = await siblingKeyFor(key, orderRef, method);
     // First scan creates the sibling and returns its entry. A
     // repeat scan replays that sibling entry_ready with no URL
     // (transient, never stored); chain to a fresh sibling keyed
@@ -162,7 +206,6 @@ export async function handleAggregatePay(request, env, orderRef, options) {
     // Cap total chain length instead (anti-spam; the token also
     // dies with the original order's expiry) and answer a
     // readable re-order prompt past it, never 支付暂不可用.
-    const MAX_SIBLING_CHAIN = 12;
     for (let attempt = 0; attempt < MAX_SIBLING_CHAIN && !entryUrl; attempt += 1) {
       const sibling = await createRechargeOrderIsolated({
         db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
@@ -177,8 +220,7 @@ export async function handleAggregatePay(request, env, orderRef, options) {
         return fail(200, "已支付到账，请返回钱包查看。");
       }
       entryUrl = sibling.order?.nextAction?.url ?? null;
-      siblingKey = "agg-" + (await hmacHex(key,
-        `aggregate-sibling\0${sibling.paymentOrderRef}\0${method}`)).slice(0, 40);
+      siblingKey = await siblingKeyFor(key, sibling.paymentOrderRef, method);
     }
     if (!entryUrl) return fail(410, "订单已过期，请返回钱包重新下单。");
     return new Response(null, {
