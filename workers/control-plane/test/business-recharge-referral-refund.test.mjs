@@ -789,12 +789,20 @@ test("wechat recharge: channel 1923, aggregate QR page + sibling jump, bad metho
   assert.equal(crossAgain.status, 302);
   assert.equal(crossAgain.headers.get("location"),
     "https://www.xsd8866.com/pay/synthetic-agg");
-  // Original + wechat sibling + alipay sibling + chained
-  // alipay sibling; every XSD call carried a distinct
-  // mch_order_no (the mock 400s duplicates, so reaching here
-  // proves none was reused).
+  // Scans 3-7 on the same channel: traversing the existing
+  // sibling chain must not eat the budget for the next link
+  // (a 4-attempt cap white-screened scan 5). All 302.
+  for (let scan = 3; scan <= 7; scan += 1) {
+    const again = await handleAggregatePay(
+      new Request("https://worker.test" + agg.pathname + agg.search + "&m=alipay"),
+      prod, order.orderRef, { fetchImpl });
+    assert.equal(again.status, 302, `alipay scan ${scan}`);
+  }
+  // Original + wechat sibling + 7 alipay siblings; every XSD
+  // call carried a distinct mch_order_no (the mock 400s
+  // duplicates, so reaching here proves none was reused).
   assert.equal((await db.prepare(
-    "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 4);
+    "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 9);
   assert.equal(seenMchOrderNos.size, bodies.length);
 });
 

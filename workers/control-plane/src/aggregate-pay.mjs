@@ -155,9 +155,15 @@ export async function handleAggregatePay(request, env, orderRef, options) {
     // repeat scan replays that sibling entry_ready with no URL
     // (transient, never stored); chain to a fresh sibling keyed
     // off the replayed one rather than re-calling XSD with its
-    // registered mch_order_no. Bounded: the token dies with the
-    // original order's expiry.
-    for (let attempt = 0; attempt < 4 && !entryUrl; attempt += 1) {
+    // registered mch_order_no. Traversing the existing chain
+    // must not eat the budget for creating the next link: the
+    // Nth scan replays N-1 siblings before creating one, so a
+    // small attempt cap would white-screen repeat scans again.
+    // Cap total chain length instead (anti-spam; the token also
+    // dies with the original order's expiry) and answer a
+    // readable re-order prompt past it, never 支付暂不可用.
+    const MAX_SIBLING_CHAIN = 12;
+    for (let attempt = 0; attempt < MAX_SIBLING_CHAIN && !entryUrl; attempt += 1) {
       const sibling = await createRechargeOrderIsolated({
         db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
         accountId: order.account_id, offerRef: order.offer_ref,
@@ -174,7 +180,7 @@ export async function handleAggregatePay(request, env, orderRef, options) {
       siblingKey = "agg-" + (await hmacHex(key,
         `aggregate-sibling\0${sibling.paymentOrderRef}\0${method}`)).slice(0, 40);
     }
-    if (!entryUrl) return fail(503, "支付暂不可用，请稍后重试。");
+    if (!entryUrl) return fail(410, "订单已过期，请返回钱包重新下单。");
     return new Response(null, {
       status: 302,
       headers: { location: entryUrl, "cache-control": "no-store",
