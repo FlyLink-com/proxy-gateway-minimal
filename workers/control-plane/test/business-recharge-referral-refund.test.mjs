@@ -9,6 +9,7 @@ import {
 } from "../src/business-write-routes.mjs";
 import { xsdFormSignature } from "../src/xsd-callback.mjs";
 import { handleAggregatePay } from "../src/aggregate-pay.mjs";
+import { handleMyRechargeOrder } from "../src/business-read-routes.mjs";
 import { resolveRelayMoneyRoute, relayForwardHeaders } from "../src/relay-money-entry.mjs";
 import { createRelayMoneyHandler } from "../src/relay-money-handler.mjs";
 import { syntheticCallbackSignature } from "../src/commerce/recharge-referral-refund-isolated.mjs";
@@ -804,6 +805,53 @@ test("wechat recharge: channel 1923, aggregate QR page + sibling jump, bad metho
   assert.equal((await db.prepare(
     "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 9);
   assert.equal(seenMchOrderNos.size, bodies.length);
+  // #1182 P1: the Portal polls the ORIGINAL order; a credited
+  // aggregate sibling must read back as credited on it, for
+  // either channel, or settlement feedback never completes.
+  const detail = async (ref) => {
+    const res = await handleMyRechargeOrder(
+      new Request("https://worker.test/v1/me/recharge/orders/" + ref, {
+        headers: { authorization: `Bearer ${jwt()}` },
+      }), prod, options, ref);
+    assert.equal(res.status, 200);
+    return (await res.json()).recharge.order;
+  };
+  assert.equal((await detail(order.orderRef)).status, "entry_ready");
+  const creditSibling = async (method, lotRef) => {
+    await db.prepare(
+      `UPDATE platform_payment_orders SET status='credited',
+         latest_receipt_ref=?, wallet_operation_ref=?,
+         wallet_lot_ref=?, provider_order_ref=?
+       WHERE payment_order_ref = (
+         SELECT payment_order_ref FROM platform_payment_orders
+          WHERE payment_order_ref<>? AND payment_method=?
+          ORDER BY rowid DESC LIMIT 1)`)
+      .bind("rcpt-" + lotRef, "wop-" + lotRef, lotRef,
+        "prov-" + lotRef, order.orderRef, method).run();
+  };
+  await creditSibling("wechat_pay", "lot-sib-wechat");
+  const wechatPaid = await detail(order.orderRef);
+  assert.equal(wechatPaid.status, "credited");
+  assert.equal(wechatPaid.orderRef, order.orderRef);
+  assert.equal(wechatPaid.paymentMethod, "wechat_pay");
+  assert.equal(wechatPaid.walletLotRef, "lot-sib-wechat");
+  // Deepest alipay link credited too: chain walk reaches it
+  // and it wins (alipay chain is resolved first).
+  await creditSibling("alipay", "lot-sib-alipay");
+  const alipayPaid = await detail(order.orderRef);
+  assert.equal(alipayPaid.status, "credited");
+  assert.equal(alipayPaid.orderRef, order.orderRef);
+  assert.equal(alipayPaid.paymentMethod, "alipay");
+  assert.equal(alipayPaid.walletLotRef, "lot-sib-alipay");
+  // Exact linkage only: a fresh unrelated order stays unpaid
+  // despite the credited siblings above.
+  const other = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders",
+      { offerRef: "coins_30", paymentMethod: "alipay" }, "recharge-agg-other-001"),
+    prod, { ...options, fetchImpl });
+  assert.equal(other.status, 201);
+  const otherOrder = (await other.json()).recharge.order;
+  assert.equal((await detail(otherOrder.orderRef)).status, "entry_ready");
 });
 
 test("relay aggregate pay route: token query canonical, junk rejected", () => {
