@@ -38,7 +38,12 @@ test("global: single MATCH,FlyLink, no direct rules", async () => {
   assert.equal(p.splitMode, "global");
   const rules = p.engineConfig.split("rules:\n")[1].trim().split("\n");
   assert.deepEqual(rules, ["- MATCH,FlyLink"]);
-  assert.doesNotMatch(p.engineConfig, /DIRECT/);
+  // No DIRECT routing rule; the only DIRECT tokens left are
+  // the proxy-server-nameserver bootstrap pins (#DIRECT),
+  // which keep node bootstrap resolution off the tunnel.
+  assert.doesNotMatch(rules.join("\n"), /DIRECT/);
+  assert.equal(
+    (p.engineConfig.match(/#DIRECT/g) || []).length, 2);
 });
 
 test("auto: LAN direct first, domestic direct, google/youtube via node", async () => {
@@ -122,7 +127,37 @@ test("auto/rule: domestic IP-lookup sites direct, foreign lookup stays MATCH", a
   assert.deepEqual(splitRuleLines("global"), ["MATCH,FlyLink"]);
 });
 
-test("every mode: intranet names filtered from fake-ip and refused", async () => {
+test("every mode: respect-rules routes DoH via node, bootstrap pinned direct", async () => {
+  for (const mode of ["global", "rule", "auto"]) {
+    const p = await projection(mode);
+    // Without respect-rules Mihomo dials the DoH nameservers
+    // DIRECT; from CN networks that fails and UDP/QUIC local
+    // resolution dies with "can't resolve ip" (lucky isolated
+    // v1.19.35 verification, 2026-12-26).
+    assert.match(p.engineConfig, /^  respect-rules: true$/m, mode);
+    // Mihomo config-test hard-fails respect-rules without
+    // proxy-server-nameserver; bootstrap must stay off-tunnel
+    // (#DIRECT) and domestic, never via the node it resolves.
+    assert.match(p.engineConfig, /proxy-server-nameserver:/, mode);
+    assert.ok(p.engineConfig.includes(
+      "- 'https://223.5.5.5/dns-query#DIRECT'"), mode);
+    assert.ok(p.engineConfig.includes("- '119.29.29.29#DIRECT'"), mode);
+    // 119.29.29.29 DoH IP endpoint fails in isolation; the
+    // plain-UDP form above is the only 119 bootstrap entry.
+    assert.doesNotMatch(p.engineConfig,
+      /https:\/\/119\.29\.29\.29\/dns-query/, mode);
+    // Main nameservers stay foreign DoH (now reached via the
+    // node through MATCH,FlyLink); domestic DIRECT resolution
+    // stays on direct-nameserver, which respect-rules does
+    // not rule-match.
+    assert.ok(p.engineConfig.includes("- https://1.1.1.1/dns-query"), mode);
+    assert.ok(p.engineConfig.includes("- https://8.8.8.8/dns-query"), mode);
+    assert.match(p.engineConfig,
+      /direct-nameserver: \[223\.5\.5\.5, 119\.29\.29\.29\]/, mode);
+  }
+});
+
+test("every mode: intranet names filtered from fake-ip, empty NOERROR", async () => {
   for (const mode of ["global", "rule", "auto"]) {
     const p = await projection(mode);
     assert.match(p.engineConfig, /fake-ip-filter:/, mode);
@@ -133,8 +168,12 @@ test("every mode: intranet names filtered from fake-ip and refused", async () =>
         `${mode} policy ${suffix}`);
     }
     assert.match(p.engineConfig, /nameserver-policy:/, mode);
+    // Empty NOERROR, not REFUSED: Mihomo answers both in
+    // ~0ms, but Windows retries REFUSED across servers and
+    // search suffixes (~12s .lan/.local slow failure).
     assert.equal(
-      (p.engineConfig.match(/rcode:\/\/refused/g) || []).length, 3, mode);
+      (p.engineConfig.match(/rcode:\/\/success/g) || []).length, 3, mode);
+    assert.doesNotMatch(p.engineConfig, /rcode:\/\/refused/, mode);
     // No unproven filter entries (NTP/STUN/NCSI) sneak in.
     assert.doesNotMatch(p.engineConfig,
       /pool\.ntp\.org|msftconnecttest|msftncsi|stun/, mode);

@@ -334,6 +334,31 @@ export async function projectionBytesForServer(server, mode, options = {}) {
     "  ipv6: false",
     "  enhanced-mode: fake-ip",
     "  fake-ip-range: 198.18.0.1/16",
+    // respect-rules: DNS upstream dials follow the routing
+    // rules, so the DoH nameservers below (1.1.1.1/8.8.8.8:443,
+    // unreachable direct from CN networks) match MATCH,FlyLink
+    // and resolve through the node. Without it Mihomo dials
+    // them DIRECT and every UDP destination that needs a local
+    // real-IP resolution (QUIC above all: UDP outbounds resolve
+    // the domain locally before relaying) dies with "can't
+    // resolve ip" in all split modes, while TCP survives on
+    // fake-ip domain relay. Isolated verification on the
+    // bundled Mihomo v1.19.35 (lucky, 2026-12-26): respect on
+    // + REJECT rule for the DoH IP -> instant SERVFAIL with
+    // "match IPCIDR using REJECT" log; respect off -> resolves;
+    // direct-nameserver dials are NOT rule-matched (domestic
+    // DIRECT resolution stays domestic); config test hard-fails
+    // without proxy-server-nameserver, hence the bootstrap
+    // resolver below. Node endpoints are pinned IPs above, so
+    // proxy-server-nameserver is bootstrap-only; #DIRECT pins
+    // it off the tunnel to avoid a resolve-the-node loop, and
+    // domestic endpoints keep the query off foreign resolvers
+    // (119.29.29.29 DoH IP endpoint fails cert/path checks in
+    // isolation, so it stays plain UDP as second choice).
+    "  respect-rules: true",
+    "  proxy-server-nameserver:",
+    "    - 'https://223.5.5.5/dns-query#DIRECT'",
+    "    - '119.29.29.29#DIRECT'",
     "  default-nameserver: [1.1.1.1, 8.8.8.8]",
     "  nameserver:",
     // IP-form DoH (SubLinkLocal parity): domain-form endpoints
@@ -356,23 +381,31 @@ export async function projectionBytesForServer(server, mode, options = {}) {
     "  direct-nameserver-follow-policy: true",
     // Intranet names must not get fake-ips, and must not leak
     // to the public DoH nameservers either: filter them out of
-    // fake-ip and refuse them in nameserver-policy so they
-    // fail fast locally. LAN access by IP and mDNS discovery
-    // are unaffected (neither uses unicast DNS here). NTP /
-    // STUN / NCSI / app-callback domains deliberately stay out
-    // of the filter until there is capture evidence for them:
-    // the filter only controls the answer form, not the route.
+    // fake-ip and answer them locally in nameserver-policy so
+    // they fail fast without leaving the machine. The answer
+    // is an empty NOERROR (rcode://success), not REFUSED:
+    // Mihomo answers either form in ~0ms (isolated v1.19.35
+    // check, A/AAAA/SVCB), but the Windows resolver treats
+    // REFUSED as a server failure and retries across servers
+    // and search suffixes, which is where the observed ~12s
+    // .lan/.local slow failure lives; an authoritative empty
+    // answer stops the retry. LAN access by IP and mDNS
+    // discovery are unaffected (neither uses unicast DNS
+    // here). NTP / STUN / NCSI / app-callback domains
+    // deliberately stay out of the filter until there is
+    // capture evidence for them: the filter only controls
+    // the answer form, not the route.
     "  fake-ip-filter:",
     "    - '+.lan'",
     "    - '+.local'",
     "    - '+.home.arpa'",
     "  nameserver-policy:",
     "    '+.lan':",
-    "      - rcode://refused",
+    "      - rcode://success",
     "    '+.local':",
-    "      - rcode://refused",
+    "      - rcode://success",
     "    '+.home.arpa':",
-    "      - rcode://refused",
+    "      - rcode://success",
     // Sniffer: a reconnect inside the OS DNS cache TTL hands
     // Mihomo cached real IPs (possibly poisoned pre-connect
     // answers) with no domain attached, so DOMAIN-SUFFIX rules
