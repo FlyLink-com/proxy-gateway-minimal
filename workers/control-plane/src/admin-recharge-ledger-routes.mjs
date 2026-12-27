@@ -6,16 +6,32 @@
 // Auth: the shared Admin session (requireAdmin in
 // admin-backend-routes.mjs) — any authenticated Admin actor,
 // including support_agent, may read the list. Export is stricter:
-// support_agent is refused (403 recharge_export_forbidden), mirroring
-// the B-04 rule that客服 never inherits wallet.write; a non-support
-// actor must also carry wallet.write when its role is not explicit.
+// only admin / super_admin may export; support_agent (and any
+// missing/unknown role, fail-closed) is refused with 403
+// recharge_export_forbidden. The production actor always carries a
+// normalized supportRole (admin | super_admin | support_agent, see
+// admin-auth.mjs / support-capabilities.mjs), so there is no
+// scope-based fallback branch here.
 //
-// Email口径 follows the existing Admin surface: the raw login email
-// never leaves the server (see user-monitor accounts). Every actor,
+// Friction, not a data boundary (explicit口径, 2026-12-27 review):
+// the export ban and email masking below are friction against
+// casual bulk extraction, NOT a confidentiality boundary against
+// authenticated Admin actors. A support_agent can page through the
+// list (limit <= 100 + cursor) and reconstruct the full masked
+// ledger the export would have produced; the ban only prevents the
+// one-click bulk file. Likewise q matches the raw login email
+// server-side, so an authenticated actor can probe the full email
+// by substring/prefix queries (the same q-oracle pattern the
+// existing user-monitor accounts search already exposes); masking
+// only keeps the raw email out of responses/files. Tightening
+// either would change the existing客服 workflow and needs its own
+// ruling — deliberately not done here.
+//
+// Email display follows the existing Admin surface: every actor,
 // Admin included, sees only the masked label (first two local chars
-// + ***@domain); q search matches the raw email server-side. Giving
-// Admin the full email would widen the existing口径 and needs its
-// own ruling, so it is deliberately not done here.
+// + ***@domain); the raw email never appears in a response or CSV
+// (but see the q-oracle note above). Giving Admin the full email in
+// responses would widen the existing口径 and needs its own ruling.
 //
 // Time口径: createdAt = order created_at (下单); paidAt = earliest
 // platform_payment_receipts.accepted_at with
@@ -24,15 +40,18 @@
 // from the platform_coin_ledger_entries credit row on the order's
 // wallet_lot_ref, null when that ledger row is absent.
 //
-// Summary口径: revenue counts status='credited' orders only, by
-// amount_minor (CNY). Aggregate-QR sibling orders carry no stored
-// parent link (the sibling key is an HMAC idempotency digest, see
-// aggregate-pay.mjs), so siblingGroupId/isSiblingRetry are null
-// (unknown, not false). That does not double-count revenue: unpaid
-// originals/siblings are not credited and contribute 0; each
-// credited order is one captured payment credited exactly once, and
-// if a user somehow pays two siblings both credit (money in =
-// Coins out) and both legitimately count.
+// Summary口径: revenue counts status='credited' CNY orders only, by
+// amount_minor — counts and amounts use the same CNY filter, so a
+// (hypothetical) non-CNY credited order appears in rows/totalCount
+// but in neither creditedCount nor creditedAmount. Aggregate-QR
+// sibling orders carry no stored parent link (the sibling key is an
+// HMAC idempotency digest, see aggregate-pay.mjs), so
+// siblingGroupId/isSiblingRetry are null (unknown, not false). That
+// does not double-count revenue: unpaid originals/siblings are not
+// credited and contribute 0; each credited order is one captured
+// payment credited exactly once, and if a user somehow pays two
+// siblings both credit (money in = Coins out) and both legitimately
+// count.
 //
 // Balance口径: currentBalanceCoins is the account's current
 // spendable balance at query time — SUM(available_units) over all
@@ -41,19 +60,33 @@
 // spendableUnits. It is a present-time snapshot, not the balance
 // after that order.
 //
-// Export audit: there is no generic Admin audit table (giftcard
+// Snapshot consistency: rows, summary, balances and credited
+// aggregates are separate queries, not one read snapshot. A credit
+// landing mid-request can make summary vs items vs balance
+// momentarily inconsistent; consumers must not treat one response
+// as an atomic ledger snapshot.
+//
+// Export/list audit: there is no generic Admin audit table (giftcard
 // export audits into its own domain event table). This read-only
-// module writes nothing, so exports are NOT audited yet; that gap
-// is explicit in the PR/report, not silently implied.
+// module writes nothing, so neither list paging nor exports are
+// audited yet; that gap is explicit in the PR/report and awaits a
+// separate ruling, not silently implied covered.
 //
 // Performance: orders have only (account_id, created_at) index, so
-// the site-wide created_at scan + summary aggregate walk the
-// filtered range (bounded to 366 days; order volume is small).
-// Receipt lookup uses (payment_order_ref, accepted_at); the ledger
-// credit lookup by lot_ref has no index. Follow-up indexes
-// (created_at desc, payment_order_ref desc) on orders and
-// (lot_ref, operation) on ledger entries are proposed in the PR;
-// no schema change ships in this read-only change.
+// the site-wide created_at scan + summary aggregate each walk the
+// filtered range once (bounded to 366 days; order volume is small
+// — accepted for now, index follow-up below). Receipt lookup is a
+// per-row indexed probe ((payment_order_ref, accepted_at)). The
+// ledger credit aggregate has NO lot_ref index, so it must never
+// be a per-row correlated subquery (that was ~2 full ledger scans
+// per row: ~202 for a 101-row page, ~10002 for a 5001-row export);
+// instead creditedFor() runs one GROUP BY lot_ref aggregate per
+// 90-lot chunk (list <= 2 chunks, export <= 56), each chunk still
+// scanning the ledger table once until the index lands. Follow-up
+// indexes (created_at desc, payment_order_ref desc) on orders and
+// (lot_ref, operation) on ledger entries are proposed in the PR
+// with scheduling advice; no schema change ships in this read-only
+// change.
 
 import {
   all, bareError, decodeCursor, encodeCursor, fail, first, jsonResponse,
@@ -179,16 +212,11 @@ const ROW_SELECT = `
   SELECT o.payment_order_ref, o.account_id, o.status, o.payment_method,
          o.amount_minor, o.currency, o.currency_exponent,
          o.expected_paid_coin_units, o.provider_order_ref,
-         o.created_at, o.expires_at, a.owner_ref, a.metadata_json,
+         o.created_at, o.expires_at, o.wallet_lot_ref,
+         a.owner_ref, a.metadata_json,
          (SELECT MIN(r.accepted_at) FROM platform_payment_receipts r
            WHERE r.payment_order_ref = o.payment_order_ref
-             AND r.canonical_state = 'payment_succeeded') AS paid_at,
-         (SELECT MIN(e.occurred_at) FROM platform_coin_ledger_entries e
-           WHERE e.lot_ref = o.wallet_lot_ref
-             AND e.operation = 'credit') AS credited_at,
-         (SELECT SUM(e.amount_units) FROM platform_coin_ledger_entries e
-           WHERE e.lot_ref = o.wallet_lot_ref
-             AND e.operation = 'credit') AS credited_coins
+             AND r.canonical_state = 'payment_succeeded') AS paid_at
     FROM platform_payment_orders o
     LEFT JOIN platform_accounts a ON a.id = o.account_id`;
 
@@ -213,7 +241,7 @@ function amountCnyText(row) {
   return `${Math.floor(minor / 100)}.${String(minor % 100).padStart(2, "0")}`;
 }
 
-function projectRow(row, balanceByAccount) {
+function projectRow(row, balanceByAccount, creditedByLot) {
   if (!Number.isSafeInteger(row.amount_minor) || row.amount_minor < 1
       || !Number.isSafeInteger(row.expected_paid_coin_units)
       || row.expected_paid_coin_units < 1) {
@@ -228,8 +256,10 @@ function projectRow(row, balanceByAccount) {
       metadata = parsed;
     }
   } catch { metadata = {}; }
-  const creditedCoins = Number.isSafeInteger(row.credited_coins)
-    && row.credited_coins > 0 ? row.credited_coins : null;
+  const credited = row.wallet_lot_ref
+    ? creditedByLot.get(row.wallet_lot_ref) : undefined;
+  const creditedCoins = credited && Number.isSafeInteger(credited.coins)
+    && credited.coins > 0 ? credited.coins : null;
   return {
     orderId: row.payment_order_ref,
     accountId: row.account_id,
@@ -244,7 +274,7 @@ function projectRow(row, balanceByAccount) {
     status: row.status,
     createdAt,
     paidAt: isoOrNull(row.paid_at),
-    creditedAt: creditedCoins === null ? null : isoOrNull(row.credited_at),
+    creditedAt: creditedCoins === null ? null : isoOrNull(credited.at),
     currentBalanceCoins: balanceByAccount.get(row.account_id) ?? 0,
     providerOrderRef: typeof row.provider_order_ref === "string"
       && row.provider_order_ref ? row.provider_order_ref : null,
@@ -254,6 +284,30 @@ function projectRow(row, balanceByAccount) {
     isSiblingRetry: null,
     expiresAt: isoOrNull(row.expires_at),
   };
+}
+
+// Credited aggregate per wallet lot for one page/export, chunked
+// IN (...) GROUP BY lot_ref — one ledger scan per 90-lot chunk
+// instead of two correlated full scans per row (see header
+// Performance note; no lot_ref index exists yet).
+async function creditedFor(db, lotRefs) {
+  const credited = new Map();
+  const unique = [...new Set(lotRefs.filter(
+    (ref) => typeof ref === "string" && ref))];
+  for (let i = 0; i < unique.length; i += 90) {
+    const chunk = unique.slice(i, i + 90);
+    const rows = await all(db, `
+      SELECT e.lot_ref, MIN(e.occurred_at) AS credited_at,
+             SUM(e.amount_units) AS credited_coins
+        FROM platform_coin_ledger_entries e
+       WHERE e.operation = 'credit'
+         AND e.lot_ref IN (${chunk.map(() => "?").join(", ")})
+       GROUP BY e.lot_ref`, ...chunk);
+    for (const row of rows) {
+      credited.set(row.lot_ref, { at: row.credited_at, coins: row.credited_coins });
+    }
+  }
+  return credited;
 }
 
 // Current spendable balance per account (see header口径), chunked to
@@ -288,15 +342,18 @@ async function summaryFor(db, f) {
   const { sql, binds } = filterSql(f);
   const row = await first(db, `
     SELECT COUNT(*) AS total_count,
-      SUM(CASE WHEN o.status = 'credited' THEN 1 ELSE 0 END) AS credited_count,
+      SUM(CASE WHEN o.status = 'credited' AND o.currency = 'CNY'
+               THEN 1 ELSE 0 END) AS credited_count,
       COALESCE(SUM(CASE WHEN o.status = 'credited' AND o.currency = 'CNY'
                         THEN o.amount_minor ELSE 0 END), 0) AS credited_minor,
-      SUM(CASE WHEN o.status = 'credited' AND o.payment_method = 'wechat_pay'
+      SUM(CASE WHEN o.status = 'credited' AND o.currency = 'CNY'
+                    AND o.payment_method = 'wechat_pay'
                THEN 1 ELSE 0 END) AS wechat_count,
       COALESCE(SUM(CASE WHEN o.status = 'credited' AND o.currency = 'CNY'
                           AND o.payment_method = 'wechat_pay'
                         THEN o.amount_minor ELSE 0 END), 0) AS wechat_minor,
-      SUM(CASE WHEN o.status = 'credited' AND o.payment_method = 'alipay'
+      SUM(CASE WHEN o.status = 'credited' AND o.currency = 'CNY'
+                    AND o.payment_method = 'alipay'
                THEN 1 ELSE 0 END) AS alipay_count,
       COALESCE(SUM(CASE WHEN o.status = 'credited' AND o.currency = 'CNY'
                           AND o.payment_method = 'alipay'
@@ -345,7 +402,8 @@ const DEFINITIONS = Object.freeze({
   paidAtBasis: "earliest_payment_succeeded_receipt_accepted_at",
   creditedBasis: "coin_ledger_credit_entry_on_wallet_lot",
   balanceBasis: "current_spendable_available_units_bonus_expired_excluded_held_pending_excluded",
-  emailBasis: "masked_for_all_actors_raw_never_leaves_server",
+  emailBasis: "masked_for_all_actors_raw_never_in_response_q_oracle_same_as_user_monitor",
+  snapshotBasis: "separate_queries_not_single_snapshot",
 });
 
 async function listOrders(db, url, options) {
@@ -377,7 +435,8 @@ async function listOrders(db, url, options) {
   const hasMore = rows.length > f.limit;
   const page = hasMore ? rows.slice(0, f.limit) : rows;
   const balances = await balancesFor(db, page.map((r) => r.account_id), options);
-  const items = page.map((row) => projectRow(row, balances));
+  const credited = await creditedFor(db, page.map((r) => r.wallet_lot_ref));
+  const items = page.map((row) => projectRow(row, balances, credited));
   const lastRow = page[page.length - 1];
   const last = items[items.length - 1];
   return jsonResponse(200, {
@@ -404,17 +463,21 @@ async function listOrders(db, url, options) {
 function csvCell(value) {
   if (value === null || value === undefined) return "";
   let text = String(value);
-  // Spreadsheet formula-injection guard.
-  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+  // Spreadsheet formula-injection guard, including leading
+  // whitespace/tab before the formula sigil (some spreadsheet apps
+  // trim it and still evaluate the cell).
+  if (/^[\s]*[=+\-@]/.test(text) || /^[\t\r]/.test(text)) text = `'${text}`;
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
 async function exportOrders(db, url, options, actor) {
+  // Friction-level gate (see header): admin/super_admin only.
+  // Production actors always carry a normalized supportRole, so a
+  // missing/unknown role is not a real session shape — fail closed.
   const role = actor?.supportRole;
-  const scopes = Array.isArray(actor?.scopes) ? actor.scopes : [];
-  const allowed = role === "admin" || role === "super_admin"
-    || (role === undefined && scopes.includes("wallet.write"));
-  if (!allowed) return bareError(403, "recharge_export_forbidden");
+  if (role !== "admin" && role !== "super_admin") {
+    return bareError(403, "recharge_export_forbidden");
+  }
   const f = parseFilters(url, options, { paged: false });
   const { sql, binds } = filterSql(f);
   const rows = await all(db, `
@@ -427,7 +490,8 @@ async function exportOrders(db, url, options, actor) {
     return bareError(413, "export_too_large");
   }
   const balances = await balancesFor(db, rows.map((r) => r.account_id), options);
-  const items = rows.map((row) => projectRow(row, balances));
+  const credited = await creditedFor(db, rows.map((r) => r.wallet_lot_ref));
+  const items = rows.map((row) => projectRow(row, balances, credited));
   const header = [
     "order_id", "account_id", "email_masked", "amount_cny", "amount_minor",
     "currency", "expected_coins", "credited_coins", "payment_method",

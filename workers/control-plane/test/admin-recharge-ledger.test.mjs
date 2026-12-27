@@ -4,6 +4,17 @@
 // (sessionValidator) through handleAdminBackend, so dispatch +
 // actor plumbing are covered, not just the module. Read-only: no
 // writes, no deployment, no real payment.
+//
+// Harness note (2026-12-27 CI hang): dispose is registered with
+// t.after IMMEDIATELY after Miniflare creation (admin-subscription-
+// links pattern), before any await that can throw — a setup failure
+// after Miniflare starts otherwise leaves workerd alive and the
+// test process never exits (CI burned the full 20m job timeout).
+// Bulk seeds are chunked INSERTs: one 5001-row VALUES statement
+// exceeds D1's statement length limit (SQLITE_TOOBIG), which was
+// the throw that exposed the missing dispose. Per-test timeouts
+// (crypto-service-binding precedent) bound any future hang to a
+// named failure instead of a job timeout.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Miniflare } from "miniflare";
@@ -96,12 +107,13 @@ const SEED = [
      ('entry-3','wallet-a','lot-a-paid','held_to_consumed',5,'2026-12-22T00:00:00.000Z')`,
 ];
 
-async function setup(extraSeed = []) {
+async function setup(t, extraSeed = []) {
   const mf = new Miniflare({
     modules: true,
-    script: "export default { fetch() { return new Response('ok'); } }",
+    script: "export default { fetch() { return new Response('ok'); } };",
     d1Databases: ["CONTROL_DB"],
   });
+  t.after(() => mf.dispose());
   const db = await mf.getD1Database("CONTROL_DB");
   await db.batch([...DDL, ...SEED, ...extraSeed].map((s) => db.prepare(s)));
   const env = { CONTROL_DB: db };
@@ -116,7 +128,23 @@ async function setup(extraSeed = []) {
     try { body = JSON.parse(text); } catch { /* CSV */ }
     return { status: response.status, headers: response.headers, body, text };
   };
-  return { mf, db, call };
+  return { db, call };
+}
+
+// Chunked bulk pending orders (100 rows/statement, well under D1's
+// statement length limit).
+function bulkPending(count, prefix = "bulk") {
+  const statements = [];
+  for (let start = 0; start < count; start += 100) {
+    const rows = [];
+    for (let i = start; i < Math.min(start + 100, count); i += 1) {
+      rows.push(`('${prefix}-${i}','acct-b',10,1000,'CNY',2,'alipay','pending',
+        NULL,NULL,NULL,NULL,'2026-12-15T01:00:00.000Z',
+        '2026-12-15T00:00:00.000Z','2026-12-15T00:00:00.000Z')`);
+    }
+    statements.push(`INSERT INTO platform_payment_orders VALUES ${rows.join(",")}`);
+  }
+  return statements;
 }
 
 const ADMIN = {
@@ -128,9 +156,8 @@ const SUPPORT = { ...ADMIN, subject: "support-1", scopes: [], supportRole: "supp
 const RANGE = "from=2026-12-01T00:00:00.000Z&to=2027-01-01T00:00:00.000Z";
 const LIST = `/api/admin/recharge-ledger/orders?${RANGE}`;
 
-test("list: rows, time口径, masked email, balance口径, sibling nulls", async (t) => {
-  const { mf, call } = await setup();
-  t.after(() => mf.dispose());
+test("list: rows, time口径, masked email, balance口径, sibling nulls", { timeout: 60_000 }, async (t) => {
+  const { call } = await setup(t);
   const res = await call(LIST, ADMIN);
   assert.equal(res.status, 200);
   assert.equal(res.body.schemaVersion, "admin-recharge-ledger/v1");
@@ -163,9 +190,8 @@ test("list: rows, time口径, masked email, balance口径, sibling nulls", async
   assert.ok(!JSON.stringify(res.body).includes("alice@example.com"));
 });
 
-test("summary: credited-only revenue, sibling not double-counted, channels, buckets", async (t) => {
-  const { mf, call } = await setup();
-  t.after(() => mf.dispose());
+test("summary: credited-only revenue, sibling not double-counted, channels, buckets", { timeout: 60_000 }, async (t) => {
+  const { call } = await setup(t);
   const res = await call(LIST, ADMIN);
   const s = res.body.summary;
   assert.equal(s.totalCount, 6);
@@ -186,9 +212,8 @@ test("summary: credited-only revenue, sibling not double-counted, channels, buck
   assert.equal(s.reconciliationRequiredCount, 1);
 });
 
-test("filters: status list, method, q by email/order/account, amount range, date range", async (t) => {
-  const { mf, call } = await setup();
-  t.after(() => mf.dispose());
+test("filters: status list, method, q by email/order/account, amount range, date range", { timeout: 60_000 }, async (t) => {
+  const { call } = await setup(t);
   const byStatus = await call(`${LIST}&status=credited,pending`, ADMIN);
   assert.deepEqual(byStatus.body.items.map((i) => i.orderId),
     ["ord-pending", "ord-wechat-ok", "ord-sibling"]);
@@ -226,9 +251,8 @@ test("filters: status list, method, q by email/order/account, amount range, date
   }
 });
 
-test("pagination: cursor walks all rows once, no 100-row error", async (t) => {
-  const { mf, call } = await setup();
-  t.after(() => mf.dispose());
+test("pagination: cursor walks all rows once, no 100-row error", { timeout: 60_000 }, async (t) => {
+  const { call } = await setup(t);
   const seen = [];
   let cursor = null;
   for (let page = 0; page < 5; page += 1) {
@@ -248,9 +272,8 @@ test("pagination: cursor walks all rows once, no 100-row error", async (t) => {
   ]);
 });
 
-test("permissions: support_agent reads masked list, export forbidden; admin exports CSV", async (t) => {
-  const { mf, call } = await setup();
-  t.after(() => mf.dispose());
+test("permissions: support_agent reads masked list, export forbidden; admin exports CSV", { timeout: 60_000 }, async (t) => {
+  const { call } = await setup(t);
   const list = await call(LIST, SUPPORT);
   assert.equal(list.status, 200);
   assert.equal(
@@ -278,17 +301,8 @@ test("permissions: support_agent reads masked list, export forbidden; admin expo
   assert.equal(unknown.status, 404);
 });
 
-test("export cap: >5000 rows is 413 export_too_large, narrowed filter succeeds", async (t) => {
-  const bulk = [];
-  for (let i = 0; i < 5001; i += 1) {
-    bulk.push(`('bulk-${i}','acct-b',10,1000,'CNY',2,'alipay','pending',
-      NULL,NULL,NULL,NULL,'2026-12-15T01:00:00.000Z',
-      '2026-12-15T00:00:00.000Z','2026-12-15T00:00:00.000Z')`);
-  }
-  const { mf, call } = await setup([
-    `INSERT INTO platform_payment_orders VALUES ${bulk.join(",")}`,
-  ]);
-  t.after(() => mf.dispose());
+test("export cap: >5000 rows is 413 export_too_large, narrowed filter succeeds", { timeout: 120_000 }, async (t) => {
+  const { call } = await setup(t, bulkPending(5001));
   const tooBig = await call(
     `/api/admin/recharge-ledger/orders/export.csv?${RANGE}`, ADMIN,
   );
@@ -305,4 +319,92 @@ test("export cap: >5000 rows is 413 export_too_large, narrowed filter succeeds",
   assert.equal(list.body.items.length, 5);
   assert.ok(list.body.nextCursor);
   assert.equal(list.body.summary.totalCount, 5007);
+});
+
+test("export boundary: exactly 5000 rows succeeds; cursor/limit on export is 400", { timeout: 120_000 }, async (t) => {
+  // 4999 bulk pending + the seeded ord-pending = exactly 5000.
+  const { call } = await setup(t, bulkPending(4999));
+  const csv = await call(
+    `/api/admin/recharge-ledger/orders/export.csv?${RANGE}&status=pending`,
+    ADMIN,
+  );
+  assert.equal(csv.status, 200);
+  const lines = csv.text.replace(/^\uFEFF/, "").trim().split("\r\n");
+  assert.equal(lines.length, 5001);
+  for (const bad of ["cursor=abc", "limit=10"]) {
+    const res = await call(
+      `/api/admin/recharge-ledger/orders/export.csv?${RANGE}&${bad}`, ADMIN,
+    );
+    assert.equal(res.status, 400, bad);
+    assert.equal(res.body.error, "invalid_query", bad);
+  }
+});
+
+test("pagination: identical created_at ties break by orderId, no dup or miss", { timeout: 60_000 }, async (t) => {
+  const tie = (ref) => `('${ref}','acct-b',10,1000,'CNY',2,'alipay','pending',
+    NULL,NULL,NULL,NULL,'2026-12-22T01:00:00.000Z',
+    '2026-12-22T00:00:00.000Z','2026-12-22T00:00:00.000Z')`;
+  const { call } = await setup(t, [
+    `INSERT INTO platform_payment_orders VALUES
+       ${tie("ord-tie-a")}, ${tie("ord-tie-c")}, ${tie("ord-tie-b")}`,
+  ]);
+  const seen = [];
+  let cursor = null;
+  for (let page = 0; page < 5; page += 1) {
+    const res = await call(
+      `${LIST}&q=ord-tie&limit=2${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+      ADMIN,
+    );
+    assert.equal(res.status, 200);
+    seen.push(...res.body.items.map((i) => i.orderId));
+    cursor = res.body.nextCursor;
+    if (!cursor) break;
+  }
+  assert.equal(cursor, null);
+  assert.deepEqual(seen, ["ord-tie-c", "ord-tie-b", "ord-tie-a"]);
+});
+
+test("csv: malicious providerOrderRef formula cells are neutralized, incl. leading space", { timeout: 60_000 }, async (t) => {
+  const evil = (ref, provider) => `('${ref}','acct-b',10,1000,'CNY',2,'alipay','pending',
+    NULL,NULL,NULL,'${provider}','2026-12-23T01:00:00.000Z',
+    '2026-12-23T00:00:00.000Z','2026-12-23T00:00:00.000Z')`;
+  const { call } = await setup(t, [
+    `INSERT INTO platform_payment_orders VALUES
+       ${evil("ord-evil-1", " =2+5+cmd")},
+       ${evil("ord-evil-2", "=HYPERLINK(1)")},
+       ${evil("ord-evil-3", "  +2+5")},
+       ${evil("ord-evil-4", "\t@SUM(A1:A9)")}`,
+  ]);
+  const csv = await call(
+    `/api/admin/recharge-ledger/orders/export.csv?${RANGE}&q=ord-evil`, ADMIN,
+  );
+  assert.equal(csv.status, 200);
+  // Every formula cell is apostrophe-prefixed, never bare.
+  assert.ok(csv.text.includes(",' =2+5+cmd"), csv.text);
+  assert.ok(csv.text.includes(",'=HYPERLINK(1)"), csv.text);
+  assert.ok(csv.text.includes(",'  +2+5"), csv.text);
+  assert.ok(csv.text.includes(",'\t@SUM(A1:A9)"), csv.text);
+  assert.ok(!csv.text.includes(", =2+5"), csv.text);
+});
+
+test("summary: non-CNY credited order excluded from revenue count and amount alike", { timeout: 60_000 }, async (t) => {
+  const { call } = await setup(t, [
+    `INSERT INTO platform_payment_orders VALUES
+       ('ord-usd','acct-b',50,5000,'USD',2,'alipay','credited',
+        'rcpt-usd','op-usd','lot-b-usd','xsd-usd','2026-12-21T10:30:00.000Z',
+        '2026-12-21T10:00:00.000Z','2026-12-21T10:02:00.000Z')`,
+    `INSERT INTO platform_coin_ledger_entries VALUES
+       ('entry-usd','wallet-b','lot-b-usd','credit',50,'2026-12-21T10:01:35.000Z')`,
+  ]);
+  const res = await call(LIST, ADMIN);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.summary.totalCount, 7);
+  // CNY口径一致: count and amount both ignore the USD credited row.
+  assert.equal(res.body.summary.creditedCount, 2);
+  assert.equal(res.body.summary.creditedAmountCny, "80.00");
+  assert.equal(res.body.summary.byPaymentMethod.alipay.creditedCount, 1);
+  const usd = res.body.items.find((i) => i.orderId === "ord-usd");
+  assert.equal(usd.amountCny, null);
+  assert.equal(usd.currency, "USD");
+  assert.equal(usd.creditedCoins, 50);
 });
