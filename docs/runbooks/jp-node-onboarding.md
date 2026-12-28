@@ -1,5 +1,15 @@
 # JP 子节点（node-vultr-jp-01）接入 Runbook
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: jp_node_onboarding
+  superseded_by: null
+  last_verified_at: 2026-12-28
+  production_authority: false
+```
+
 Risk: A（节点/生产/凭据边界）。本 PR 只入仓代码+脚本+物料，
 **不合并、不部署、不写生产 D1、不改 secret/DNS、不往 JP 机注入生产凭据**。
 每一步生产动作都须 Yi 单独点头；本文件是届时照单执行的清单。
