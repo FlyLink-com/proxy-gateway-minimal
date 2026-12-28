@@ -41,7 +41,9 @@ import {
 } from "../../../shared/domain/subscription/subscription-expiry-notice.mjs";
 import { createPortalTotpSecretProtector } from "../../../shared/domain/security/portal-totp-verifier.mjs";
 import {
+  bilingualThirdPartyName,
   decorateThirdPartyServers,
+  FLINK_AD_SERVERS,
   THIRD_PARTY_NAME_INDEX,
   THIRD_PARTY_NAME_RESERVATIONS,
   thirdPartyDisplayNameBase,
@@ -186,19 +188,37 @@ async function tenantMaterials(env, tenant) {
   return materials;
 }
 
+// Own-node display naming unified with third-party (Yi 2026-12-28):
+// flag + Chinese + English + continuous number, e.g. 🇯🇵 日本 Japan 01.
+// Display only; server.name/id (supply + material keys) are untouched.
+function nameOwnServers(servers) {
+  const counters = new Map();
+  return servers.map((server) => {
+    const country = String(server.countryCode || server.region || "")
+      .trim().toUpperCase();
+    const label = bilingualThirdPartyName(
+      country, (counters.get(country) || 0) + 1);
+    if (!label || server.subscriptionDisplayName) return server;
+    counters.set(country, (counters.get(country) || 0) + 1);
+    return { ...server, subscriptionDisplayName: label };
+  });
+}
+
 async function scopedProxyConfig(env, proxyConfig, tenant) {
   const registry = createNodeRegistry({ proxyConfig });
   const scoped = registry.cloneProxyConfigForSubscriptionOutput(tenant.node_id);
   const servers = (scoped.servers || []).filter(serverRenderable);
-  if (!servers.some(requiresTenantMaterial)) return { ...scoped, servers };
+  if (!servers.some(requiresTenantMaterial)) {
+    return { ...scoped, servers: nameOwnServers(servers) };
+  }
   const materials = await tenantMaterials(env, tenant);
   return {
     ...scoped,
-    servers: servers.flatMap((server) => {
+    servers: nameOwnServers(servers.flatMap((server) => {
       if (!requiresTenantMaterial(server)) return [server];
       const material = materials.get(server.name) || materials.get(server.id);
       return material ? [applyMaterial(server, material)] : [];
-    }),
+    })),
   };
 }
 
@@ -356,9 +376,9 @@ async function applyThirdPartyServers(env, tenant, status, scoped, pendingActiva
     try { selected = new Set(JSON.parse(route.node_ids_json)); } catch { return null; }
     const active = nodes.filter((node) => selected.has(node.id));
     if (!active.length || active.length !== selected.size) return null;
-    return { ...scoped, servers: decorateThirdPartyServers(active) };
+    return { ...scoped, servers: [...FLINK_AD_SERVERS, ...decorateThirdPartyServers(active)] };
   }
-  return { ...scoped, servers: [...scoped.servers, ...decorateThirdPartyServers(nodes, scoped.servers)] };
+  return { ...scoped, servers: [...scoped.servers, ...FLINK_AD_SERVERS, ...decorateThirdPartyServers(nodes, scoped.servers)] };
 }
 
 // Mirror BWH subscriptionTrafficUsage binding selection: the issued

@@ -717,6 +717,8 @@ export function generateClashProviderSubscription(proxyConfig, options = {}) {
   lines.push(
     "  - name: GLOBAL",
     "    type: select",
+    "    icon: https://flinkvpn.com/apple-touch-icon.png?v=4",
+
     "    proxies:",
     "      - AUTO",
     "      - WEAK-NETWORK",
@@ -751,6 +753,8 @@ function pushInlineGlobalGroup(lines, servers, clientGroups = []) {
   lines.push(
     "  - name: GLOBAL",
     "    type: select",
+    "    icon: https://flinkvpn.com/apple-touch-icon.png?v=4",
+
     "    proxies:"
   );
   pushGlobalSelectProxies(lines, servers, ownServers, countryGroups, { inline: true, clientGroups });
@@ -820,6 +824,8 @@ export function generateMihomoProviderTemplate(proxyConfig, options = {}) {
   lines.push(
     "  - name: GLOBAL",
     "    type: select",
+    "    icon: https://flinkvpn.com/apple-touch-icon.png?v=4",
+
     "    proxies:",
     "      - AUTO",
     "      - WEAK-NETWORK",
@@ -859,6 +865,8 @@ export function generateClashSubscription(proxyConfig, options = {}) {
   lines.push(
     "  - name: GLOBAL",
     "    type: select",
+    "    icon: https://flinkvpn.com/apple-touch-icon.png?v=4",
+
     "    proxies:"
   );
   pushGlobalSelectProxies(lines, servers, ownServers, countryGroups, { clientGroups });
