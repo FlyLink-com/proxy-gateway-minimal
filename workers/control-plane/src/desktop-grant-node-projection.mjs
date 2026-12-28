@@ -13,12 +13,21 @@
 //                    when it leaves subscription rendering (an
 //                    undecryptable should-render channel fails the
 //                    projection as GRANT_CONFIG_UNAVAILABLE, the
-//                    render 503 grading). Subscription-eligible
-//                    set from the node registry; per-order servers
-//                    get the account's
-//                    own edge credential material decrypted from D1
-//                    (subscription_credential_materials), exactly
-//                    like subscription rendering.
+//                    render 503 grading). The entitled set is scoped
+//                    per active issued binding exactly like rendering
+//                    scopes a tenant: cloneProxyConfigForSubscription
+//                    Output(binding node_id) selects that binding's
+//                    node set (default pool / bundle / single node)
+//                    before display numbering, so a label resolves to
+//                    the same server the subscription showed --
+//                    numbering the whole default pool instead would
+//                    mis-map labels for bindings outside the pool's
+//                    first node and exclude non-pool nodes entirely.
+//                    Per-order servers get the account's own edge
+//                    credential material decrypted from D1
+//                    (subscription_credential_materials) and are
+//                    dropped before numbering when material is
+//                    missing, exactly like subscription rendering.
 //   third-party      D1 protected blobs for the entitlement's
 //                    distribution tier, honouring the stored
 //                    distribution route (owned-only / routed
@@ -48,15 +57,19 @@ const enc = new TextEncoder();
 const NOT_ENTITLED = { code: "NODE_NOT_ENTITLED", status: 403 };
 const UNAVAILABLE = { code: "GRANT_CONFIG_UNAVAILABLE", status: 503 };
 
-async function hasIssuedBinding(db, accountId, entitlementId) {
-  const row = await db.prepare(
-    `SELECT l.id FROM platform_issued_subscription_links l
+// Distinct bound node ids over the account's active issued
+// bindings for this entitlement. Each one scopes an owned set the
+// same way subscription rendering scopes a tenant by node_id; an
+// empty list means no issued binding at all (NODE_NOT_ENTITLED).
+async function issuedBindingNodeIds(db, accountId, entitlementId) {
+  const { results } = await db.prepare(
+    `SELECT DISTINCT r.node_id AS node_id
+       FROM platform_issued_subscription_links l
        JOIN platform_issuance_requests r ON r.id = l.request_id
       WHERE l.status = 'active' AND r.status = 'issued'
-        AND r.account_id = ? AND r.entitlement_id = ?
-      LIMIT 1`,
-  ).bind(accountId, entitlementId).first();
-  return Boolean(row);
+        AND r.account_id = ? AND r.entitlement_id = ?`,
+  ).bind(accountId, entitlementId).all();
+  return (results || []).map((row) => String(row.node_id ?? "").trim());
 }
 
 async function accountMaterials(env, accountId, entitlementId) {
@@ -469,11 +482,11 @@ export async function resolveEntitledNodeProjection(
   env, { accountId, entitlement, nodeId, mode, resolveHostname },
 ) {
   const db = env.CONTROL_DB;
-  let bound;
+  let boundNodeIds;
   try {
-    bound = await hasIssuedBinding(db, accountId, entitlement.id);
+    boundNodeIds = await issuedBindingNodeIds(db, accountId, entitlement.id);
   } catch { return UNAVAILABLE; }
-  if (!bound) return NOT_ENTITLED;
+  if (!boundNodeIds.length) return NOT_ENTITLED;
 
   const planId = resolveThirdPartyPlanIdFromBinding(
     { plan: entitlement.plan, trafficLimitBytes: entitlement.traffic_limit_bytes },
@@ -503,24 +516,56 @@ export async function resolveEntitledNodeProjection(
       const registry = createNodeRegistry({
         proxyConfig: { ...(proxyConfig ?? {}), servers: resolved.servers },
       });
-      // Number owned nodes over the same default-pool set/order as
-      // subscription rendering, so a display label resolves to the
-      // same node in both paths.
-      const defaultServers = registry.defaultSubscriptionServers()
-        .filter(serverRenderable);
-      ownedServers = nameOwnServers(defaultServers.length
-        ? defaultServers
-        : registry.subscriptionEligibleServers().filter(serverRenderable));
-      const server = ownedServers.find((s, i) => nodeMatches(s, nodeId, i));
-      if (server) {
-        let effective = server;
-        if (requiresTenantMaterial(server)) {
-          const materials = await accountMaterials(env, accountId, entitlement.id);
-          const material = materials.get(server.name) || materials.get(server.id);
-          if (!material) return UNAVAILABLE;
-          effective = applyMaterial(server, material);
+      // Scope and number owned nodes per binding, mirroring
+      // subscription rendering (scopedProxyConfig): the binding's
+      // node_id selects the tenant node set via
+      // cloneProxyConfigForSubscriptionOutput (default pool for
+      // the pool's first node, its bundle, or the single node),
+      // unrenderable servers drop, per-order servers without
+      // material drop before numbering and the rest get material
+      // applied, then nameOwnServers numbers that exact set. A
+      // binding whose node is no longer in the resolved set
+      // contributes an empty set, exactly as its subscription
+      // would render no owned nodes. Identical label variants of
+      // the same server across bindings dedupe; the same server
+      // under different labels (different binding scopes) keeps
+      // each variant so either rendered label resolves.
+      let materials = null;
+      const seenVariants = new Set();
+      for (const boundNodeId of new Set(boundNodeIds.filter(Boolean))) {
+        const scoped = registry.cloneProxyConfigForSubscriptionOutput(boundNodeId);
+        const renderable = (scoped.servers || []).filter(serverRenderable);
+        let candidates = renderable;
+        if (renderable.some(requiresTenantMaterial)) {
+          materials ??= await accountMaterials(env, accountId, entitlement.id);
+          candidates = renderable.flatMap((server) => {
+            if (!requiresTenantMaterial(server)) return [server];
+            const material = materials.get(server.name) || materials.get(server.id);
+            return material ? [applyMaterial(server, material)] : [];
+          });
         }
-        const projection = await projectionBytesForServer(effective, mode, { resolveHostname });
+        for (const server of nameOwnServers(candidates)) {
+          const variant = [server.name, server.id ?? "", displayNameOf(server)]
+            .join("\u0000");
+          if (seenVariants.has(variant)) continue;
+          seenVariants.add(variant);
+          ownedServers.push(server);
+        }
+      }
+      const matches = ownedServers.filter((s, i) => nodeMatches(s, nodeId, i));
+      if (matches.length) {
+        // The same requested label/id mapping to different
+        // servers under different binding scopes is ambiguous:
+        // fail closed instead of issuing whichever came first.
+        // The same server reached via several bindings is one.
+        const distinct = new Map(matches.map((server) => [
+          [server.name, server.id ?? "", server.host ?? server.server ?? "",
+            server.port ?? ""].join("\u0000"),
+          server,
+        ]));
+        if (distinct.size > 1) return UNAVAILABLE;
+        const [server] = distinct.values();
+        const projection = await projectionBytesForServer(server, mode, { resolveHostname });
         return projection ? { projection } : UNAVAILABLE;
       }
     }
@@ -539,7 +584,11 @@ export async function resolveEntitledNodeProjection(
       nodes = nodes.filter((n) => selected.has(n.id));
     }
     // Decorate exactly like subscription rendering so the
-    // "[3P] HK 1 | Hong Kong 03" label the client sends matches.
+    // "[3P] HK 1 | Hong Kong 03" label the client sends matches:
+    // the existing-owned argument is the tenant-scoped named set
+    // above (its labels reserve names and offset third-party
+    // numbering), and [] on the third-party-only route, where
+    // rendering composes no owned servers either.
     const decorated = decorateThirdPartyServers(
       nodes, route?.mode === "third-party" ? [] : ownedServers);
     const server = decorated.find((s, i) => nodeMatches(s, nodeId, i));
