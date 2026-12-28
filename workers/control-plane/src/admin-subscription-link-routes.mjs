@@ -36,6 +36,11 @@ import {
 } from "./giftcard-capabilities.mjs";
 import { resolveMeteringBinding } from
   "./commerce/subscription-metering-isolated.mjs";
+import {
+  activationDeadlineFor, LONG_TERM_VALID_UNTIL, validUntilForDuration,
+} from "./subscription-activation.mjs";
+import { parseSupplySelection, supplyFromRow } from
+  "./subscription-supply.mjs";
 
 const ROOT = "/api/admin/subscription-links";
 const DAY_MS = 86_400_000;
@@ -106,7 +111,7 @@ async function requireIssuanceWriteAuth(env, options, actor) {
 
 async function runBatch(fenced, statements) {
   try {
-    await fenced.batch(statements);
+    return await fenced.batch(statements);
   } catch (error) {
     const denied = classifyAuthorityBatchFailure(error);
     if (denied) fail(409, denied.code);
@@ -267,15 +272,49 @@ function projectLink(row, nowMs, usage) {
     || row.entitlement_status !== "active"
     || (row.tenant_status !== null && row.tenant_status !== "active")
     || (row.artifact_status !== null && row.artifact_status !== "active");
+  // First-pull activation (opt-in): a pending row inside its 90-day
+  // window is 未激活, distinct from pending (queued plan not yet
+  // effective). Past the deadline (or voided) it reads expired even
+  // if the placeholder window still looks future. The placeholder
+  // expiry never decides while unactivated.
+  const activation = row.activation_state ? {
+    state: row.activation_state,
+    durationDays: row.activation_duration_days ?? null,
+    generatedAt: row.activation_generated_at,
+    activationDeadlineAt: row.activation_deadline_at,
+    activatedAt: row.activation_activated_at ?? null,
+  } : null;
+  const unactivated = activation?.state === "pending"
+    && Date.parse(activation.activationDeadlineAt) > nowMs;
+  const activationVoid = activation !== null
+    && (activation.state === "voided"
+      || (activation.state === "pending" && !unactivated));
   // Quota exhaustion is a supply state, not "active": current-cycle
   // usage at/over the limit means rendering refuses and material
   // sync omits the credential, so Admin must not show 有效.
   const quotaExhausted = Number(row.traffic_limit_bytes) > 0
     && (usage?.cycleBytes ?? 0) >= Number(row.traffic_limit_bytes);
   const status = disabled ? "disabled"
-    : expiresMs <= nowMs ? "expired"
+    : unactivated ? "unactivated"
+    : activationVoid || expiresMs <= nowMs ? "expired"
     : validFromMs > nowMs ? "pending"
     : quotaExhausted ? "quota_exhausted" : "active";
+  const longTerm = expiresAt === LONG_TERM_VALID_UNTIL;
+  // Chosen duration for the drawer slider: the activation duration
+  // while pending/activated, else the stored window length. Null
+  // means long-term (or unknown for non-admin vehicles).
+  const durationDays = activation
+    ? activation.durationDays
+    : longTerm ? null
+    : Number.isFinite(validFromMs) && Number.isFinite(expiresMs)
+        && expiresMs > validFromMs
+      ? Math.round((expiresMs - validFromMs) / DAY_MS) : null;
+  // traffic_limit_bytes 0 on an admin-generated link is the explicit
+  // 不限量 choice (minting previously required >= 1 GB, so no stock
+  // link reads unlimited by accident); other sources keep 0 =
+  // 额度未设置.
+  const trafficUnlimited = row.purpose === "admin_generated_link"
+    && Number(row.traffic_limit_bytes) === 0;
   return {
     id: row.link_id,
     label: row.display_name ?? row.account_id,
@@ -290,13 +329,21 @@ function projectLink(row, nowMs, usage) {
     nodeId: row.node_id ?? "",
     status,
     manageable: row.purpose === "admin_generated_link",
+    activation,
+    // Null = no stored selection = all owned + all third-party.
+    supply: supplyFromRow(row),
+    durationDays,
+    longTerm,
+    trafficUnlimited,
     trafficLimitBytes: Number(row.traffic_limit_bytes) || 0,
     trafficUsedBytes: usage?.cycleBytes ?? 0,
     trafficLifetimeUsedBytes: usage?.lifetimeBytes ?? 0,
     trafficLifetimeLimitBytes: usage?.lifetimeLimitBytes ?? 0,
     usageCadence: usage?.cadence ?? null,
-    usageCycleStartedAt: usage?.cycleStartedAt ?? null,
-    usageCycleEndedAt: usage?.cycleEndedAt ?? null,
+    // While unactivated the usage cycle has not started; the
+    // placeholder window must not read as a running cycle.
+    usageCycleStartedAt: unactivated ? null : usage?.cycleStartedAt ?? null,
+    usageCycleEndedAt: unactivated ? null : usage?.cycleEndedAt ?? null,
     usageCollected: usage?.collected ?? false,
     usageLastCollectedAt: usage?.lastCollectedAt ?? null,
     usageCycleUnknown: usage?.cycleUnknown ?? false,
@@ -331,11 +378,22 @@ const LINK_SELECT = `
            ORDER BY a.created_at DESC, a.id DESC LIMIT 1) AS artifact_status,
          (SELECT a.refresh_count FROM subscription_artifacts a
            WHERE a.tenant_id = t.id
-           ORDER BY a.created_at DESC, a.id DESC LIMIT 1) AS refresh_count
+           ORDER BY a.created_at DESC, a.id DESC LIMIT 1) AS refresh_count,
+         act.state AS activation_state,
+         act.duration_days AS activation_duration_days,
+         act.generated_at AS activation_generated_at,
+         act.activation_deadline_at AS activation_deadline_at,
+         act.activated_at AS activation_activated_at,
+         sup.own_mode AS supply_own_mode,
+         sup.own_ids_json AS supply_own_ids_json,
+         sup.third_party_mode AS supply_third_party_mode,
+         sup.third_party_ids_json AS supply_third_party_ids_json
     FROM platform_issued_subscription_links l
     JOIN platform_issuance_requests q ON q.id = l.request_id
     JOIN platform_entitlements e ON e.id = q.entitlement_id
     LEFT JOIN subscription_tenants t ON t.id = l.tenant_ref
+    LEFT JOIN platform_subscription_activations act ON act.link_id = l.id
+    LEFT JOIN platform_subscription_supply sup ON sup.link_id = l.id
     LEFT JOIN platform_accounts ca ON ca.id = q.requested_by_ref
     LEFT JOIN platform_accounts aa ON aa.id = q.account_id`;
 
@@ -394,6 +452,54 @@ async function systemUsageSummary(db, nowMs) {
   };
 }
 
+// Supply catalog for the create/edit drawers: owned channels from
+// the registered edge nodes, third-party nodes from the enabled
+// distribution sources. Labels stay technical here; the Admin UI
+// renders plain-language names with the technical id as a note.
+async function supplyCatalog(db, nodes) {
+  const ownById = new Map();
+  for (const node of nodes) {
+    for (const channel of parseChannelRefs(node.channel_refs_json)) {
+      if (!ownById.has(channel)) {
+        ownById.set(channel, { id: channel, region: node.region_ref });
+      }
+    }
+  }
+  let thirdParty = [];
+  try {
+    const rows = await all(db,
+      `SELECT n.id, n.display_name, n.country_code, n.region, n.protocol
+         FROM platform_third_party_nodes n
+         JOIN platform_third_party_sources s ON s.id = n.source_id
+        WHERE s.enabled = 1 AND n.active = 1
+        ORDER BY n.country_code ASC, n.display_name ASC, n.id ASC
+        LIMIT 500`);
+    thirdParty = rows.map((row) => ({
+      id: row.id, label: row.display_name,
+      countryCode: row.country_code, region: row.region,
+      protocol: row.protocol,
+    }));
+  } catch { thirdParty = []; }
+  return { own: [...ownById.values()], thirdParty };
+}
+
+// Validate a parsed selection against the live catalog: chosen ids
+// must exist, and the selection must admit at least one real node
+// (all/none/list resolved against catalog sizes). Returns true
+// when admissible.
+function supplyAdmitsNode(supply, catalog) {
+  const ownIds = new Set(catalog.own.map((node) => node.id));
+  const thirdIds = new Set(catalog.thirdParty.map((node) => node.id));
+  if (supply.own.ids.some((id) => !ownIds.has(id))
+      || supply.thirdParty.ids.some((id) => !thirdIds.has(id))) {
+    return false;
+  }
+  const admitted = (category, size) => category.mode === "all" ? size
+    : category.mode === "list" ? category.ids.length : 0;
+  return admitted(supply.own, catalog.own.length)
+    + admitted(supply.thirdParty, catalog.thirdParty.length) > 0;
+}
+
 async function listLinks(request, env, options, accountId = null) {
   const db = env.CONTROL_DB;
   const nodes = await activeNodes(db);
@@ -409,6 +515,7 @@ async function listLinks(request, env, options, accountId = null) {
   const summary = await systemUsageSummary(db, nowMs);
   return jsonResponse(200, {
     nodes: nodes.map((row) => ({ id: row.node_ref, region: row.region_ref })),
+    supplyCatalog: await supplyCatalog(db, nodes),
     items: rows.map((row) => projectLink(row, nowMs, usage.get(row.entitlement_id))),
     summary,
   });
@@ -419,23 +526,60 @@ async function createLink(request, env, options, actor) {
   const gated = await writeGate(env);
   if (gated.response) return gated.response;
   const body = await readJsonBody(request);
-  if (!body || !exactKeys(body, ["label", "durationDays", "trafficGb", "nodeId"])
+  // durationDays null = 长期 (technical far-future sentinel);
+  // trafficGb null = 不限量 (traffic_limit_bytes 0, the existing
+  // unmetered口径). activateOnFirstPull is opt-in, default off:
+  // off keeps the historical mint-time start byte-identical.
+  // nodeId is optional (Yi 2026-12-28: the create drawer has no
+  // node picker; links follow the default issuance口径). Omitted =
+  // default node below; an explicit nodeId keeps the old behavior
+  // for API callers. Either way material is minted for every
+  // active node's channels, as before.
+  if (!body || !exactKeys(body,
+        ["label", "durationDays", "trafficGb"],
+        ["nodeId", "activateOnFirstPull", "supply"])
       || typeof body.label !== "string" || !LABEL.test(body.label.trim())
-      || !Number.isSafeInteger(body.durationDays)
-      || body.durationDays < 1 || body.durationDays > 3650
-      || !Number.isSafeInteger(body.trafficGb)
-      || body.trafficGb < 1 || body.trafficGb > 100_000
-      || typeof body.nodeId !== "string" || !NODE_ID.test(body.nodeId)) {
+      || !(body.durationDays === null
+        || (Number.isSafeInteger(body.durationDays)
+          && body.durationDays >= 1 && body.durationDays <= 3650))
+      || !(body.trafficGb === null
+        || (Number.isSafeInteger(body.trafficGb)
+          && body.trafficGb >= 1 && body.trafficGb <= 100_000))
+      || (body.activateOnFirstPull !== undefined
+        && typeof body.activateOnFirstPull !== "boolean")
+      || (body.nodeId !== undefined
+        && (typeof body.nodeId !== "string" || !NODE_ID.test(body.nodeId)))) {
     fail(400, "invalid_input");
   }
+  const activateOnFirstPull = body.activateOnFirstPull === true;
+  // Supply selection defaults to all owned + all third-party (the
+  // drawer default); an explicit selection must parse and admit at
+  // least one catalog node (all-unchecked is rejected).
+  const supply = body.supply === undefined
+    ? { own: { mode: "all", ids: [] }, thirdParty: { mode: "all", ids: [] } }
+    : parseSupplySelection(body.supply);
+  if (!supply) fail(400, "invalid_input");
   const db = env.CONTROL_DB;
   const nodes = await activeNodes(db);
-  const selected = nodes.find((row) => row.node_ref === body.nodeId);
+  // Default issuance口径: the Japan node (region JP, else a jp
+  // channel), matching default issuance of the Japan three
+  // protocols; fall back to the first active node.
+  const defaultNode = nodes.find((row) =>
+    String(row.region_ref || "").toUpperCase().includes("JP"))
+    ?? nodes.find((row) => parseChannelRefs(row.channel_refs_json)
+      .some((channel) => /(^|[-_])jp([-_]|$)/i.test(channel)))
+    ?? nodes[0];
+  const selected = body.nodeId === undefined
+    ? defaultNode
+    : nodes.find((row) => row.node_ref === body.nodeId);
   if (!selected) fail(400, "node_unavailable");
+  if (!supplyAdmitsNode(supply, await supplyCatalog(db, nodes))) {
+    fail(400, "invalid_input");
+  }
   const selectedChannels = parseChannelRefs(selected.channel_refs_json);
   const channels = [...new Set([
     ...selectedChannels,
-    ...nodes.filter((row) => row.node_ref !== body.nodeId)
+    ...nodes.filter((row) => row.node_ref !== selected.node_ref)
       .flatMap((row) => parseChannelRefs(row.channel_refs_json)),
   ])];
   // The registry node_ref (physical node, e.g. vultr-nrt-a) is not a
@@ -453,9 +597,10 @@ async function createLink(request, env, options, actor) {
   } catch { fail(503, "edge_material_unavailable"); }
 
   const at = nowIso(options);
-  const validUntil = new Date(
-    Date.parse(at) + body.durationDays * DAY_MS).toISOString();
-  const trafficLimitBytes = body.trafficGb * GIB;
+  // Placeholder window while unactivated; first pull shifts it.
+  const validUntil = validUntilForDuration(at, body.durationDays);
+  const trafficLimitBytes = body.trafficGb === null
+    ? 0 : body.trafficGb * GIB;
   const suffix = randomHex(16);
   const linkId = `admlink_${suffix}`;
   const entitlementId = `ent_admlink_${suffix}`;
@@ -542,7 +687,11 @@ async function createLink(request, env, options, actor) {
         'admin_generated_link', ?, ?, ?, ?, 'admin_generated_link', ?,
         ?, ?, ?, ?, NULL, NULL, ?, ?, ?, 0, ?)`,
   ).bind(requestId, accountId,
-    body.durationDays > 31 ? "yearly" : "monthly", body.durationDays,
+    // Portal duration_days is NOT NULL > 0; long-term stores the
+    // 3650-day cap as its vehicle value, the sentinel valid_until
+    // is the actual no-expiry truth.
+    body.durationDays === null || body.durationDays > 31
+      ? "yearly" : "monthly", body.durationDays ?? 3650,
     at, at, at, actorRef, validUntil, validUntil, entitlementId, linkId,
     tenantId, primary?.channel ?? null, primary?.ref ?? null,
     primary?.digest ?? null,
@@ -551,8 +700,28 @@ async function createLink(request, env, options, actor) {
     `INSERT INTO subscription_audit_events(id, action, tenant_id, actor, created_at, metadata_json)
      VALUES (?, 'admin_link_created', ?, ?, ?, ?)`,
   ).bind(`audit_${suffix}`, tenantId, actorRef, at,
-    JSON.stringify({ linkId, nodeId: body.nodeId, channelRef: renderNodeId,
-      durationDays: body.durationDays, trafficGb: body.trafficGb })));
+    JSON.stringify({ linkId, nodeId: selected.node_ref, channelRef: renderNodeId,
+      durationDays: body.durationDays, trafficGb: body.trafficGb,
+      activateOnFirstPull, supply })));
+  statements.push(s.prepare(
+    `INSERT INTO platform_subscription_supply
+       (link_id, tenant_id, own_mode, own_ids_json,
+        third_party_mode, third_party_ids_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(linkId, tenantId, supply.own.mode, JSON.stringify(supply.own.ids),
+    supply.thirdParty.mode, JSON.stringify(supply.thirdParty.ids), at, at));
+  const activationDeadlineAt = activateOnFirstPull
+    ? activationDeadlineFor(at) : null;
+  if (activateOnFirstPull) {
+    statements.push(s.prepare(
+      `INSERT INTO platform_subscription_activations
+         (link_id, tenant_id, entitlement_id, request_id, state,
+          duration_days, generated_at, activation_deadline_at,
+          activated_at, voided_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, NULL, NULL, ?, ?)`,
+    ).bind(linkId, tenantId, entitlementId, requestId, body.durationDays,
+      at, activationDeadlineAt, at, at));
+  }
 
   await runBatch(gated.fenced, statements);
   const actorRow = await first(db,
@@ -564,11 +733,22 @@ async function createLink(request, env, options, actor) {
       creator: actorRef,
       creatorEmail: accountEmail(actorRow?.metadata_json, actorRow?.owner_ref),
       accountId,
-      plan: ADMIN_LINK_PLAN, nodeId: renderNodeId, status: "active",
-      manageable: true, trafficLimitBytes, trafficUsedBytes: 0,
+      plan: ADMIN_LINK_PLAN, nodeId: renderNodeId,
+      status: activateOnFirstPull ? "unactivated" : "active",
+      manageable: true,
+      activation: activateOnFirstPull ? {
+        state: "pending", durationDays: body.durationDays,
+        generatedAt: at, activationDeadlineAt, activatedAt: null,
+      } : null,
+      supply,
+      durationDays: body.durationDays,
+      longTerm: body.durationDays === null,
+      trafficUnlimited: body.trafficGb === null,
+      trafficLimitBytes, trafficUsedBytes: 0,
       trafficLifetimeUsedBytes: 0, trafficLifetimeLimitBytes: trafficLimitBytes,
       usageCadence: "lifetime",
-      usageCycleStartedAt: at, usageCycleEndedAt: validUntil,
+      usageCycleStartedAt: activateOnFirstPull ? null : at,
+      usageCycleEndedAt: activateOnFirstPull ? null : validUntil,
       usageCollected: false, usageLastCollectedAt: null,
       usageCycleUnknown: false, usageLegacyHistoryBytes: 0,
       validFrom: at, expiresAt: validUntil,
@@ -636,7 +816,15 @@ async function enableLink(request, env, options, actor, linkId) {
     return bareError(400, "not_manageable");
   }
   const at = nowIso(options);
-  if (Date.parse(row.expires_at ?? row.valid_until) <= Date.parse(at)) {
+  // An unactivated link inside its 90-day window can be re-enabled
+  // even if the placeholder window already passed; a voided or
+  // deadline-passed pending link is expired for good.
+  const pendingInWindow = row.activation_state === "pending"
+    && Date.parse(row.activation_deadline_at) > Date.parse(at);
+  if (!pendingInWindow
+      && (row.activation_state === "voided"
+        || row.activation_state === "pending"
+        || Date.parse(row.expires_at ?? row.valid_until) <= Date.parse(at))) {
     return bareError(409, "link_expired");
   }
   const s = gated.fenced;
@@ -666,6 +854,151 @@ async function enableLink(request, env, options, actor, linkId) {
     ).bind(`audit_${randomHex(16)}`, linkId, actor?.accountRef ?? "admin", at,
       JSON.stringify({ linkId })),
   ]);
+  const fresh = await first(db, `${LINK_SELECT} WHERE l.id = ?`, linkId);
+  const nowMs = Date.parse(nowIso(options));
+  const usage = await usageByEntitlement(db, [fresh], nowMs);
+  return jsonResponse(200, {
+    item: projectLink(fresh, nowMs, usage.get(fresh.entitlement_id)),
+  });
+}
+
+// Drawer edit of validity + traffic (Yi 2026-12-28): same write
+// boundary as create/disable/enable (giftcard.write capability +
+// fresh MFA). Semantics by activation state, mirrored in the UI:
+// - unactivated (pending, inside 90-day window): durationDays is
+//   the post-activation duration; the placeholder window is
+//   re-derived from generated_at, the deadline does not move.
+// - activated / never-activation / expired: durationDays is the
+//   remaining validity from now (valid_from unchanged, so the
+//   usage cycle anchor does not move; editing an expired link
+//   revives its window, disabled layers stay disabled until
+//   enable). Voided / deadline-passed pending links are final:
+//   409 link_expired.
+// durationDays null = 长期, trafficGb null = 不限量 (limit 0).
+async function editLinkTerms(request, env, options, actor, linkId) {
+  await requireIssuanceWriteAuth(env, options, actor);
+  const gated = await writeGate(env);
+  if (gated.response) return gated.response;
+  const body = await readJsonBody(request);
+  if (!body || !exactKeys(body, ["durationDays", "trafficGb"], ["supply"])
+      || !(body.durationDays === null
+        || (Number.isSafeInteger(body.durationDays)
+          && body.durationDays >= 1 && body.durationDays <= 3650))
+      || !(body.trafficGb === null
+        || (Number.isSafeInteger(body.trafficGb)
+          && body.trafficGb >= 1 && body.trafficGb <= 100_000))) {
+    fail(400, "invalid_input");
+  }
+  const supply = body.supply === undefined
+    ? null : parseSupplySelection(body.supply);
+  if (body.supply !== undefined && !supply) fail(400, "invalid_input");
+  const db = env.CONTROL_DB;
+  const row = await first(db, `${LINK_SELECT} WHERE l.id = ?`, linkId);
+  if (!row) return bareError(404, "not_found");
+  if (row.purpose !== "admin_generated_link") {
+    return bareError(400, "not_manageable");
+  }
+  if (supply && !supplyAdmitsNode(
+      supply, await supplyCatalog(db, await activeNodes(db)))) {
+    fail(400, "invalid_input");
+  }
+  const at = nowIso(options);
+  const pendingInWindow = row.activation_state === "pending"
+    && Date.parse(row.activation_deadline_at) > Date.parse(at);
+  if (row.activation_state === "voided"
+      || (row.activation_state === "pending" && !pendingInWindow)) {
+    return bareError(409, "link_expired");
+  }
+  const windowStart = pendingInWindow ? row.activation_generated_at : at;
+  const validUntil = validUntilForDuration(windowStart, body.durationDays);
+  const trafficLimitBytes = body.trafficGb === null
+    ? 0 : body.trafficGb * GIB;
+  // Race guard (pending branch): the row was read as pending, but a
+  // first pull may activate it — or the deadline void may land —
+  // before this batch runs. Every write then no-ops instead of
+  // clobbering the just-shifted window (or writing a voided link's
+  // window back), and the guard miss returns 409 so the admin
+  // retries against the fresh state instead of a silent 200.
+  const guard = pendingInWindow
+    ? ` AND EXISTS (SELECT 1 FROM platform_subscription_activations
+                      WHERE link_id = ? AND state = 'pending')`
+    : "";
+  const guardBind = pendingInWindow ? [linkId] : [];
+  const s = gated.fenced;
+  const statements = [
+    s.prepare(
+      `UPDATE platform_entitlements
+          SET valid_until = ?, traffic_limit_bytes = ?, updated_at = ?
+        WHERE id = ?${guard}`,
+    ).bind(validUntil, trafficLimitBytes, at, row.entitlement_id,
+      ...guardBind),
+    s.prepare(
+      `UPDATE subscription_tenants SET expires_at = ?, updated_at = ?
+        WHERE id = (SELECT tenant_ref FROM platform_issued_subscription_links WHERE id = ?)${guard}`,
+    ).bind(validUntil, at, linkId, ...guardBind),
+    s.prepare(
+      `UPDATE platform_portal_access_requests
+          SET expires_at = ?, valid_until = ?, duration_days = ?,
+              plan = ?, updated_at = ?
+        WHERE id = ?${guard}`,
+    ).bind(validUntil, validUntil, body.durationDays ?? 3650,
+      body.durationDays === null || body.durationDays > 31
+        ? "yearly" : "monthly", at, row.request_id, ...guardBind),
+  ];
+  if (supply) {
+    // Upsert: stock links have no row (all+all) until first edit.
+    // Pending branch inserts via SELECT so the same guard applies.
+    statements.push(s.prepare(
+      `INSERT INTO platform_subscription_supply
+         (link_id, tenant_id, own_mode, own_ids_json,
+          third_party_mode, third_party_ids_json, created_at, updated_at)
+       ${pendingInWindow
+        ? `SELECT ?, (SELECT tenant_ref FROM platform_issued_subscription_links
+                    WHERE id = ?), ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM platform_subscription_activations
+                           WHERE link_id = ? AND state = 'pending')`
+        : `VALUES (?, (SELECT tenant_ref FROM platform_issued_subscription_links
+                    WHERE id = ?), ?, ?, ?, ?, ?, ?)`}
+       ON CONFLICT(link_id) DO UPDATE SET
+         own_mode = excluded.own_mode,
+         own_ids_json = excluded.own_ids_json,
+         third_party_mode = excluded.third_party_mode,
+         third_party_ids_json = excluded.third_party_ids_json,
+         updated_at = excluded.updated_at`,
+    ).bind(linkId, linkId, supply.own.mode, JSON.stringify(supply.own.ids),
+      supply.thirdParty.mode, JSON.stringify(supply.thirdParty.ids), at, at,
+      ...guardBind));
+  }
+  if (row.activation_state) {
+    statements.push(s.prepare(
+      `UPDATE platform_subscription_activations
+          SET duration_days = ?, updated_at = ? WHERE link_id = ?
+          ${pendingInWindow ? "AND state = 'pending'" : ""}`,
+    ).bind(body.durationDays, at, linkId));
+  }
+  statements.push(s.prepare(
+    `INSERT INTO subscription_audit_events(id, action, tenant_id, actor, created_at, metadata_json)
+     SELECT ?, 'admin_link_terms_edited',
+            (SELECT tenant_ref FROM platform_issued_subscription_links WHERE id = ?),
+            ?, ?, ?
+     ${pendingInWindow
+      ? `WHERE EXISTS (SELECT 1 FROM platform_subscription_activations
+                        WHERE link_id = ? AND state = 'pending')`
+      : ""}`,
+  ).bind(`audit_${randomHex(16)}`, linkId, actor?.accountRef ?? "admin", at,
+    JSON.stringify({
+      linkId, durationDays: body.durationDays, trafficGb: body.trafficGb,
+      unactivated: pendingInWindow, supply,
+      previousValidUntil: row.valid_until,
+      previousTrafficLimitBytes: Number(row.traffic_limit_bytes) || 0,
+      validUntil,
+    }), ...guardBind));
+  const results = await runBatch(gated.fenced, statements);
+  if (pendingInWindow && !(results?.[0]?.meta?.changes > 0)) {
+    // Activated or voided between the read and the batch: nothing
+    // was written; the admin retries against the fresh state.
+    return bareError(409, "activation_state_changed");
+  }
   const fresh = await first(db, `${LINK_SELECT} WHERE l.id = ?`, linkId);
   const nowMs = Date.parse(nowIso(options));
   const usage = await usageByEntitlement(db, [fresh], nowMs);
@@ -711,6 +1044,10 @@ async function collectionSelfTest(env, options, linkId) {
   if (item.status === "active") {
     add("link_status", "pass", "链接状态",
       "链接存在且当前有效，在有效期内。");
+  } else if (item.status === "unactivated") {
+    add("link_status", "warn", "链接状态",
+      "链接未激活：首次拉取订阅后才开始计算有效期，激活前不会采集；"
+      + "生成后 90 天内未拉取将自动作废。");
   } else if (item.status === "pending") {
     add("link_status", "warn", "链接状态",
       "链接尚未生效（未到生效时间），生效前不会采集。");
@@ -730,6 +1067,10 @@ async function collectionSelfTest(env, options, linkId) {
   if (row.entitlement_status !== "active") {
     add("entitlement", "fail", "权益状态",
       "权益不是有效状态，采集绑定要求权益有效，样本会被拒绝。");
+  } else if (item.status === "unactivated") {
+    add("entitlement", "warn", "权益状态",
+      "权益待激活：首次拉取时有效期与用量周期一起从拉取时刻起算，"
+      + "激活前的计量不计入额度。");
   } else if (validUntilMs <= nowMs) {
     add("entitlement", "fail", "权益状态", "权益已到期，样本会被拒绝。");
   } else if (validFromMs > nowMs) {
@@ -788,6 +1129,13 @@ async function collectionSelfTest(env, options, linkId) {
     // credential row remains resolvable now (legacy vehicles).
     add("credential_binding", "pass", "凭据绑定",
       "已有采集样本落到这条链接，证明绑定曾经可解析并完成采集。");
+  } else if (item.status === "unactivated" && candidates.size > 0) {
+    // Placeholder window may already have passed while the 90-day
+    // activation window has not; binding resolves again once the
+    // first pull shifts the window. Not a failure.
+    add("credential_binding", "warn", "凭据绑定",
+      `共 ${candidates.size} 个节点凭据，链接未激活期间绑定暂不可解析，`
+      + "首次拉取激活后恢复，属正常等待。");
   } else if (candidates.size === 0) {
     add("credential_binding", "fail", "凭据绑定",
       "找不到这条链接的节点凭据绑定，自有节点流量上报时无法解析到这条链接，"
@@ -896,10 +1244,14 @@ export async function handleAdminSubscriptionLinks(request, env, options, actor)
       }
       return await collectionSelfTest(env, options, linkId);
     }
-    const actionMatch = new RegExp(`^${ROOT}/([^/]+)/(disable|enable)$`).exec(pathname);
+    const actionMatch = new RegExp(
+      `^${ROOT}/([^/]+)/(disable|enable|terms)$`).exec(pathname);
     if (actionMatch) {
       if (!LINK_ID.test(actionMatch[1])) return bareError(404, "not_found");
       if (request.method !== "POST") return bareError(405, "method_not_allowed");
+      if (actionMatch[2] === "terms") {
+        return await editLinkTerms(request, env, options, actor, actionMatch[1]);
+      }
       return actionMatch[2] === "disable"
         ? await disableLink(request, env, options, actor, actionMatch[1])
         : await enableLink(request, env, options, actor, actionMatch[1]);

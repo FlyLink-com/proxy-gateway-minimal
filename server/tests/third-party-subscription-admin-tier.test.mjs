@@ -17,8 +17,13 @@ test("admin_generated_link total quota maps to third-party tiers at the 50/100 G
   assert.equal(resolveThirdPartyPlanIdFromBinding(admin(500 * GIB), "expiring"), "yearly");
 });
 
-test("admin_generated_link rejects non-positive or non-integer quotas without coercion", () => {
-  for (const quota of [0, -1, -50 * GIB, undefined, null, "", "0", String(50 * GIB), false, true, [], {}, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+test("admin_generated_link zero quota is explicit unlimited and takes the top tier", () => {
+  assert.equal(resolveThirdPartyPlanIdFromBinding(admin(0), "active"), "yearly");
+  assert.equal(resolveThirdPartyPlanIdFromBinding(admin(0), "expiring"), "yearly");
+});
+
+test("admin_generated_link rejects negative or non-integer quotas without coercion", () => {
+  for (const quota of [-1, -50 * GIB, undefined, null, "", "0", String(50 * GIB), false, true, [], {}, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
     assert.equal(resolveThirdPartyPlanIdFromBinding(admin(quota), "active"), null);
   }
   for (const status of [undefined, "", "expired", "disabled", "revoked", "unknown"]) {

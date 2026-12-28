@@ -137,9 +137,12 @@ export function resolveThirdPartyPlanIdFromBinding(binding, tenantStatus) {
   // window (not a monthly allowance); the stored plan and quota stay
   // untouched. Only the third-party distribution tier is derived from
   // that total: up to 50 GiB basic, up to 100 GiB plus, above that the
-  // yearly tier. A non-positive total admits nothing.
+  // yearly tier. Zero is the explicit 不限量 choice (minting required
+  // >= 1 GB before 2026-12-28, so no stock link is zero by accident)
+  // and takes the top tier; a negative total admits nothing.
   if (binding.plan === "admin_generated_link") {
-    if (binding.trafficLimitBytes <= 0) return null;
+    if (binding.trafficLimitBytes < 0) return null;
+    if (binding.trafficLimitBytes === 0) return "yearly";
     if (binding.trafficLimitBytes <= 50 * GIB) return "monthly_basic";
     if (binding.trafficLimitBytes <= 100 * GIB) return "monthly_plus";
     return "yearly";
