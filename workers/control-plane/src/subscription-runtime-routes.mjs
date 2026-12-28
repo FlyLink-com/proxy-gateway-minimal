@@ -58,6 +58,9 @@ import {
 } from "./subscription-activation.mjs";
 import { filterServersBySupply, supplyForTenant } from
   "./subscription-supply.mjs";
+import {
+  nodeRenderFromD1Enabled, resolveOwnedServers,
+} from "./node-skeleton.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(String(value), "utf8").digest("hex");
 
@@ -678,7 +681,40 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   if (usage && usage.totalBytes > 0 && usage.usedBytes >= usage.totalBytes) {
     return quotaExhaustedResponse(kind === "provider", tenant, usage);
   }
-  const proxyConfig = proxyConfigFromEnv(env);
+  let proxyConfig = proxyConfigFromEnv(env);
+  // Node skeleton phase 1: with NODE_RENDER_FROM_D1_ENABLED=true the
+  // owned-node list comes from D1 (platform_node_channels), merged
+  // over any remaining secret entries by mergeOwnedServers --
+  // receipt-gated (only ready nodes render), degraded/disabled
+  // authoritative channels are removed even if a stale secret entry
+  // remains, and an adopted legacy node keeps its secret entry until
+  // first ready so JP cannot be interrupted by adoption; a disabled/
+  // retired adopted node is removed unconditionally. An
+  // undecryptable D1 channel fails the whole render only when it
+  // should render from D1 (ready + authoritative, or ready with no
+  // secret fallback); other undecryptable channels drop / keep
+  // their secret entry per mergeOwnedServers. The secret
+  // package may then shrink under the 5.1 kB limit or disappear
+  // entirely (absent secret + D1 mode = D1 servers only). Default
+  // off: rendering is byte-identical to the secret-only path.
+  if (nodeRenderFromD1Enabled(env)) {
+    const base = proxyConfig ?? { servers: [] };
+    let resolved;
+    try {
+      resolved = await resolveOwnedServers({
+        db: env.CONTROL_DB, env, secretServers: base.servers,
+      });
+    } catch {
+      return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
+    }
+    if (resolved.shouldFail.length > 0) {
+      return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
+    }
+    proxyConfig = { ...base, servers: resolved.servers };
+    if (proxyConfig.servers.length === 0) {
+      return jsonError(403, "subscription_node_unavailable", "Subscription node unavailable");
+    }
+  }
   if (!proxyConfig) return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
   const owned = await scopedProxyConfig(env, proxyConfig, tenant);
   // Per-link supply selection (default all+all for stock links):

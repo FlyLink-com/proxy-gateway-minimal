@@ -1,0 +1,31 @@
+# Source-only template (node skeleton phase 1). Not installed by this PR.
+# EnvironmentFile /etc/flylink-node/skeleton.env (0600, root):
+#   PLATFORM_METERING_WORKER_ORIGIN / _INGRESS_KEY (relay)
+#   NODE_INSTALL_TOKEN=<one-time, enroll run only; remove after enroll>
+#   NODE_SKELETON_ENV_FILE=/etc/flylink-node/node-skeleton.env
+#   NODE_PROTOCOL_VERSION / NODE_SYNC_VERSION / NODE_METERING_VERSION
+# Enroll writes NODE_API_TOKEN + NODE_PROTECTOR_KEY(+ID) + channel
+# lists into NODE_SKELETON_ENV_FILE (0600). The credential-sync and
+# node-metering units load that file after their own EnvironmentFile
+# (optional, '-' prefix: absent before enroll), so all three agents
+# share one token/key source with no hand-copied second env.
+# Receipt markers: sync/metering touch the .ok files below on
+# success; this unit reads them (agent defaults match these paths).
+[Unit]
+Description=FlyLink node skeleton agent (enroll/receipts/backfill)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+WorkingDirectory=/opt/flylink-node
+EnvironmentFile=/etc/flylink-node/skeleton.env
+Environment=NODE_SYNC_OK_FILE=/var/lib/flylink-node/credential-sync.ok
+Environment=NODE_METERING_OK_FILE=/var/lib/flylink-node/node-metering.ok
+ExecStart=/usr/bin/node /opt/flylink-node/agent/node-skeleton-agent.mjs
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+StateDirectory=flylink-node-skeleton flylink-node

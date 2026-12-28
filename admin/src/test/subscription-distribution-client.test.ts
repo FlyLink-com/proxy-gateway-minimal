@@ -50,6 +50,19 @@ describe("subscription distribution transport boundary", () => {
     const fetcher = vi.fn().mockResolvedValue(response(value));
     await expect(createSubscriptionDistributionClient({ fetcher }).read()).rejects.toMatchObject({ code: "invalid" });
   });
+  it("accepts optional D1 node state on owned items and rejects unknown states", async () => {
+    const value = snapshot();
+    Object.assign(value.owned.items[0], { nodeRef: "node-vultr-jp-01", nodeState: "degraded", configUnreadable: true, available: false });
+    const fetcher = vi.fn().mockResolvedValue(response(value));
+    const item = (await createSubscriptionDistributionClient({ fetcher }).read()).owned.items[0];
+    expect(item.nodeState).toBe("degraded");
+    expect(item.nodeRef).toBe("node-vultr-jp-01");
+    expect(item.configUnreadable).toBe(true);
+    const bad = snapshot();
+    Object.assign(bad.owned.items[0], { nodeState: "exploded" });
+    await expect(createSubscriptionDistributionClient({ fetcher: vi.fn().mockResolvedValue(response(bad)) }).read())
+      .rejects.toMatchObject({ code: "invalid" });
+  });
   it("posts complete revision-bound routes and keeps the response authoritative", async () => {
     const value = snapshot();
     const fetcher = vi.fn().mockResolvedValue(response(value));
