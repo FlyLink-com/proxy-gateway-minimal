@@ -264,23 +264,13 @@ export async function handleMarkMyNotificationRead(request, env, options, notifi
   const client = clientOf(auth, view, nowMs);
   const repo = new NotificationRepository(env.CONTROL_DB);
   try {
-    // With a platform view, only a row visible in that view can be
-    // marked (another account's personal row is a plain 404).
-    // Without a platform, any own-or-broadcast unexpired row the
-    // client already holds the id of may be marked: the id came
-    // from a list response, and marking a broadcast read for
-    // oneself can never affect another account.
-    let visible;
-    if (view.platform !== null) {
-      visible = await repo.findVisibleById(client, notificationId);
-    } else {
-      visible = await env.CONTROL_DB.prepare(
-        `SELECT id FROM platform_user_notifications
-          WHERE id = ?
-            AND (account_id = ? OR account_id IS NULL)
-            AND (expires_at_ms IS NULL OR expires_at_ms > ?)`,
-      ).bind(notificationId, auth.account.id, nowMs).first();
-    }
+    // Only a row visible in the caller's view can be marked
+    // (another account's personal row is a plain 404). No
+    // platform means the same fail-closed view as the list:
+    // personal rows plus global announcements only, so a version
+    // or platform-announcement row cannot be marked read from an
+    // unidentified client.
+    const visible = await repo.findVisibleById(client, notificationId);
     if (!visible) {
       return jsonError(404, "notification_not_found", "notification not found");
     }
@@ -337,6 +327,9 @@ export function isAllowedNotificationActionUrl(value) {
     return false;
   }
   if (value.startsWith("/") && !value.startsWith("//")) {
+    // Encoded slash/backslash (/%2f%2f, /%5c) would decode to a
+    // protocol-relative or host-changing path in some clients.
+    if (/^\/%(2f|5c)/i.test(value)) return false;
     return !/[\u0000-\u0020\u007f\\]/.test(value);
   }
   let url;
@@ -447,8 +440,12 @@ export async function handleAdminSendNotification(request, env, options) {
     return jsonError(400, "invalid_body", "expiresAtMs must be a future epoch ms");
   }
   const dedupKey = parsed.dedupKey ?? `admin:${crypto.randomUUID()}`;
-  if (typeof dedupKey !== "string" || !DEDUP_KEY_PATTERN.test(dedupKey)) {
-    return jsonError(400, "invalid_body", "dedupKey is invalid");
+  // Caller-supplied keys must carry the admin: namespace so an
+  // Admin send can never squat on a system event's dedup key
+  // (payment_credited:..., version_update:..., notification:...).
+  if (typeof dedupKey !== "string" || !DEDUP_KEY_PATTERN.test(dedupKey)
+      || !dedupKey.startsWith("admin:")) {
+    return jsonError(400, "invalid_body", "dedupKey must start with admin:");
   }
   const repo = new NotificationRepository(env.CONTROL_DB);
   try {
@@ -494,22 +491,31 @@ export async function handleAdminSendNotification(request, env, options) {
 
 // --- Internal version-update surface ---
 
-const DESKTOP_DOWNLOAD_PREFIX =
-  "https://github.com/gccltd/flylink-desktop/releases/download/";
-const ANDROID_DOWNLOAD_PREFIXES = Object.freeze([
-  "https://flinkvpn.com/android/releases/",
-  "https://gccwebos.com/android/releases/",
+const DESKTOP_DOWNLOAD_HOST = "github.com";
+const DESKTOP_DOWNLOAD_PATH_PREFIX =
+  "/gccltd/flylink-desktop/releases/download/";
+const ANDROID_DOWNLOAD_HOSTS = Object.freeze([
+  "flinkvpn.com", "gccwebos.com",
 ]);
+const ANDROID_DOWNLOAD_PATH_PREFIX = "/android/releases/";
 
 // download_url whitelist: desktop builds only from the official
 // GitHub releases path, Android packages only from our own
 // /android/releases/ paths. The platform and the URL family must
 // agree, so an android row can never point at a desktop binary
-// or vice versa.
+// or vice versa. The check runs on the PARSED url (exact host +
+// pathname prefix), never a raw-string prefix: a raw
+// "https://github.com/gccltd/flylink-desktop/releases/download/../.."
+// string prefix-matches the allowlist while resolving outside
+// it. Raw values containing a backslash or percent-encoded dot
+// (%2e) / slash (%2f) / backslash (%5c) are rejected outright,
+// before parsing, so no client-side decoder can reinterpret the
+// path after this check.
 export function isAllowedVersionDownloadUrl(platform, value) {
   if (typeof value !== "string" || value.length === 0 || value.length > 2048) {
     return false;
   }
+  if (value.includes("\\") || /%(2e|2f|5c)/i.test(value)) return false;
   let url;
   try {
     url = new URL(value);
@@ -517,13 +523,16 @@ export function isAllowedVersionDownloadUrl(platform, value) {
     return false;
   }
   if (url.protocol !== "https:" || url.username || url.password) return false;
+  const host = url.hostname.toLowerCase();
   if (platform === "windows" || platform === "macos") {
-    return value.startsWith(DESKTOP_DOWNLOAD_PREFIX)
-      && value.length > DESKTOP_DOWNLOAD_PREFIX.length;
+    return host === DESKTOP_DOWNLOAD_HOST
+      && url.pathname.startsWith(DESKTOP_DOWNLOAD_PATH_PREFIX)
+      && url.pathname.length > DESKTOP_DOWNLOAD_PATH_PREFIX.length;
   }
   if (platform === "android") {
-    return ANDROID_DOWNLOAD_PREFIXES.some(
-      (prefix) => value.startsWith(prefix) && value.length > prefix.length);
+    return ANDROID_DOWNLOAD_HOSTS.includes(host)
+      && url.pathname.startsWith(ANDROID_DOWNLOAD_PATH_PREFIX)
+      && url.pathname.length > ANDROID_DOWNLOAD_PATH_PREFIX.length;
   }
   return false;
 }
@@ -546,7 +555,7 @@ export async function handleInternalVersionUpdateNotification(request, env, opti
   // Unconfigured secret fails closed before anything else: the
   // surface does not exist until release automation is wired.
   const configured = env?.NOTIFICATION_INTERNAL_SECRET;
-  if (typeof configured !== "string" || configured.length < 16) {
+  if (typeof configured !== "string" || configured.length < 32) {
     return jsonError(
       503, "notification_internal_not_configured",
       "internal notification secret is not configured");

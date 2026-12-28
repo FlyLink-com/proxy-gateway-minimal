@@ -125,7 +125,7 @@ actionUrl?, expiresAtMs?, dedupKey? }`。`kind` 只许
 
 `POST /v1/internal/notifications/version-update`，专用 secret
 header `x-flylink-notification-secret`，env
-`NOTIFICATION_INTERNAL_SECRET` 未配置（或短于 16 字符）时
+`NOTIFICATION_INTERNAL_SECRET` 未配置（或短于 32 字符）时
 fail-closed 503；secret 错误 401。relay 入口
 `POST /api/write/v1/internal/notifications/version-update`
 只转发 content-type + 该 header。
@@ -163,15 +163,22 @@ INSERT OR IGNORE 防重；带 secret 同 dedup 重发是修正路径：
    `downloadUrl` 即可修正。
 
 secret 保管：只存 1Password 与 Worker/relay 的 secret 配置，
-不进聊天、不进文件、不进日志；轮换时先更新 Worker env 再
-更新发版自动化配置，旧 secret 立即失效（单值比对，无双活
-窗口，轮换避开发版时刻）。
+不进聊天、不进文件、不进日志。生成用高熵随机源、至少
+32 字符（Worker 对短于 32 字符的配置 fail-closed 503），
+例如在受控机器上 `openssl rand -base64 48` 或
+`node -e "console.log(require('crypto').randomBytes(36).toString('base64url'))"`
+生成后直接管道进 1Password/Worker secret 配置，不经聊天
+传递。轮换时先更新 Worker env 再更新发版自动化配置，旧
+secret 立即失效（单值比对，无双活窗口，轮换避开发版
+时刻）。
 
 ## 历史回填
 
 `workers/control-plane/scripts/backfill-notifications.mjs`
-只生成 SQL、不连库。每账号最近 20 条：WAITING_USER/RESOLVED
-工单、已到账支付订单、已到账礼品卡兑换、已结算推荐奖励。
+只生成 SQL、不连库。每账号合计最近 20 条（四源合并按时间
+排序截断，不是每源 20 条；回填徽标最多 20）：WAITING_USER/
+RESOLVED 工单、已到账支付订单、已到账礼品卡兑换、已结算
+推荐奖励。
 全部 `INSERT OR IGNORE` 幂等；支付/礼品卡/推荐的 dedup 与
 live 事件逐字节一致，重复跑或与 live 交错都收敛为一行。
 客服回填 dedup 与 live 的逐消息 dedup 不同，所以必须在开

@@ -167,6 +167,7 @@ export function notificationVisibilityWhere(client) {
     (n.expires_at_ms IS NULL OR n.expires_at_ms > ?)
     AND (
       (n.kind = 'version_update'
+        AND n.account_id IS NULL
         AND ${versionAudience}
         AND ${versionCompare})
       OR

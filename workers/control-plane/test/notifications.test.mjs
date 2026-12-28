@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { createSign, generateKeyPairSync, webcrypto } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fixture } from "./fixtures/checkout-fixture.mjs";
-import { splitMigrationStatements } from "./helpers.mjs";
+import { splitMigrationStatements, createWorker } from "./helpers.mjs";
 import { resetCognitoJwksCacheForTests } from "../src/cognito-verifier.mjs";
 import {
   handleListMyNotifications,
@@ -43,6 +43,11 @@ import { SupportTicketRepository } from
   "../src/repositories/support-ticket-repository.mjs";
 import { supportReplyNotification } from "../src/notification-events.mjs";
 import { BACKFILL_SQL } from "../scripts/backfill-notifications.mjs";
+import {
+  handleCreateGiftcard,
+  handlePublishGiftcard,
+  handleRedeemGiftcard,
+} from "../src/giftcard-routes.mjs";
 
 globalThis.crypto ??= webcrypto;
 
@@ -197,6 +202,13 @@ test("visibility matrix: platform, version filtering, expiry, isolation", async 
     downloadUrl: "https://flinkvpn.com/android/releases/app-0.5.0.apk",
   });
   await seed(db, { expiresAtMs: NOW - 1 });
+  // A version_update row carrying an account_id is never a
+  // broadcast: invisible even to that account on its platform.
+  await seed(db, {
+    kind: "version_update", accountId: "acct",
+    audiencePlatform: "windows", appVersion: "0.9.0",
+    downloadUrl: "https://github.com/gccltd/flylink-desktop/releases/download/v0.9.0/app.exe",
+  });
 
   const ids = (body) => body.notifications.map((n) => n.id).sort();
   const expect = async (query, wanted, sub) => {
@@ -336,6 +348,28 @@ test("mark read / read-all, gate closed 503 zero writes, unauth, isolation", asy
   // Other account unaffected by acct's read state.
   const otherView = await listIds(envOn, "platform=web", SUB_OTHER);
   assert.equal(otherView.unreadCount, 2);
+
+  // Mark-one without platform uses the same fail-closed view as
+  // the list: platform announcement / version rows are 404, a
+  // global announcement is markable.
+  const windowsAnn = await seed(db, { audiencePlatform: "windows" });
+  const global2 = await seed(db, {});
+  const noPlatformVersion = await handleMarkMyNotificationRead(
+    postRequest(`/v1/me/notifications/${andVer}/read`),
+    envOn, options, andVer);
+  assert.equal(noPlatformVersion.status, 404);
+  const noPlatformAnn = await handleMarkMyNotificationRead(
+    postRequest(`/v1/me/notifications/${windowsAnn}/read`),
+    envOn, options, windowsAnn);
+  assert.equal(noPlatformAnn.status, 404);
+  const noPlatformGlobal = await handleMarkMyNotificationRead(
+    postRequest(`/v1/me/notifications/${global2}/read`),
+    envOn, options, global2);
+  assert.equal(noPlatformGlobal.status, 200);
+  const withPlatform = await handleMarkMyNotificationRead(
+    postRequest(`/v1/me/notifications/${windowsAnn}/read?platform=windows`),
+    envOn, options, windowsAnn);
+  assert.equal(withPlatform.status, 200);
 });
 
 test("reads fail closed 503 (not 500, not empty) before migration lands", async (t) => {
@@ -511,6 +545,11 @@ test("admin send: capability, kinds, audience/target, actionUrl whitelist, dedup
     { ...base, actionUrl: "https://evil.example.com/phish" },
     { ...base, actionUrl: "http://flinkvpn.com/insecure" },
     { ...base, actionUrl: "//evil.example.com/x" },
+    { ...base, actionUrl: "/%2f%2fevil.example.com/x" },
+    { ...base, actionUrl: "/%5cevil.example.com" },
+    { ...base, dedupKey: "payment_credited:payord_1" },
+    { ...base, dedupKey: "version_update:windows:0.3.0" },
+    { ...base, dedupKey: "launch-2" },
     { ...base, expiresAtMs: NOW - 1 },
     { ...base, accountRef: "acct" },
   ]) {
@@ -523,6 +562,7 @@ test("admin send: capability, kinds, audience/target, actionUrl whitelist, dedup
   assert.equal((await send({ ...base, actionUrl: "/wallet" })).status, 201);
   assert.equal(isAllowedNotificationActionUrl("https://gccwebos.com/x"), true);
   assert.equal(isAllowedNotificationActionUrl("https://flinkvpn.com.evil.com/x"), false);
+  assert.equal(isAllowedNotificationActionUrl("/%2F%2Fevil.example.com"), false);
 });
 
 test("internal version-update: secret, whitelist, dedup correction path", async (t) => {
@@ -542,9 +582,13 @@ test("internal version-update: secret, whitelist, dedup correction path", async 
   const count = async () => (await db.prepare(
     "SELECT COUNT(*) AS n FROM platform_user_notifications").first()).n;
 
-  // Unconfigured secret: 503. Gate closed: 503. Wrong secret: 401.
+  // Unconfigured secret: 503. Short (<32) secret: 503. Gate
+  // closed: 503. Wrong secret: 401.
   assert.equal((await post(winBody, envOn,
     { "x-flylink-notification-secret": secret })).status, 503);
+  assert.equal((await post(winBody,
+    { ...envOn, NOTIFICATION_INTERNAL_SECRET: "short-secret-0123456789" },
+    { "x-flylink-notification-secret": "short-secret-0123456789" })).status, 503);
   assert.equal((await post(winBody,
     { ...env, NOTIFICATION_INTERNAL_SECRET: secret },
     { "x-flylink-notification-secret": secret })).status, 503);
@@ -592,6 +636,17 @@ test("internal version-update: secret, whitelist, dedup correction path", async 
     { platform: "android", appVersion: "0.5.0", downloadUrl: "https://flinkvpn.com/android/releases/app.apk" },
     { platform: "web", appVersion: "1.0.0", downloadUrl: winBody.downloadUrl },
     { ...winBody, appVersion: "0.3" , sha256: "xyz" },
+    // Path-traversal bypasses of the raw-prefix whitelist.
+    { ...winBody, appVersion: "0.3.1",
+      downloadUrl: "https://github.com/gccltd/flylink-desktop/releases/download/../../evil.exe" },
+    { ...winBody, appVersion: "0.3.1",
+      downloadUrl: "https://github.com/gccltd/flylink-desktop/releases/download/%2e%2e%2f%2e%2e%2fevil.exe" },
+    { ...winBody, appVersion: "0.3.1",
+      downloadUrl: "https://github.com/gccltd/flylink-desktop/releases/download/v0.3.1\\..\\..\\evil.exe" },
+    { platform: "android", appVersion: "0.5.1", versionCode: 17,
+      downloadUrl: "https://flinkvpn.com/android/releases/../../evil.apk" },
+    { platform: "android", appVersion: "0.5.1", versionCode: 17,
+      downloadUrl: "https://gccwebos.com/android/releases/%2e%2e/evil.apk" },
   ]) {
     assert.equal((await post(body, envSecret,
       { "x-flylink-notification-secret": secret })).status, 400,
@@ -604,6 +659,10 @@ test("internal version-update: secret, whitelist, dedup correction path", async 
   assert.equal(android.status, 201);
   assert.equal(isAllowedVersionDownloadUrl("macos",
     "https://flinkvpn.com/android/releases/app.apk"), false);
+  assert.equal(isAllowedVersionDownloadUrl("windows",
+    "https://github.com/gccltd/flylink-desktop/releases/download/v1/app.exe"), true);
+  assert.equal(isAllowedVersionDownloadUrl("windows",
+    "https://github.com/gccltd/flylink-desktop/releases/download/..%2fevil.exe"), false);
 });
 
 test("write gate helper and dedup replay at the descriptor level", async (t) => {
@@ -823,7 +882,7 @@ test("support reply batch: notification lands atomically, stale version none", a
   }]);
 });
 
-test("history backfill SQL: per-account cap 20, idempotent, live dedup converges", async (t) => {
+test("history backfill SQL: per-account TOTAL cap 20 across sources, idempotent, live dedup converges", async (t) => {
   const { db } = await setup(t);
   await db.batch([
     db.prepare(`CREATE TABLE platform_support_tickets (
@@ -883,13 +942,191 @@ test("history backfill SQL: per-account cap 20, idempotent, live dedup converges
     `SELECT kind, account_id, COUNT(*) AS n FROM platform_user_notifications
       GROUP BY kind, account_id ORDER BY kind, account_id`).all()).results;
   const first = await counts();
+  // acct candidates: 25 support + 2 payment + 1 giftcard = 28,
+  // capped to the most recent 20 TOTAL (payment/giftcard at NOW
+  // plus the 17 newest support rows), not 20 per source.
   assert.deepEqual(first, [
     { kind: "payment_credited", account_id: "acct", n: 2 },
-    { kind: "support_reply", account_id: "acct", n: 20 },
+    { kind: "support_reply", account_id: "acct", n: 17 },
     { kind: "support_resolved", account_id: "other", n: 1 },
     { kind: "wallet_credit", account_id: "acct", n: 1 },
     { kind: "wallet_credit", account_id: "other", n: 1 },
   ]);
   await runBackfill();
   assert.deepEqual(await counts(), first);
+});
+
+test("giftcard fulfillment notifications: coins + subscription credited, gate off zero", async (t) => {
+  // Real migrations (helpers createWorker) + 0035, driven through
+  // the actual Admin create/publish and user redeem routes, so
+  // both fulfillment batches (including the subscription
+  // completeIndex credited check with the appended notification
+  // statement) are exercised end to end.
+  resetCognitoJwksCacheForTests();
+  const worker = await createWorker({ seed: false });
+  t.after(() => worker.mf.dispose());
+  const db = worker.db;
+  await applySqlFile(db, "../migrations/0035_user_notifications_slice.sql");
+  await db.prepare(
+    `INSERT INTO platform_writer_authority_global
+       (singleton, authority, phase, epoch, changed_at, receipt_ref)
+     VALUES (1, 'BWH', 'FROZEN', 20, '2026-12-10T00:00:00.000Z', 'synth-freeze-20')`,
+  ).run();
+  await db.prepare(
+    `UPDATE platform_writer_authority_global
+        SET authority='D1', phase='D1_ACTIVE', epoch=21,
+            changed_at='2026-12-10T00:00:01.000Z' WHERE singleton=1`,
+  ).run();
+  await db.prepare(
+    "INSERT OR REPLACE INTO checkout_candidate_marker VALUES (1, 'synthetic_only')",
+  ).run();
+
+  const GC_NOW = Date.UTC(2026, 11, 12, 12, 0, 0);
+  const GC_S = Math.floor(GC_NOW / 1000);
+  const ADMIN_ISSUER = "https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_AdminPool";
+  const { privateKey: adminPriv, publicKey: adminPub } =
+    generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const adminJwk = {
+    ...adminPub.export({ format: "jwk" }),
+    kid: "admin-key", kty: "RSA", use: "sig", alg: "RS256",
+  };
+  const gcFetcher = async (url) => new Response(JSON.stringify({
+    keys: [url.startsWith(ISSUER) ? jwk : adminJwk],
+  }), { headers: { "content-type": "application/json" } });
+  const gcOpts = {
+    fetcher: gcFetcher, nowMs: GC_NOW, now: GC_NOW, nowSeconds: GC_S,
+  };
+  const adminJwt = (() => {
+    const claims = {
+      sub: "admin-sub-1", iss: ADMIN_ISSUER, client_id: "test-admin-client",
+      token_use: "access", scope: "openid profile",
+      auth_time: GC_S - 60, iat: GC_S - 60, exp: GC_S + 3600,
+      username: "admin-sub-1", amr: ["mfa"],
+    };
+    const h = b64({ alg: "RS256", kid: "admin-key", typ: "JWT" });
+    const p = b64(claims);
+    const sign = createSign("RSA-SHA256");
+    sign.update(`${h}.${p}`);
+    return `${h}.${p}.${sign.sign(adminPriv).toString("base64url")}`;
+  })();
+  const portalJwt = (sub) => {
+    const claims = {
+      sub, iss: ISSUER, client_id: "portalclient123", token_use: "access",
+      scope: "openid profile", auth_time: GC_S - 60, iat: GC_S - 60,
+      exp: GC_S + 3600,
+    };
+    const h = b64({ alg: "RS256", kid: "portal-key", typ: "JWT" });
+    const p = b64(claims);
+    const sign = createSign("RSA-SHA256");
+    sign.update(`${h}.${p}`);
+    return `${h}.${p}.${sign.sign(privateKey).toString("base64url")}`;
+  };
+  const old = new Date(GC_NOW - 30 * 86_400_000).toISOString();
+  const seedGcAccount = async (id, issuerRef, sub, metadata = {}) => {
+    await db.prepare(
+      `INSERT INTO platform_accounts (id, owner_ref, status, created_at, updated_at, metadata_json)
+       VALUES (?, ?, 'active', ?, ?, ?)`,
+    ).bind(id, `owner-${id}`, old, old, JSON.stringify(metadata)).run();
+    await db.prepare(
+      `INSERT INTO platform_identity_bindings
+         (id, account_id, issuer_ref, subject_ref, status, created_at_ms, updated_at_ms, revoked_at_ms)
+       VALUES (?, ?, ?, ?, 'active', ?, ?, NULL)`,
+    ).bind(`bind-${id}`, id, issuerRef, sub, GC_NOW, GC_NOW).run();
+  };
+  await seedGcAccount("gc-admin", "cognito-admin", "admin-sub-1",
+    { giftcard_role: "super_admin" });
+  await seedGcAccount("gc-user-1", "cognito-portal", "gc-user-sub-1");
+  await seedGcAccount("gc-user-2", "cognito-portal", "gc-user-sub-2");
+  await db.prepare(
+    `INSERT INTO platform_edge_registered_nodes
+       (node_ref, provider_ref, region_ref, role_ref, channel_refs_json,
+        image_manifest_ref, release_ref, lifecycle, status,
+        first_boot_packet_ref, registered_at, updated_at, metadata_json)
+     VALUES ('node-gc-1','prov','region','edge','["chan-1"]','img','rel',
+             'active','active','pkt',?,?, '{}')`,
+  ).bind(old, old).run();
+
+  const gcEnv = {
+    CONTROL_DB: db,
+    COGNITO_PORTAL_ISSUER: ISSUER,
+    COGNITO_PORTAL_CLIENT_IDS: "portalclient123",
+    COGNITO_ADMIN_ISSUER: ADMIN_ISSUER,
+    COGNITO_ADMIN_CLIENT_IDS: "test-admin-client",
+    COGNITO_ADMIN_REQUIRE_MFA: "true",
+    BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+    THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: Buffer.alloc(32, 7).toString("base64url"),
+  };
+  const gcEnvOn = { ...gcEnv, NOTIFICATION_WRITE_PRODUCTION_ENABLED: "true" };
+  const call = async (handler, path, body, token, useEnv, ref) => {
+    const res = await handler(new Request(`https://worker.test${path}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    }), useEnv, gcOpts, ref);
+    return { status: res.status, json: await res.json() };
+  };
+  const notifications = async () => (await db.prepare(
+    `SELECT kind, account_id, action_type, action_ref, dedup_key
+       FROM platform_user_notifications ORDER BY dedup_key`).all()).results;
+
+  // Coins, gate ON: credited + exactly one wallet_credit row;
+  // replaying the code adds neither a lot nor a notification.
+  const coins = await call(handleCreateGiftcard, "/v1/admin/giftcards",
+    { kind: "coins", audience: "all", title: "synthetic coins", totalCodes: 2, amountUnits: 10 },
+    adminJwt, gcEnvOn);
+  assert.equal(coins.status, 201, JSON.stringify(coins.json));
+  const coinsRef = coins.json.giftcard.giftcardRef;
+  const coinsPub = await call(handlePublishGiftcard,
+    `/v1/admin/giftcards/${coinsRef}/publish`, {}, adminJwt, gcEnvOn, coinsRef);
+  assert.equal(coinsPub.status, 200, JSON.stringify(coinsPub.json));
+  const redeemed = await call(handleRedeemGiftcard, "/v1/me/giftcard/redeem",
+    { code: coins.json.codes[0] }, portalJwt("gc-user-sub-1"), gcEnvOn);
+  assert.equal(redeemed.status, 200, JSON.stringify(redeemed.json));
+  assert.equal(redeemed.json.redemption.status, "credited");
+  const coinsRedemptionRef = redeemed.json.redemption.redemptionRef;
+  assert.deepEqual(await notifications(), [{
+    kind: "wallet_credit", account_id: "gc-user-1", action_type: "wallet",
+    action_ref: coinsRedemptionRef,
+    dedup_key: `wallet_credit:giftcard:${coinsRedemptionRef}`,
+  }]);
+  const replay = await call(handleRedeemGiftcard, "/v1/me/giftcard/redeem",
+    { code: coins.json.codes[0] }, portalJwt("gc-user-sub-1"), gcEnvOn);
+  assert.equal(replay.json.redemption.replayed, true);
+  assert.equal((await notifications()).length, 1);
+
+  // Coins, gate OFF: second code credits user-2, no notification.
+  const redeemedOff = await call(handleRedeemGiftcard, "/v1/me/giftcard/redeem",
+    { code: coins.json.codes[1] }, portalJwt("gc-user-sub-2"), gcEnv);
+  assert.equal(redeemedOff.status, 200, JSON.stringify(redeemedOff.json));
+  assert.equal(redeemedOff.json.redemption.status, "credited");
+  assert.equal((await notifications()).length, 1);
+
+  // Subscription, gate ON: credited (completeIndex path with the
+  // appended statement) + subscription notification.
+  const sub = await call(handleCreateGiftcard, "/v1/admin/giftcards",
+    {
+      kind: "subscription", title: "synthetic sub", totalCodes: 1,
+      plan: "offerv_plan_30d_50gb_monthly_v1", nodeId: "node-gc-1",
+    },
+    adminJwt, gcEnvOn);
+  assert.equal(sub.status, 201, JSON.stringify(sub.json));
+  const subRef = sub.json.giftcard.giftcardRef;
+  const subPub = await call(handlePublishGiftcard,
+    `/v1/admin/giftcards/${subRef}/publish`, {}, adminJwt, gcEnvOn, subRef);
+  assert.equal(subPub.status, 200, JSON.stringify(subPub.json));
+  const subRedeemed = await call(handleRedeemGiftcard, "/v1/me/giftcard/redeem",
+    { code: sub.json.codes[0] }, portalJwt("gc-user-sub-1"), gcEnvOn);
+  assert.equal(subRedeemed.status, 200, JSON.stringify(subRedeemed.json));
+  assert.equal(subRedeemed.json.redemption.status, "credited");
+  const subRedemptionRef = subRedeemed.json.redemption.redemptionRef;
+  const rows = await notifications();
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.find((r) => r.action_ref === subRedemptionRef), {
+    kind: "wallet_credit", account_id: "gc-user-1",
+    action_type: "subscription", action_ref: subRedemptionRef,
+    dedup_key: `wallet_credit:giftcard:${subRedemptionRef}`,
+  });
 });
