@@ -1,5 +1,15 @@
 # 子节点通用骨架一期 runbook（后端，2026-12-28）
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: node_skeleton_phase1
+  superseded_by: null
+  last_verified_at: 2026-12-28
+  production_authority: false
+```
+
 Risk: A（节点/auth/schema）· Process: Yi 2026-12-28「同意放行实施」，
 克隆施工 + Draft PR；合并/部署/migration 应用/开关翻转均等 Yi 单独点头。
 Expected PR count: 后端 1 + Admin 前端 1（并行路）。

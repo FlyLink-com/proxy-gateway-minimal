@@ -1670,9 +1670,12 @@ function materialDigest(material) {
     .update("\0").update(material.password).digest("hex")}`;
 }
 function randomMaterial() {
+  // UUID variant nibble (8/9/a/b) from the same CSPRNG source as the
+  // rest of the material (crypto.getRandomValues via randomHex).
+  const variant = "89ab"[parseInt(randomHex(1), 16) & 0x03];
   const uuid = [
     randomHex(4), randomHex(2), `4${randomHex(2).slice(1)}`,
-    `${(8 + Math.floor(Math.random() * 4)).toString(16)}${randomHex(2).slice(1)}`,
+    `${variant}${randomHex(2).slice(1)}`,
     randomHex(6),
   ].join("-");
   return { uuid, password: randomBase64Url(24) };
