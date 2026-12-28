@@ -476,8 +476,14 @@ export async function resolveEntitledNodeProjection(
     const proxyConfig = proxyConfigFromEnv(env);
     if (proxyConfig) {
       const registry = createNodeRegistry({ proxyConfig });
-      ownedServers = nameOwnServers(registry.subscriptionEligibleServers()
-        .filter(serverRenderable));
+      // Number owned nodes over the same default-pool set/order as
+      // subscription rendering, so a display label resolves to the
+      // same node in both paths.
+      const defaultServers = registry.defaultSubscriptionServers()
+        .filter(serverRenderable);
+      ownedServers = nameOwnServers(defaultServers.length
+        ? defaultServers
+        : registry.subscriptionEligibleServers().filter(serverRenderable));
       const server = ownedServers.find((s, i) => nodeMatches(s, nodeId, i));
       if (server) {
         let resolved = server;
