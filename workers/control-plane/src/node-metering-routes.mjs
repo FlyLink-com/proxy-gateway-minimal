@@ -50,6 +50,11 @@ export async function handleNodeCounters(request, env) {
   if (!auth) {
     return jsonError(401, "unauthorized", "a valid write token is required");
   }
+  if (auth.kind === "node"
+      && !(auth.scopes instanceof Set && auth.scopes.has("metering.write"))) {
+    return jsonError(403, "node_scope_forbidden",
+      "node token is not authorized for metering");
+  }
   const idempotencyKey = request.headers.get("idempotency-key");
   if (typeof idempotencyKey !== "string"
       || !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {

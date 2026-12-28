@@ -32,6 +32,7 @@ import {
 import { handleAdminDistribution } from "./admin-distribution-routes.mjs";
 import { handleAdminSubscriptionLinks } from "./admin-subscription-link-routes.mjs";
 import { nodeTrafficSummary } from "./admin-node-traffic-routes.mjs";
+import { handleAdminNodes } from "./admin-node-routes.mjs";
 import {
   EMAIL_DISPLAY_FALLBACK, maskEmail,
 } from "../../../server/services/platform/email-masking.mjs";
@@ -1497,6 +1498,14 @@ export async function handleAdminBackend(request, env, options) {
       request, env, options, session.actor,
     );
     if (subscriptionLinks) return subscriptionLinks;
+    // Child-node skeleton (phase 1): register/adopt/enable/disable/
+    // retire, install + API tokens, protector rotation, backfill,
+    // health/version data. Capability + fresh-MFA + write gate live
+    // inside the handler; mounting enables nothing by itself.
+    const nodes = await handleAdminNodes(
+      request, env, options, session.actor,
+    );
+    if (nodes) return nodes;
     const coinsMatch = /^\/api\/admin\/platform\/user-monitor\/accounts\/([^/]+)\/coins$/.exec(pathname);
     const trafficMatch = /^\/api\/admin\/platform\/user-monitor\/accounts\/([^/]+)\/traffic$/.exec(pathname);
     if (coinsMatch || trafficMatch) {

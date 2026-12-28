@@ -6,10 +6,20 @@
 // 0010. Shapes are exactly what subscription-distribution-client and
 // third-party-admin-client parse; errors are bare { error: "<code>" }.
 //
-// Owned-node inventory comes from the SUBSCRIPTION_PROXY_CONFIG_JSON
-// secret binding (same source the subscription runtime renders from);
-// D1 stores only the per-node overrides. Without that binding the owned
-// list is honestly empty. Node custom name/country/enabled live inside
+// Owned-node inventory comes from the same owned-server resolution
+// subscription rendering uses (resolveOwnedServers): the
+// SUBSCRIPTION_PROXY_CONFIG_JSON secret binding while
+// NODE_RENDER_FROM_D1_ENABLED is off, D1 channels merged over the
+// secret entries once it is on -- so slimming D1 channels out of
+// the secret does not make them vanish here, and ready/degraded/
+// disabled/retired state (nodeState/nodeRef, configUnreadable for
+// an undecryptable blob) is shown with `available` following the
+// merged render set. Channels the merge removes (degraded/
+// disabled/retired) stay listed as unavailable so their overrides
+// keep a home and Admin can see why they stopped distributing.
+// D1 stores only the per-node overrides. Without the secret
+// binding and with the flag off the owned list is honestly empty.
+// Node custom name/country/enabled live inside
 // the encrypted protected_config blob, decrypted/re-encrypted with the
 // THIRD_PARTY_SUBSCRIPTION_SECRET_KEY protector, exactly like BWH.
 //
@@ -40,6 +50,7 @@ import {
 import { proxyDisplayName } from "../../../shared/domain/subscription/proxy-display-name.mjs";
 import { createNodeRegistry } from
   "../../../server/services/subscriptions/node-registry.mjs";
+import { resolveOwnedServers } from "./node-skeleton.mjs";
 
 const PLANS = ["monthly_basic", "monthly_plus", "yearly"];
 const PLAN_SET = new Set(PLANS);
@@ -787,17 +798,64 @@ function countryOfServer(server) {
   return "OTHER";
 }
 
-async function nativeInventory(env) {
+async function nativeInventory(env, options) {
   const proxyConfig = proxyConfigFromEnv(env);
-  if (!proxyConfig) return [];
-  const registry = createNodeRegistry({ proxyConfig });
-  const raw = registry.namedServers();
-  const safe = registry.listSafeNodes();
-  if (raw.length > 256) fail(503, "distribution_unavailable");
+  let resolved;
+  try {
+    resolved = await resolveOwnedServers({
+      db: env.CONTROL_DB, env,
+      secretServers: proxyConfig?.servers ?? [],
+      now: options?.now,
+    });
+  } catch {
+    // Flag on but D1 unreadable: fail closed instead of silently
+    // showing the secret-only inventory as if it were current.
+    fail(503, "distribution_unavailable");
+  }
+  if (!proxyConfig && !resolved.fromD1) return [];
+  const channelByRef = new Map(
+    resolved.channels.map((channel) => [channel.channelRef, channel]));
+  const unreadable = new Set(
+    resolved.undecryptable.map((entry) => entry.channelRef));
+  const channelOf = (server) => channelByRef.get(server?.name)
+    ?? channelByRef.get(server?.id) ?? null;
+  // Render set first (merged order = subscription order), then
+  // D1 channels the merge removed, in priority order, so a
+  // degraded/disabled/retired channel stays visible as
+  // unavailable instead of disappearing from the inventory.
+  const registry = createNodeRegistry({
+    proxyConfig: { servers: resolved.servers },
+  });
+  const mergedNamed = registry.namedServers();
+  const mergedSafe = registry.listSafeNodes();
+  const entries = mergedNamed.map((server, index) => ({
+    server,
+    channel: channelOf(server),
+    available: mergedSafe[index].subscriptionEligible === true,
+  }));
+  if (resolved.fromD1) {
+    const represented = new Set(entries
+      .map((entry) => entry.channel?.channelRef).filter(Boolean));
+    const secretByRef = new Map((proxyConfig?.servers ?? [])
+      .flatMap((server) => [[server?.name, server], [server?.id, server]])
+      .filter(([ref]) => ref));
+    for (const channel of resolved.channels) {
+      if (represented.has(channel.channelRef)) continue;
+      entries.push({
+        // Identity (name = channelRef, enforced at registration)
+        // survives an undecryptable blob and a slimmed secret.
+        server: channel.server ?? secretByRef.get(channel.channelRef)
+          ?? { name: channel.channelRef, protocol: channel.protocol },
+        channel,
+        available: false,
+      });
+    }
+  }
+  if (entries.length > 256) fail(503, "distribution_unavailable");
   const items = [];
   const ids = new Set();
-  for (let index = 0; index < raw.length; index += 1) {
-    const server = raw[index];
+  for (let index = 0; index < entries.length; index += 1) {
+    const { server, channel, available } = entries[index];
     const id = `ownnode_${(await sha256Hex(server.name)).slice(0, 32)}`;
     if (ids.has(id)) fail(503, "distribution_unavailable");
     ids.add(id);
@@ -810,7 +868,13 @@ async function nativeInventory(env) {
       defaultName,
       protocol: protocolOf(server),
       countryCode: countryOfServer(server),
-      available: safe[index].subscriptionEligible === true,
+      available,
+      ...(channel ? {
+        nodeRef: channel.nodeRef,
+        nodeState: channel.state,
+        ...(unreadable.has(channel.channelRef)
+          ? { configUnreadable: true } : {}),
+      } : {}),
     });
   }
   return items;
@@ -896,7 +960,7 @@ async function distributionSnapshot(env, options, protector) {
   if (nodes.length > 4096 || sources.length > 256) {
     fail(503, "distribution_unavailable");
   }
-  const native = await nativeInventory(env);
+  const native = await nativeInventory(env, options);
   const overrides = new Map(ownedRows.map((row) => [row.node_id, row]));
   const owned = {
     enabled: policy.length ? policy[0].owned_enabled === 1 : true,

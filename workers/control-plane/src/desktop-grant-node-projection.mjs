@@ -3,9 +3,19 @@
 // The projection is generated server-side from the same node
 // material the subscription renderer uses — never from a client
 // supplied template or an injected builder:
-//   owned nodes      SUBSCRIPTION_PROXY_CONFIG_JSON secret binding,
-//                    subscription-eligible set from the node
-//                    registry; per-order servers get the account's
+//   owned nodes      the same owned-server resolution subscription
+//                    rendering uses (resolveOwnedServers): secret
+//                    binding only while NODE_RENDER_FROM_D1_ENABLED
+//                    is off; once on, D1 channels merge over the
+//                    secret entries, so a slimmed secret still
+//                    serves ready D1 nodes and a degraded/disabled/
+//                    retired node stops being issued here exactly
+//                    when it leaves subscription rendering (an
+//                    undecryptable should-render channel fails the
+//                    projection as GRANT_CONFIG_UNAVAILABLE, the
+//                    render 503 grading). Subscription-eligible
+//                    set from the node registry; per-order servers
+//                    get the account's
 //                    own edge credential material decrypted from D1
 //                    (subscription_credential_materials), exactly
 //                    like subscription rendering.
@@ -32,6 +42,7 @@ import {
   applyMaterial, proxyConfigFromEnv, requiresTenantMaterial,
   serverRenderable, thirdPartyServersForPlan,
 } from "./subscription-runtime-routes.mjs";
+import { resolveOwnedServers } from "./node-skeleton.mjs";
 
 const enc = new TextEncoder();
 const NOT_ENTITLED = { code: "NODE_NOT_ENTITLED", status: 403 };
@@ -474,20 +485,36 @@ export async function resolveEntitledNodeProjection(
   let ownedServers = [];
   if (route?.mode !== "third-party") {
     const proxyConfig = proxyConfigFromEnv(env);
-    if (proxyConfig) {
-      const registry = createNodeRegistry({ proxyConfig });
+    let resolved;
+    try {
+      resolved = await resolveOwnedServers({
+        db, env, secretServers: proxyConfig?.servers ?? [],
+      });
+    } catch { return UNAVAILABLE; }
+    // Undecryptable grading, same as subscription rendering: a
+    // channel that should render from D1 but does not decrypt
+    // fails the whole response instead of silently shrinking the
+    // entitled set (its display label is unknowable, so the
+    // requested node cannot be matched against it). Other
+    // undecryptable channels already dropped / kept their secret
+    // entry inside the merge.
+    if (resolved.shouldFail.length > 0) return UNAVAILABLE;
+    if (proxyConfig || resolved.servers.length > 0) {
+      const registry = createNodeRegistry({
+        proxyConfig: { ...(proxyConfig ?? {}), servers: resolved.servers },
+      });
       ownedServers = registry.subscriptionEligibleServers()
         .filter(serverRenderable);
       const server = ownedServers.find((s, i) => nodeMatches(s, nodeId, i));
       if (server) {
-        let resolved = server;
+        let effective = server;
         if (requiresTenantMaterial(server)) {
           const materials = await accountMaterials(env, accountId, entitlement.id);
           const material = materials.get(server.name) || materials.get(server.id);
           if (!material) return UNAVAILABLE;
-          resolved = applyMaterial(server, material);
+          effective = applyMaterial(server, material);
         }
-        const projection = await projectionBytesForServer(resolved, mode, { resolveHostname });
+        const projection = await projectionBytesForServer(effective, mode, { resolveHostname });
         return projection ? { projection } : UNAVAILABLE;
       }
     }

@@ -563,14 +563,43 @@ export async function handleCredentialMaterialSync(request, env) {
   const keys = body && typeof body === "object" && !Array.isArray(body)
     ? Object.keys(body).sort() : [];
   const keysOk = keys.join(",") === "channels"
-    || keys.join(",") === "channels,retroRotateCutoffIso";
+    || keys.join(",") === "channels,retroRotateCutoffIso"
+    || keys.join(",") === "channels,protectorKeyId"
+    || keys.join(",") === "channels,protectorKeyId,retroRotateCutoffIso";
   if (!keysOk || !Array.isArray(body.channels) || body.channels.length === 0
       || body.channels.length > 16
       || body.channels.some((c) => typeof c !== "string" || !REF_RE.test(c))) {
     return jsonError(400, "subscription_request_invalid");
   }
+  if (nodeAuth.kind === "node"
+      && !(nodeAuth.scopes instanceof Set
+        && nodeAuth.scopes.has("materials.read"))) {
+    return jsonError(403, "node_scope_forbidden");
+  }
   if (!internalAuthAllowsChannels(nodeAuth, body.channels)) {
     return jsonError(403, "node_channel_forbidden");
+  }
+  // Per-node protector (skeleton phase 1): a D1-token agent declares
+  // the protector key id it holds; material is re-encrypted from the
+  // global key to that node's own key in transit, so the node host
+  // never needs the global key. The declared key id must be the
+  // active key or the previous key inside its rotation overlap
+  // window; a stale/unknown/expired-overlap id fails closed. Legacy
+  // global / secret-map callers (JP today) keep global encryption
+  // untouched.
+  let nodeProtector = null;
+  if (body.protectorKeyId !== undefined) {
+    if (nodeAuth.kind !== "node" || nodeAuth.source !== "d1"
+        || typeof body.protectorKeyId !== "string"
+        || !REF_RE.test(body.protectorKeyId)) {
+      return jsonError(403, "node_protector_forbidden");
+    }
+    const { nodeProtectorForSync } = await import("./node-skeleton.mjs");
+    nodeProtector = await nodeProtectorForSync(
+      env.CONTROL_DB, env, nodeAuth.nodeRef, body.protectorKeyId);
+    if (!nodeProtector) {
+      return jsonError(409, "node_protector_key_mismatch");
+    }
   }
   let retro = null;
   if (body.retroRotateCutoffIso !== undefined) {
@@ -715,8 +744,25 @@ export async function handleCredentialMaterialSync(request, env) {
       };
       entry.eligible += 1;
     }
+    let items = kept;
+    if (nodeProtector) {
+      if (!protector) return jsonError(503, "subscription_unavailable");
+      items = [];
+      for (const item of kept) {
+        const plain = protector.unprotect(item.protected);
+        if (typeof plain !== "string" || !plain) {
+          return jsonError(503, "subscription_unavailable");
+        }
+        items.push({
+          ...item,
+          protected: nodeProtector.protector.protect(plain),
+        });
+      }
+    }
     return jsonResponse(200, {
-      items: kept, completeness,
+      items, completeness,
+      ...(nodeProtector
+        ? { protectorKeyId: nodeProtector.keyId } : {}),
       ...(retro ? { retro } : {}) });
   } catch {
     return jsonError(503, "subscription_unavailable");

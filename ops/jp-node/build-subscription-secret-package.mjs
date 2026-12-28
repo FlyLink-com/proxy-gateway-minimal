@@ -47,6 +47,33 @@ import { resolve as resolvePath } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const JP_HOST = "jp2.gccwebos.com";
+// Cloudflare Workers secret size limit; the package must stay under
+// it or `wrangler secret put` rejects the upload. Enforced in main()
+// before anything is written (assemblePackage reports the gate in
+// its summary). D1-held channel configs are the slimming path.
+export const SECRET_SIZE_LIMIT_BYTES = 5100;
+
+export function secretSizeGate(serialized) {
+  const bytes = new TextEncoder().encode(String(serialized ?? ""))
+    .byteLength;
+  return {
+    bytes,
+    limitBytes: SECRET_SIZE_LIMIT_BYTES,
+    ok: bytes <= SECRET_SIZE_LIMIT_BYTES,
+    headroomBytes: SECRET_SIZE_LIMIT_BYTES - bytes,
+  };
+}
+
+export function assertSecretSizeGate(serialized) {
+  const gate = secretSizeGate(serialized);
+  if (!gate.ok) {
+    throw new Error(
+      `secret package is ${gate.bytes} bytes, over the `
+      + `${gate.limitBytes}-byte Workers secret limit; slim D1-held `
+      + "channels out of the package before uploading");
+  }
+  return gate;
+}
 // Public REALITY values from the JP node build (not secrets).
 export const JP_REALITY_PUBLIC_KEY =
   "3AyQBqKnpTYRVLaF5DUsP2UASBVhuvm5kz6qVq8oTmo";
@@ -254,6 +281,7 @@ export function assemblePackage({
   const baselineNames = validateServers(kept, "baseline package");
   const servers = [...kept, ...jpServers];
   const names = validateServers(servers, "package");
+  const gate = secretSizeGate(JSON.stringify({ servers }));
   return {
     servers,
     baseline: {
@@ -264,6 +292,9 @@ export function assemblePackage({
       },
     },
     summary: {
+      secretBytes: gate.bytes,
+      secretLimitBytes: gate.limitBytes,
+      secretGateOk: gate.ok,
       current: current.length,
       kept: kept.length,
       sgpInInput, sgpKept,
@@ -362,6 +393,11 @@ function main() {
   const { servers, baseline, summary } = assemblePackage({
     catalog, envValues, includeSgp,
   });
+  // Size gate intercept: never write a package the secret store
+  // would reject (checked before the baseline write so an oversize
+  // package leaves nothing behind). The uploaded value is the
+  // compact JSON, so the gate measures exactly that serialization.
+  assertSecretSizeGate(JSON.stringify({ servers }));
   const written = writePackages({
     baseline, servers, baselinePath, outPath,
   });

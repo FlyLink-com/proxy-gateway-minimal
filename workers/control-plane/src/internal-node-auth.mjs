@@ -80,9 +80,20 @@ export function parseInternalNodeTokens(env) {
 // Resolve the caller of an internal node-facing endpoint.
 // Returns { kind: "global" } for the legacy write token,
 // { kind: "node", nodeRef, channels } for a node token, or null.
+//
+// Node skeleton phase 1: D1-issued per-node tokens (napi_ prefix,
+// hash-stored, scoped, revocable -- node-skeleton.mjs) resolve here
+// too, so metering/materials accept them with the same channel-
+// subset rule. Legacy secret-map tokens keep exactly the scopes
+// they already exercise (metering.write + materials.read); the new
+// skeleton surfaces (receipts/backfill/config) require a D1 token.
 export async function resolveInternalNodeAuth(request, env) {
   const presented = bearerToken(request);
   if (!presented) return null;
+  if (presented.startsWith("napi_")) {
+    const { resolveNodeApiToken } = await import("./node-skeleton.mjs");
+    return resolveNodeApiToken(request, env);
+  }
   const presentedDigest = await sha256(presented);
   const globalToken = env?.CONTROL_PLANE_WRITE_TOKEN;
   const matchesGlobal = typeof globalToken === "string"
@@ -100,7 +111,11 @@ export async function resolveInternalNodeAuth(request, env) {
   if (nodeMatches.length === 1) {
     if (matchesGlobal) return null;
     const [entry] = nodeMatches;
-    return { kind: "node", nodeRef: entry.nodeRef, channels: entry.channels };
+    return {
+      kind: "node", source: "secret", nodeRef: entry.nodeRef,
+      channels: entry.channels,
+      scopes: new Set(["metering.write", "materials.read"]),
+    };
   }
   if (matchesGlobal) {
     return { kind: "global", nodeRef: null, channels: null };

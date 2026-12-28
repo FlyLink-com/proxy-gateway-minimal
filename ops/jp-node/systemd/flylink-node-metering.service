@@ -7,6 +7,10 @@
 #   EDGE_MIHOMO_USAGE_CONTROLLER_SECRET
 #   EDGE_CREDENTIAL_MATERIAL_PATH=/var/lib/flylink-node/credential-materials.json
 #   NODE_METERING_TUIC_STATE_PATH=/var/lib/flylink-node-metering/tuic-delta-state.json
+# After skeleton enroll, node-skeleton.env (loaded second) supplies
+# NODE_API_TOKEN + NODE_METERING_CHANNELS/NODE_REF and wins over the
+# legacy _WRITE_TOKEN. Success marker NODE_METERING_OK_FILE is
+# touched on every fully successful run for the skeleton receipt.
 [Unit]
 Description=FlyLink node metering agent (JP child node)
 After=network-online.target
@@ -18,8 +22,10 @@ User=root
 UMask=0077
 WorkingDirectory=/opt/flylink-node
 EnvironmentFile=/etc/flylink-node/metering.env
+EnvironmentFile=-/etc/flylink-node/node-skeleton.env
+Environment=NODE_METERING_OK_FILE=/var/lib/flylink-node/node-metering.ok
 ExecStart=/usr/bin/node /opt/flylink-node/agent/node-metering-agent.mjs
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
-StateDirectory=flylink-node-metering
+StateDirectory=flylink-node-metering flylink-node

@@ -731,6 +731,15 @@ async function internalJson(request, env,
 
 function nodeChannelForbidden(gate) {
   if (!gate.nodeAuth) return null;
+  // Node skeleton phase 1: a scoped D1/legacy node token must hold
+  // metering.write; global auth (kind global, no scopes) is the
+  // transition path and stays unrestricted.
+  if (gate.nodeAuth.kind === "node"
+      && !(gate.nodeAuth.scopes instanceof Set
+        && gate.nodeAuth.scopes.has("metering.write"))) {
+    return jsonError(403, "node_scope_forbidden",
+      "node token is not authorized for metering");
+  }
   const channelRef = gate.parsed.channelRef;
   if (internalAuthAllowsChannels(gate.nodeAuth, [channelRef])) return null;
   return jsonError(403, "node_channel_forbidden",
