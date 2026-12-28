@@ -15,7 +15,7 @@ const RECONCILE_MIN_AGE_MS = 2 * 60 * 1000;
 export async function runRechargeReconcileTick({
   db, epoch, gateMode, queryOrder, receiptCodec = null,
   paymentConfig = null, paymentOrderRef = null, limit = 10,
-  now = new Date(),
+  now = new Date(), notificationWriteEnabled = false,
 }) {
   if (typeof queryOrder !== "function") {
     throw Object.assign(new Error("payment_config_invalid"),
@@ -59,7 +59,7 @@ export async function runRechargeReconcileTick({
         continue;
       }
       const result = await acceptRechargeCallbackIsolated({
-        db, epoch, gateMode,
+        db, epoch, gateMode, notificationWriteEnabled,
         paymentOrderRef: fact.paymentOrderRef,
         providerEventRef: fact.providerEventRef,
         amountMinor: fact.amountMinor, currency: fact.currency,
