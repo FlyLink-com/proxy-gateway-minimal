@@ -409,6 +409,13 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
     workerPath: "/v1/internal/metering/delta",
     kind: "metering_write", method: "POST",
   }),
+  // Node-level counters + heartbeats (2026-12-28, #1189): the node
+  // agent reports through the same relay origin as user metering;
+  // without this entry the relay 404s and stall detection is blind.
+  "/api/write/v1/internal/metering/node-counters": Object.freeze({
+    workerPath: "/v1/internal/metering/node-counters",
+    kind: "metering_write", method: "POST",
+  }),
   "/api/write/v1/internal/subscription/credential-materials": Object.freeze({
     workerPath: "/v1/internal/subscription/credential-materials",
     kind: "metering_write", method: "POST",
