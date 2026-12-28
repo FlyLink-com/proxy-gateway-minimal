@@ -22,8 +22,9 @@
 //   (cursor epoch + 1, no sample), zero delta advances the cursor,
 //   otherwise the delta sample (BWH sample-digest formula), the
 //   rollup increment and the cursor advance land in one batch.
-//   Retention/load policy (Yi 2026-12-08 recommended path): only
-//   rollups and cursors migrate; samples are kept 90 days by
+//   Retention/load policy (Yi 2026-12-08 recommended path;
+//   default shortened 90 -> 45 days by Yi 2026-12-28): only
+//   rollups and cursors migrate; samples are kept 45 days by
 //   default (configurable via USAGE_SAMPLE_RETENTION_DAYS) and
 //   pruned by pruneUsageSamplesIsolated. Rollups/cursors are
 //   never pruned by that path.
@@ -829,11 +830,12 @@ export async function recordDeltaUsageIsolated({
   }
 }
 
-// Usage sample retention: 90 days default, configurable. Only
+// Usage sample retention: 45 days default (Yi 2026-12-28,
+// shortened from 90), configurable. Only
 // samples age out; rollups (the cumulative projection) and cursors
 // (the delta baseline) are retained, matching the migration policy
 // of moving rollup/cursor only.
-export const DEFAULT_USAGE_SAMPLE_RETENTION_DAYS = 90;
+export const DEFAULT_USAGE_SAMPLE_RETENTION_DAYS = 45;
 
 export function parseUsageSampleRetentionDays(value) {
   if (value === undefined || value === null || value === "") {

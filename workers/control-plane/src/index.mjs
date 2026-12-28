@@ -557,7 +557,7 @@ export default {
   // stay pending. Not a production scheduler takeover.
   async scheduled(event, env, ctx) {
     // Metering prune tick: production mode + metering domain switch
-    // open -> prune usage samples past retention (90d default).
+    // open -> prune usage samples past retention (45d default).
     // Independent of the referral tick; gate fails closed.
     // Cron fires every minute; prune at most hourly (minute 0).
     if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
