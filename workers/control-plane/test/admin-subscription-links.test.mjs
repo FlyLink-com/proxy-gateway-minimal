@@ -13,6 +13,8 @@ import {
 } from "../src/commerce/subscription-metering-isolated.mjs";
 import { SubscriptionRepository } from
   "../src/repositories/subscription-repository.mjs";
+import { sweepVoidExpiredActivations } from
+  "../src/subscription-activation.mjs";
 
 const NOW = Date.parse("2026-12-17T12:00:00.000Z");
 const MIGRATIONS = [
@@ -24,6 +26,7 @@ const MIGRATIONS = [
   "0012_subscription_credential_materials.sql",
   "0013_usage_rollup_cycle_baseline.sql",
   "0020_writer_authority_global_slice.sql",
+  "0037_subscription_first_pull_activation.sql",
 ];
 const FIXTURE_DDL = [
   `CREATE TABLE checkout_candidate_marker (
@@ -863,4 +866,366 @@ test("collection self-test auth: plain Admin read, unauthenticated denied", asyn
       }),
     });
   assert.equal(denied.status, 401);
+});
+
+// First-pull activation (Yi 2026-12-28). Admin mint clock is the
+// fixed NOW; the runtime pull uses the real clock, so assertions
+// pin durations/deadlines exactly and start times by window.
+const DAY = 86_400_000;
+async function mintLink(call, body) {
+  const created = await call("/api/admin/subscription-links", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  return {
+    item: created.body.item,
+    secret: new URL(created.body.subscriptionUrl).pathname
+      .replace("/sub/a/", ""),
+  };
+}
+const pull = (env, secret) => handleSubscriptionArtifact(
+  new Request(`https://sub.flinkvpn.com/sub/a/${secret}`), env, secret, "full");
+
+test("first-pull activation shifts window and usage cycle once", async (t) => {
+  const { db, env, call } = await setup(t);
+  const { item, secret } = await mintLink(call, {
+    label: "待激活", durationDays: 60, trafficGb: 50,
+    activateOnFirstPull: true,
+  });
+  assert.equal(item.status, "unactivated");
+  assert.equal(item.activation.state, "pending");
+  assert.equal(item.activation.durationDays, 60);
+  assert.equal(item.activation.generatedAt, new Date(NOW).toISOString());
+  assert.equal(item.activation.activationDeadlineAt,
+    new Date(NOW + 90 * DAY).toISOString());
+  assert.equal(item.usageCycleStartedAt, null);
+  const listed = await call("/api/admin/subscription-links");
+  assert.equal(listed.body.items[0].status, "unactivated");
+
+  // Simulate a pull after the placeholder window passed but inside
+  // the 90-day activation window, with pre-activation metering that
+  // must not count against the quota after activation.
+  const ent = await db.prepare(
+    `SELECT e.id, e.valid_from FROM platform_entitlements e
+      JOIN platform_issuance_requests q ON q.entitlement_id = e.id
+      JOIN platform_issued_subscription_links l ON l.request_id = q.id
+      WHERE l.id = ?`).bind(item.id).first();
+  await db.batch([
+    db.prepare(`UPDATE platform_entitlements
+      SET valid_until = '2026-12-20T00:00:00.000Z' WHERE id = ?`)
+      .bind(ent.id),
+    db.prepare(`UPDATE subscription_tenants
+      SET expires_at = '2026-12-20T00:00:00.000Z'
+      WHERE id = (SELECT tenant_ref FROM platform_issued_subscription_links
+                   WHERE id = ?)`).bind(item.id),
+    db.prepare(`INSERT INTO platform_usage_rollups
+        (edge_credential_ref, account_id, entitlement_id, request_id,
+         channel_ref, upload_bytes, download_bytes, total_bytes,
+         last_observed_at, updated_at, cycle_started_at,
+         cycle_baseline_upload_bytes, cycle_baseline_download_bytes,
+         cycle_baseline_total_bytes)
+      VALUES ('cred-act', ?, ?, ?, 'node-a', ?, ?, ?, ?, ?, ?, 0, 0, 0)`)
+      .bind(item.accountId, ent.id,
+        (await db.prepare(
+          "SELECT request_id FROM platform_issued_subscription_links WHERE id = ?")
+          .bind(item.id).first()).request_id,
+        4 * 1024 ** 3, 6 * 1024 ** 3, 10 * 1024 ** 3,
+        new Date(NOW).toISOString(), new Date(NOW).toISOString(),
+        ent.valid_from),
+  ]);
+  const beforePull = Date.now();
+  const rendered = await pull(env, secret);
+  assert.equal(rendered.status, 200, await rendered.clone().text());
+  assert.match(await rendered.text(), /proxies:/);
+  const after = await db.prepare(
+    `SELECT e.valid_from, e.valid_until, t.expires_at AS tenant_expires,
+            p.expires_at AS portal_expires, p.valid_until AS portal_until,
+            act.state, act.activated_at
+       FROM platform_subscription_activations act
+       JOIN platform_entitlements e ON e.id = act.entitlement_id
+       JOIN subscription_tenants t ON t.id = act.tenant_id
+       JOIN platform_portal_access_requests p ON p.id = act.request_id
+      WHERE act.link_id = ?`).bind(item.id).first();
+  assert.equal(after.state, "activated");
+  assert.equal(after.activated_at, after.valid_from);
+  assert.ok(Date.parse(after.valid_from) >= beforePull - 1000);
+  assert.equal(Date.parse(after.valid_until) - Date.parse(after.valid_from),
+    60 * DAY);
+  assert.equal(after.tenant_expires, after.valid_until);
+  assert.equal(after.portal_expires, after.valid_until);
+  assert.equal(after.portal_until, after.valid_until);
+  const rollup = await db.prepare(
+    `SELECT cycle_started_at, cycle_baseline_total_bytes
+       FROM platform_usage_rollups WHERE entitlement_id = ?`)
+    .bind(ent.id).first();
+  assert.equal(rollup.cycle_started_at, after.valid_from);
+  assert.equal(rollup.cycle_baseline_total_bytes, 10 * 1024 ** 3);
+  const active = await call("/api/admin/subscription-links");
+  // Admin list clock is fixed at NOW, before the real activation
+  // moment, so status reads pending there; activation state and
+  // usage口径 are the assertions that matter.
+  assert.equal(active.body.items[0].activation.state, "activated");
+  assert.equal(active.body.items[0].trafficUsedBytes, 0);
+  assert.equal(active.body.items[0].trafficLifetimeUsedBytes, 10 * 1024 ** 3);
+
+  // Idempotent: a second pull shifts nothing.
+  const again = await pull(env, secret);
+  assert.equal(again.status, 200);
+  const entAfter = await db.prepare(
+    "SELECT valid_from, valid_until FROM platform_entitlements WHERE id = ?")
+    .bind(ent.id).first();
+  assert.equal(entAfter.valid_from, after.valid_from);
+  assert.equal(entAfter.valid_until, after.valid_until);
+});
+
+test("pending link past 90 days voids on pull and by sweep", async (t) => {
+  const { db, env, call } = await setup(t);
+  const first = await mintLink(call, {
+    label: "作废", durationDays: 360, trafficGb: 50,
+    activateOnFirstPull: true,
+  });
+  const second = await mintLink(call, {
+    label: "扫描作废", durationDays: 360, trafficGb: 50,
+    activateOnFirstPull: true,
+  });
+  const past = new Date(NOW - DAY).toISOString();
+  await db.prepare(
+    `UPDATE platform_subscription_activations
+        SET activation_deadline_at = ? WHERE link_id IN (?, ?)`)
+    .bind(past, first.item.id, second.item.id).run();
+  const listed = await call("/api/admin/subscription-links");
+  assert.ok(listed.body.items.every((row) => row.status === "expired"));
+  const rendered = await pull(env, first.secret);
+  assert.equal(rendered.status, 200);
+  assert.equal(rendered.headers.get("x-subscription-status"), "expired");
+  const voided = await db.prepare(
+    `SELECT act.state, e.valid_until, t.expires_at
+       FROM platform_subscription_activations act
+       JOIN platform_entitlements e ON e.id = act.entitlement_id
+       JOIN subscription_tenants t ON t.id = act.tenant_id
+      WHERE act.link_id = ?`).bind(first.item.id).first();
+  assert.equal(voided.state, "voided");
+  assert.equal(voided.valid_until, past);
+  assert.equal(voided.expires_at, past);
+  const swept = await sweepVoidExpiredActivations(db, Date.now());
+  assert.equal(swept.voided, 1);
+  const secondState = await db.prepare(
+    "SELECT state FROM platform_subscription_activations WHERE link_id = ?")
+    .bind(second.item.id).first();
+  assert.equal(secondState.state, "voided");
+  // Voided links cannot be revived by a terms edit.
+  const edit = await call(
+    `/api/admin/subscription-links/${first.item.id}/terms`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ durationDays: 60, trafficGb: 50 }),
+    });
+  assert.equal(edit.status, 409);
+});
+
+test("default off: mint-time start unchanged, no activation row", async (t) => {
+  const { db, env, call } = await setup(t);
+  const { item, secret } = await mintLink(call, {
+    label: "默认", durationDays: 30, trafficGb: 50,
+  });
+  assert.equal(item.status, "active");
+  assert.equal(item.activation, null);
+  assert.equal(item.validFrom, new Date(NOW).toISOString());
+  const count = await db.prepare(
+    "SELECT COUNT(*) AS c FROM platform_subscription_activations").first();
+  assert.equal(count.c, 0);
+  const rendered = await pull(env, secret);
+  assert.equal(rendered.status, 200);
+  const ent = await db.prepare(
+    `SELECT e.valid_from FROM platform_entitlements e
+      WHERE e.account_id = ?`).bind(item.accountId).first();
+  assert.equal(ent.valid_from, new Date(NOW).toISOString());
+});
+
+test("long-term + unlimited mint, drawer terms edit both states", async (t) => {
+  const { db, env, call, callAs, actor } = await setup(t);
+  const { item, secret } = await mintLink(call, {
+    label: "长期不限量", durationDays: null, trafficGb: null,
+    activateOnFirstPull: true,
+  });
+  assert.equal(item.status, "unactivated");
+  assert.equal(item.longTerm, true);
+  assert.equal(item.trafficUnlimited, true);
+  assert.equal(item.trafficLimitBytes, 0);
+  assert.equal(item.expiresAt, "9999-12-31T23:59:59.999Z");
+  // Unactivated edit: post-activation duration, deadline unmoved.
+  const edited = await call(
+    `/api/admin/subscription-links/${item.id}/terms`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ durationDays: 120, trafficGb: 200 }),
+    });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  assert.equal(edited.body.item.status, "unactivated");
+  assert.equal(edited.body.item.activation.durationDays, 120);
+  assert.equal(edited.body.item.activation.activationDeadlineAt,
+    new Date(NOW + 90 * DAY).toISOString());
+  assert.equal(edited.body.item.expiresAt,
+    new Date(NOW + 120 * DAY).toISOString());
+  assert.equal(edited.body.item.trafficLimitBytes, 200 * 1024 ** 3);
+  assert.equal(edited.body.item.trafficUnlimited, false);
+  const rendered = await pull(env, secret);
+  assert.equal(rendered.status, 200, await rendered.clone().text());
+  const ent = await db.prepare(
+    "SELECT valid_from, valid_until FROM platform_entitlements WHERE account_id = ?")
+    .bind(item.accountId).first();
+  assert.equal(Date.parse(ent.valid_until) - Date.parse(ent.valid_from),
+    120 * DAY);
+  // Activated edit: remaining validity from the edit moment (fixed
+  // admin clock NOW), custom days + unlimited again.
+  const reEdited = await call(
+    `/api/admin/subscription-links/${item.id}/terms`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ durationDays: 45, trafficGb: null }),
+    });
+  assert.equal(reEdited.status, 200, JSON.stringify(reEdited.body));
+  assert.equal(reEdited.body.item.expiresAt,
+    new Date(NOW + 45 * DAY).toISOString());
+  assert.equal(reEdited.body.item.trafficUnlimited, true);
+  assert.equal(reEdited.body.item.durationDays, 45);
+  // Same write boundary as mint: stale MFA cannot edit terms.
+  const stale = await callAs(
+    { ...actor, authTime: Math.floor(NOW / 1000) - 3600 },
+    `/api/admin/subscription-links/${item.id}/terms`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ durationDays: 60, trafficGb: 50 }),
+    });
+  assert.equal(stale.status, 403);
+  // Invalid terms are rejected without writes.
+  for (const body of [
+    { durationDays: 0, trafficGb: 50 },
+    { durationDays: 3651, trafficGb: 50 },
+    { durationDays: 60, trafficGb: 0 },
+    { durationDays: 60 },
+  ]) {
+    const rejected = await call(
+      `/api/admin/subscription-links/${item.id}/terms`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    assert.equal(rejected.status, 400, JSON.stringify(body));
+  }
+});
+
+test("supply selection filters owned and third-party rendering", async (t) => {
+  const { db, env, call } = await setup(t);
+  const { createPortalTotpSecretProtector } = await import(
+    "../../../shared/domain/security/portal-totp-verifier.mjs");
+  const protector = createPortalTotpSecretProtector({
+    key: env.THIRD_PARTY_SUBSCRIPTION_SECRET_KEY,
+  });
+  const at = new Date(NOW).toISOString();
+  await db.batch([
+    db.prepare(`INSERT INTO platform_edge_registered_nodes
+        (node_ref, provider_ref, region_ref, role_ref, channel_refs_json,
+         image_manifest_ref, release_ref, lifecycle, status,
+         first_boot_packet_ref, registered_at, updated_at)
+      VALUES ('physical-b', 'synth', 'JP', 'edge', '["node-b"]', 'img',
+              'rel', 'active', 'active', 'boot', ?, ?)`).bind(at, at),
+    db.prepare(`INSERT INTO platform_third_party_sources
+        (id, name, protected_url, enabled, status, created_at, updated_at)
+      VALUES ('src-1', 'synth', 'enc', 1, 'ready', ?, ?)`).bind(at, at),
+    db.prepare(`INSERT INTO platform_third_party_source_tiers
+        (source_id, plan_id) VALUES ('src-1', 'monthly_basic')`),
+    db.prepare(`INSERT INTO platform_third_party_nodes
+        (id, source_id, fingerprint, display_name, country_code, region,
+         protocol, protected_config, last_seen_at, active)
+      VALUES ('tp-1', 'src-1', 'fp-tp-1', 'TP One', 'JP', 'tokyo',
+              'hysteria2', ?, ?, 1)`)
+      .bind(protector.protect(JSON.stringify({
+        name: "tp-1", host: "tp.example.com", port: 443,
+        protocol: "hysteria2", type: "hysteria2",
+        password: "synthetic-tp-pass", sni: "tp.example.com",
+      })), at),
+  ]);
+  env.SUBSCRIPTION_PROXY_CONFIG_JSON = JSON.stringify({
+    servers: ["node-a", "node-b"].map((name) => ({
+      name, id: name, displayName: name, host: `${name}.example.com`,
+      port: 443, protocol: "hysteria2", type: "hysteria2",
+      password: "synthetic-pass", sni: `${name}.example.com`,
+      status: "online", lifecycle: "active", channelPool: "stable",
+      subscriptionBundleRef: "bundle-a", credentialMode: "per-order",
+    })),
+  });
+  const catalog = await call("/api/admin/subscription-links");
+  assert.deepEqual(catalog.body.supplyCatalog.own.map((n) => n.id),
+    ["node-a", "node-b"]);
+  assert.deepEqual(catalog.body.supplyCatalog.thirdParty.map((n) => n.id),
+    ["tp-1"]);
+  const mint = (label, supply) => mintLink(call, {
+    label, durationDays: 60, trafficGb: 50,
+    ...(supply === undefined ? {} : { supply }),
+  });
+  const yamlOf = async (secret) => {
+    const rendered = await pull(env, secret);
+    assert.equal(rendered.status, 200, await rendered.clone().text());
+    return rendered.text();
+  };
+  // Default (no supply in request): everything renders.
+  const all = await mint("全给");
+  assert.equal(all.item.supply.own.mode, "all");
+  const allYaml = await yamlOf(all.secret);
+  assert.match(allYaml, /node-a\.example\.com/);
+  assert.match(allYaml, /node-b\.example\.com/);
+  assert.match(allYaml, /tp\.example\.com/);
+  // Only owned.
+  const ownOnly = await mint("只自有", {
+    own: { mode: "all", ids: [] }, thirdParty: { mode: "none", ids: [] },
+  });
+  const ownYaml = await yamlOf(ownOnly.secret);
+  assert.match(ownYaml, /node-a\.example\.com/);
+  assert.doesNotMatch(ownYaml, /tp\.example\.com/);
+  // Only third-party.
+  const thirdOnly = await mint("只三方", {
+    own: { mode: "none", ids: [] }, thirdParty: { mode: "all", ids: [] },
+  });
+  const thirdYaml = await yamlOf(thirdOnly.secret);
+  assert.match(thirdYaml, /tp\.example\.com/);
+  assert.doesNotMatch(thirdYaml, /node-a\.example\.com/);
+  assert.doesNotMatch(thirdYaml, /node-b\.example\.com/);
+  // Single-node fine selection in both categories.
+  const fine = await mint("细选", {
+    own: { mode: "list", ids: ["node-b"] },
+    thirdParty: { mode: "list", ids: ["tp-1"] },
+  });
+  const fineYaml = await yamlOf(fine.secret);
+  assert.match(fineYaml, /node-b\.example\.com/);
+  assert.doesNotMatch(fineYaml, /node-a\.example\.com/);
+  assert.match(fineYaml, /tp\.example\.com/);
+  // All unchecked and unknown ids are rejected without minting.
+  for (const supply of [
+    { own: { mode: "none", ids: [] }, thirdParty: { mode: "none", ids: [] } },
+    { own: { mode: "list", ids: ["node-zzz"] },
+      thirdParty: { mode: "none", ids: [] } },
+    { own: { mode: "list", ids: [] }, thirdParty: { mode: "all", ids: [] } },
+  ]) {
+    const rejected = await call("/api/admin/subscription-links", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        label: "拦截", durationDays: 60, trafficGb: 50, supply,
+      }),
+    });
+    assert.equal(rejected.status, 400, JSON.stringify(supply));
+  }
+  // Editing supply takes effect on the next pull.
+  const edited = await call(
+    `/api/admin/subscription-links/${all.item.id}/terms`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        durationDays: 60, trafficGb: 50,
+        supply: {
+          own: { mode: "none", ids: [] },
+          thirdParty: { mode: "all", ids: [] },
+        },
+      }),
+    });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  assert.equal(edited.body.item.supply.own.mode, "none");
+  const afterEdit = await yamlOf(all.secret);
+  assert.match(afterEdit, /tp\.example\.com/);
+  assert.doesNotMatch(afterEdit, /node-a\.example\.com/);
 });

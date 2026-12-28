@@ -616,6 +616,29 @@ export default {
         })());
       } catch { /* fail closed: no evaluation on gate mismatch */ }
     }
+    // First-pull activation void sweep: pending Admin links past
+    // their 90-day activation deadline void to plain expiry (the
+    // pull path also voids lazily; this keeps material回收 timely
+    // for links nobody ever pulls). Hourly, subscription domain
+    // switch, epoch-fenced like the other ticks; fail closed.
+    if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
+        && env.SUBSCRIPTION_WRITE_PRODUCTION_ENABLED === "true"
+        && env.CONTROL_DB
+        && new Date(event?.scheduledTime ?? Date.now()).getUTCMinutes() === 0) {
+      try {
+        const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
+        const gate = await resolveMoneyWriteGate(env, {
+          allowProduction: true,
+          productionFlag: "SUBSCRIPTION_WRITE_PRODUCTION_ENABLED",
+        });
+        const { createEpochFencedD1Global } = await import("./epoch-fenced-d1.mjs");
+        const { sweepVoidExpiredActivations } = await import(
+          "./subscription-activation.mjs");
+        ctx.waitUntil(sweepVoidExpiredActivations(
+          createEpochFencedD1Global(env.CONTROL_DB, gate.epoch),
+          event?.scheduledTime ?? Date.now()));
+      } catch { /* fail closed: no sweep on gate mismatch */ }
+    }
     // Referral batch tick: production mode + referral domain switch
     // open -> accrue missed first recharges and settle due rewards.
     // Gate resolution fails closed; no cron trigger is configured
