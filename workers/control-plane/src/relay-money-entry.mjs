@@ -341,6 +341,86 @@ export function resolveRelayGiftcardRoute(pathname, search = "") {
   });
 }
 
+// Child-node skeleton (phase 1, 2026-12-28): independent kinds
+// "node_admin_write" / "node_admin_read" (Admin register/adopt/
+// enable/disable/retire/token/backfill + list/detail) and
+// "node_write" / "node_read" (agent enroll/receipts/backfill-run/
+// config). Admin entries rewrite /api/{write,read}/v1/admin/platform
+// /nodes* onto the Worker /api/admin/platform/nodes* surface; agent
+// entries map /api/{write,read}/v1/internal/node/* onto
+// /v1/internal/node/*. Only Authorization forwards (Cognito Admin
+// Bearer or per-node API token; enroll carries its one-time token in
+// the body) -- no cookie, no Origin, no query string. The Worker
+// re-checks capability, fresh MFA, token scope and the default-off
+// skeleton gates itself; the whitelist alone enables nothing.
+const NODE_ADMIN_WRITE_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/nodes(?:\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/(adopt|enable|disable|retire|install-token|token\/rotate|protector\/rotate|backfill|backfill\/run))?$/;
+const NODE_ADMIN_REVOKE_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/nodes\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/token\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/revoke$/;
+const NODE_ADMIN_TARGET_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/node-version-targets\/(agent|protocol|sync|metering)$/;
+const NODE_ADMIN_READ_PATH =
+  /^\/api\/read\/v1\/admin\/platform\/nodes(?:\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127}))?$/;
+const NODE_AGENT_WRITE_PATH =
+  /^\/api\/write\/v1\/internal\/node\/(enroll|receipts|backfill\/run)$/;
+const NODE_AGENT_READ_PATH = /^\/api\/read\/v1\/internal\/node\/config$/;
+
+export function resolveRelayNodeRoute(pathname, search = "") {
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  if (search !== "") return null;
+  const revoke = NODE_ADMIN_REVOKE_PATH.exec(pathname);
+  if (revoke) {
+    return Object.freeze({
+      workerPath:
+        `/api/admin/platform/nodes/${revoke[1]}/token/${revoke[2]}/revoke`,
+      kind: "node_admin_write", method: "POST",
+    });
+  }
+  const target = NODE_ADMIN_TARGET_PATH.exec(pathname);
+  if (target) {
+    return Object.freeze({
+      workerPath: `/api/admin/platform/node-version-targets/${target[1]}`,
+      kind: "node_admin_write", method: "PUT",
+    });
+  }
+  const adminWrite = NODE_ADMIN_WRITE_PATH.exec(pathname);
+  if (adminWrite) {
+    return Object.freeze({
+      workerPath: adminWrite[1]
+        ? `/api/admin/platform/nodes/${adminWrite[1]}/${adminWrite[2]}`
+        : "/api/admin/platform/nodes",
+      kind: "node_admin_write", method: "POST",
+    });
+  }
+  const adminRead = NODE_ADMIN_READ_PATH.exec(pathname);
+  if (adminRead) {
+    return Object.freeze({
+      workerPath: adminRead[1]
+        ? `/api/admin/platform/nodes/${adminRead[1]}`
+        : "/api/admin/platform/nodes",
+      kind: "node_admin_read", method: "GET",
+    });
+  }
+  const agentWrite = NODE_AGENT_WRITE_PATH.exec(pathname);
+  if (agentWrite) {
+    return Object.freeze({
+      workerPath: `/v1/internal/node/${agentWrite[1]}`,
+      kind: "node_write", method: "POST",
+    });
+  }
+  if (NODE_AGENT_READ_PATH.test(pathname)) {
+    return Object.freeze({
+      workerPath: "/v1/internal/node/config",
+      kind: "node_read", method: "GET",
+    });
+  }
+  return null;
+}
+
 export const RELAY_MONEY_ROUTES = Object.freeze({
   "/api/write/v1/me/checkout/quote": Object.freeze({
     workerPath: "/v1/me/checkout/quote", kind: "user_write", method: "POST",
@@ -537,6 +617,8 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
   if (assistant) return assistant;
   const giftcard = resolveRelayGiftcardRoute(pathname, search);
   if (giftcard) return giftcard;
+  const node = resolveRelayNodeRoute(pathname, search);
+  if (node) return node;
   if (search !== "") return null;
   if (Object.hasOwn(RELAY_MONEY_ROUTES, pathname)) {
     return RELAY_MONEY_ROUTES[pathname];
@@ -615,6 +697,15 @@ export function relayForwardHeaders(kind, headers = {}, route = null) {
     if (typeof idempotencyKey === "string" && idempotencyKey) {
       out["idempotency-key"] = idempotencyKey;
     }
+    return out;
+  }
+  if (kind === "node_admin_write" || kind === "node_admin_read"
+      || kind === "node_write" || kind === "node_read") {
+    // Node skeleton: only the Bearer (Cognito Admin or per-node API
+    // token). Enroll normally carries no Authorization (one-time
+    // token in body); a stray cookie/Origin must not reach Worker.
+    const authorization = get("authorization");
+    if (typeof authorization === "string" && authorization) out.authorization = authorization;
     return out;
   }
   if (kind === "giftcard_read") {

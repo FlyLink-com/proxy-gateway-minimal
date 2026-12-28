@@ -93,6 +93,10 @@ async function fetchMaterials() {
   const origin = required("PLATFORM_METERING_WORKER_ORIGIN")
     .replace(/\/$/, "").replace(/\/api\/write$/, "");
   const retroCutoff = String(process.env.CREDENTIAL_SYNC_RETRO_CUTOFF || "").trim();
+  // Node skeleton phase 1: when NODE_PROTECTOR_KEY_ID is set the
+  // Worker re-encrypts material to this node's own protector key;
+  // the global key then never needs to live on the node host.
+  const protectorKeyId = String(process.env.NODE_PROTECTOR_KEY_ID || "").trim();
   const response = await fetch(
     `${origin}/api/write/v1/internal/subscription/credential-materials`, {
       method: "POST",
@@ -105,6 +109,7 @@ async function fetchMaterials() {
       body: JSON.stringify({
         channels: CHANNELS,
         ...(retroCutoff ? { retroRotateCutoffIso: retroCutoff } : {}),
+        ...(protectorKeyId ? { protectorKeyId } : {}),
       }),
     });
   if (!response.ok) throw new Error(`material sync fetch failed: HTTP ${response.status}`);
@@ -457,7 +462,11 @@ function applyConfig(path, nextText, validate) {
 }
 
 async function main() {
-  const key = protectorKey(required("THIRD_PARTY_SUBSCRIPTION_SECRET_KEY"));
+  // Per-node protector key (skeleton enroll) wins over the legacy
+  // global key; exactly one must be configured.
+  const nodeProtectorKey = String(process.env.NODE_PROTECTOR_KEY || "").trim();
+  const key = protectorKey(nodeProtectorKey
+    || required("THIRD_PARTY_SUBSCRIPTION_SECRET_KEY"));
   const { items, completeness, retro } = await fetchMaterials();
   const byChannel = new Map(CHANNELS.map((c) => [c, []]));
   for (const item of items) {

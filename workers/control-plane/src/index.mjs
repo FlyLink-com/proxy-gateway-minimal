@@ -91,6 +91,10 @@ import {
 import { handleGiftcardRequest, isGiftcardPath } from "./giftcard-routes.mjs";
 import { handleTelegramRequest, isTelegramPath } from "./telegram-routes.mjs";
 import { handleNodeCounters } from "./node-metering-routes.mjs";
+import {
+  handleNodeBackfillRun, handleNodeConfig, handleNodeEnroll,
+  handleNodeReceipt,
+} from "./node-agent-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -489,6 +493,14 @@ export default {
       if (pathname === "/v1/internal/metering/cumulative") return await handleMeteringCumulative(request, env);
       if (pathname === "/v1/internal/metering/delta") return await handleMeteringDelta(request, env);
       if (pathname === "/v1/internal/metering/node-counters") return await handleNodeCounters(request, env);
+      // Child-node skeleton (phase 1): enroll by one-time install
+      // token; receipts/config/backfill by scoped per-node D1 token.
+      // Production gate NODE_SKELETON_WRITE_PRODUCTION_ENABLED
+      // (default off) inside the handlers.
+      if (pathname === "/v1/internal/node/enroll") return await handleNodeEnroll(request, env);
+      if (pathname === "/v1/internal/node/receipts") return await handleNodeReceipt(request, env);
+      if (pathname === "/v1/internal/node/config") return await handleNodeConfig(request, env);
+      if (pathname === "/v1/internal/node/backfill/run") return await handleNodeBackfillRun(request, env);
       // Subscription runtime rendering (takeover batch): hash-auth
       // artifact/token routes mirroring BWH /sub/*; domain switch +
       // proxy-config secret gate inside the handler, fail closed.
@@ -614,6 +626,29 @@ export default {
             });
           }
         })());
+      } catch { /* fail closed: no evaluation on gate mismatch */ }
+    }
+    // Node-skeleton degraded evaluator (phase 1): ready nodes with
+    // heartbeat stale > 15 min flip to degraded (rendering drops
+    // them) + ops-outbox alert. Every 5 minutes, own default-off
+    // switch; rendering also derives degraded on read, so a missed
+    // tick never keeps a silent node in subscriptions.
+    if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
+        && env.NODE_SKELETON_WRITE_PRODUCTION_ENABLED === "true"
+        && env.CONTROL_DB
+        && new Date(event?.scheduledTime ?? Date.now()).getUTCMinutes() % 5 === 0) {
+      try {
+        const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
+        const gate = await resolveMoneyWriteGate(env, {
+          allowProduction: true,
+          productionFlag: "NODE_SKELETON_WRITE_PRODUCTION_ENABLED",
+        });
+        const { createEpochFencedD1Global } = await import("./epoch-fenced-d1.mjs");
+        const { evaluateDegradedNodes } = await import("./node-skeleton.mjs");
+        ctx.waitUntil(evaluateDegradedNodes({
+          db: createEpochFencedD1Global(env.CONTROL_DB, gate.epoch),
+          now: event?.scheduledTime ?? Date.now(),
+        }));
       } catch { /* fail closed: no evaluation on gate mismatch */ }
     }
     // First-pull activation void sweep: pending Admin links past

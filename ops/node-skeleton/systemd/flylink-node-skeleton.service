@@ -1,0 +1,25 @@
+# Source-only template (node skeleton phase 1). Not installed by this PR.
+# EnvironmentFile /etc/flylink-node/skeleton.env (0600, root):
+#   PLATFORM_METERING_WORKER_ORIGIN / _INGRESS_KEY (relay)
+#   NODE_INSTALL_TOKEN=<one-time, enroll run only; remove after enroll>
+#   NODE_SKELETON_ENV_FILE=/etc/flylink-node/node-skeleton.env
+#   NODE_PROTOCOL_VERSION / NODE_SYNC_VERSION / NODE_METERING_VERSION
+# Enroll writes NODE_API_TOKEN + NODE_PROTECTOR_KEY(+ID) into
+# NODE_SKELETON_ENV_FILE (0600); credential-sync then reads
+# NODE_PROTECTOR_KEY(_ID) from there instead of the global key.
+[Unit]
+Description=FlyLink node skeleton agent (enroll/receipts/backfill)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+WorkingDirectory=/opt/flylink-node
+EnvironmentFile=/etc/flylink-node/skeleton.env
+ExecStart=/usr/bin/node /opt/flylink-node/agent/node-skeleton-agent.mjs
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+StateDirectory=flylink-node-skeleton

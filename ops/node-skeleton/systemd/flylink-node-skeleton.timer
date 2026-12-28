@@ -1,0 +1,12 @@
+# Source-only template. 1 minute (heartbeat freshness budget is 15).
+[Unit]
+Description=Run FlyLink node skeleton agent every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=flylink-node-skeleton.service
+
+[Install]
+WantedBy=timers.target
