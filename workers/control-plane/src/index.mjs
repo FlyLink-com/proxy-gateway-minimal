@@ -95,6 +95,8 @@ import {
   handleNodeBackfillRun, handleNodeConfig, handleNodeEnroll,
   handleNodeReceipt,
 } from "./node-agent-routes.mjs";
+import { handleNotificationRequest, isNotificationPath } from "./notification-routes.mjs";
+import { notificationWritesEnabled } from "./notification-write-gate.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -390,6 +392,15 @@ export default {
       if (isTelegramPath(pathname)) {
         const handled = await handleTelegramRequest(request, env, undefined);
         if (handled) return handled;
+      }
+      // User notifications (2026-12-28): /v1/me/notifications*
+      // read + read-marking, POST /v1/admin/notifications,
+      // POST /v1/internal/notifications/version-update. Writes sit
+      // behind NOTIFICATION_WRITE_PRODUCTION_ENABLED (default off)
+      // + the money gate inside the handlers; reads fail closed
+      // 503 until migration 0038 lands. Mounting deploys nothing.
+      if (isNotificationPath(pathname)) {
+        return await handleNotificationRequest(request, env, undefined);
       }
       // Worker fencing (batch 3): the global authority transition
       // route. Admin face only, behind fresh-MFA Admin auth + the
@@ -690,6 +701,7 @@ export default {
             "./commerce/recharge-referral-refund-isolated.mjs");
           ctx.waitUntil(runReferralTickIsolated({
             db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
+            notificationWriteEnabled: notificationWritesEnabled(env),
           }));
         } catch { /* fail closed: no tick on gate mismatch */ }
       }
@@ -738,6 +750,7 @@ export default {
             const { moneyReceiptCodecFromEnv } = await import("./money-digest-construction.mjs");
             ctx.waitUntil(runRechargeReconcileTick({
               db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
+              notificationWriteEnabled: notificationWritesEnabled(env),
               queryOrder, receiptCodec: moneyReceiptCodecFromEnv(env),
               paymentConfig: env.XSD_PAYMENT_METHOD
                 ? { adapterKey: "xsd_v1", paymentMethod: env.XSD_PAYMENT_METHOD,

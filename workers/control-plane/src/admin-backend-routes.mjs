@@ -188,14 +188,55 @@ async function growthBody(db, from, to) {
 async function tenantCounts(db, options) {
   const now = nowIso(options);
   const expiringUntil = new Date(Date.parse(now) + 7 * DAY_MS).toISOString();
-  const row = await first(db, `
+  // First-pull activation (Yi 2026-12-28): a pending-activation
+  // tenant inside its 90-day window is 未激活, never 有效/即将过期 --
+  // its expires_at is only a placeholder window and the countdown
+  // has not started. Past the deadline (or voided) it reads expired.
+  // The LEFT JOIN tolerates pre-0037 databases via the catch below.
+  let row;
+  try {
+    row = await first(db, `
+    SELECT COUNT(*) AS total,
+           SUM(CASE WHEN t.status = 'active' AND t.expires_at > ?
+                     AND COALESCE(act.state, 'activated') = 'activated'
+                    THEN 1 ELSE 0 END) AS active,
+           SUM(CASE WHEN t.status = 'active' AND t.expires_at > ?
+                     AND t.expires_at <= ?
+                     AND COALESCE(act.state, 'activated') = 'activated'
+                    THEN 1 ELSE 0 END) AS expiring,
+           SUM(CASE WHEN t.status = 'disabled'
+                      OR (t.status = 'active' AND t.expires_at <= ?
+                          AND COALESCE(act.state, 'activated') = 'activated')
+                      OR (t.status = 'active' AND (act.state = 'voided'
+                          OR (act.state = 'pending'
+                              AND act.activation_deadline_at <= ?)))
+                    THEN 1 ELSE 0 END) AS disabled_or_expired,
+           SUM(CASE WHEN t.status = 'disabled' THEN 1 ELSE 0 END) AS disabled,
+           SUM(CASE WHEN (t.status = 'active' AND t.expires_at <= ?
+                          AND COALESCE(act.state, 'activated') = 'activated')
+                      OR (t.status = 'active' AND (act.state = 'voided'
+                          OR (act.state = 'pending'
+                              AND act.activation_deadline_at <= ?)))
+                    THEN 1 ELSE 0 END) AS expired,
+           SUM(CASE WHEN t.status = 'active' AND act.state = 'pending'
+                     AND act.activation_deadline_at > ?
+                    THEN 1 ELSE 0 END) AS unactivated
+      FROM subscription_tenants t
+      LEFT JOIN platform_subscription_activations act
+        ON act.tenant_id = t.id`,
+    expiringUntil, now, expiringUntil, now, now, now, now, now);
+  } catch (error) {
+    if (!/no such table/i.test(String(error?.message ?? error))) throw error;
+    row = await first(db, `
     SELECT COUNT(*) AS total,
            SUM(CASE WHEN status = 'active' AND expires_at > ? THEN 1 ELSE 0 END) AS active,
            SUM(CASE WHEN status = 'active' AND expires_at > ? AND expires_at <= ? THEN 1 ELSE 0 END) AS expiring,
            SUM(CASE WHEN status = 'disabled' OR (status = 'active' AND expires_at <= ?) THEN 1 ELSE 0 END) AS disabled_or_expired,
            SUM(CASE WHEN status = 'disabled' THEN 1 ELSE 0 END) AS disabled,
-           SUM(CASE WHEN status = 'active' AND expires_at <= ? THEN 1 ELSE 0 END) AS expired
+           SUM(CASE WHEN status = 'active' AND expires_at <= ? THEN 1 ELSE 0 END) AS expired,
+           0 AS unactivated
       FROM subscription_tenants`, expiringUntil, now, expiringUntil, now, now);
+  }
   // BWH computeSubscriptionStatus: disabled stays disabled; active past
   // expiry is expired; active within 7 days is expiring (counted in
   // neither active nor disabledOrExpired); otherwise active.
@@ -206,6 +247,7 @@ async function tenantCounts(db, options) {
     disabled: safeCount(row?.disabled ?? 0),
     expired: safeCount(row?.expired ?? 0),
     disabledOrExpired: safeCount(row?.disabled_or_expired ?? 0),
+    unactivated: safeCount(row?.unactivated ?? 0),
   };
 }
 
@@ -218,11 +260,13 @@ async function overview(db, options) {
     expiring: counts.expiring,
     disabled: counts.disabled,
     expired: counts.expired,
+    unactivated: counts.unactivated,
     counts: {
       total: counts.total,
       active: counts.active,
       expiring: counts.expiring,
       disabledOrExpired: counts.disabledOrExpired,
+      unactivated: counts.unactivated,
     },
     // Node inventory lives in the BWH host proxy config, not D1. Honest
     // empty/unavailable instead of fabricated node summaries.
@@ -288,6 +332,7 @@ async function dashboardSummary(db, url, options) {
         active: counts.active,
         expiring: counts.expiring,
         disabledOrExpired: counts.disabledOrExpired,
+        unactivated: counts.unactivated,
       },
       registrationGrowth,
       // Collector observation lives on the BWH host; D1 has no source.
@@ -345,6 +390,11 @@ function textOrNull(value) {
 
 function entitlementUsable(row, nowMs) {
   if (row.status !== "active") return false;
+  // First-pull pending/voided: placeholder window is not usable
+  // (countdown not started / voided), Yi 2026-12-28.
+  if (row.activation_state && row.activation_state !== "activated") {
+    return false;
+  }
   const validUntil = Date.parse(row.valid_until ?? "");
   if (Number.isNaN(validUntil) || validUntil <= nowMs) return false;
   const validFrom = Date.parse(row.valid_from ?? "");
@@ -367,8 +417,18 @@ async function platformAccounts(db, url, options) {
      ORDER BY a.created_at ASC, a.id ASC
      LIMIT 1000`, status, status);
   const entitlements = await all(db, `
-    SELECT account_id, status, valid_from, valid_until
-      FROM platform_entitlements LIMIT 5000`);
+    SELECT e.account_id, e.status, e.valid_from, e.valid_until,
+           act.state AS activation_state
+      FROM platform_entitlements e
+      LEFT JOIN platform_subscription_activations act
+        ON act.entitlement_id = e.id
+     LIMIT 5000`).catch(async (error) => {
+    if (!/no such table/i.test(String(error?.message ?? error))) throw error;
+    return all(db, `
+      SELECT account_id, status, valid_from, valid_until,
+             NULL AS activation_state
+        FROM platform_entitlements LIMIT 5000`);
+  });
   const nowMs = Date.parse(nowIso(options));
   const usableByAccount = new Map();
   for (const row of entitlements) {
@@ -415,12 +475,25 @@ async function platformEntitlements(db, url, options) {
   const query = queryObject(url, new Set(["accountId"]));
   const accountId = textOrNull(query.accountId);
   const rows = await all(db, `
-    SELECT id, account_id, plan, status, valid_from, valid_until,
-           max_devices, traffic_limit_bytes, created_at, updated_at
-      FROM platform_entitlements
-     WHERE (? IS NULL OR account_id = ?)
-     ORDER BY created_at ASC, id ASC
-     LIMIT 1000`, accountId, accountId);
+    SELECT e.id, e.account_id, e.plan, e.status, e.valid_from, e.valid_until,
+           e.max_devices, e.traffic_limit_bytes, e.created_at, e.updated_at,
+           act.state AS activation_state
+      FROM platform_entitlements e
+      LEFT JOIN platform_subscription_activations act
+        ON act.entitlement_id = e.id
+     WHERE (? IS NULL OR e.account_id = ?)
+     ORDER BY e.created_at ASC, e.id ASC
+     LIMIT 1000`, accountId, accountId).catch(async (error) => {
+    if (!/no such table/i.test(String(error?.message ?? error))) throw error;
+    return all(db, `
+      SELECT id, account_id, plan, status, valid_from, valid_until,
+             max_devices, traffic_limit_bytes, created_at, updated_at,
+             NULL AS activation_state
+        FROM platform_entitlements
+       WHERE (? IS NULL OR account_id = ?)
+       ORDER BY created_at ASC, id ASC
+       LIMIT 1000`, accountId, accountId);
+  });
   const nowMs = Date.parse(nowIso(options));
   const items = rows.map((row) => {
     const quota = {};

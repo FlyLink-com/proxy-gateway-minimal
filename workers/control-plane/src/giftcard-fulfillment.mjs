@@ -33,6 +33,9 @@
 
 import { createHash } from "node:crypto";
 import { markerGuardSql } from "./business-write-gate.mjs";
+import { notificationWritesEnabled } from "./notification-write-gate.mjs";
+import { buildNotificationInsert } from "./repositories/notification-repository.mjs";
+import { giftcardCreditedNotification } from "./notification-events.mjs";
 import { GiftcardRepository, GIFTCARD_LIMITS } from "./repositories/giftcard-repository.mjs";
 import { WalletRepository } from "./repositories/wallet-repository.mjs";
 import { SubscriptionRepository } from "./repositories/subscription-repository.mjs";
@@ -77,6 +80,29 @@ function leaseGuard(redemption) {
   };
 }
 
+// Giftcard-credited notification descriptor, or null when the
+// notification write gate is closed (env absent counts as closed,
+// so direct test/rehearsal calls without env keep the exact
+// pre-notification batch). Guarded on the redemption having
+// reached 'credited' earlier in the same batch, so a lease-lost
+// or queue-changed fulfillment never notifies.
+function giftcardNotificationStatement(db, env, redemption, giftcardKind, at) {
+  if (!notificationWritesEnabled(env)) return null;
+  const insert = buildNotificationInsert(
+    giftcardCreditedNotification({
+      accountId: redemption.accountId,
+      redemptionRef: redemption.redemptionRef,
+      giftcardKind,
+      nowMs: Date.parse(at),
+    }),
+    {
+      guardSql: `EXISTS(SELECT 1 FROM platform_giftcard_redemptions
+        WHERE redemption_ref=? AND status='credited')`,
+      guardArgs: [redemption.redemptionRef],
+    });
+  return db.prepare(insert.sql).bind(...insert.args);
+}
+
 async function loadBatch(db, redemption) {
   const giftcard = await new GiftcardRepository(db).findGiftcardByRef(redemption.giftcardRef);
   if (!giftcard) reject("giftcard_batch_missing");
@@ -103,7 +129,7 @@ async function ensureWallet(db, gate, accountId, at) {
   return wallet;
 }
 
-async function fulfillCoins(db, gate, redemption, giftcard, at) {
+async function fulfillCoins(db, gate, redemption, giftcard, at, env) {
   const wallet = await ensureWallet(db, gate, redemption.accountId, at);
   if (wallet.status !== "active") reject("wallet_unavailable");
   // Replay convergence: a prior atomic batch either landed the lot
@@ -149,9 +175,12 @@ async function fulfillCoins(db, gate, redemption, giftcard, at) {
     guardSql: `${guardSql} AND EXISTS(SELECT 1 FROM platform_coin_lots WHERE lot_ref=?)`,
     guardArgs: [...guardArgs, credit.lotRef],
   });
+  const notification = giftcardNotificationStatement(
+    db, env, redemption, "coins", at);
   const results = await db.batch([
     ...credit.statements.map(({ sql, args }) => db.prepare(sql).bind(...args)),
     ...complete.map(({ sql, args }) => db.prepare(sql).bind(...args)),
+    ...(notification ? [notification] : []),
   ]);
   const credited = Number(results?.[credit.statements.length]?.meta?.changes ?? 0) === 1;
   if (!credited) reject("fulfillment_lease_lost");
@@ -479,8 +508,14 @@ async function fulfillSubscription(db, gate, redemption, giftcard, at, env) {
     guardArgs: [...guardArgs, entitlementRef, vehicleRequestId, edgePlan.channels[0]],
   });
   for (const { sql, args } of complete) s(sql, ...args);
+  // Credited check reads the first complete statement; capture its
+  // index before the optional notification statement is appended.
+  const completeIndex = statements.length - complete.length;
+  const notification = giftcardNotificationStatement(
+    db, env, redemption, "subscription", at);
+  if (notification) statements.push(notification);
   const results = await db.batch(statements);
-  const credited = Number(results?.[statements.length - 2]?.meta?.changes ?? 0) === 1;
+  const credited = Number(results?.[completeIndex]?.meta?.changes ?? 0) === 1;
   if (!credited) {
     const landed = await new SubscriptionRepository(db)
       .findEntitlementById(entitlementRef).catch(() => null);
@@ -505,7 +540,7 @@ export async function processGiftcardRedemption({ db, gate, redemption, nowMs, e
   try {
     const giftcard = await loadBatch(db, redemption);
     const result = giftcard.kind === "coins"
-      ? await fulfillCoins(db, gate, redemption, giftcard, at)
+      ? await fulfillCoins(db, gate, redemption, giftcard, at, env)
       : await fulfillSubscription(db, gate, redemption, giftcard, at, env);
     return { status: "credited", redemptionRef: redemption.redemptionRef, ...result };
   } catch (error) {

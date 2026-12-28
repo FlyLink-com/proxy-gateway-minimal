@@ -47,6 +47,14 @@ const NO_INGRESS_KEY_KINDS = new Set([
   // the Worker verifies the Cognito Bearer + device proof
   // (grant-keys is public halves only).
   "desktop_grant",
+  // User notifications: desktop/Android clients call the relay
+  // directly with their Cognito/fldt_ Bearer and release
+  // automation with the internal secret header; the Worker
+  // authenticates both itself. The Admin send entry
+  // (notification_admin_write) is NOT here: it rides the Admin
+  // BFF and keeps the ingress key, like giftcard_write.
+  "notification_read", "notification_write",
+  "notification_internal_write",
 ]);
 
 const notFound = () => Response.json(

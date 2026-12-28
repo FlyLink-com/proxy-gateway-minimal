@@ -13,10 +13,15 @@
 //   1. rebuild current package from catalog + .env
 //   2. equivalence check vs the live rendering (operator step: test
 //      account subscription node names/hosts; decides SGP handling)
-//   3. assemble new package = rebuilt + JP three entries
-//   4. operator uploads via `wrangler secret put` from the file
-// Rollback = re-upload the step-1 rebuilt package (the only backup
-// equivalent that exists).
+//   3. write the baseline package (rebuilt current entries, NO JP
+//      entries added) to its own 0600 file and validate it
+//   4. only then write the new package = baseline + JP three entries
+//   5. operator uploads via `wrangler secret put` from the file
+// Rollback = re-upload the baseline package file written in step 3
+// (the only backup equivalent that exists). The baseline is always
+// written first: if that write or its validation fails, the new
+// package is not written at all, so a JP package can never exist
+// without its recoverable pre-JP baseline beside it.
 //
 // SGP: whether the live secret still contains the retired SGP three
 // entries is unknown. --sgp=keep (default) preserves any SGP entries
@@ -38,6 +43,7 @@
 // carrier cannot see SGP either way), never from assumption.
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync, chmodSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const JP_HOST = "jp2.gccwebos.com";
@@ -230,9 +236,32 @@ function isSgpServer(server) {
     || /sgp/i.test(String(server?.physicalNodeRef ?? ""));
 }
 
-// Assemble: rebuilt current servers (SGP kept or dropped explicitly)
-// + JP entries. Validates: no ${} residue anywhere, unique names and
-// display names, JP entries per-order in the production bundle.
+// Validate one package's server list: no ${} residue anywhere,
+// unique names and display names. Applied to BOTH the baseline
+// package and the JP package, so the rollback artifact is held to
+// the same bar as the package that replaces it.
+export function validateServers(servers, label = "package") {
+  const serialized = JSON.stringify(servers);
+  if (serialized.includes("${")) {
+    throw new Error(`unresolved \${} placeholder remains in ${label}`);
+  }
+  const names = servers.map((s) => s.name);
+  if (new Set(names).size !== names.length) {
+    throw new Error(`duplicate server name in ${label}`);
+  }
+  const displayNames = servers
+    .map((s) => s.subscriptionDisplayName || s.displayName)
+    .filter(Boolean);
+  if (new Set(displayNames).size !== displayNames.length) {
+    throw new Error(`duplicate display name in ${label}`);
+  }
+  return names;
+}
+
+// Assemble: baseline = rebuilt current servers (SGP kept or dropped
+// explicitly, NO JP entries); new package = baseline + JP entries.
+// Both are validated. The baseline is the recoverable pre-JP package
+// and must be persisted before the new package (see writePackages).
 export function assemblePackage({
   catalog, envValues, includeSgp = true, jpServers = buildJpServers(),
 } = {}) {
@@ -249,24 +278,19 @@ export function assemblePackage({
       + "(proxy-servers.json.bak-sgp-cleanup-20261211) to keep SGP, "
       + "or record an explicit drop decision."
     : null;
+  const baselineNames = validateServers(kept, "baseline package");
   const servers = [...kept, ...jpServers];
-  const serialized = JSON.stringify(servers);
-  if (serialized.includes("${")) {
-    throw new Error("unresolved ${} placeholder remains in package");
-  }
-  const names = servers.map((s) => s.name);
-  if (new Set(names).size !== names.length) {
-    throw new Error("duplicate server name in package");
-  }
-  const displayNames = servers
-    .map((s) => s.subscriptionDisplayName || s.displayName)
-    .filter(Boolean);
-  if (new Set(displayNames).size !== displayNames.length) {
-    throw new Error("duplicate display name in package");
-  }
+  const names = validateServers(servers, "package");
   const gate = secretSizeGate(JSON.stringify({ servers }));
   return {
     servers,
+    baseline: {
+      servers: kept,
+      summary: {
+        total: kept.length,
+        names: baselineNames,
+      },
+    },
     summary: {
       secretBytes: gate.bytes,
       secretLimitBytes: gate.limitBytes,
@@ -277,9 +301,44 @@ export function assemblePackage({
       sgpDropped: current.length - kept.length,
       sgpWarning,
       jpAdded: jpServers.length,
+      baselineTotal: kept.length,
       total: servers.length,
       names,
     },
+  };
+}
+
+function writePackageFile(path, servers, writeFile) {
+  writeFile(path, `${JSON.stringify({ servers }, null, 2)}\n`,
+    { mode: 0o600 });
+  chmodSync(path, 0o600);
+}
+
+// Persist baseline first, then the JP package. If the baseline write
+// (or its validation) fails, the JP package is never written: no
+// JP package without a recoverable baseline beside it. Paths must
+// differ so the JP package cannot overwrite its own baseline.
+// writeFile is injectable for tests; production uses writeFileSync.
+export function writePackages({
+  baseline, servers, baselinePath, outPath, writeFile = writeFileSync,
+} = {}) {
+  if (!baselinePath) throw new Error("baselinePath is required");
+  if (!outPath) throw new Error("outPath is required");
+  // Compare resolved paths: aliases like ./pkg.json vs pkg.json (or
+  // relative vs absolute spellings of one file) must not let the JP
+  // package overwrite its own baseline.
+  if (resolvePath(baselinePath) === resolvePath(outPath)) {
+    throw new Error("baseline path must differ from --out path");
+  }
+  validateServers(baseline.servers, "baseline package");
+  writePackageFile(baselinePath, baseline.servers, writeFile);
+  validateServers(servers, "package");
+  writePackageFile(outPath, servers, writeFile);
+  return {
+    baselinePath,
+    baselineTotal: baseline.servers.length,
+    outPath,
+    total: servers.length,
   };
 }
 
@@ -325,24 +384,30 @@ function main() {
     || "/opt/proxy-gateway-minimal-candidate/current/.env";
   const outPath = args.out;
   if (!outPath) throw new Error("--out=<path> is required");
+  // Baseline (pre-JP, recoverable) package path: explicit
+  // --baseline-out, else derived beside --out. Always written first.
+  const baselinePath = args["baseline-out"] || `${outPath}.baseline.json`;
   const includeSgp = parseSgpFlag(args.sgp);
   const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
   const envValues = parseEnvFile(readFileSync(envPath, "utf8"));
-  const { servers, summary } = assemblePackage({
+  const { servers, baseline, summary } = assemblePackage({
     catalog, envValues, includeSgp,
   });
   // Size gate intercept: never write a package the secret store
-  // would reject. The uploaded value is the compact JSON, so the
-  // gate measures exactly that serialization.
+  // would reject (checked before the baseline write so an oversize
+  // package leaves nothing behind). The uploaded value is the
+  // compact JSON, so the gate measures exactly that serialization.
   assertSecretSizeGate(JSON.stringify({ servers }));
-  writeFileSync(outPath, `${JSON.stringify({ servers }, null, 2)}\n`,
-    { mode: 0o600 });
-  chmodSync(outPath, 0o600);
+  const written = writePackages({
+    baseline, servers, baselinePath, outPath,
+  });
   if (summary.sgpWarning) {
     console.error(JSON.stringify(
       { ok: false, warning: summary.sgpWarning }));
   }
-  console.log(JSON.stringify({ ok: true, includeSgp, ...summary }));
+  console.log(JSON.stringify({
+    ok: true, includeSgp, ...summary, ...written,
+  }));
 }
 
 if (process.argv[1]

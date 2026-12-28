@@ -60,6 +60,7 @@ import { WriterAuthorityGlobalError } from "./writer-authority-global.mjs";
 import { BusinessWriteGateError, resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { projectOfferRow, projectOrderRow, projectQuoteResponse } from "./write-response-projection.mjs";
 import { moneyReceiptCodecFromEnv } from "./money-digest-construction.mjs";
+import { notificationWritesEnabled } from "./notification-write-gate.mjs";
 import {
   isWechatAmountSupported,
   WECHAT_AMOUNT_NOT_SUPPORTED_CODE,
@@ -557,6 +558,7 @@ export async function handleRechargeCallback(request, env) {
       "./commerce/recharge-referral-refund-isolated.mjs");
     const result = await acceptRechargeCallbackIsolated({
       db: env.CONTROL_DB, epoch,
+      notificationWriteEnabled: notificationWritesEnabled(env),
       paymentOrderRef: parsed.paymentOrderRef,
       providerEventRef: parsed.providerEventRef,
       amountMinor: parsed.amountMinor, currency: parsed.currency,
@@ -629,6 +631,7 @@ export async function handleRechargeReconcile(request, env, options) {
       db: env.CONTROL_DB, epoch: gated.gate.epoch, gateMode: gated.gate.mode,
       queryOrder, receiptCodec: moneyReceiptCodecFromEnv(env),
       paymentConfig: xsdPaymentConfig(env), paymentOrderRef,
+      notificationWriteEnabled: notificationWritesEnabled(env),
     });
     return jsonResponse(200, { reconcile: summary });
   } catch (error) {
@@ -670,7 +673,7 @@ export async function handleReferralStep(request, env, step) {
     const result = step === "accrue"
       ? await mod.accrueReferralIsolated({ db: env.CONTROL_DB, epoch, gateMode, accountId: parsed.accountId })
       : step === "settle"
-        ? await mod.settleReferralIsolated({ db: env.CONTROL_DB, epoch, gateMode, accountId: parsed.accountId })
+        ? await mod.settleReferralIsolated({ db: env.CONTROL_DB, epoch, gateMode, accountId: parsed.accountId, notificationWriteEnabled: notificationWritesEnabled(env) })
         : await mod.reverseReferralForRefundIsolated({
           db: env.CONTROL_DB, epoch, gateMode, accountId: parsed.accountId,
           cumulativeRefundedPaidUnits: parsed.cumulativeRefundedPaidUnits,
@@ -897,6 +900,7 @@ export async function handleXsdRechargeCallback(request, env) {
       "./commerce/recharge-referral-refund-isolated.mjs");
     const result = await acceptRechargeCallbackIsolated({
       db: env.CONTROL_DB, epoch: gated.gate.epoch, gateMode: gated.gate.mode,
+      notificationWriteEnabled: notificationWritesEnabled(env),
       paymentOrderRef: fact.paymentOrderRef,
       providerEventRef: fact.providerEventRef,
       amountMinor: fact.amountMinor, currency: fact.currency,
