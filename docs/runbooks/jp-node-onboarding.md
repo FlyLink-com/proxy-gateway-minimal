@@ -167,8 +167,14 @@ failed 计数，巡检时看。TUIC 状态文件损坏会自愈（坏文件备�
 
 在 BWH 本机跑 `ops/jp-node/build-subscription-secret-package.mjs`
 （目录文件 + .env 重建现行包 → 加 JP 三条目；值不离开 BWH、
-输出 0600、只打印计数与 server 名）。目录文件按上节决策门选
+输出 0600、只打印路径、计数与 server 名）。目录文件按上节决策门选
 （3 条目现行目录或 6 条目备份目录）。
+基线包（回滚件）：脚本先把未加 JP 条目的重建现行包单独写到
+基线路径（`--baseline-out=<path>`，缺省为 `--out` 路径加
+`.baseline.json` 后缀），0600 并校验无 `${}` 残留/重名，校验与
+写入都成功后才写含 JP 的新包；基线写失败则新包不写。基线路径
+不得与 `--out` 相同。翻开关前确认基线文件在位（0600、条目数与
+输出 `baselineTotal` 一致），它就是回滚时重传的那一份。
 硬门：等价性验证——带 SGP 材料的存量载体样本订阅节点名/host
 与重建包比对（见决策门 1），BWH 三节点不变、SGP 结论与决策门
 一致，才许翻。
@@ -176,8 +182,12 @@ failed 计数，巡检时看。TUIC 状态文件损坏会自愈（坏文件备�
 整包覆盖（无灰度）。JP 条目：host jp2.gccwebos.com、bundle
 `vultr-production-a`、vless stable priority 15、hy2 weak-network、
 tuic canary、per-order、显示名与 BWH 区分唯一。
-回滚：重传重建包（一分钟级；回滚包同样受 SGP 决策门约束，
-用与翻开关前等价的目录组装）；JP 注册行/材料留着无害。
+回滚：把基线包文件（`--baseline-out` 路径，缺省
+`<--out>.baseline.json`）整包重传
+`wrangler secret put SUBSCRIPTION_PROXY_CONFIG_JSON`（一分钟级；
+基线包在组装时已按 SGP 决策门定版，不需重新组装，禁止临时
+重跑脚本现组回滚包）；JP 注册行/材料留着无害。回滚后核订阅
+节点清单回到翻开关前（无 JP 三条目），再决定是否重翻。
 
 ## 6. 翻后验证
 
