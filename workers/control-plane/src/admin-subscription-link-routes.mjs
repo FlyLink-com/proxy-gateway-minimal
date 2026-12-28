@@ -1067,10 +1067,14 @@ async function collectionSelfTest(env, options, linkId) {
   if (row.entitlement_status !== "active") {
     add("entitlement", "fail", "权益状态",
       "权益不是有效状态，采集绑定要求权益有效，样本会被拒绝。");
-  } else if (item.status === "unactivated") {
-    add("entitlement", "warn", "权益状态",
-      "权益待激活：首次拉取时有效期与用量周期一起从拉取时刻起算，"
-      + "激活前的计量不计入额度。");
+  } else if (item.activation && item.activation.state !== "activated") {
+    const voided = item.activation.state === "voided"
+      || Date.parse(item.activation.activationDeadlineAt) <= nowMs;
+    add("entitlement", voided ? "fail" : "warn", "权益状态",
+      voided
+        ? "权益已作废：首次拉取起算链接生成后 90 天未拉取，不再起算。"
+        : "权益待激活：首次拉取时有效期与用量周期一起从拉取时刻起算，"
+          + "激活前的计量不计入额度。");
   } else if (validUntilMs <= nowMs) {
     add("entitlement", "fail", "权益状态", "权益已到期，样本会被拒绝。");
   } else if (validFromMs > nowMs) {
