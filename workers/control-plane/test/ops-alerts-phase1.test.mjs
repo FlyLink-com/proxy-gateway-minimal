@@ -1,0 +1,538 @@
+// Ops alert system phase 1 (2026-12-29): migration 0040 local
+// rehearsal, payment dual-channel rules, lifecycle (dedupe /
+// re-notify / ack / cooldown / recovery), severity delivery,
+// delivery-failure escalation, node-degraded delivery, evaluator
+// self-monitoring + P2 digest, Admin API auth/shape, structured
+// log redaction, relay whitelist. Local Miniflare D1 only; fault
+// injection is synthetic rows, never production.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { webcrypto } from "node:crypto";
+import { Miniflare } from "miniflare";
+import { fixture } from "./fixtures/checkout-fixture.mjs";
+import { splitMigrationStatements } from "./helpers.mjs";
+import {
+  ackOpsAlert, formatOpsAlertText, reconcileOpsAlerts,
+  shouldNotifyOpsAlert,
+} from "../src/ops-alerts.mjs";
+import {
+  classifyPaymentOrder, evaluateOpsAlertsTick,
+  evaluatePaymentChannel, evaluatePaymentGatewayAlerts,
+  opsHealthProjection, paymentChannelHealth, sendP2DigestIfDue,
+  syncNodeDegradedAlerts,
+} from "../src/ops-alert-evaluators.mjs";
+import { handleAdminOpsAlerts } from "../src/admin-ops-alert-routes.mjs";
+import { resolveRelayOpsAlertRoute } from "../src/relay-money-entry.mjs";
+import { errorShapeOf, log, maskAccountRef } from "../src/structured-log.mjs";
+
+globalThis.crypto ??= webcrypto;
+
+const T0 = Date.parse("2026-12-29T01:00:00.000Z"); // 09:00 Beijing
+const iso = (ms) => new Date(ms).toISOString();
+const TG_ENV = {
+  OPS_ALERT_CHANNEL: "telegram",
+  OPS_ALERT_TELEGRAM_BOT_TOKEN: "test-bot-token",
+  OPS_ALERT_TELEGRAM_CHAT_ID: "12345",
+  OPS_ALERT_ADMIN_URL: "https://admin.example.test/ops-alerts",
+};
+
+async function applyMigration(db, name) {
+  const sql = await readFile(
+    new URL("../migrations/" + name, import.meta.url), "utf8");
+  await db.batch(splitMigrationStatements(sql).map((s) => db.prepare(s)));
+}
+
+async function setup(t) {
+  const mf = new Miniflare({
+    host: "127.0.0.1", modules: true, script: "export default {}",
+    d1Databases: { DB: "ops-alerts-phase1" }, d1Persist: false,
+  });
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("DB");
+  await applyMigration(db, "0036_node_traffic_metering_slice.sql");
+  // Legacy rows in the 0036 shape, preserved across 0040.
+  await db.batch([
+    db.prepare(`INSERT INTO platform_ops_alerts
+      (id, alert_key, kind, node_ref, state, first_fired_at,
+       notify_count, delivery_state, payload_json)
+      VALUES ('legacy1', 'stall:node-vultr-jp-01:nic',
+        'collector_stall', 'node-vultr-jp-01', 'resolved',
+        '2026-12-28T00:00:00.000Z', 1, 'sent', '{"collectorKey":"nic"}')`),
+    db.prepare(`INSERT INTO platform_ops_alerts
+      (id, alert_key, kind, node_ref, state, first_fired_at,
+       notify_count, delivery_state, payload_json)
+      VALUES ('legacy2', 'quota:node-vultr-jp-01:2026-12-01:80',
+        'node_quota', 'node-vultr-jp-01', 'firing',
+        '2026-12-28T01:00:00.000Z', 0, 'disabled', '{"tierPct":80}')`),
+  ]);
+  await applyMigration(db, "0040_ops_alerts_phase1.sql");
+  await db.batch([
+    `CREATE TABLE platform_payment_orders (
+       payment_order_ref TEXT PRIMARY KEY, account_id TEXT,
+       payment_method TEXT, status TEXT, provider_order_ref TEXT,
+       created_at TEXT, updated_at TEXT)`,
+    `CREATE TABLE platform_node_skeleton (
+       node_ref TEXT PRIMARY KEY, state TEXT)`,
+    `CREATE TABLE platform_subscription_activations (
+       id TEXT PRIMARY KEY, state TEXT, activated_at TEXT)`,
+    `CREATE TABLE platform_desktop_sessions (
+       id TEXT PRIMARY KEY, created_at_ms INTEGER)`,
+  ].map((sql) => db.prepare(sql)));
+  return { db };
+}
+
+let orderSeq = 0;
+async function addOrder(db, { method, status, ref = null, at }) {
+  orderSeq += 1;
+  await db.prepare(`INSERT INTO platform_payment_orders VALUES
+    (?, 'acct', ?, ?, ?, ?, ?)`)
+    .bind(`ord-${orderSeq}`, method, status, ref, iso(at), iso(at)).run();
+}
+const failOrder = (db, method, at) => addOrder(db, {
+  method, status: "created", at,
+  ref: "diag-http502-none-none-none-qnone-len0-enone",
+});
+const okOrder = (db, method, at) => addOrder(db, {
+  method, status: "entry_ready", ref: `prov-${at}`, at,
+});
+async function alerts(db, kind) {
+  const { results } = await db.prepare(
+    `SELECT * FROM platform_ops_alerts
+      ${kind ? "WHERE kind = ?" : ""} ORDER BY first_fired_at, id`,
+  ).bind(...(kind ? [kind] : [])).all();
+  return results ?? [];
+}
+function telegramCapture() {
+  const sent = [];
+  return {
+    sent,
+    fetchFn: async (url, init) => {
+      sent.push(JSON.parse(init.body).text);
+      return { ok: true };
+    },
+  };
+}
+
+test("migration 0040: legacy rows preserved, kind CHECK gone, ack state", async (t) => {
+  const { db } = await setup(t);
+  const rows = await alerts(db);
+  assert.equal(rows.length, 2);
+  const legacy1 = rows.find((r) => r.id === "legacy1");
+  assert.equal(legacy1.subject_ref, "node-vultr-jp-01");
+  assert.equal(legacy1.severity, "P1");
+  const legacy2 = rows.find((r) => r.id === "legacy2");
+  assert.equal(legacy2.severity, "P2"); // quota tier 80
+  // New kind + acked state insert without another rebuild.
+  await db.prepare(`INSERT INTO platform_ops_alerts
+    (id, alert_key, kind, node_ref, subject_ref, severity, state,
+     first_fired_at, acked_by, acked_at)
+    VALUES ('new1', 'payment_gateway:wechat_pay', 'payment_gateway',
+      NULL, 'payment:wechat_pay', 'P1', 'acked', ?, 'yi', ?)`)
+    .bind(iso(T0), iso(T0)).run();
+  // Open-row dedupe covers acked too.
+  await assert.rejects(db.prepare(`INSERT INTO platform_ops_alerts
+    (id, alert_key, kind, subject_ref, severity, state, first_fired_at)
+    VALUES ('new2', 'payment_gateway:wechat_pay', 'payment_gateway',
+      'payment:wechat_pay', 'P1', 'firing', ?)`).bind(iso(T0)).run());
+  const heartbeat = await db.prepare(
+    "SELECT name FROM sqlite_master WHERE name = ?")
+    .bind("platform_ops_evaluator_heartbeats").first();
+  assert.ok(heartbeat);
+});
+
+test("payment classification: diag failure vs success vs ignored", () => {
+  assert.equal(classifyPaymentOrder({
+    status: "created", provider_order_ref: "diag-http502-x",
+  }), "failure");
+  assert.equal(classifyPaymentOrder({
+    status: "entry_ready", provider_order_ref: "prov",
+  }), "success");
+  // User did not pay / business rejection: no diag shape.
+  assert.equal(classifyPaymentOrder({
+    status: "expired", provider_order_ref: null,
+  }), "ignored");
+  assert.equal(classifyPaymentOrder({
+    status: "pending", provider_order_ref: "prov",
+  }), "success");
+  const verdict = evaluatePaymentChannel([
+    { status: "entry_ready", provider_order_ref: "p", created_at: iso(T0) },
+    { status: "created", provider_order_ref: "diag-http502-x", created_at: iso(T0 + 60_000) },
+    { status: "created", provider_order_ref: "diag-http502-x", created_at: iso(T0 + 120_000) },
+  ], new Date(T0 + 180_000));
+  assert.equal(verdict.firing, false); // only 2 trailing failures
+});
+
+test("payment single channel P1, dedupe, ack stops renotify, recovery", async (t) => {
+  const { db } = await setup(t);
+  const tg = telegramCapture();
+  for (let i = 0; i < 4; i += 1) {
+    await failOrder(db, "wechat_pay", T0 + i * 60_000);
+  }
+  await okOrder(db, "alipay", T0);
+  const first = await evaluatePaymentGatewayAlerts({
+    db, env: TG_ENV, now: new Date(T0 + 5 * 60_000), fetchFn: tg.fetchFn,
+  });
+  assert.deepEqual(first.open, ["payment_gateway:wechat_pay"]);
+  assert.equal(tg.sent.length, 1);
+  assert.match(tg.sent[0], /【P1 支付】微信渠道 15 分钟 4 笔出码失败（上游 502），支付宝正常/);
+  assert.match(tg.sent[0], /排查标识：payment_gateway:wechat_pay/);
+  // Dedupe: same fault, next tick inside renotify window, no resend.
+  await evaluatePaymentGatewayAlerts({
+    db, env: TG_ENV, now: new Date(T0 + 10 * 60_000), fetchFn: tg.fetchFn,
+  });
+  assert.equal(tg.sent.length, 1);
+  assert.equal((await alerts(db, "payment_gateway")).length, 1);
+  // P1 renotify after 60 min unacked.
+  await evaluatePaymentGatewayAlerts({
+    db, env: TG_ENV, now: new Date(T0 + 70 * 60_000), fetchFn: tg.fetchFn,
+  });
+  // Window moved past failures: held by recovery gate (no success,
+  // but 15 min quiet since last failure at T0+3m -> resolved).
+  const rows = await alerts(db, "payment_gateway");
+  assert.equal(rows[0].state, "resolved");
+  assert.match(tg.sent.at(-1), /出码已恢复/);
+  assert.match(tg.sent.at(-1), /持续/);
+});
+
+test("payment ack: recorded, no renotify, still resolves on recovery", async (t) => {
+  const { db } = await setup(t);
+  const tg = telegramCapture();
+  for (let i = 0; i < 3; i += 1) await failOrder(db, "alipay", T0 + i * 60_000);
+  await evaluatePaymentGatewayAlerts({
+    db, env: TG_ENV, now: new Date(T0 + 4 * 60_000), fetchFn: tg.fetchFn,
+  });
+  const [row] = await alerts(db, "payment_gateway");
+  const acked = await ackOpsAlert({
+    db, alertId: row.id, ackedBy: "cognito-admin:yi",
+    now: new Date(T0 + 5 * 60_000),
+  });
+  assert.equal(acked.state, "acked");
+  assert.equal(acked.acked_by, "cognito-admin:yi");
+  assert.equal(shouldNotifyOpsAlert(acked, new Date(T0 + 500 * 60_000)), false);
+  // Two successes recover it; recovery notice still sent.
+  await okOrder(db, "alipay", T0 + 6 * 60_000);
+  await okOrder(db, "alipay", T0 + 7 * 60_000);
+  await evaluatePaymentGatewayAlerts({
+    db, env: TG_ENV, now: new Date(T0 + 8 * 60_000), fetchFn: tg.fetchFn,
+  });
+  const [after] = await alerts(db, "payment_gateway");
+  assert.equal(after.state, "resolved");
+  assert.match(tg.sent.at(-1), /支付宝渠道出码已恢复/);
+});
+
+test("payment dual channel merges into one P0", async (t) => {
+  const { db } = await setup(t);
+  const tg = telegramCapture();
+  for (const method of ["wechat_pay", "alipay"]) {
+    for (let i = 0; i < 3; i += 1) await failOrder(db, method, T0 + i * 60_000);
+  }
+  const result = await evaluatePaymentGatewayAlerts({
+    db, env: TG_ENV, now: new Date(T0 + 4 * 60_000), fetchFn: tg.fetchFn,
+  });
+  assert.deepEqual(result.open, ["payment_gateway:both"]);
+  const rows = await alerts(db, "payment_gateway");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].severity, "P0");
+  assert.match(tg.sent[0], /【P0 支付】微信和支付宝双渠道出码都失败/);
+  const health = await paymentChannelHealth(db, new Date(T0 + 4 * 60_000));
+  assert.equal(health.wechat_pay.state, "firing");
+  assert.equal(health.alipay.lastHour.failures, 3);
+  assert.equal(health.alipay.lastHour.successRate, 0);
+});
+
+test("cooldown: recurrence P3 twice, third restores severity", async (t) => {
+  const { db } = await setup(t);
+  const tg = telegramCapture();
+  const desired = [{
+    alertKey: "payment_gateway:wechat_pay", kind: "payment_gateway",
+    subjectRef: "payment:wechat_pay", severity: "P1",
+    payload: { channel: "wechat_pay", channels: ["wechat_pay"], windowFailures: 3 },
+  }];
+  const run = (minute, want) => reconcileOpsAlerts({
+    db, env: TG_ENV, desired: want, ownedKinds: ["payment_gateway"],
+    now: new Date(T0 + minute * 60_000), fetchFn: tg.fetchFn,
+  });
+  await run(0, desired);
+  await run(1, []);
+  await run(2, desired); // recurrence 1 -> P3, silent
+  let rows = await alerts(db, "payment_gateway");
+  assert.equal(rows.at(-1).severity, "P3");
+  await run(3, []);
+  await run(4, desired); // recurrence 2 -> P3
+  rows = await alerts(db, "payment_gateway");
+  assert.equal(rows.at(-1).severity, "P3");
+  await run(5, []);
+  const sentBefore = tg.sent.length;
+  await run(6, desired); // recurrence 3 -> P1 + notify
+  rows = await alerts(db, "payment_gateway");
+  assert.equal(rows.at(-1).severity, "P1");
+  assert.equal(tg.sent.length, sentBefore + 1);
+});
+
+test("delivery failure: 3 attempts, escalates P0, banner flag in payload", async (t) => {
+  const { db } = await setup(t);
+  let calls = 0;
+  const fetchFn = async () => { calls += 1; return { ok: false }; };
+  await reconcileOpsAlerts({
+    db, env: TG_ENV, ownedKinds: ["payment_gateway"],
+    now: new Date(T0), fetchFn,
+    desired: [{
+      alertKey: "payment_gateway:alipay", kind: "payment_gateway",
+      subjectRef: "payment:alipay", severity: "P1",
+      payload: { channel: "alipay", channels: ["alipay"], windowFailures: 3 },
+    }],
+  });
+  assert.equal(calls, 3);
+  const [row] = await alerts(db, "payment_gateway");
+  assert.equal(row.delivery_state, "failed");
+  assert.equal(row.delivery_attempts, 3);
+  assert.equal(row.severity, "P0");
+  assert.equal(JSON.parse(row.payload_json).deliveryFailed, true);
+  // Unconfigured channel: record only, no escalation, no calls.
+  const { db: db2 } = await setup(t);
+  await reconcileOpsAlerts({
+    db: db2, env: {}, ownedKinds: ["payment_gateway"],
+    now: new Date(T0), fetchFn,
+    desired: [{
+      alertKey: "payment_gateway:alipay", kind: "payment_gateway",
+      subjectRef: "payment:alipay", severity: "P1",
+      payload: { channel: "alipay", channels: ["alipay"], windowFailures: 3 },
+    }],
+  });
+  const [row2] = await alerts(db2, "payment_gateway");
+  assert.equal(row2.delivery_state, "disabled");
+  assert.equal(row2.severity, "P1");
+});
+
+test("node degraded: sole node P0 delivery + recovery notice", async (t) => {
+  const { db } = await setup(t);
+  const tg = telegramCapture();
+  await db.prepare(
+    "INSERT INTO platform_node_skeleton VALUES ('node-vultr-jp-01', 'degraded')",
+  ).run();
+  await db.prepare(`INSERT INTO platform_ops_alerts
+    (id, alert_key, kind, node_ref, subject_ref, severity, state,
+     first_fired_at, delivery_state, payload_json)
+    VALUES ('deg1', 'node_degraded:node-vultr-jp-01', 'node_degraded',
+      'node-vultr-jp-01', 'node-vultr-jp-01', 'P1', 'firing', ?,
+      'pending', '{"staleThresholdMinutes":15}')`).bind(iso(T0)).run();
+  const sync = await syncNodeDegradedAlerts({
+    db, env: TG_ENV, now: new Date(T0 + 60_000), fetchFn: tg.fetchFn,
+  });
+  assert.equal(sync.severity, "P0"); // sole owned node
+  assert.match(tg.sent[0], /【P0 节点】日本东京节点超过 15 分钟没有心跳/);
+  await db.prepare(
+    `UPDATE platform_ops_alerts SET state = 'resolved', resolved_at = ?
+      WHERE id = 'deg1'`).bind(iso(T0 + 20 * 60_000)).run();
+  await syncNodeDegradedAlerts({
+    db, env: TG_ENV, now: new Date(T0 + 21 * 60_000), fetchFn: tg.fetchFn,
+  });
+  assert.match(tg.sent.at(-1), /心跳已恢复/);
+  assert.match(tg.sent.at(-1), /持续 20 分钟/);
+});
+
+test("evaluator tick: heartbeat, stall incident, P2 digest, health", async (t) => {
+  const { db } = await setup(t);
+  const tg = telegramCapture();
+  // Previous tick 40 min ago -> incident recorded + notified.
+  await db.prepare(`INSERT INTO platform_ops_evaluator_heartbeats
+    VALUES ('ops_tick', ?, ?, '{}')`).bind(iso(T0), iso(T0)).run();
+  const tick = await evaluateOpsAlertsTick({
+    db, env: TG_ENV, now: new Date(T0 + 40 * 60_000), fetchFn: tg.fetchFn,
+  });
+  assert.equal(tick.results.certificate.skipped,
+    "no_certificate_expiry_source");
+  assert.ok(tg.sent.some((text) => /告警评估器曾停摆/.test(text)));
+  const heartbeat = await db.prepare(
+    `SELECT * FROM platform_ops_evaluator_heartbeats
+      WHERE evaluator_key = 'ops_tick'`).first();
+  assert.equal(heartbeat.last_evaluated_at, iso(T0 + 40 * 60_000));
+  // Legacy P2 quota row is firing -> the tick already sent the
+  // daily digest once; a second call the same Beijing day is a no-op.
+  assert.ok(tg.sent.some((text) => /【P2 日报】/.test(text)));
+  const digest = await sendP2DigestIfDue({
+    db, env: TG_ENV, now: new Date(T0 + 41 * 60_000), fetchFn: tg.fetchFn,
+  });
+  assert.equal(digest.reason, "already_sent_today");
+  const again = await sendP2DigestIfDue({
+    db, env: TG_ENV, now: new Date(T0 + 42 * 60_000), fetchFn: tg.fetchFn,
+  });
+  assert.equal(again.reason, "already_sent_today");
+  const health = await opsHealthProjection(db, {
+    now: new Date(T0 + 41 * 60_000), env: TG_ENV,
+  });
+  assert.equal(health.evaluator.state, "ok");
+  assert.equal(health.lights.subscription.state, "unknown"); // no fake green
+  assert.equal(health.lights.login.state, "unknown");
+  assert.equal(health.certificate.state, "unknown");
+  // Stale evaluator is visible without any alert row.
+  const stale = await opsHealthProjection(db, {
+    now: new Date(T0 + 90 * 60_000), env: TG_ENV,
+  });
+  assert.equal(stale.evaluator.state, "stale");
+});
+
+test("renotify intervals: P0 15m, P1 60m, P2/P3 never immediate", () => {
+  const base = {
+    state: "firing", last_notified_at: iso(T0), payload_json: "{}",
+  };
+  assert.equal(shouldNotifyOpsAlert(
+    { ...base, severity: "P0" }, new Date(T0 + 14 * 60_000)), false);
+  assert.equal(shouldNotifyOpsAlert(
+    { ...base, severity: "P0" }, new Date(T0 + 15 * 60_000)), true);
+  assert.equal(shouldNotifyOpsAlert(
+    { ...base, severity: "P1" }, new Date(T0 + 59 * 60_000)), false);
+  assert.equal(shouldNotifyOpsAlert(
+    { ...base, severity: "P1" }, new Date(T0 + 60 * 60_000)), true);
+  assert.equal(shouldNotifyOpsAlert(
+    { ...base, severity: "P2", last_notified_at: null },
+    new Date(T0)), false);
+  assert.equal(shouldNotifyOpsAlert(
+    { ...base, severity: "P3", last_notified_at: null },
+    new Date(T0)), false);
+});
+
+test("format: 定版 payment + recovery duration", () => {
+  const text = formatOpsAlertText({
+    kind: "payment_gateway", severity: "P1", state: "firing",
+    alert_key: "payment_gateway:wechat_pay",
+    first_fired_at: iso(T0),
+    payload_json: JSON.stringify({
+      channel: "wechat_pay", channels: ["wechat_pay"],
+      windowFailures: 4, failureShapeText: "上游 502",
+      otherChannelState: "normal",
+    }),
+  }, TG_ENV);
+  assert.match(text, /【P1 支付】微信渠道 15 分钟 4 笔出码失败（上游 502），支付宝正常。/);
+  assert.match(text, /开始 09:00（北京时间）/);
+  assert.match(text, /Admin 查看：https:\/\/admin\.example\.test\/ops-alerts/);
+});
+
+test("structured log: redaction + error shape", () => {
+  const lines = [];
+  const original = console.error;
+  console.error = (line) => lines.push(line);
+  try {
+    log("error", "payment_order_create_failed", {
+      reqId: "req_abc", accountRef: "yi@example.com",
+      subjectRef: "payment:wechat_pay",
+      errorShape: { code: "recharge_order_not_created", diagShape: "diag-http502-x" },
+      codeUrl: "weixin://wxpay/bizpayurl?pr=secret",
+      note: "mail yi@example.com Bearer abc.def",
+    });
+  } finally { console.error = original; }
+  const parsed = JSON.parse(lines[0]);
+  assert.equal(parsed.event, "payment_order_create_failed");
+  assert.equal(parsed.account_ref, "yi***@example.com");
+  assert.equal(parsed.error_shape, "diag-http502-x");
+  assert.equal("codeUrl" in parsed, false);
+  assert.doesNotMatch(lines[0], /bizpayurl|abc\.def|yi@example/);
+  assert.equal(maskAccountRef("acct-123456"), "acct***56");
+  assert.equal(errorShapeOf(new Error("boom")), "Error");
+});
+
+test("relay whitelist: ops alert read/write + query validation", () => {
+  assert.deepEqual(
+    resolveRelayOpsAlertRoute("/api/read/v1/admin/platform/ops-alerts/banner"),
+    {
+      workerPath: "/api/admin/platform/ops-alerts/banner",
+      kind: "ops_alert_read", method: "GET",
+    });
+  assert.equal(resolveRelayOpsAlertRoute(
+    "/api/read/v1/admin/platform/ops-alerts",
+    "?state=open&kind=payment_gateway&limit=20").workerPath,
+  "/api/admin/platform/ops-alerts?state=open&kind=payment_gateway&limit=20");
+  assert.equal(resolveRelayOpsAlertRoute(
+    "/api/read/v1/admin/platform/ops-alerts", "?kind=bogus"), null);
+  assert.deepEqual(
+    resolveRelayOpsAlertRoute(
+      "/api/write/v1/admin/platform/ops-alerts/opsalert_1/ack"),
+    {
+      workerPath: "/api/admin/platform/ops-alerts/opsalert_1/ack",
+      kind: "ops_alert_write", method: "POST",
+    });
+  assert.equal(resolveRelayOpsAlertRoute(
+    "/api/write/v1/admin/platform/ops-alerts/opsalert_1/delete"), null);
+});
+
+test("admin API: capability gate, list/banner/health, ack fresh MFA", async (t) => {
+  const f = await fixture(t);
+  const db = f.db;
+  // Carrier table first: 0040 rebuilds platform_ops_alerts, which
+  // makes SQLite reparse fixture trigger bodies (skeleton precedent).
+  await db.prepare(`CREATE TABLE IF NOT EXISTS platform_entitlements (
+    id TEXT PRIMARY KEY, account_id TEXT, status TEXT, plan TEXT,
+    traffic_limit_bytes INTEGER, valid_from TEXT, valid_until TEXT)`).run();
+  await db.prepare(`CREATE TABLE IF NOT EXISTS checkout_fixture_legacy_mode (
+    account_id TEXT, entitlement_id TEXT, mode TEXT,
+    version INTEGER, purchase_allowed INTEGER)`).run();
+  await applyMigration(db, "0036_node_traffic_metering_slice.sql");
+  await applyMigration(db, "0040_ops_alerts_phase1.sql");
+  await db.batch([
+    `CREATE TABLE platform_payment_orders (
+       payment_order_ref TEXT PRIMARY KEY, account_id TEXT,
+       payment_method TEXT, status TEXT, provider_order_ref TEXT,
+       created_at TEXT, updated_at TEXT)`,
+    `CREATE TABLE platform_node_skeleton (
+       node_ref TEXT PRIMARY KEY, state TEXT)`,
+    `CREATE TABLE platform_subscription_activations (
+       id TEXT PRIMARY KEY, state TEXT, activated_at TEXT)`,
+    `CREATE TABLE platform_desktop_sessions (
+       id TEXT PRIMARY KEY, created_at_ms INTEGER)`,
+  ].map((sql) => db.prepare(sql)));
+  try {
+    await db.prepare(
+      "ALTER TABLE platform_accounts ADD COLUMN metadata_json TEXT").run();
+  } catch { /* exists */ }
+  await db.prepare("UPDATE platform_accounts SET metadata_json = ? WHERE id = 'acct'")
+    .bind(JSON.stringify({ node_role: "super_admin" })).run();
+  await db.prepare(`INSERT INTO platform_ops_alerts
+    (id, alert_key, kind, subject_ref, severity, state, first_fired_at,
+     delivery_state, payload_json)
+    VALUES ('a1', 'payment_gateway:wechat_pay', 'payment_gateway',
+      'payment:wechat_pay', 'P1', 'firing', ?, 'sent',
+      '{"channel":"wechat_pay","channels":["wechat_pay"],"windowFailures":4}')`)
+    .bind(iso(T0)).run();
+  const env = {
+    CONTROL_DB: db, BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+  };
+  const actor = {
+    subject: "admin-1", accountRef: "acct",
+    authTime: Math.floor(T0 / 1000) - 60,
+  };
+  const options = { now: T0 + 10 * 60_000 };
+  const get = (path, who = actor) => handleAdminOpsAlerts(
+    new Request(`https://worker.test${path}`), env, options, who);
+  const list = await (await get("/api/admin/platform/ops-alerts")).json();
+  assert.equal(list.alerts.length, 1);
+  assert.equal(list.alerts[0].severity, "P1");
+  assert.equal(list.alerts[0].durationMs, 10 * 60_000);
+  const banner = await (await get(
+    "/api/admin/platform/ops-alerts/banner")).json();
+  assert.equal(banner.level, "red"); // P1 firing + evaluator stale
+  assert.equal(banner.redCount, 1);
+  const health = await (await get(
+    "/api/admin/platform/ops-alerts/health")).json();
+  assert.equal(health.lights.payment.state, "red");
+  assert.equal(health.lights.login.state, "unknown");
+  // No capability -> 403 (plain admin account without grants).
+  const denied = await get("/api/admin/platform/ops-alerts", {
+    subject: "admin-2", accountRef: "nobody",
+    authTime: Math.floor(T0 / 1000),
+  });
+  assert.equal(denied.status, 403);
+  // Ack with stale MFA -> 403; fresh -> acked.
+  const staleAck = await handleAdminOpsAlerts(
+    new Request("https://worker.test/api/admin/platform/ops-alerts/a1/ack",
+      { method: "POST" }),
+    env, options, { ...actor, authTime: Math.floor(T0 / 1000) - 3600 });
+  assert.equal(staleAck.status, 403);
+  const ack = await handleAdminOpsAlerts(
+    new Request("https://worker.test/api/admin/platform/ops-alerts/a1/ack",
+      { method: "POST" }), env, options, actor);
+  assert.equal(ack.status, 200);
+  const ackBody = await ack.json();
+  assert.equal(ackBody.alert.state, "acked");
+  assert.equal(ackBody.alert.ackedBy, "cognito-admin:admin-1");
+});

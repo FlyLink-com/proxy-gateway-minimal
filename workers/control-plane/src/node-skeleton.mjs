@@ -42,6 +42,7 @@ import { createPortalTotpSecretProtector } from
   "../../../shared/domain/security/portal-totp-verifier.mjs";
 import { edgeCredentialRefForOrderChannel } from
   "../../../server/services/edge/order-credential-issuer.mjs";
+import { syncNodeDegradedAlerts } from "./ops-alert-evaluators.mjs";
 
 export const NODE_STATES = Object.freeze([
   "pending", "syncing", "ready", "degraded", "disabled", "retired",
@@ -1397,7 +1398,7 @@ export async function transitionNodeState({
       `UPDATE platform_ops_alerts
           SET state = 'resolved', resolved_at = ?
         WHERE node_ref = ? AND kind = 'node_degraded'
-          AND state = 'firing' AND ${guard.sql}`,
+          AND state IN ('firing', 'acked') AND ${guard.sql}`,
     ).bind(at, nodeRef, ...guard.binds));
   }
   statements.push(db.prepare(
@@ -1486,7 +1487,7 @@ export async function recordNodeReceipt({
       `UPDATE platform_ops_alerts
           SET state = 'resolved', resolved_at = ?
         WHERE node_ref = ? AND kind = 'node_degraded'
-          AND state = 'firing' AND ${guard.sql}`,
+          AND state IN ('firing', 'acked') AND ${guard.sql}`,
     ).bind(at, nodeRef, ...guard.binds));
     if (row.auto_issuance === 1) {
       statements.push(registryAutoIssuanceStatement(
@@ -1545,7 +1546,7 @@ export async function recordNodeReceipt({
 // Receipt rows older than RECEIPT_RETENTION_MS are pruned on the
 // same tick (the skeleton row caches the latest timestamps, so
 // pruning never affects readiness).
-export async function evaluateDegradedNodes({ db, now }) {
+export async function evaluateDegradedNodes({ db, now, env = {}, fetchFn }) {
   const at = iso(now);
   const nowMs = Date.parse(at);
   const staleBefore = new Date(nowMs - HEARTBEAT_STALE_MS).toISOString();
@@ -1562,15 +1563,17 @@ export async function evaluateDegradedNodes({ db, now }) {
     const results2 = await db.batch([
       db.prepare(
         `INSERT INTO platform_ops_alerts
-           (id, alert_key, kind, node_ref, state, first_fired_at,
-            delivery_state, payload_json)
-         SELECT ?, ?, 'node_degraded', ?, 'firing', ?, 'disabled', ?
+           (id, alert_key, kind, node_ref, subject_ref, severity,
+            state, first_fired_at, delivery_state, payload_json)
+         SELECT ?, ?, 'node_degraded', ?, ?, 'P1', 'firing', ?,
+                'pending', ?
           WHERE EXISTS(SELECT 1 FROM platform_node_skeleton
                         WHERE node_ref = ? AND state = 'ready'
                           AND ${stalePredicate})
-         ON CONFLICT(alert_key) WHERE state = 'firing' DO NOTHING`,
+         ON CONFLICT(alert_key) WHERE state IN ('firing', 'acked')
+           DO NOTHING`,
       ).bind(newId("alert"), `node_degraded:${row.node_ref}`,
-        row.node_ref, at, JSON.stringify({
+        row.node_ref, row.node_ref, at, JSON.stringify({
           heartbeatAt: row.heartbeat_at ?? null,
           staleThresholdMinutes: HEARTBEAT_STALE_MS / 60000,
         }), row.node_ref, staleBefore),
@@ -1608,7 +1611,15 @@ export async function evaluateDegradedNodes({ db, now }) {
       "DELETE FROM platform_node_receipts WHERE reported_at < ?",
     ).bind(pruneBefore),
   ]);
-  return { degraded: flipped };
+  // Alarm phase 1: degraded alerts are delivered (Telegram via the
+  // existing OPS_ALERT_CHANNEL config; unconfigured = outbox only),
+  // re-notified per severity, and recovery-noticed after promote.
+  // Delivery failure must never fail the degraded flip itself.
+  let delivery = null;
+  try {
+    delivery = await syncNodeDegradedAlerts({ db, env, now: at, fetchFn });
+  } catch { delivery = { error: "degraded_delivery_failed" }; }
+  return { degraded: flipped, delivery };
 }
 
 // ---- stock-carrier backfill -------------------------------------------

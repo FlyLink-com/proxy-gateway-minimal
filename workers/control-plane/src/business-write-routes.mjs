@@ -61,6 +61,7 @@ import { BusinessWriteGateError, resolveMoneyWriteGate } from "./business-write-
 import { projectOfferRow, projectOrderRow, projectQuoteResponse } from "./write-response-projection.mjs";
 import { moneyReceiptCodecFromEnv } from "./money-digest-construction.mjs";
 import { notificationWritesEnabled } from "./notification-write-gate.mjs";
+import { log, requestIdFrom } from "./structured-log.mjs";
 import {
   isWechatAmountSupported,
   WECHAT_AMOUNT_NOT_SUPPORTED_CODE,
@@ -485,10 +486,21 @@ export async function handleCreateRechargeOrder(request, env, options) {
         env, aggregateOrigin, result.order);
       if (aggregateUrl) result.order.nextAction.aggregateUrl = aggregateUrl;
     }
+    log("info", "payment_order_created", {
+      reqId: requestIdFrom(request), accountRef: gate.accountId,
+      subjectRef: `payment:${result.order?.paymentMethod ?? "unknown"}`,
+      status: result.order?.status ?? null,
+      replayed: result.replayed === true,
+    });
     return jsonResponse(201,
       { recharge: { order: result.order } },
       result.replayed ? { "idempotency-replayed": "true" } : {});
   } catch (error) {
+    log("error", "payment_order_create_failed", {
+      reqId: requestIdFrom(request), accountRef: gate.accountId,
+      subjectRef: `payment:${gate.optionalValue ?? "unknown"}`,
+      errorShape: error,
+    });
     return domainError(error);
   }
 }

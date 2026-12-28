@@ -1,0 +1,604 @@
+// Ops alert evaluators (alarm system phase 1, 2026-12-29).
+//
+// Rules landed in phase 1 (report 一期 list):
+//   * payment_gateway: WeChat / Alipay monitored separately.
+//     Signal = order stuck without an entry and carrying a
+//     sanitized provider/http failure shape (provider_order_ref
+//     'diag-*', written by obtainEntryAndMarkReady). entry_ready
+//     (and every state past it) counts as success; pending/expired
+//     without a diag shape is a user who did not pay, not a gateway
+//     failure; business rejections (e.g. WeChat amount policy)
+//     throw before any diag shape is persisted, so they never
+//     count. Threshold: 15-min window, trailing consecutive
+//     failures >= 3, samples >= 3, failure rate >= 50%. One channel
+//     = P1, both channels merge into one P0. Recovery: >= 2
+//     entry_ready successes since firing, or 15 min with no new
+//     failure. There is no probe/inspection marker on orders yet
+//     (probe marking is phase 2 in the alarm report), so inspection
+//     orders count like real ones -- they are the probe; the
+//     pure-probe downgrade from the payment report cannot be
+//     distinguished until the marker exists.
+//   * node_degraded delivery: skeleton flips write the outbox row;
+//     this module connects it to Telegram (sole owned node = P0,
+//     otherwise P1), re-notifies, and sends the recovery notice
+//     after the skeleton resolves the row on promote/retire.
+//   * collector_stall / node_quota: evaluated by the metering tick
+//     through the same reconcile engine (owned kinds there).
+//   * certificate_expiry: NO expiry data source exists in this repo
+//     (no cert table/column), so the rule is registered but not
+//     evaluated in phase 1; it lands when a source exists.
+//   * evaluator self-monitoring: every unified tick writes a
+//     heartbeat row. A dead evaluator cannot alert about itself, so
+//     staleness is derived live by the Admin banner/health API from
+//     the heartbeat table (red while stale), and the first tick
+//     after a >15-min gap records an evaluator_stall incident and
+//     notifies 「曾停摆已恢复」. External watchdog (Muse 巡检) remains
+//     the out-of-band catcher; this design is stated, not hidden.
+//   * P2 daily digest: one merged Telegram summary per Beijing day
+//     (from 09:00), firing P2s plus P2s resolved in the last 24h.
+//
+// Every evaluator is try-isolated by the tick: one rule throwing
+// never blocks the others or any business path (scheduled only).
+
+import {
+  notifyOpsAlert, parseAlertPayload, reconcileOpsAlerts,
+  shouldNotifyOpsAlert,
+} from "./ops-alerts.mjs";
+import { log } from "./structured-log.mjs";
+
+export const PAYMENT_CHANNELS = Object.freeze(["wechat_pay", "alipay"]);
+export const PAYMENT_WINDOW_MS = 15 * 60_000;
+export const EVALUATOR_STALE_MS = 15 * 60_000;
+const SUCCESS_STATES = new Set([
+  "entry_ready", "pending", "payment_verified", "credited",
+  "reconciliation_required",
+]);
+
+export function classifyPaymentOrder(row) {
+  const ref = row?.provider_order_ref ?? null;
+  const diag = typeof ref === "string" && ref.startsWith("diag-");
+  if (SUCCESS_STATES.has(row?.status)) return "success";
+  if (diag) return "failure";
+  if (ref && (row.status === "expired"
+      || row.status === "failed_no_charge")) return "success";
+  return "ignored";
+}
+
+// Human shape from a diag ref: diag-http502-... / diag-provider-
+// code400-... / diag-fetch-... Never echoes the full ref.
+export function paymentFailureShapeText(diagRef) {
+  if (typeof diagRef !== "string") return null;
+  const http = /^diag-http(\d{3})-/.exec(diagRef);
+  if (http) return `上游 ${http[1]}`;
+  const provider = /^diag-provider-code([A-Za-z0-9._:-]{1,12})-/.exec(diagRef);
+  if (provider) return `上游拒绝，代码 ${provider[1]}`;
+  if (diagRef.startsWith("diag-fetch-")) return "上游连接失败";
+  if (diagRef.startsWith("diag-invalid_json-")) return "上游返回异常";
+  return "上游出码失败";
+}
+
+// Pure per-channel window verdict (unit-tested).
+export function evaluatePaymentChannel(orders, now) {
+  const atMs = now instanceof Date ? now.getTime() : Date.parse(now);
+  const windowStart = atMs - PAYMENT_WINDOW_MS;
+  const classified = orders
+    .map((row) => ({ row, kind: classifyPaymentOrder(row) }))
+    .filter((entry) => entry.kind !== "ignored")
+    .sort((a, b) => Date.parse(a.row.created_at)
+      - Date.parse(b.row.created_at));
+  const inWindow = classified.filter(
+    (entry) => Date.parse(entry.row.created_at) >= windowStart);
+  const failures = inWindow.filter((e) => e.kind === "failure");
+  const successes = inWindow.filter((e) => e.kind === "success");
+  let trailingFailures = 0;
+  for (let i = inWindow.length - 1; i >= 0; i -= 1) {
+    if (inWindow[i].kind !== "failure") break;
+    trailingFailures += 1;
+  }
+  const samples = failures.length + successes.length;
+  const failureRate = samples ? failures.length / samples : 0;
+  const firing = trailingFailures >= 3 && samples >= 3
+    && failureRate >= 0.5;
+  const lastFailure = failures.at(-1)?.row ?? null;
+  return {
+    firing,
+    windowFailures: failures.length,
+    windowSuccesses: successes.length,
+    trailingFailures,
+    failureRate,
+    firstFailureAt: failures[0]?.row.created_at ?? null,
+    lastFailureAt: lastFailure?.created_at ?? null,
+    failureShapeText: paymentFailureShapeText(
+      lastFailure?.provider_order_ref),
+    lastFailureShape: lastFailure?.provider_order_ref ?? null,
+  };
+}
+
+async function paymentOrdersSince(db, sinceIso) {
+  const { results } = await db.prepare(
+    `SELECT payment_order_ref, payment_method, status,
+            provider_order_ref, created_at, updated_at
+       FROM platform_payment_orders
+      WHERE payment_method IN ('wechat_pay', 'alipay')
+        AND created_at >= ?
+      ORDER BY created_at`,
+  ).bind(sinceIso).all();
+  return results ?? [];
+}
+
+export async function evaluatePaymentGatewayAlerts({
+  db, env = {}, now = new Date(), fetchFn,
+}) {
+  const at = now instanceof Date ? now : new Date(now);
+  // 24h of orders covers the window, recovery counting and the
+  // no-new-failure check for any alert fired within a day.
+  const orders = await paymentOrdersSince(
+    db, new Date(at.getTime() - 24 * 3600_000).toISOString());
+  const byChannel = Object.fromEntries(PAYMENT_CHANNELS.map((channel) => [
+    channel, orders.filter((row) => row.payment_method === channel),
+  ]));
+  const verdicts = Object.fromEntries(PAYMENT_CHANNELS.map((channel) => [
+    channel, evaluatePaymentChannel(byChannel[channel], at),
+  ]));
+  const open = (await db.prepare(
+    `SELECT * FROM platform_ops_alerts
+      WHERE kind = 'payment_gateway'
+        AND state IN ('firing', 'acked')`).all()
+    .then((r) => r.results)) ?? [];
+  const openByKey = new Map(open.map((row) => [row.alert_key, row]));
+
+  // Recovery gate: a firing channel stays desired (held) until
+  // >=2 successes since it fired or 15 min without a new failure,
+  // even if the 15-min window no longer meets the fire threshold.
+  const channelActive = {};
+  for (const channel of PAYMENT_CHANNELS) {
+    const verdict = verdicts[channel];
+    if (verdict.firing) { channelActive[channel] = true; continue; }
+    const existing = openByKey.get(`payment_gateway:${channel}`)
+      ?? openByKey.get("payment_gateway:both");
+    if (!existing) { channelActive[channel] = false; continue; }
+    const successesSinceFire = byChannel[channel].filter((row) =>
+      classifyPaymentOrder(row) === "success"
+      && Date.parse(row.created_at) >= Date.parse(existing.first_fired_at)
+    ).length;
+    const lastFailureAt = byChannel[channel]
+      .filter((row) => classifyPaymentOrder(row) === "failure")
+      .at(-1)?.created_at ?? null;
+    const quietMs = lastFailureAt
+      ? at.getTime() - Date.parse(lastFailureAt) : Infinity;
+    channelActive[channel] = !(successesSinceFire >= 2
+      || quietMs >= PAYMENT_WINDOW_MS);
+  }
+
+  const desired = [];
+  const silentResolveKeys = new Set();
+  const active = PAYMENT_CHANNELS.filter((c) => channelActive[c]);
+  if (active.length === 2) {
+    // Dual-channel merge: singles absorbed silently into one P0.
+    silentResolveKeys.add("payment_gateway:wechat_pay");
+    silentResolveKeys.add("payment_gateway:alipay");
+    desired.push({
+      alertKey: "payment_gateway:both",
+      kind: "payment_gateway",
+      subjectRef: "payment:both",
+      severity: "P0",
+      payload: {
+        channels: [...PAYMENT_CHANNELS],
+        windowFailures: verdicts.wechat_pay.windowFailures
+          + verdicts.alipay.windowFailures,
+        windowSuccesses: verdicts.wechat_pay.windowSuccesses
+          + verdicts.alipay.windowSuccesses,
+        failureShapeText: verdicts.wechat_pay.failureShapeText
+          ?? verdicts.alipay.failureShapeText,
+        affectedOrders: verdicts.wechat_pay.windowFailures
+          + verdicts.alipay.windowFailures,
+        perChannel: Object.fromEntries(PAYMENT_CHANNELS.map((c) => [c, {
+          windowFailures: verdicts[c].windowFailures,
+          windowSuccesses: verdicts[c].windowSuccesses,
+          failureRate: verdicts[c].failureRate,
+          lastFailureShape: verdicts[c].lastFailureShape,
+        }])),
+      },
+    });
+  } else {
+    if (openByKey.has("payment_gateway:both") && active.length === 1) {
+      // Downgrading from dual to single: resolve the P0 silently,
+      // the surviving single P1 carries the notice.
+      silentResolveKeys.add("payment_gateway:both");
+    }
+    for (const channel of active) {
+      const other = PAYMENT_CHANNELS.find((c) => c !== channel);
+      desired.push({
+        alertKey: `payment_gateway:${channel}`,
+        kind: "payment_gateway",
+        subjectRef: `payment:${channel}`,
+        severity: "P1",
+        payload: {
+          channel,
+          channels: [channel],
+          windowFailures: verdicts[channel].windowFailures,
+          windowSuccesses: verdicts[channel].windowSuccesses,
+          failureRate: verdicts[channel].failureRate,
+          firstFailureAt: verdicts[channel].firstFailureAt,
+          lastFailureAt: verdicts[channel].lastFailureAt,
+          failureShapeText: verdicts[channel].failureShapeText,
+          lastFailureShape: verdicts[channel].lastFailureShape,
+          affectedOrders: verdicts[channel].windowFailures,
+          otherChannelState: verdicts[other].firing
+            ? "failing" : "normal",
+        },
+      });
+    }
+  }
+  const result = await reconcileOpsAlerts({
+    db, env, desired, ownedKinds: ["payment_gateway"], now: at,
+    fetchFn, silentResolveKeys,
+  });
+  return { ...result, verdicts };
+}
+
+// Connect skeleton node_degraded rows to delivery + recovery.
+// Severity: the sole owned node (only one not disabled/retired in
+// the skeleton) is P0, otherwise P1.
+export async function syncNodeDegradedAlerts({
+  db, env = {}, now = new Date(), fetchFn,
+}) {
+  const at = now instanceof Date ? now : new Date(now);
+  let ownedCount = null;
+  try {
+    const row = await db.prepare(
+      `SELECT COUNT(*) AS n FROM platform_node_skeleton
+        WHERE state NOT IN ('disabled', 'retired')`).first();
+    ownedCount = row?.n ?? null;
+  } catch { ownedCount = null; }
+  const severity = ownedCount === 1 ? "P0" : "P1";
+  const open = (await db.prepare(
+    `SELECT * FROM platform_ops_alerts
+      WHERE kind = 'node_degraded'
+        AND state IN ('firing', 'acked')`).all()
+    .then((r) => r.results)) ?? [];
+  let notified = 0;
+  for (const row of open) {
+    const merged = { ...row, severity };
+    if (row.severity !== severity || !row.subject_ref) {
+      await db.batch([db.prepare(
+        `UPDATE platform_ops_alerts
+            SET severity = ?, subject_ref = COALESCE(subject_ref, node_ref),
+                last_evaluated_at = ?
+          WHERE id = ?`,
+      ).bind(severity, at.toISOString(), row.id)]);
+    }
+    if (shouldNotifyOpsAlert(merged, at)) {
+      const result = await notifyOpsAlert({
+        db, env, alert: merged, now: at, fetchFn,
+      });
+      if (result.sent) notified += 1;
+    }
+  }
+  // Recovery sweep: skeleton resolves on promote/retire without a
+  // notice; send it here once (payload flag), within 24h.
+  const resolved = (await db.prepare(
+    `SELECT * FROM platform_ops_alerts
+      WHERE kind = 'node_degraded' AND state = 'resolved'
+        AND resolved_at > ? AND notify_count > 0`,
+  ).bind(new Date(at.getTime() - 24 * 3600_000).toISOString()).all()
+    .then((r) => r.results)) ?? [];
+  for (const row of resolved) {
+    if (parseAlertPayload(row.payload_json).recoveryNotifiedAt) continue;
+    const result = await notifyOpsAlert({
+      db, env, alert: row, now: at, fetchFn, recovery: true,
+    });
+    if (result.sent) notified += 1;
+  }
+  return { open: open.length, notified, severity };
+}
+
+// P2 daily digest (Beijing day, from 09:00, once per day).
+export async function sendP2DigestIfDue({
+  db, env = {}, now = new Date(), fetchFn,
+}) {
+  const at = now instanceof Date ? now : new Date(now);
+  const beijing = new Date(at.getTime() + 8 * 3600_000);
+  const beijingDay = beijing.toISOString().slice(0, 10);
+  if (beijing.getUTCHours() < 9) return { sent: false, reason: "before_0900" };
+  const marker = await db.prepare(
+    `SELECT * FROM platform_ops_evaluator_heartbeats
+      WHERE evaluator_key = 'p2_digest'`).first().catch(() => null);
+  if (marker
+      && parseAlertPayload(marker.detail_json).beijingDay === beijingDay) {
+    return { sent: false, reason: "already_sent_today" };
+  }
+  const firing = (await db.prepare(
+    `SELECT * FROM platform_ops_alerts
+      WHERE severity = 'P2' AND state IN ('firing', 'acked')
+      ORDER BY first_fired_at`).all().then((r) => r.results)) ?? [];
+  const resolved = (await db.prepare(
+    `SELECT * FROM platform_ops_alerts
+      WHERE severity = 'P2' AND state = 'resolved' AND resolved_at > ?
+      ORDER BY resolved_at`,
+  ).bind(new Date(at.getTime() - 24 * 3600_000).toISOString()).all()
+    .then((r) => r.results)) ?? [];
+  if (firing.length === 0 && resolved.length === 0) {
+    return { sent: false, reason: "nothing_to_report" };
+  }
+  const { deliverOpsAlertText, formatOpsAlertText } = await import(
+    "./ops-alerts.mjs");
+  const lines = [`【P2 日报】${beijingDay} 需处理不紧急的事项 ${firing.length} 条：`];
+  for (const row of firing) {
+    lines.push(`- ${formatOpsAlertText(row, env).split("\n")[0]}`);
+  }
+  if (resolved.length > 0) {
+    lines.push(`过去 24 小时已恢复 ${resolved.length} 条。`);
+  }
+  const result = await deliverOpsAlertText(env, lines.join("\n"), {
+    fetchFn, idempotencyKey: `ops-p2-digest:${beijingDay}`,
+  });
+  if (result.sent) {
+    await db.batch([db.prepare(
+      `INSERT INTO platform_ops_evaluator_heartbeats
+         (evaluator_key, last_evaluated_at, last_success_at, detail_json)
+       VALUES ('p2_digest', ?, ?, ?)
+       ON CONFLICT(evaluator_key) DO UPDATE SET
+         last_evaluated_at = excluded.last_evaluated_at,
+         last_success_at = excluded.last_success_at,
+         detail_json = excluded.detail_json`,
+    ).bind(at.toISOString(), at.toISOString(),
+      JSON.stringify({ beijingDay }))]);
+  }
+  return { sent: result.sent, firing: firing.length,
+    resolved: resolved.length, deliveryState: result.deliveryState };
+}
+
+async function recordEvaluatorIncident({ db, env, now, fetchFn, gapMs, lastAt }) {
+  const atIso = now.toISOString();
+  const id = `opsalert_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`;
+  const row = {
+    id,
+    alert_key: `evaluator_stall:ops_tick:${lastAt}`,
+    kind: "evaluator_stall",
+    node_ref: null,
+    subject_ref: "evaluator:ops_tick",
+    severity: "P1",
+    state: "resolved",
+    first_fired_at: new Date(Date.parse(lastAt) + EVALUATOR_STALE_MS)
+      .toISOString(),
+    resolved_at: atIso,
+    last_notified_at: null,
+    notify_count: 0,
+    delivery_state: "pending",
+    payload_json: JSON.stringify({
+      gapMinutes: Math.round(gapMs / 60_000),
+      lastEvaluatedAt: lastAt,
+    }),
+  };
+  await db.batch([db.prepare(
+    `INSERT INTO platform_ops_alerts
+       (id, alert_key, kind, node_ref, subject_ref, severity, state,
+        first_fired_at, resolved_at, delivery_state, payload_json)
+     VALUES (?, ?, ?, NULL, ?, 'P1', 'resolved', ?, ?, 'pending', ?)
+     ON CONFLICT(alert_key) WHERE state IN ('firing', 'acked')
+     DO NOTHING`,
+  ).bind(row.id, row.alert_key, row.kind, row.subject_ref,
+    row.first_fired_at, row.resolved_at, row.payload_json)]);
+  const result = await notifyOpsAlert({
+    db, env, alert: row, now, fetchFn, recovery: true,
+  });
+  return result.sent;
+}
+
+// Unified phase-1 tick. Caller (scheduled) owns gating + epoch
+// fencing; db here is already fenced. Each rule is isolated.
+export async function evaluateOpsAlertsTick({
+  db, env = {}, now = new Date(), fetchFn,
+}) {
+  const at = now instanceof Date ? now : new Date(now);
+  const started = Date.now();
+  const previous = await db.prepare(
+    `SELECT * FROM platform_ops_evaluator_heartbeats
+      WHERE evaluator_key = 'ops_tick'`).first().catch(() => null);
+  const results = {};
+  const run = async (name, fn) => {
+    try {
+      results[name] = await fn();
+    } catch (error) {
+      results[name] = { error: error?.code ?? "evaluator_failed" };
+      log("error", "ops_alert_evaluator_failed", {
+        subjectRef: `evaluator:${name}`, errorShape: error,
+      });
+    }
+  };
+  await run("payment", () => evaluatePaymentGatewayAlerts({
+    db, env, now: at, fetchFn,
+  }));
+  await run("node_degraded", () => syncNodeDegradedAlerts({
+    db, env, now: at, fetchFn,
+  }));
+  // Certificate expiry: registered kind, no data source in repo.
+  results.certificate = { skipped: "no_certificate_expiry_source" };
+  await run("p2_digest", () => sendP2DigestIfDue({
+    db, env, now: at, fetchFn,
+  }));
+  let incidentNotified = false;
+  if (previous?.last_evaluated_at) {
+    const gapMs = at.getTime() - Date.parse(previous.last_evaluated_at);
+    if (gapMs > EVALUATOR_STALE_MS) {
+      await run("evaluator_incident", async () => {
+        incidentNotified = await recordEvaluatorIncident({
+          db, env, now: at, fetchFn, gapMs,
+          lastAt: previous.last_evaluated_at,
+        });
+        return { gapMinutes: Math.round(gapMs / 60_000), incidentNotified };
+      });
+    }
+  }
+  const anyError = Object.values(results).some((r) => r?.error);
+  await db.batch([db.prepare(
+    `INSERT INTO platform_ops_evaluator_heartbeats
+       (evaluator_key, last_evaluated_at, last_success_at, detail_json)
+     VALUES ('ops_tick', ?, ?, ?)
+     ON CONFLICT(evaluator_key) DO UPDATE SET
+       last_evaluated_at = excluded.last_evaluated_at,
+       last_success_at = CASE WHEN excluded.last_success_at IS NOT NULL
+         THEN excluded.last_success_at
+         ELSE platform_ops_evaluator_heartbeats.last_success_at END,
+       detail_json = excluded.detail_json`,
+  ).bind(at.toISOString(), anyError ? null : at.toISOString(),
+    JSON.stringify({
+      payment: results.payment?.open ?? null,
+      certificate: results.certificate,
+    }))]);
+  log("info", "ops_alert_tick", {
+    subjectRef: "evaluator:ops_tick",
+    durationMs: Date.now() - started,
+    paymentOpen: results.payment?.open?.length ?? null,
+    nodeDegradedOpen: results.node_degraded?.open ?? null,
+  });
+  return { evaluatedAt: at.toISOString(), results };
+}
+
+// ---- health data (Admin five lights + payment channels) -------------
+export async function paymentChannelHealth(db, now = new Date()) {
+  const at = now instanceof Date ? now : new Date(now);
+  const orders = await paymentOrdersSince(
+    db, new Date(at.getTime() - 24 * 3600_000).toISOString());
+  const open = (await db.prepare(
+    `SELECT alert_key, severity, state FROM platform_ops_alerts
+      WHERE kind = 'payment_gateway'
+        AND state IN ('firing', 'acked')`).all()
+    .then((r) => r.results)) ?? [];
+  const openKeys = new Set(open.map((row) => row.alert_key));
+  const channels = {};
+  for (const channel of PAYMENT_CHANNELS) {
+    const mine = orders.filter((row) => row.payment_method === channel);
+    const stats = (windowMs) => {
+      const since = at.getTime() - windowMs;
+      const rows = mine.filter(
+        (row) => Date.parse(row.created_at) >= since);
+      const successes = rows.filter(
+        (row) => classifyPaymentOrder(row) === "success").length;
+      const failures = rows.filter(
+        (row) => classifyPaymentOrder(row) === "failure").length;
+      const samples = successes + failures;
+      return {
+        successes, failures, samples,
+        successRate: samples ? successes / samples : null,
+      };
+    };
+    const lastSuccess = mine
+      .filter((row) => classifyPaymentOrder(row) === "success").at(-1);
+    const firing = openKeys.has(`payment_gateway:${channel}`)
+      || openKeys.has("payment_gateway:both");
+    const lastHour = stats(3600_000);
+    channels[channel] = {
+      channel,
+      state: firing ? "firing"
+        : lastHour.samples === 0 && stats(24 * 3600_000).samples === 0
+          ? "unknown"
+          : lastHour.failures > 0 && lastHour.successes === 0
+            ? "degraded" : "ok",
+      lastHour,
+      last24h: stats(24 * 3600_000),
+      lastSuccessAt: lastSuccess?.created_at ?? null,
+    };
+  }
+  return channels;
+}
+
+async function maxIso(db, sql, binds = []) {
+  try {
+    const row = await db.prepare(sql).bind(...binds).first();
+    return row?.v ?? null;
+  } catch { return null; }
+}
+
+// Five lights, same source as alerts. Subscription/login have no
+// phase-1 rule: they report a basic success signal or explicit
+// unknown -- never a fabricated green.
+export async function opsHealthProjection(db, { now = new Date(), env = {} } = {}) {
+  const at = now instanceof Date ? now : new Date(now);
+  const atIso = at.toISOString();
+  const open = (await db.prepare(
+    `SELECT * FROM platform_ops_alerts
+      WHERE state IN ('firing', 'acked')
+      ORDER BY first_fired_at`).all().then((r) => r.results)) ?? [];
+  const byKind = (kind) => open.filter((row) => row.kind === kind);
+  const light = (state, detail) => ({ state, ...detail });
+
+  const payment = await paymentChannelHealth(db, at);
+  const paymentState = byKind("payment_gateway").length > 0 ? "red"
+    : Object.values(payment).some((c) => c.state === "degraded") ? "yellow"
+      : Object.values(payment).every((c) => c.state === "unknown")
+        ? "unknown" : "green";
+
+  let nodeState = "unknown";
+  let nodeDetail = {};
+  try {
+    const { results } = await db.prepare(
+      `SELECT state, COUNT(*) AS n FROM platform_node_skeleton
+        GROUP BY state`).all();
+    const counts = Object.fromEntries(
+      (results ?? []).map((row) => [row.state, row.n]));
+    nodeDetail = { counts };
+    nodeState = byKind("node_degraded").length > 0 ? "red"
+      : (counts.ready ?? 0) > 0 ? "green" : "unknown";
+  } catch { /* table absent pre-0039: unknown, not green */ }
+
+  const meteringState = byKind("collector_stall").length > 0 ? "red"
+    : byKind("node_quota").length > 0 ? "yellow" : null;
+  const lastHeartbeat = await maxIso(db,
+    `SELECT MAX(last_success_at) AS v
+       FROM platform_node_collector_heartbeats`);
+  const metering = light(
+    meteringState ?? (lastHeartbeat
+      && at.getTime() - Date.parse(lastHeartbeat) <= EVALUATOR_STALE_MS
+      ? "green" : "unknown"),
+    { lastSuccessAt: lastHeartbeat });
+
+  const lastPull = await maxIso(db,
+    `SELECT MAX(activated_at) AS v FROM platform_subscription_activations
+      WHERE state = 'activated'`);
+  const subscription = light(
+    lastPull && at.getTime() - Date.parse(lastPull) <= 24 * 3600_000
+      ? "green" : "unknown",
+    { lastSuccessAt: lastPull, signal: "first_pull_activation" });
+
+  let lastLogin = null;
+  try {
+    const row = await db.prepare(
+      `SELECT MAX(created_at_ms) AS v FROM platform_desktop_sessions`)
+      .first();
+    if (row?.v) lastLogin = new Date(row.v).toISOString();
+  } catch { lastLogin = null; }
+  const login = light(
+    lastLogin && at.getTime() - Date.parse(lastLogin) <= 24 * 3600_000
+      ? "green" : "unknown",
+    { lastSuccessAt: lastLogin, signal: "desktop_session_created" });
+
+  const heartbeat = await db.prepare(
+    `SELECT * FROM platform_ops_evaluator_heartbeats
+      WHERE evaluator_key = 'ops_tick'`).first().catch(() => null);
+  const evaluatorStale = !heartbeat?.last_evaluated_at
+    || at.getTime() - Date.parse(heartbeat.last_evaluated_at)
+      > EVALUATOR_STALE_MS;
+
+  return {
+    schemaVersion: "admin-ops-health/v1",
+    generatedAt: atIso,
+    lights: {
+      payment: light(paymentState, { channels: payment }),
+      node: light(nodeState, nodeDetail),
+      metering,
+      subscription,
+      login,
+    },
+    evaluator: {
+      state: evaluatorStale ? "stale" : "ok",
+      lastEvaluatedAt: heartbeat?.last_evaluated_at ?? null,
+      lastSuccessAt: heartbeat?.last_success_at ?? null,
+      staleThresholdMinutes: EVALUATOR_STALE_MS / 60_000,
+    },
+    certificate: {
+      state: "unknown", reason: "no_certificate_expiry_source",
+    },
+  };
+}
