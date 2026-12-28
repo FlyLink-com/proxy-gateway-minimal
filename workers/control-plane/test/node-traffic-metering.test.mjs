@@ -15,6 +15,7 @@ import {
   nodeTrafficAdminProjection, quotaCycleWindow, quotaPercentUsed,
   recordNodeCountersIsolated, evaluateNodeTrafficAlertsIsolated,
   resolveOpsAlertDelivery, deliverOpsAlert, shouldNotifyAlert,
+  formatOpsAlertText,
   pruneNodeTrafficSamplesIsolated,
 } from "../src/commerce/node-traffic-metering-isolated.mjs";
 import { handleNodeCounters } from "../src/node-metering-routes.mjs";
@@ -166,6 +167,53 @@ test("alert delivery defaults to sending nothing", async () => {
   assert.deepEqual(sent,
     { deliveryState: "sent", sent: true, sentChannels: ["email"] });
   assert.equal(calls, 1);
+});
+
+test("ops alert text is plain Chinese (stall/quota/recovery)", () => {
+  const stall = formatOpsAlertText({
+    kind: "collector_stall", state: "firing", node_ref: JP,
+    alert_key: "stall:node-vultr-jp-01:user:hy2",
+    payload_json: JSON.stringify({
+      collectorKey: "user:hy2", reason: "never_reported",
+      thresholdMinutes: 15 }),
+  });
+  assert.match(stall, /【飞连运维】计量停摆告警/);
+  assert.match(stall, /日本东京节点的Hysteria2 用户计量从未上报/);
+  assert.match(stall, /排查标识：stall:node-vultr-jp-01:user:hy2/);
+  assert.doesNotMatch(stall, /collector_stall|never_reported/);
+  const silent = formatOpsAlertText({
+    kind: "collector_stall", state: "firing", node_ref: JP,
+    alert_key: "stall:node-vultr-jp-01:nic",
+    payload_json: JSON.stringify({
+      collectorKey: "nic", reason: "silent", thresholdMinutes: 15,
+      lastSuccessAt: "2026-12-28T00:00:00.000Z" }),
+  });
+  assert.match(silent, /网卡流量已超过 15 分钟没有上报/);
+  const recovered = formatOpsAlertText({
+    kind: "collector_stall", state: "resolved", node_ref: JP,
+    alert_key: "stall:node-vultr-jp-01:user:tuic",
+    payload_json: JSON.stringify({ collectorKey: "user:tuic" }),
+  });
+  assert.match(recovered, /【飞连运维】计量已恢复/);
+  assert.match(recovered, /TUIC 用户计量已恢复正常上报/);
+  const quota = formatOpsAlertText({
+    kind: "node_quota", state: "firing", node_ref: JP,
+    alert_key: "quota:node-vultr-jp-01:2026-12-28:90",
+    payload_json: JSON.stringify({
+      tierPct: 90, percentUsed: 91.2,
+      usedBytes: "912000000000", quotaBytes: "1000000000000",
+      cycleEndedAt: "2027-01-28T00:00:00.000Z" }),
+  });
+  assert.match(quota, /【飞连运维】节点流量额度告警/);
+  assert.match(quota, /已用到 91\.2%/);
+  assert.match(quota, /已用 912\.0 GB \/ 额度 1000\.0 GB/);
+  // Unknown node/collector fall back to raw identifiers.
+  const unknown = formatOpsAlertText({
+    kind: "collector_stall", state: "firing", node_ref: "node-x-99",
+    alert_key: "stall:node-x-99:custom",
+    payload_json: JSON.stringify({ collectorKey: "custom", reason: "silent" }),
+  });
+  assert.match(unknown, /node-x-99的custom已超过 15 分钟/);
 });
 
 test("record counters: initialize, sample, idempotent replay, reset gap", async (t) => {
@@ -691,7 +739,7 @@ test("N1/N2 delivery backoff, per-channel dedupe, resolved notice", async (t) =>
     now: new Date("2026-12-28T00:31:00.000Z"),
   });
   assert.ok(sentTexts.slice(firingNotices)
-    .some((text) => String(text).includes("resolved")));
+    .some((text) => String(text).includes("计量已恢复")));
 });
 
 test("N5 duplicate counter/heartbeat entries rejected explicitly", async (t) => {

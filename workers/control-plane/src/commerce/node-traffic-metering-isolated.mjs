@@ -264,19 +264,76 @@ export function resolveOpsAlertDelivery(env) {
   };
 }
 
-function alertText(alert) {
+// Yi 2026-12-28: ops alerts in plain Chinese. Node/collector
+// display names for known refs; unknown refs fall back to the raw
+// identifier so a new node is never mislabeled.
+const NODE_DISPLAY_NAMES = Object.freeze({
+  "node-vultr-jp-01": "日本东京节点",
+});
+const COLLECTOR_DISPLAY_NAMES = Object.freeze({
+  "user:hy2": "Hysteria2 用户计量",
+  "user:tuic": "TUIC 用户计量",
+  "user:vless": "VLESS 用户计量",
+  nic: "网卡流量",
+});
+function nodeDisplayName(nodeRef) {
+  return NODE_DISPLAY_NAMES[nodeRef] ?? String(nodeRef ?? "未知节点");
+}
+function collectorDisplayName(collectorKey) {
+  return COLLECTOR_DISPLAY_NAMES[collectorKey]
+    ?? String(collectorKey ?? "未知采集器");
+}
+function formatBytesGb(value) {
+  const bytes = Number(value);
+  if (!Number.isFinite(bytes) || bytes < 0) return null;
+  return `${(bytes / 1e9).toFixed(1)} GB`;
+}
+export function formatOpsAlertText(alert) {
   const payload = typeof alert.payload_json === "string"
     ? safeJson(alert.payload_json) : (alert.payload ?? {});
-  const lines = [
-    `[FlyLink ops] ${alert.kind} ${alert.state}`,
-    `node: ${alert.node_ref}`,
-    `alert: ${alert.alert_key}`,
-  ];
-  for (const [key, value] of Object.entries(payload)) {
-    if (value === null || value === undefined) continue;
-    lines.push(`${key}: ${String(value).slice(0, 200)}`);
+  const node = nodeDisplayName(alert.node_ref);
+  const resolved = alert.state === "resolved";
+  const lines = [];
+  if (alert.kind === "collector_stall") {
+    const collector = collectorDisplayName(payload.collectorKey);
+    const threshold = payload.thresholdMinutes ?? 15;
+    if (resolved) {
+      lines.push("【飞连运维】计量已恢复");
+      lines.push(`${node}的${collector}已恢复正常上报。`);
+    } else {
+      lines.push("【飞连运维】计量停摆告警");
+      lines.push(payload.reason === "never_reported"
+        ? `${node}的${collector}从未上报过数据，请检查节点 agent 是否在运行。`
+        : `${node}的${collector}已超过 ${threshold} 分钟没有上报，请检查节点 agent 是否在运行。`);
+      if (payload.lastSuccessAt) {
+        lines.push(`最后一次成功上报：${payload.lastSuccessAt}`);
+      }
+      if (payload.lastErrorCode) {
+        lines.push(`最近一次错误：${String(payload.lastErrorCode).slice(0, 200)}`);
+      }
+    }
+  } else if (alert.kind === "node_quota") {
+    const pct = payload.percentUsed ?? payload.tierPct;
+    lines.push("【飞连运维】节点流量额度告警");
+    lines.push(`${node}本周期流量已用到 ${pct}%` +
+      (payload.tierPct >= 100
+        ? "，额度已用满，服务商可能暂停该节点，请尽快处理。"
+        : "，请留意额度，必要时提前升级或分流。"));
+    const used = formatBytesGb(payload.usedBytes);
+    const quota = formatBytesGb(payload.quotaBytes);
+    if (used && quota) lines.push(`已用 ${used} / 额度 ${quota}。`);
+    if (payload.cycleEndedAt) {
+      lines.push(`本周期到 ${payload.cycleEndedAt} 结束。`);
+    }
+  } else {
+    lines.push(`【飞连运维】${resolved ? "告警已恢复" : "运维告警"}`);
+    lines.push(`${node}出现运维告警（${alert.kind}）。`);
   }
+  lines.push(`排查标识：${alert.alert_key}`);
   return lines.join("\n");
+}
+function alertText(alert) {
+  return formatOpsAlertText(alert);
 }
 function safeJson(text) {
   try { const v = JSON.parse(text); return v && typeof v === "object" ? v : {}; }
@@ -316,7 +373,7 @@ export async function deliverOpsAlert(env, alert, fetchFn = globalThis.fetch) {
           },
           body: JSON.stringify({
             from: channel.from, to: [channel.to],
-            subject: `[FlyLink ops] ${alert.kind} ${alert.node_ref}`,
+            subject: text.split("\n")[0],
             text,
           }),
           signal: AbortSignal.timeout(10_000),
