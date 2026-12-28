@@ -1,5 +1,15 @@
 # 节点计量 agent 通用部署包（JP 为先）
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: node_metering_agent
+  superseded_by: null
+  last_verified_at: 2026-12-28
+  production_authority: false
+```
+
 Risk: A（节点/systemd/生产计量）；本目录只是源码模板，**不安装、不启用、
 不动任何生产服务**。安装与启用是另行批准的部署步骤。
 
