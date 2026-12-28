@@ -197,26 +197,22 @@ async function tenantCounts(db, options) {
     row = await first(db, `
     SELECT COUNT(*) AS total,
            SUM(CASE WHEN t.status = 'active' AND t.expires_at > ?
-                     AND NOT (COALESCE(act.state, '') = 'pending'
-                              AND act.activation_deadline_at > ?)
+                     AND COALESCE(act.state, 'activated') = 'activated'
                     THEN 1 ELSE 0 END) AS active,
            SUM(CASE WHEN t.status = 'active' AND t.expires_at > ?
                      AND t.expires_at <= ?
-                     AND NOT (COALESCE(act.state, '') = 'pending'
-                              AND act.activation_deadline_at > ?)
+                     AND COALESCE(act.state, 'activated') = 'activated'
                     THEN 1 ELSE 0 END) AS expiring,
            SUM(CASE WHEN t.status = 'disabled'
                       OR (t.status = 'active' AND t.expires_at <= ?
-                          AND NOT (COALESCE(act.state, '') = 'pending'
-                                   AND act.activation_deadline_at > ?))
+                          AND COALESCE(act.state, 'activated') = 'activated')
                       OR (t.status = 'active' AND (act.state = 'voided'
                           OR (act.state = 'pending'
                               AND act.activation_deadline_at <= ?)))
                     THEN 1 ELSE 0 END) AS disabled_or_expired,
            SUM(CASE WHEN t.status = 'disabled' THEN 1 ELSE 0 END) AS disabled,
            SUM(CASE WHEN (t.status = 'active' AND t.expires_at <= ?
-                          AND NOT (COALESCE(act.state, '') = 'pending'
-                                   AND act.activation_deadline_at > ?))
+                          AND COALESCE(act.state, 'activated') = 'activated')
                       OR (t.status = 'active' AND (act.state = 'voided'
                           OR (act.state = 'pending'
                               AND act.activation_deadline_at <= ?)))
@@ -227,8 +223,7 @@ async function tenantCounts(db, options) {
       FROM subscription_tenants t
       LEFT JOIN platform_subscription_activations act
         ON act.tenant_id = t.id`,
-    expiringUntil, now, now, expiringUntil, now,
-    now, now, now, now, now, now, now);
+    expiringUntil, now, expiringUntil, now, now, now, now, now);
   } catch (error) {
     if (!/no such table/i.test(String(error?.message ?? error))) throw error;
     row = await first(db, `

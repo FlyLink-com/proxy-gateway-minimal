@@ -78,7 +78,8 @@ const SEED = [
      ('t2','T2','active','2026-12-15T00:00:00.000Z','n1','shared-node','h2','p2','2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z'),
      ('t3','T3','disabled','2027-01-01T00:00:00.000Z','n1','shared-node','h3','p3','2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z'),
      ('t4','T4','active','2026-12-01T00:00:00.000Z','n1','shared-node','h4','p4','2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z'),
-     ('t5','T5','active','2027-02-08T00:00:00.000Z','n1','shared-node','h5','p5','2026-12-10T00:00:00.000Z','2026-12-10T00:00:00.000Z')`,
+     ('t5','T5','active','2027-02-08T00:00:00.000Z','n1','shared-node','h5','p5','2026-12-10T00:00:00.000Z','2026-12-10T00:00:00.000Z'),
+     ('t6','T6','active','2027-12-10T00:00:00.000Z','n1','shared-node','h6','p6','2026-12-10T00:00:00.000Z','2026-12-10T00:00:00.000Z')`,
   // t5: first-pull pending inside 90-day window; placeholder expiry
   // is future but must count as unactivated, never active (Yi 2026-12-28).
   `INSERT INTO platform_subscription_activations
@@ -86,7 +87,10 @@ const SEED = [
       generated_at,activation_deadline_at,activated_at,voided_at,created_at,updated_at)
    VALUES ('link-t5','t5','ent-t5','req-t5','pending',60,
      '2026-12-10T00:00:00.000Z','2027-03-10T00:00:00.000Z',NULL,NULL,
-     '2026-12-10T00:00:00.000Z','2026-12-10T00:00:00.000Z')`,
+     '2026-12-10T00:00:00.000Z','2026-12-10T00:00:00.000Z'),
+     ('link-t6','t6','ent-t6','req-t6','voided',365,
+     '2026-08-01T00:00:00.000Z','2026-10-30T00:00:00.000Z',NULL,'2026-10-30T00:00:00.000Z',
+     '2026-08-01T00:00:00.000Z','2026-10-30T00:00:00.000Z')`,
   `INSERT INTO platform_entitlements VALUES
      ('ent-1','acct-1','monthly_basic','active','2026-12-01T00:00:00.000Z','2027-01-01T00:00:00.000Z',3,1073741824,'2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z'),
      ('ent-2','acct-2','yearly','suspended','2026-12-01T00:00:00.000Z','2027-12-01T00:00:00.000Z',5,0,'2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z')`,
@@ -201,7 +205,7 @@ test("overview and dashboard summary are honest about missing sources", async (t
   const overview = await call("/api/admin/overview");
   assert.equal(overview.status, 200);
   assert.deepEqual(overview.body.counts, {
-    total: 5, active: 1, expiring: 1, disabledOrExpired: 2, unactivated: 1,
+    total: 6, active: 1, expiring: 1, disabledOrExpired: 3, unactivated: 1,
   });
   assert.deepEqual(overview.body.nodes, []);
   assert.equal(overview.body.distribution.ready, false);
@@ -209,7 +213,7 @@ test("overview and dashboard summary are honest about missing sources", async (t
   assert.equal(dash.status, 200);
   assert.equal(dash.body.schemaVersion, "operations-dashboard-summary/v1");
   assert.equal(dash.body.freshness, "partial");
-  assert.equal(dash.body.data.subscriptions.total, 5);
+  assert.equal(dash.body.data.subscriptions.total, 6);
   assert.equal(dash.body.data.registrationGrowth.availability, "ready");
   assert.equal(dash.body.data.registrationGrowth.registeredCount, 1);
   assert.equal(dash.body.data.registrationGrowth.otherCreatedCount, 1);
