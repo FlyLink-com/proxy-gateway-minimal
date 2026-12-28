@@ -115,6 +115,7 @@ proxy-groups:
       - "synthetic-owned"
   - name: GLOBAL
     type: select
+    icon: https://flinkvpn.com/apple-touch-icon.png?v=4
     proxies:
       - AUTO
       - STABLE
