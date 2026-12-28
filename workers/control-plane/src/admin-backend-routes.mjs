@@ -187,14 +187,60 @@ async function growthBody(db, from, to) {
 async function tenantCounts(db, options) {
   const now = nowIso(options);
   const expiringUntil = new Date(Date.parse(now) + 7 * DAY_MS).toISOString();
-  const row = await first(db, `
+  // First-pull activation (Yi 2026-12-28): a pending-activation
+  // tenant inside its 90-day window is 未激活, never 有效/即将过期 --
+  // its expires_at is only a placeholder window and the countdown
+  // has not started. Past the deadline (or voided) it reads expired.
+  // The LEFT JOIN tolerates pre-0037 databases via the catch below.
+  let row;
+  try {
+    row = await first(db, `
+    SELECT COUNT(*) AS total,
+           SUM(CASE WHEN t.status = 'active' AND t.expires_at > ?
+                     AND NOT (COALESCE(act.state, '') = 'pending'
+                              AND act.activation_deadline_at > ?)
+                    THEN 1 ELSE 0 END) AS active,
+           SUM(CASE WHEN t.status = 'active' AND t.expires_at > ?
+                     AND t.expires_at <= ?
+                     AND NOT (COALESCE(act.state, '') = 'pending'
+                              AND act.activation_deadline_at > ?)
+                    THEN 1 ELSE 0 END) AS expiring,
+           SUM(CASE WHEN t.status = 'disabled'
+                      OR (t.status = 'active' AND t.expires_at <= ?
+                          AND NOT (COALESCE(act.state, '') = 'pending'
+                                   AND act.activation_deadline_at > ?))
+                      OR act.state = 'voided'
+                      OR (act.state = 'pending'
+                          AND act.activation_deadline_at <= ?)
+                    THEN 1 ELSE 0 END) AS disabled_or_expired,
+           SUM(CASE WHEN t.status = 'disabled' THEN 1 ELSE 0 END) AS disabled,
+           SUM(CASE WHEN (t.status = 'active' AND t.expires_at <= ?
+                          AND NOT (COALESCE(act.state, '') = 'pending'
+                                   AND act.activation_deadline_at > ?))
+                      OR act.state = 'voided'
+                      OR (act.state = 'pending'
+                          AND act.activation_deadline_at <= ?)
+                    THEN 1 ELSE 0 END) AS expired,
+           SUM(CASE WHEN act.state = 'pending'
+                     AND act.activation_deadline_at > ?
+                    THEN 1 ELSE 0 END) AS unactivated
+      FROM subscription_tenants t
+      LEFT JOIN platform_subscription_activations act
+        ON act.tenant_id = t.id`,
+    expiringUntil, now, now, expiringUntil, now,
+    now, now, now, now, now, now, now);
+  } catch (error) {
+    if (!/no such table/i.test(String(error?.message ?? error))) throw error;
+    row = await first(db, `
     SELECT COUNT(*) AS total,
            SUM(CASE WHEN status = 'active' AND expires_at > ? THEN 1 ELSE 0 END) AS active,
            SUM(CASE WHEN status = 'active' AND expires_at > ? AND expires_at <= ? THEN 1 ELSE 0 END) AS expiring,
            SUM(CASE WHEN status = 'disabled' OR (status = 'active' AND expires_at <= ?) THEN 1 ELSE 0 END) AS disabled_or_expired,
            SUM(CASE WHEN status = 'disabled' THEN 1 ELSE 0 END) AS disabled,
-           SUM(CASE WHEN status = 'active' AND expires_at <= ? THEN 1 ELSE 0 END) AS expired
+           SUM(CASE WHEN status = 'active' AND expires_at <= ? THEN 1 ELSE 0 END) AS expired,
+           0 AS unactivated
       FROM subscription_tenants`, expiringUntil, now, expiringUntil, now, now);
+  }
   // BWH computeSubscriptionStatus: disabled stays disabled; active past
   // expiry is expired; active within 7 days is expiring (counted in
   // neither active nor disabledOrExpired); otherwise active.
@@ -205,6 +251,7 @@ async function tenantCounts(db, options) {
     disabled: safeCount(row?.disabled ?? 0),
     expired: safeCount(row?.expired ?? 0),
     disabledOrExpired: safeCount(row?.disabled_or_expired ?? 0),
+    unactivated: safeCount(row?.unactivated ?? 0),
   };
 }
 
@@ -217,11 +264,13 @@ async function overview(db, options) {
     expiring: counts.expiring,
     disabled: counts.disabled,
     expired: counts.expired,
+    unactivated: counts.unactivated,
     counts: {
       total: counts.total,
       active: counts.active,
       expiring: counts.expiring,
       disabledOrExpired: counts.disabledOrExpired,
+      unactivated: counts.unactivated,
     },
     // Node inventory lives in the BWH host proxy config, not D1. Honest
     // empty/unavailable instead of fabricated node summaries.
