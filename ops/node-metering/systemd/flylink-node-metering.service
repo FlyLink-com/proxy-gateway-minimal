@@ -1,0 +1,22 @@
+# Source-only template, generic per-node metering agent (JP first;
+# same unit serves any node by EnvironmentFile parameters).
+# Not installed by the PR that adds this file; installation is a
+# separate operator-approved deployment step (see ../README.md).
+# EnvironmentFile /etc/flylink-node/metering.env (0600, root),
+# see ../metering.env.example. No secret values live in this repo.
+[Unit]
+Description=FlyLink node metering agent (per-user + NIC counters + heartbeats)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+WorkingDirectory=/opt/flylink-node
+EnvironmentFile=/etc/flylink-node/metering.env
+ExecStart=/usr/bin/node /opt/flylink-node/agent/node-metering-agent.mjs
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+StateDirectory=flylink-node-metering

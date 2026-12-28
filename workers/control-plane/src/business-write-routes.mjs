@@ -819,6 +819,7 @@ export async function handleMeteringCumulative(request, env) {
       requestId: gate.parsed.requestId, observedAt: gate.parsed.observedAt,
       cumulativeUploadBytes: gate.parsed.cumulativeUploadBytes,
       cumulativeDownloadBytes: gate.parsed.cumulativeDownloadBytes,
+      baseline: gate.parsed.baseline === true,
     });
     return jsonResponse(200, { metering: result });
   } catch (error) {
@@ -846,6 +847,7 @@ export async function handleMeteringDelta(request, env) {
       intervalEndedAt: gate.parsed.intervalEndedAt,
       uploadBytes: gate.parsed.uploadBytes,
       downloadBytes: gate.parsed.downloadBytes,
+      baseline: gate.parsed.baseline === true,
     });
     return jsonResponse(200, { metering: result });
   } catch (error) {
