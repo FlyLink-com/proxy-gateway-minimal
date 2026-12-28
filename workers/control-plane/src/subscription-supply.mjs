@@ -100,14 +100,19 @@ function categoryAdmits(category, id) {
 // category identity is dropped only when its category is
 // restricted, never under the default all+all.
 export function filterServersBySupply(servers, supply) {
-  if (!supply || (supply.own.mode === "all"
-      && supply.thirdParty.mode === "all")) {
-    return servers;
-  }
-  return servers.filter((server) => server.infoSlot
-    ? supply.thirdParty.mode !== "none"
-    : server.thirdParty
-    ? categoryAdmits(supply.thirdParty, server.id)
-    : categoryAdmits(supply.own, server.name)
-      || categoryAdmits(supply.own, server.id));
+  const filtered = !supply || (supply.own.mode === "all"
+      && supply.thirdParty.mode === "all")
+    ? servers
+    : servers.filter((server) => server.infoSlot
+      ? supply.thirdParty.mode !== "none"
+      : server.thirdParty
+      ? categoryAdmits(supply.thirdParty, server.id)
+      : categoryAdmits(supply.own, server.name)
+        || categoryAdmits(supply.own, server.id));
+  // Info slots (ad placeholders) never stand alone: when every
+  // selected real node is gone (e.g. a third-party list whose nodes
+  // were all disabled), drop the ads too so the render path's
+  // empty check fails 403 instead of serving an ads-only 200 that
+  // would consume first-pull activation.
+  return filtered.some((server) => !server.infoSlot) ? filtered : [];
 }

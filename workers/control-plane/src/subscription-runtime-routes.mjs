@@ -702,7 +702,9 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
     ...composed,
     servers: filterServersBySupply(composed.servers, supply),
   };
-  if (!scoped.servers.length) {
+  // Ads-only (infoSlot) does not count as a node: fail before any
+  // first-pull activation is consumed.
+  if (!scoped.servers.some((server) => !server.infoSlot)) {
     return jsonError(403, "subscription_node_unavailable", "Subscription node unavailable");
   }
   let effectiveStatus = status;

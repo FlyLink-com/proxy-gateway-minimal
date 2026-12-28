@@ -79,3 +79,33 @@ test("ads follow third-party presence, not list membership", () => {
   });
   assert.equal(ownOnly.filter((s) => s.infoSlot).length, 0);
 });
+
+test("third-party list fully invalid drops ads too (403, no activation)", () => {
+  // Every selected node disabled/removed: only ads would remain.
+  // Filter must return empty so render fails node-unavailable
+  // before first-pull activation is consumed.
+  const servers = [...FLINK_AD_SERVERS,
+    { id: "other", thirdParty: true, name: "x" }];
+  assert.deepEqual(filterServersBySupply(servers, {
+    own: { mode: "none", ids: [] },
+    thirdParty: { mode: "list", ids: ["gone1", "gone2"] },
+  }), []);
+  assert.deepEqual(filterServersBySupply([...FLINK_AD_SERVERS], null), []);
+});
+
+import { DISTRIBUTION_CLIENT_ROUTING } from
+  "../../shared/domain/subscription/subscription-distribution-routing.mjs";
+
+test("3P-AUTO/3P-FALLBACK exclude infoSlot ads", () => {
+  const real = { ...node("🇯🇵Japan 01", "JP", "jp1.example"),
+    id: "tp1", thirdParty: true, subscriptionDisplayName: "🇯🇵 日本 Japan 01" };
+  const yaml = generateClashSubscription({
+    servers: [...FLINK_AD_SERVERS, real],
+    [DISTRIBUTION_CLIENT_ROUTING]: true,
+  });
+  for (const group of ["3P-AUTO", "3P-FALLBACK"]) {
+    const block = yaml.split(`name: ${group}`)[1].split("name:")[0];
+    assert.match(block, /日本 Japan 01/);
+    assert.doesNotMatch(block, /flinkvpn\.com|售后支持/);
+  }
+});

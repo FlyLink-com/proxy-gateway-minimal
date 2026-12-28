@@ -563,9 +563,11 @@ function distributionClientGroups(proxyConfig, servers, countryGroups) {
   // Clients test through the actual selected protocol. Control-plane rendering
   // does not probe, relay or claim server-side availability. Daily ordering is
   // a priority order only; url-test may retain the same fastest node each day.
+  const realServers = servers.filter((server) => !server.infoSlot);
+  if (realServers.length === 0) return [];
   return [
-    { name: reserve("3P-AUTO"), type: "url-test", servers },
-    { name: reserve("3P-FALLBACK"), type: "fallback", servers }
+    { name: reserve("3P-AUTO"), type: "url-test", servers: realServers },
+    { name: reserve("3P-FALLBACK"), type: "fallback", servers: realServers }
   ];
 }
 
