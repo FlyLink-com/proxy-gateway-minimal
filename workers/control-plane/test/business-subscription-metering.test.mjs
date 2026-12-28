@@ -244,7 +244,7 @@ test("cumulative metering: init, delta, replay, stale, reset, quota", async (t) 
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 2);
 });
 
-test("usage samples prune at 90 days by default; rollup/cursor survive", async (t) => {
+test("usage samples prune at 45 days by default; rollup/cursor survive", async (t) => {
   const { db } = await setup(t);
   const now = new Date("2026-12-08T00:00:00.000Z");
   const at = (daysAgo) => new Date(now.getTime() - daysAgo * 86_400_000).toISOString();
@@ -256,13 +256,13 @@ test("usage samples prune at 90 days by default; rollup/cursor survive", async (
      VALUES(?,'source1','chan1','cred1','acct','ent1','req1',?,?,?,1,2,3,?,?)`,
   ).bind(id, at(daysAgo), at(daysAgo), at(daysAgo), "digest-" + id, at(daysAgo));
   await db.batch([
-    sample("usage_old", 91), sample("usage_edge", 89), sample("usage_new", 1),
+    sample("usage_old", 46), sample("usage_edge", 44), sample("usage_new", 1),
     db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref,account_id,entitlement_id,request_id,channel_ref,upload_bytes,download_bytes,total_bytes,last_observed_at,updated_at) VALUES
       ('cred1','acct','ent1','req1','chan1',10,20,30,?,?)`).bind(at(91), at(91)),
     db.prepare(`INSERT INTO platform_usage_counter_cursors VALUES
       ('source1','chan1','cred1',10,20,?,0,?)`).bind(at(91), at(91)),
   ]);
-  assert.equal(parseUsageSampleRetentionDays(undefined), 90);
+  assert.equal(parseUsageSampleRetentionDays(undefined), 45);
   assert.equal(parseUsageSampleRetentionDays("30"), 30);
   assert.throws(() => parseUsageSampleRetentionDays("0"),
     (e) => e.code === "invalid_usage_retention_days");
@@ -270,7 +270,7 @@ test("usage samples prune at 90 days by default; rollup/cursor survive", async (
     (e) => e.code === "invalid_usage_retention_days");
 
   const pruned = await pruneUsageSamplesIsolated({ db, epoch: 21, now });
-  assert.equal(pruned.retentionDays, 90);
+  assert.equal(pruned.retentionDays, 45);
   assert.equal(pruned.deleted, 1);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 2);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_rollups"), 1);

@@ -62,6 +62,9 @@ document_metadata:
 - 样本保留默认 90 天，可配置 `USAGE_SAMPLE_RETENTION_DAYS`
   （1–3650，非法值拒绝）；`pruneUsageSamplesIsolated` 只删过期
   样本，rollup/cursor 永不被该路径删。已加测试。
+- 更新（Yi 2026-12-28）：样本保留默认改为 45 天（原 90 天），
+  可配置项与只删样本、rollup/cursor 不删的口径不变；本节其余
+  90 天字样为 2026-12-08 原始记录。
 
 停点：生产定时清理的挂载（调度器）随计量切换批次做，本轮不挂。
 
