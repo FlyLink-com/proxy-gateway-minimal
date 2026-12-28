@@ -43,6 +43,7 @@
 // carrier cannot see SGP either way), never from assumption.
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync, chmodSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const JP_HOST = "jp2.gccwebos.com";
@@ -292,7 +293,10 @@ export function writePackages({
 } = {}) {
   if (!baselinePath) throw new Error("baselinePath is required");
   if (!outPath) throw new Error("outPath is required");
-  if (baselinePath === outPath) {
+  // Compare resolved paths: aliases like ./pkg.json vs pkg.json (or
+  // relative vs absolute spellings of one file) must not let the JP
+  // package overwrite its own baseline.
+  if (resolvePath(baselinePath) === resolvePath(outPath)) {
     throw new Error("baseline path must differ from --out path");
   }
   validateServers(baseline.servers, "baseline package");

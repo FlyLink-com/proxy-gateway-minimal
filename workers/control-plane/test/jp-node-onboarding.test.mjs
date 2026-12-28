@@ -762,9 +762,17 @@ test("baseline write failure: JP package is not written", async () => {
   }), /simulated baseline write failure/);
   assert.deepEqual(writes, [baselinePath]);
   await assert.rejects(access(outPath));
-  // Baseline path must differ from --out (no self-overwrite).
+  // Baseline path must differ from --out (no self-overwrite),
+  // including alias spellings of the same file.
   assert.throws(() => writePackages({
     baseline, servers, baselinePath: outPath, outPath,
+  }), /must differ/);
+  assert.throws(() => writePackages({
+    baseline, servers, baselinePath: dir + "/./package.json", outPath,
+  }), /must differ/);
+  assert.throws(() => writePackages({
+    baseline, servers,
+    baselinePath: dir + "/sub/../package.json", outPath,
   }), /must differ/);
   // Invalid baseline (duplicate name) also blocks the JP package.
   const dup = { servers: [baseline.servers[0], baseline.servers[0]] };
