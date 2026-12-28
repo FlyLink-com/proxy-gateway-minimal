@@ -1,0 +1,103 @@
+// Node-scoped internal tokens (JP child onboarding).
+//
+// Historically every owned node held the same global write token
+// (CONTROL_PLANE_WRITE_TOKEN): a compromised child node could pull
+// every channel's credential material and forge metering for any
+// channel. INTERNAL_NODE_TOKENS_JSON adds per-node tokens, each bound
+// to an allow-list of channels:
+//
+//   {
+//     "node-vultr-jp-01": {
+//       "token": "<node token, secret value, never in the repo>",
+//       "channels": ["channel-vultr-jp-01-hy2", "...-tuic", "...-vless-..."]
+//     }
+//   }
+//
+// Semantics:
+// - The legacy global token still authorizes everything (transition:
+//   BWH keeps working untouched until it is rotated onto a node token,
+//   after which the global token can be retired by removing it).
+// - A node token authorizes only requests whose channel set is a
+//   subset of its allow-list; a superset is 403 fail-closed.
+// - When INTERNAL_NODE_TOKENS_JSON is unset/empty, behaviour is
+//   exactly the legacy behaviour (global token only).
+// - Malformed entries never grant access: unparseable config, missing
+//   token, or an empty/invalid channel list simply does not match.
+//   Tokens are compared over SHA-256 digests (constant time, no
+//   length leak), same as auth.mjs.
+
+const REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+async function sha256(text) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256", new TextEncoder().encode(text));
+  return new Uint8Array(digest);
+}
+
+function digestsEqual(a, b) {
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function bearerToken(request) {
+  const header = request.headers.get("authorization");
+  if (typeof header !== "string") return null;
+  const match = /^Bearer ([^\s]+)$/.exec(header);
+  return match ? match[1] : null;
+}
+
+// Parse INTERNAL_NODE_TOKENS_JSON into [{nodeRef, token, channels:Set}].
+// Invalid entries are dropped (never grant); returns [] when unset.
+export function parseInternalNodeTokens(env) {
+  const raw = env?.INTERNAL_NODE_TOKENS_JSON;
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { return []; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return [];
+  }
+  const entries = [];
+  for (const [nodeRef, value] of Object.entries(parsed)) {
+    if (!REF_RE.test(nodeRef)) continue;
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const token = typeof value.token === "string" ? value.token : "";
+    if (token.length < 16) continue;
+    if (!Array.isArray(value.channels) || value.channels.length === 0
+        || value.channels.length > 16
+        || value.channels.some((c) => typeof c !== "string" || !REF_RE.test(c))) {
+      continue;
+    }
+    entries.push({ nodeRef, token, channels: new Set(value.channels) });
+  }
+  return entries;
+}
+
+// Resolve the caller of an internal node-facing endpoint.
+// Returns { kind: "global" } for the legacy write token,
+// { kind: "node", nodeRef, channels } for a node token, or null.
+export async function resolveInternalNodeAuth(request, env) {
+  const presented = bearerToken(request);
+  if (!presented) return null;
+  const presentedDigest = await sha256(presented);
+  const globalToken = env?.CONTROL_PLANE_WRITE_TOKEN;
+  if (typeof globalToken === "string" && globalToken.length > 0
+      && digestsEqual(presentedDigest, await sha256(globalToken))) {
+    return { kind: "global", nodeRef: null, channels: null };
+  }
+  for (const entry of parseInternalNodeTokens(env)) {
+    if (digestsEqual(presentedDigest, await sha256(entry.token))) {
+      return { kind: "node", nodeRef: entry.nodeRef, channels: entry.channels };
+    }
+  }
+  return null;
+}
+
+// True when `auth` may touch every channel in `channels`.
+// Global auth is unrestricted (transition); node auth is subset-only.
+export function internalAuthAllowsChannels(auth, channels) {
+  if (!auth) return false;
+  if (auth.kind === "global") return true;
+  if (!Array.isArray(channels) || channels.length === 0) return false;
+  return channels.every((c) => typeof c === "string" && auth.channels.has(c));
+}

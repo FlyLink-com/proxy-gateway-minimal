@@ -1,0 +1,445 @@
+// JP child node onboarding (minimal path): sync channel
+// parameterisation, node-scoped internal tokens, node metering agent
+// wiring, material backfill planner, secret package assembly.
+// Synthetic data only; no production, no real tokens/material.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { webcrypto } from "node:crypto";
+import { fixture } from "./fixtures/checkout-fixture.mjs";
+import { splitMigrationStatements } from "./helpers.mjs";
+import {
+  resolveCredentialSyncChannels, DEFAULT_CREDENTIAL_SYNC_CHANNELS,
+} from "../../../agent/credential-material-sync.mjs";
+import {
+  resolveNodeMeteringConfig, runNodeMeteringOnce,
+  tuicCredentialMapFromStore,
+} from "../../../agent/node-metering-agent.mjs";
+import {
+  parseInternalNodeTokens, resolveInternalNodeAuth,
+  internalAuthAllowsChannels,
+} from "../src/internal-node-auth.mjs";
+import { handleCredentialMaterialSync }
+  from "../src/portal-subscription-routes.mjs";
+import { handleMeteringCumulative, handleMeteringDelta }
+  from "../src/business-write-routes.mjs";
+import {
+  JP_CHANNELS, planBackfill, buildBackfillStatements, runBackfill,
+} from "../../../ops/jp-node/backfill-jp-materials.mjs";
+import {
+  assemblePackage, buildJpServers, comparePackages,
+  parseEnvFile, resolvePlaceholders,
+} from "../../../ops/jp-node/build-subscription-secret-package.mjs";
+
+globalThis.crypto ??= webcrypto;
+
+const JP_HY2 = "channel-vultr-jp-01-hy2";
+const JP_TUIC = "channel-vultr-jp-01-tuic";
+const JP_VLESS = "channel-vultr-jp-01-vless-reality-tcp";
+const BWH_HY2 = "channel-vultr-a-hy2";
+const GLOBAL_TOKEN = "synthetic-global-write-token-0001";
+const JP_TOKEN = "synthetic-jp-node-token-00000001";
+const NODE_TOKENS = JSON.stringify({
+  "node-vultr-jp-01": { token: JP_TOKEN, channels: [JP_HY2, JP_TUIC, JP_VLESS] },
+});
+
+test("credential sync channels default to BWH, JP via env, malformed fails", () => {
+  assert.deepEqual(resolveCredentialSyncChannels({}),
+    [...DEFAULT_CREDENTIAL_SYNC_CHANNELS]);
+  assert.deepEqual(
+    resolveCredentialSyncChannels({ CREDENTIAL_SYNC_CHANNELS: "  " }),
+    [...DEFAULT_CREDENTIAL_SYNC_CHANNELS]);
+  assert.deepEqual(resolveCredentialSyncChannels({
+    CREDENTIAL_SYNC_CHANNELS: `${JP_HY2}, ${JP_TUIC},${JP_VLESS}`,
+  }), [JP_HY2, JP_TUIC, JP_VLESS]);
+  assert.throws(() => resolveCredentialSyncChannels({
+    CREDENTIAL_SYNC_CHANNELS: `${JP_HY2},${JP_TUIC}` }));
+  assert.throws(() => resolveCredentialSyncChannels({
+    CREDENTIAL_SYNC_CHANNELS: `${JP_HY2},${JP_HY2},${JP_VLESS}` }));
+  assert.throws(() => resolveCredentialSyncChannels({
+    CREDENTIAL_SYNC_CHANNELS: `${JP_HY2},bad channel!,${JP_VLESS}` }));
+});
+
+test("node token parsing drops malformed entries, never grants", async () => {
+  assert.deepEqual(parseInternalNodeTokens({}), []);
+  assert.deepEqual(
+    parseInternalNodeTokens({ INTERNAL_NODE_TOKENS_JSON: "not json" }), []);
+  assert.deepEqual(parseInternalNodeTokens({
+    INTERNAL_NODE_TOKENS_JSON: JSON.stringify({
+      "node-x": { token: "short", channels: [JP_HY2] },
+      "node-y": { token: JP_TOKEN, channels: [] },
+      "node-z": { token: JP_TOKEN, channels: ["bad channel!"] },
+    }),
+  }), []);
+  const env = {
+    CONTROL_PLANE_WRITE_TOKEN: GLOBAL_TOKEN,
+    INTERNAL_NODE_TOKENS_JSON: NODE_TOKENS,
+  };
+  const req = (token) => new Request("https://worker.test/x", {
+    headers: { authorization: `Bearer ${token}` } });
+  assert.equal((await resolveInternalNodeAuth(req(GLOBAL_TOKEN), env)).kind,
+    "global");
+  const node = await resolveInternalNodeAuth(req(JP_TOKEN), env);
+  assert.equal(node.kind, "node");
+  assert.equal(node.nodeRef, "node-vultr-jp-01");
+  assert.equal(await resolveInternalNodeAuth(req("wrong-token-00000000"), env),
+    null);
+  assert.ok(internalAuthAllowsChannels(node, [JP_HY2, JP_VLESS]));
+  assert.ok(!internalAuthAllowsChannels(node, [JP_HY2, BWH_HY2]));
+  assert.ok(!internalAuthAllowsChannels(node, []));
+  // No node-token config: legacy behaviour only.
+  const legacy = { CONTROL_PLANE_WRITE_TOKEN: GLOBAL_TOKEN };
+  assert.equal(await resolveInternalNodeAuth(req(JP_TOKEN), legacy), null);
+  assert.equal((await resolveInternalNodeAuth(req(GLOBAL_TOKEN), legacy)).kind,
+    "global");
+});
+
+function emptyDb() {
+  return {
+    prepare() {
+      return {
+        bind() { return { async all() { return { results: [] }; } }; },
+        async all() { return { results: [] }; },
+      };
+    },
+  };
+}
+
+function syncReq(channels, token) {
+  return new Request(
+    "https://worker.test/v1/internal/subscription/credential-materials", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ channels }),
+    });
+}
+
+test("credential material sync enforces node channel scope", async () => {
+  const env = {
+    CONTROL_DB: emptyDb(),
+    CONTROL_PLANE_WRITE_TOKEN: GLOBAL_TOKEN,
+    INTERNAL_NODE_TOKENS_JSON: NODE_TOKENS,
+  };
+  // JP token pulling a BWH channel: 403 fail-closed.
+  const forbidden = await handleCredentialMaterialSync(
+    syncReq([JP_HY2, BWH_HY2], JP_TOKEN), env);
+  assert.equal(forbidden.status, 403);
+  assert.equal((await forbidden.json()).error, "node_channel_forbidden");
+  // JP token pulling JP channels: passes.
+  const ok = await handleCredentialMaterialSync(
+    syncReq([JP_HY2, JP_TUIC, JP_VLESS], JP_TOKEN), env);
+  assert.equal(ok.status, 200, await ok.clone().text());
+  // Legacy global token still unrestricted (BWH transition).
+  const legacy = await handleCredentialMaterialSync(
+    syncReq([BWH_HY2], GLOBAL_TOKEN), env);
+  assert.equal(legacy.status, 200);
+  // No token / wrong token: 401.
+  assert.equal((await handleCredentialMaterialSync(
+    syncReq([JP_HY2], null), env)).status, 401);
+  assert.equal((await handleCredentialMaterialSync(
+    syncReq([JP_HY2], "wrong-token-00000000"), env)).status, 401);
+  // Without node-token config, JP token means nothing (legacy).
+  const noConfig = { ...env };
+  delete noConfig.INTERNAL_NODE_TOKENS_JSON;
+  assert.equal((await handleCredentialMaterialSync(
+    syncReq([JP_HY2], JP_TOKEN), noConfig)).status, 401);
+  assert.equal((await handleCredentialMaterialSync(
+    syncReq([BWH_HY2], GLOBAL_TOKEN), noConfig)).status, 200);
+});
+
+async function meteringSetup(t) {
+  const f = await fixture(t);
+  for (const name of ["0003_agent_protocol_slice.sql",
+    "0009_subscription_metering_slice.sql",
+    "0013_usage_rollup_cycle_baseline.sql"]) {
+    const sql = await readFile(
+      new URL("../migrations/" + name, import.meta.url), "utf8");
+    await f.db.batch(splitMigrationStatements(sql).map((s) => f.db.prepare(s)));
+  }
+  const now = new Date().toISOString();
+  const validUntil = new Date(Date.now() + 86_400_000).toISOString();
+  await f.db.batch([
+    f.db.prepare(`CREATE TABLE platform_entitlements (
+      id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT NOT NULL,
+      status TEXT NOT NULL, valid_from TEXT NOT NULL, valid_until TEXT NOT NULL,
+      max_artifacts INTEGER NOT NULL DEFAULT 1, max_devices INTEGER NOT NULL DEFAULT 1,
+      traffic_limit_bytes INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`),
+    f.db.prepare(`INSERT INTO platform_entitlements VALUES
+      ('ent1','acct','data_pack','active','2026-01-01T00:00:00.000Z',?,1,1,100000,?,?)`)
+      .bind(validUntil, now, now),
+    f.db.prepare(`CREATE TABLE platform_portal_edge_credentials (
+      request_id TEXT, edge_channel_ref TEXT, edge_credential_ref TEXT,
+      edge_material_digest TEXT, ordinal INTEGER)`),
+    f.db.prepare(`CREATE TABLE platform_portal_access_requests (
+      id TEXT PRIMARY KEY, portal_user_ref TEXT, entitlement_ref TEXT,
+      tenant_id TEXT, status TEXT)`),
+    f.db.prepare(`INSERT INTO platform_portal_access_requests
+      VALUES ('req1','acct','ent1','tenant1','delivered')`),
+    f.db.prepare(`INSERT INTO platform_portal_edge_credentials
+      VALUES ('req1',?,'cred-jp-1','sha256:x',0)`).bind(JP_VLESS),
+    f.db.prepare(`INSERT INTO platform_issuance_requests VALUES
+      ('req1','acct','ent1','approval1','issued',1,?,'data_pack','test',?,?,'{}')`)
+      .bind(JP_VLESS, now, now),
+    f.db.prepare(`INSERT INTO platform_issued_subscription_links VALUES
+      ('link1','req1','tenant1','artifact1','active',?,?)`).bind(now, now),
+  ]);
+  const env = {
+    CONTROL_DB: f.db,
+    BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+    CONTROL_PLANE_WRITE_TOKEN: GLOBAL_TOKEN,
+    INTERNAL_NODE_TOKENS_JSON: NODE_TOKENS,
+  };
+  return { ...f, env };
+}
+
+function meteringReq(path, body, token, key) {
+  return new Request("https://worker.test" + path, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${token}`,
+      "idempotency-key": key,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+test("metering enforces node channel scope, legacy token still works", async (t) => {
+  const { env } = await meteringSetup(t);
+  const cumulative = (channelRef) => ({
+    sourceRef: "jp01_xray_statsquery_user_traffic_cumulative_v1",
+    channelRef, edgeCredentialRef: "cred-jp-1",
+    accountId: "acct", entitlementId: "ent1", requestId: "req1",
+    observedAt: "2026-12-28T00:00:00.000Z",
+    cumulativeUploadBytes: 100, cumulativeDownloadBytes: 200,
+  });
+  // JP token reporting a BWH channel: 403.
+  const forbidden = await handleMeteringCumulative(meteringReq(
+    "/v1/internal/metering/cumulative", cumulative(BWH_HY2),
+    JP_TOKEN, "jp-metering-key-0001"), env);
+  assert.equal(forbidden.status, 403, await forbidden.clone().text());
+  assert.equal((await forbidden.json()).error.code, "node_channel_forbidden");
+  // JP token reporting its own channel: recorded.
+  const ok = await handleMeteringCumulative(meteringReq(
+    "/v1/internal/metering/cumulative", cumulative(JP_VLESS),
+    JP_TOKEN, "jp-metering-key-0002"), env);
+  assert.equal(ok.status, 200, await ok.clone().text());
+  // Delta endpoint: JP token on BWH channel also 403.
+  const deltaForbidden = await handleMeteringDelta(meteringReq(
+    "/v1/internal/metering/delta", {
+      sourceRef: "jp01_hysteria2_traffic_stats_delta_v1",
+      channelRef: BWH_HY2, edgeCredentialRef: "cred-jp-1",
+      observedAt: "2026-12-28T00:01:00.000Z",
+      intervalStartedAt: "2026-12-28T00:00:00.000Z",
+      intervalEndedAt: "2026-12-28T00:01:00.000Z",
+      uploadBytes: 1, downloadBytes: 2,
+    }, JP_TOKEN, "jp-metering-key-0003"), env);
+  assert.equal(deltaForbidden.status, 403);
+  // Legacy global token on any channel: still works (transition).
+  const legacy = await handleMeteringCumulative(meteringReq(
+    "/v1/internal/metering/cumulative",
+    { ...cumulative(JP_VLESS), observedAt: "2026-12-28T00:02:00.000Z",
+      cumulativeUploadBytes: 150, cumulativeDownloadBytes: 300 },
+    GLOBAL_TOKEN, "jp-metering-key-0004"), env);
+  assert.equal(legacy.status, 200, await legacy.clone().text());
+});
+
+test("node metering config defaults to JP channels and jp01 sources", () => {
+  const config = resolveNodeMeteringConfig({});
+  assert.deepEqual(config.channels,
+    { hy2: JP_HY2, tuic: JP_TUIC, vless: JP_VLESS });
+  assert.match(config.sourceRefs.hy2, /^jp01_/);
+  assert.match(config.sourceRefs.tuic, /^jp01_/);
+  assert.match(config.sourceRefs.vless, /^jp01_/);
+  assert.throws(() => resolveNodeMeteringConfig({
+    NODE_METERING_CHANNELS: `${JP_HY2},${JP_TUIC}` }));
+});
+
+test("node metering agent records cumulative via cumulative, delta via delta", async () => {
+  const calls = [];
+  const recorder = async (record) => { calls.push(["cumulative", record]); };
+  recorder.recordDelta = async (record) => { calls.push(["delta", record]); };
+  const collectors = [
+    { key: "hy2", sourceRef: "jp01_hy2_src", collect: async () => ({
+      ok: true, status: "collected", accountingMode: "delta",
+      observations: [{ channelRef: JP_HY2, edgeCredentialRef: "c1",
+        sourceRef: "hysteria2_traffic_stats", uploadBytes: 1,
+        downloadBytes: 2, observedAt: "2026-12-28T00:00:00.000Z",
+        intervalStartedAt: "2026-12-28T00:00:00.000Z",
+        intervalEndedAt: "2026-12-28T00:01:00.000Z" }] }) },
+    { key: "vless", sourceRef: "jp01_vless_src", collect: async () => ({
+      ok: true, status: "collected", accountingMode: "cumulative",
+      observations: [{ channelRef: JP_VLESS, edgeCredentialRef: "c2",
+        sourceRef: "xray_statsquery_user_traffic", uploadBytes: 10,
+        downloadBytes: 20, observedAt: "2026-12-28T00:00:00.000Z" }] }) },
+  ];
+  const result = await runNodeMeteringOnce({
+    env: {}, deps: { recorder, collectors } });
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls.map(([kind, r]) => [kind, r.sourceRef, r.channelRef]),
+    [["delta", "jp01_hy2_src", JP_HY2],
+     ["cumulative", "jp01_vless_src", JP_VLESS]]);
+  // Dry run records nothing.
+  calls.length = 0;
+  const dry = await runNodeMeteringOnce({
+    env: { NODE_METERING_DRY_RUN: "1" }, deps: { collectors } });
+  assert.equal(dry.dryRun, true);
+  assert.equal(calls.length, 0);
+});
+
+test("tuic credential map derives from sync material store shape", async (t) => {
+  const { mkdtemp, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const dir = await mkdtemp(tmpdir() + "/jp-tuic-map-");
+  const path = dir + "/materials.json";
+  await writeFile(path, JSON.stringify({ version: 1, records: [
+    { credentialRef: `edgecred_req1_${JP_TUIC}`,
+      material: { uuid: "uuid-jp", password: "x" } },
+    { credentialRef: "edgecred_req1_channel-vultr-a-tuic",
+      material: { uuid: "uuid-bwh", password: "y" } },
+  ] }));
+  assert.deepEqual(tuicCredentialMapFromStore(path, JP_TUIC),
+    { "uuid-jp": `edgecred_req1_${JP_TUIC}` });
+  assert.deepEqual(tuicCredentialMapFromStore(dir + "/missing.json", JP_TUIC),
+    {});
+});
+
+test("backfill planner: missing only, deterministic refs, repair path", () => {
+  const requests = [
+    { requestId: "req1", entitlementRef: "ent1", maxOrdinal: 5 },
+    { requestId: "req2", entitlementRef: "ent2", maxOrdinal: 2 },
+  ];
+  const existing = new Map([
+    [`req1\0${JP_CHANNELS[0]}`,
+      { ref: "edgecred_req1_existing", hasMaterial: true }],
+    [`req1\0${JP_CHANNELS[1]}`,
+      { ref: "edgecred_req1_repair", hasMaterial: false }],
+    ...JP_CHANNELS.map((c) => [`req2\0${c}`,
+      { ref: `ref-${c}`, hasMaterial: true }]),
+  ]);
+  const { plan, counts } = planBackfill(requests, existing);
+  assert.deepEqual(counts, {
+    requests: 2, alreadyComplete: 1, toBackfill: 1, materialRows: 2 });
+  assert.equal(plan[0].missing.length, 2);
+  const repair = plan[0].missing.find((m) => m.channel === JP_CHANNELS[1]);
+  assert.equal(repair.ref, "edgecred_req1_repair");
+  assert.equal(repair.repairOnly, true);
+  const fresh = plan[0].missing.find((m) => m.channel === JP_CHANNELS[2]);
+  assert.equal(fresh.ref, `edgecred_req1_${JP_CHANNELS[2]}`);
+  assert.equal(fresh.repairOnly, false);
+  // Deterministic: planning again yields identical refs.
+  assert.deepEqual(planBackfill(requests, existing).plan, plan);
+});
+
+test("backfill statements are insert-or-ignore and carry no plaintext", () => {
+  const statements = [];
+  const db = { prepare: (sql) => ({ bind: (...params) => {
+    const s = { sql, params }; statements.push(s); return s; } }) };
+  const protector = { protect: (text) => `protected(${text.length})` };
+  const planned = {
+    requestId: "req1", entitlementRef: "ent1",
+    missing: [{ channel: JP_TUIC, ref: "edgecred_req1_jp-tuic",
+      repairOnly: false, ordinal: 6 }],
+  };
+  buildBackfillStatements(db, planned, {
+    protector, at: "2026-12-28T00:00:00.000Z",
+    materialFactory: () => ({ uuid: "uuid-1", password: "pass-1" }),
+  });
+  assert.equal(statements.length, 2);
+  assert.match(statements[0].sql, /ON CONFLICT\(credential_ref\) DO NOTHING/);
+  assert.match(statements[1].sql, /NOT EXISTS/);
+  const allParams = JSON.stringify(statements.map((s) => s.params));
+  assert.ok(!allParams.includes("pass-1"));
+  assert.ok(!allParams.includes("uuid-1"));
+});
+
+test("backfill dry-run selects only and reports counts", async () => {
+  const queries = [];
+  const db = {
+    prepare(sql) {
+      queries.push(sql);
+      return {
+        bind() { return { async all() { return { results: [] }; } }; },
+        async all() {
+          return { results: [{
+            request_id: "req1", entitlement_ref: "ent1", max_ordinal: 2 }] };
+        },
+      };
+    },
+    async batch() { throw new Error("dry-run must not write"); },
+  };
+  const result = await runBackfill({ db, execute: false });
+  assert.deepEqual(result, {
+    dryRun: true, requests: 1, alreadyComplete: 0,
+    toBackfill: 1, materialRows: 3, batches: 0 });
+  assert.ok(queries.every((q) => /^\s*SELECT/.test(q)));
+});
+
+test("secret package assembly: JP entries, SGP switch, no placeholders", () => {
+  const catalog = { servers: [
+    { name: "channel-vultr-a-vless-reality-tcp", protocol: "vless",
+      port: 8443, host: "${VULTR_HOST}", uuid: "${VULTR_UUID}",
+      displayName: "BWH VLESS", subscriptionBundleRef: "vultr-production-a",
+      credentialMode: "per-order", status: "online", lifecycle: "active",
+      channelPool: "stable", strategyPriority: 10 },
+    { name: "channel-sgp-a-hy2", protocol: "hysteria2", port: 10443,
+      host: "sgp.example.test", password: "synthetic",
+      displayName: "SGP HY2", subscriptionBundleRef: "vultr-production-a",
+      credentialMode: "per-order", status: "online", lifecycle: "active",
+      channelPool: "weak-network", strategyPriority: 20 },
+  ] };
+  const envValues = { VULTR_HOST: "bwh.example.test", VULTR_UUID: "uuid-bwh" };
+  const kept = assemblePackage({ catalog, envValues, includeSgp: true });
+  assert.equal(kept.summary.total, 5);
+  assert.equal(kept.summary.sgpDropped, 0);
+  const dropped = assemblePackage({ catalog, envValues, includeSgp: false });
+  assert.equal(dropped.summary.total, 4);
+  assert.equal(dropped.summary.sgpDropped, 1);
+  assert.ok(!JSON.stringify(kept.servers).includes("${"));
+  const jp = kept.servers.filter((s) => s.name.startsWith("channel-vultr-jp-01"));
+  assert.equal(jp.length, 3);
+  const vless = jp.find((s) => s.protocol === "vless");
+  assert.equal(vless.host, "jp2.gccwebos.com");
+  assert.equal(vless.strategyPriority, 15);
+  assert.equal(vless.channelPool, "stable");
+  assert.equal(vless.credentialMode, "per-order");
+  assert.equal(vless.subscriptionBundleRef, "vultr-production-a");
+  assert.ok(vless.realityOpts.publicKey.length > 20);
+  assert.ok(vless.realityOpts.shortId.length >= 8);
+  assert.equal(jp.find((s) => s.protocol === "hysteria2").channelPool,
+    "weak-network");
+  assert.equal(jp.find((s) => s.protocol === "tuic").channelPool, "canary");
+  // Missing placeholder value: error names the variable, not any value.
+  assert.throws(
+    () => resolvePlaceholders({ host: "${MISSING_VAR}" }, {}),
+    /MISSING_VAR/);
+  assert.deepEqual(parseEnvFile("A=1\n# comment\nB=\"two\"\n"),
+    { A: "1", B: "two" });
+  // Equivalence comparison is structural.
+  const diff = comparePackages({ servers: catalog.servers },
+    { servers: kept.servers });
+  assert.deepEqual(diff.onlyInB.sort(), jp.map((s) => s.name).sort());
+  assert.deepEqual(buildJpServers().map((s) => s.name).sort(),
+    [JP_HY2, JP_TUIC, JP_VLESS].sort());
+});
+
+test("registration SQL: one JP row, vless first, autoIssuance false", async () => {
+  const sql = await readFile(new URL(
+    "../../../ops/jp-node/register-node-vultr-jp-01.sql",
+    import.meta.url), "utf8");
+  assert.match(sql, /INSERT OR IGNORE INTO platform_edge_registered_nodes/);
+  assert.match(sql, /'node-vultr-jp-01'/);
+  assert.match(sql, /"autoIssuance":false/);
+  const channelOrder = [JP_VLESS, JP_HY2, JP_TUIC]
+    .map((c) => sql.indexOf(c));
+  assert.ok(channelOrder[0] < channelOrder[1]
+    && channelOrder[1] < channelOrder[2]);
+  const rollback = await readFile(new URL(
+    "../../../ops/jp-node/rollback-node-vultr-jp-01.sql",
+    import.meta.url), "utf8");
+  assert.match(rollback, /status = 'retired'/);
+});
