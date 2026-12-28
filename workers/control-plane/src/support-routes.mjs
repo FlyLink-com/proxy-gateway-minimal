@@ -78,6 +78,12 @@ import {
   maskAccountRef,
   authorRoleForSupportRole,
 } from "./support-capabilities.mjs";
+import { notificationWritesEnabled } from "./notification-write-gate.mjs";
+import { buildNotificationInsert } from "./repositories/notification-repository.mjs";
+import {
+  supportReplyNotification,
+  supportResolvedNotification,
+} from "./notification-events.mjs";
 import {
   SupportTicketRepository,
   SupportValidationError,
@@ -1263,6 +1269,21 @@ export async function handleAppendAdminMessage(request, env, options, ticketId) 
       },
       version,
       nowMs,
+      // User notification beside the outbox write: only a
+      // user-visible reply notifies, only with the notification
+      // write gate open, dedup derived from the outbox dedup key.
+      notification:
+        visibility === "user" && notificationWritesEnabled(env)
+          ? buildNotificationInsert(
+              supportReplyNotification({
+                accountId: ticket.accountId,
+                ticketId,
+                outboxDedupKey: `${ticketId}:replied:agent_replied:${messageId}`,
+                nowMs,
+              }),
+              { guardSql: "changes() = 1" },
+            )
+          : null,
     });
   } catch (error) {
     if (String(error?.message ?? "").includes("UNIQUE constraint failed: platform_write_idempotency_keys")) {
@@ -1471,6 +1492,23 @@ export async function handleChangeAdminSupportStatus(request, env, options, tick
         responseBodyJson: JSON.stringify(responseBody),
       },
       nowMs,
+      // User notification beside the ticket_resolved outbox:
+      // only the RESOLVED transition notifies, only with the
+      // notification write gate open, dedup derived from the
+      // resolved outbox dedup key.
+      notification:
+        parsed.status === "RESOLVED" && notificationWritesEnabled(env)
+          ? buildNotificationInsert(
+              supportResolvedNotification({
+                accountId: ticket.accountId,
+                ticketId,
+                outboxDedupKey:
+                  `${ticketId}:status_changed:ticket_resolved:${ticket.version + 1}`,
+                nowMs,
+              }),
+              { guardSql: "changes() = 1" },
+            )
+          : null,
     });
   } catch (error) {
     if (String(error?.message ?? "").includes("UNIQUE constraint failed: platform_write_idempotency_keys")) {

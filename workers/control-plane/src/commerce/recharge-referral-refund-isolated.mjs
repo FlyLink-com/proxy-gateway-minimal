@@ -30,6 +30,11 @@ import { CommerceRepository } from "../repositories/commerce-repository.mjs";
 import { WalletRepository } from "../repositories/wallet-repository.mjs";
 import { ReferralRepository } from "../repositories/referral-repository.mjs";
 import { xsdEntryUrl } from "../xsd-create-client.mjs";
+import { buildNotificationInsert } from "../repositories/notification-repository.mjs";
+import {
+  paymentCreditedNotification,
+  referralRewardNotification,
+} from "../notification-events.mjs";
 
 const digest = (kind, value) => createHmac("sha256", "isolated fixtures only: not a migration key")
   .update(kind + "\0" + value).digest("hex");
@@ -410,6 +415,10 @@ export async function acceptRechargeCallbackIsolated({
   db, epoch, paymentOrderRef, providerEventRef, amountMinor, currency,
   signature, secret, gateMode = "synthetic", verifiedBy = null,
   receiptCodec = null, verifiedFact = null, paymentConfig: config = null,
+  // User notification (2026-12-28): the caller passes the
+  // notification write gate state; closed (default) assembles no
+  // INSERT, so the credit batch is byte-identical to before.
+  notificationWriteEnabled = false,
 }) {
   await assertIsolated(db, epoch, gateMode);
   // verifiedBy="xsd": the route already verified the XSD MD5 form
@@ -553,6 +562,26 @@ export async function acceptRechargeCallbackIsolated({
         WHERE payment_order_ref=?`,
         receiptRef, credit.operationRef, credit.lotRef,
         fact.providerOrderRef, at, paymentOrderRef),
+      // Payment-credited notification in the same epoch-fenced
+      // batch, gated on the order having reached 'credited'
+      // earlier in this batch; dedup by order ref makes callback
+      // replays and the history backfill converge on one row.
+      ...(notificationWriteEnabled
+        ? [(() => {
+            const insert = buildNotificationInsert(
+              paymentCreditedNotification({
+                accountId: order.account_id,
+                paymentOrderRef,
+                nowMs: Date.parse(at),
+              }),
+              {
+                guardSql: `EXISTS(SELECT 1 FROM platform_payment_orders
+                  WHERE payment_order_ref=? AND status='credited')`,
+                guardArgs: [paymentOrderRef],
+              });
+            return s(insert.sql, ...insert.args);
+          })()]
+        : []),
     ]);
   } catch (error) {
     if (error instanceof WriterAuthorityGlobalError) throw error;
@@ -660,7 +689,10 @@ export async function accrueReferralIsolated({ db, epoch, accountId, gateMode = 
 }
 
 // Release a due pending reward lot to available, exactly once.
-export async function settleReferralIsolated({ db, epoch, accountId, gateMode = "synthetic" }) {
+export async function settleReferralIsolated({
+  db, epoch, accountId, gateMode = "synthetic",
+  notificationWriteEnabled = false,
+}) {
   await assertIsolated(db, epoch, gateMode);
   const accrual = await db.prepare(
     "SELECT * FROM platform_referral_accruals WHERE account_id=?")
@@ -721,6 +753,27 @@ export async function settleReferralIsolated({ db, epoch, accountId, gateMode = 
         VALUES(?,?,'internal_ledger_confirmed',?,?)`,
         "referral_confirm_" + digest("referral_confirm_event", accountId).slice(0, 32),
         accountId, digest("referral_event", "confirm:" + accountId), at),
+      // Referral-reward-credited notification to the referrer in
+      // the same batch (semantic layer: settle is the moment the
+      // reward becomes spendable; accrual/pending never notifies).
+      // Gated on the accrual having reached 'available' in this
+      // batch; dedup by referred account.
+      ...(notificationWriteEnabled
+        ? [(() => {
+            const insert = buildNotificationInsert(
+              referralRewardNotification({
+                referrerAccountId: origin.referrer_id,
+                referredAccountId: accountId,
+                nowMs: Date.parse(at),
+              }),
+              {
+                guardSql: `EXISTS(SELECT 1 FROM platform_referral_accruals
+                  WHERE account_id=? AND status='available')`,
+                guardArgs: [accountId],
+              });
+            return s(insert.sql, ...insert.args);
+          })()]
+        : []),
     ]);
   } catch (error) {
     if (error instanceof WriterAuthorityGlobalError) throw error;
@@ -995,6 +1048,7 @@ export async function clawbackReferralRewardIsolated({
 // does not stop the tick, failures are counted for observability.
 export async function runReferralTickIsolated({
   db, epoch, gateMode = "synthetic", limit = 50,
+  notificationWriteEnabled = false,
 }) {
   await assertIsolated(db, epoch, gateMode);
   const bounded = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 200) : 50;
@@ -1022,7 +1076,7 @@ export async function runReferralTickIsolated({
   for (const row of settleRows) {
     try {
       const r = await settleReferralIsolated(
-        { db, epoch, accountId: row.account_id, gateMode });
+        { db, epoch, accountId: row.account_id, gateMode, notificationWriteEnabled });
       if (r.status === "available" && !r.replayed) settled += 1;
     } catch { failed += 1; }
   }
