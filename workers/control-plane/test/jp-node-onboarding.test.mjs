@@ -28,7 +28,7 @@ import {
 } from "../../../ops/jp-node/backfill-jp-materials.mjs";
 import {
   assemblePackage, buildJpServers, comparePackages, parseEnvFile,
-  parseSgpFlag, resolvePlaceholders,
+  parseSgpFlag, resolvePlaceholders, writePackages,
 } from "../../../ops/jp-node/build-subscription-secret-package.mjs";
 
 globalThis.crypto ??= webcrypto;
@@ -679,4 +679,97 @@ test("sync systemd unit creates material store directory (M3)", async () => {
     "../../../ops/jp-node/jp-node-health-check.sh", import.meta.url), "utf8");
   assert.match(health, /"diskUsedPct"/);
   assert.ok(!health.includes("diskFreePct"));
+});
+
+test("baseline package: keep/drop, no JP in baseline, JP in new package", async () => {
+  const { mkdtemp, readFile: read, stat } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const bwh = { name: "channel-vultr-a-vless-reality-tcp",
+    protocol: "vless", port: 8443, host: "${VULTR_HOST}",
+    uuid: "${VULTR_UUID}", displayName: "BWH VLESS",
+    subscriptionBundleRef: "vultr-production-a",
+    credentialMode: "per-order", status: "online", lifecycle: "active",
+    channelPool: "stable", strategyPriority: 10 };
+  const sgp = { ...bwh, name: "channel-sgp-a-hy2", protocol: "hysteria2",
+    host: "sgp.example.test", displayName: "SGP HY2" };
+  const catalog = { servers: [bwh, sgp] };
+  const envValues = { VULTR_HOST: "bwh.example.test", VULTR_UUID: "uuid-bwh" };
+  for (const [includeSgp, baselineTotal, sgpInBaseline] of [
+    [true, 2, true],
+    [false, 1, false],
+  ]) {
+    const { servers, baseline, summary } = assemblePackage({
+      catalog, envValues, includeSgp });
+    // Baseline = pre-JP recoverable package: kept current entries only.
+    assert.equal(baseline.servers.length, baselineTotal);
+    assert.equal(summary.baselineTotal, baselineTotal);
+    assert.ok(!baseline.servers.some(
+      (s) => s.name.startsWith("channel-vultr-jp-01")));
+    assert.equal(
+      baseline.servers.some((s) => s.name === "channel-sgp-a-hy2"),
+      sgpInBaseline);
+    assert.ok(!JSON.stringify(baseline.servers).includes("${"));
+    // New package = baseline + JP three entries.
+    assert.equal(servers.length, baselineTotal + 3);
+    assert.equal(
+      servers.filter((s) => s.name.startsWith("channel-vultr-jp-01")).length,
+      3);
+    assert.deepEqual(
+      servers.slice(0, baselineTotal).map((s) => s.name),
+      baseline.servers.map((s) => s.name));
+    // Persisted: baseline first, both 0600, contents match assembly.
+    const dir = await mkdtemp(tmpdir() + "/jp-baseline-");
+    const baselinePath = dir + "/package.baseline.json";
+    const outPath = dir + "/package.json";
+    const written = writePackages({
+      baseline, servers, baselinePath, outPath });
+    assert.equal(written.baselineTotal, baselineTotal);
+    assert.equal(written.total, baselineTotal + 3);
+    const baselineOnDisk = JSON.parse(await read(baselinePath, "utf8"));
+    assert.deepEqual(baselineOnDisk.servers.map((s) => s.name),
+      baseline.servers.map((s) => s.name));
+    const outOnDisk = JSON.parse(await read(outPath, "utf8"));
+    assert.deepEqual(outOnDisk.servers.map((s) => s.name),
+      servers.map((s) => s.name));
+    for (const path of [baselinePath, outPath]) {
+      assert.equal((await stat(path)).mode & 0o777, 0o600);
+    }
+  }
+});
+
+test("baseline write failure: JP package is not written", async () => {
+  const { mkdtemp, access } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const catalog = { servers: [
+    { name: "channel-vultr-a-hy2", protocol: "hysteria2", port: 10443,
+      host: "bwh.example.test", password: "synthetic",
+      displayName: "BWH HY2", subscriptionBundleRef: "vultr-production-a",
+      credentialMode: "per-order", status: "online", lifecycle: "active",
+      channelPool: "weak-network", strategyPriority: 20 },
+  ] };
+  const { servers, baseline } = assemblePackage({
+    catalog, envValues: {}, includeSgp: false });
+  const dir = await mkdtemp(tmpdir() + "/jp-baseline-fail-");
+  const baselinePath = dir + "/package.baseline.json";
+  const outPath = dir + "/package.json";
+  const writes = [];
+  assert.throws(() => writePackages({
+    baseline, servers, baselinePath, outPath,
+    writeFile: (path) => {
+      writes.push(path);
+      throw new Error("simulated baseline write failure");
+    },
+  }), /simulated baseline write failure/);
+  assert.deepEqual(writes, [baselinePath]);
+  await assert.rejects(access(outPath));
+  // Baseline path must differ from --out (no self-overwrite).
+  assert.throws(() => writePackages({
+    baseline, servers, baselinePath: outPath, outPath,
+  }), /must differ/);
+  // Invalid baseline (duplicate name) also blocks the JP package.
+  const dup = { servers: [baseline.servers[0], baseline.servers[0]] };
+  assert.throws(() => writePackages({
+    baseline: dup, servers, baselinePath, outPath,
+  }), /duplicate server name in baseline package/);
+  await assert.rejects(access(outPath));
 });
