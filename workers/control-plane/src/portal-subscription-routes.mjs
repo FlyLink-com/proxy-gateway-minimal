@@ -26,7 +26,9 @@ import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { isolatedLoopbackOrigin, publicBaseUrl }
   from "./subscription-public-base.mjs";
 import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
-import { isWriteAuthorized } from "./auth.mjs";
+import {
+  internalAuthAllowsChannels, resolveInternalNodeAuth,
+} from "./internal-node-auth.mjs";
 import { createPortalTotpSecretProtector } from
   "../../../shared/domain/security/portal-totp-verifier.mjs";
 import { displayCycleUsageFromRollup } from
@@ -545,7 +547,11 @@ async function quotaExhaustedEntitlements(db, rows, atIso) {
 // encrypted in transit; the host decrypts with its local key.
 export async function handleCredentialMaterialSync(request, env) {
   if (request.method !== "POST") return jsonError(405, "subscription_request_invalid");
-  if (!(await isWriteAuthorized(request, env))) {
+  // Legacy global write token (unrestricted, transition) or a
+  // node-scoped token from INTERNAL_NODE_TOKENS_JSON (subset-only,
+  // checked against the requested channels below).
+  const nodeAuth = await resolveInternalNodeAuth(request, env);
+  if (!nodeAuth) {
     return jsonError(401, "unauthorized");
   }
   const raw = await request.text();
@@ -562,6 +568,9 @@ export async function handleCredentialMaterialSync(request, env) {
       || body.channels.length > 16
       || body.channels.some((c) => typeof c !== "string" || !REF_RE.test(c))) {
     return jsonError(400, "subscription_request_invalid");
+  }
+  if (!internalAuthAllowsChannels(nodeAuth, body.channels)) {
+    return jsonError(403, "node_channel_forbidden");
   }
   let retro = null;
   if (body.retroRotateCutoffIso !== undefined) {

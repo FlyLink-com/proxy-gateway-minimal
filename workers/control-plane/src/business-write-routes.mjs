@@ -52,6 +52,9 @@
 
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { isWriteAuthorized } from "./auth.mjs";
+import {
+  internalAuthAllowsChannels, resolveInternalNodeAuth,
+} from "./internal-node-auth.mjs";
 import { WriterAuthorityError } from "./writer-authority.mjs";
 import { WriterAuthorityGlobalError } from "./writer-authority-global.mjs";
 import { BusinessWriteGateError, resolveMoneyWriteGate } from "./business-write-gate.mjs";
@@ -686,13 +689,20 @@ export async function handleReferralStep(request, env, step) {
 // (subscription by default; metering route passes its own), default
 // closed. Agent production start is separate and not implied.
 async function internalJson(request, env,
-  productionFlag = "SUBSCRIPTION_WRITE_PRODUCTION_ENABLED") {
+  productionFlag = "SUBSCRIPTION_WRITE_PRODUCTION_ENABLED",
+  { allowNodeToken = false } = {}) {
   if (request.method !== "POST") {
     return { response: jsonError(405, "method_not_allowed", "method not allowed") };
   }
   const gated = await gateOrResponse(env, true, productionFlag);
   if (gated.response) return { response: gated.response };
-  if (!(await isWriteAuthorized(request, env))) {
+  // Node-scoped tokens (INTERNAL_NODE_TOKENS_JSON) are accepted only
+  // where allowNodeToken is set (metering); distribution/lease/receipt
+  // stay on the legacy global write token. Channel subset is checked
+  // by the handler once the body is parsed.
+  const nodeAuth = allowNodeToken
+    ? await resolveInternalNodeAuth(request, env) : null;
+  if (!nodeAuth && !(await isWriteAuthorized(request, env))) {
     return { response: jsonError(401, "unauthorized", "a valid write token is required") };
   }
   const epoch = gated.gate.epoch;
@@ -713,7 +723,15 @@ async function internalJson(request, env,
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { response: jsonError(400, "invalid_body", "request body must be a JSON object") };
   }
-  return { epoch, gateMode: gated.gate.mode, idempotencyKey, parsed };
+  return { epoch, gateMode: gated.gate.mode, idempotencyKey, parsed, nodeAuth };
+}
+
+function nodeChannelForbidden(gate) {
+  if (!gate.nodeAuth) return null;
+  const channelRef = gate.parsed.channelRef;
+  if (internalAuthAllowsChannels(gate.nodeAuth, [channelRef])) return null;
+  return jsonError(403, "node_channel_forbidden",
+    "node token is not authorized for this channel");
 }
 
 export async function handleSubscriptionDistribute(request, env) {
@@ -785,8 +803,11 @@ export async function handleSubscriptionReceipt(request, env) {
 
 export async function handleMeteringCumulative(request, env) {
   const gate = await internalJson(
-    request, env, "METERING_WRITE_PRODUCTION_ENABLED");
+    request, env, "METERING_WRITE_PRODUCTION_ENABLED",
+    { allowNodeToken: true });
   if (gate.response) return gate.response;
+  const forbidden = nodeChannelForbidden(gate);
+  if (forbidden) return forbidden;
   try {
     const { recordCumulativeUsageIsolated } = await import(
       "./commerce/subscription-metering-isolated.mjs");
@@ -807,8 +828,11 @@ export async function handleMeteringCumulative(request, env) {
 
 export async function handleMeteringDelta(request, env) {
   const gate = await internalJson(
-    request, env, "METERING_WRITE_PRODUCTION_ENABLED");
+    request, env, "METERING_WRITE_PRODUCTION_ENABLED",
+    { allowNodeToken: true });
   if (gate.response) return gate.response;
+  const forbidden = nodeChannelForbidden(gate);
+  if (forbidden) return forbidden;
   try {
     const { recordDeltaUsageIsolated } = await import(
       "./commerce/subscription-metering-isolated.mjs");

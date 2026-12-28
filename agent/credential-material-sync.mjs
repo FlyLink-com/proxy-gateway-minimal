@@ -30,11 +30,34 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, chownSync, copyFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const CHANNELS = [
+// Channel order is positional: [hy2, tuic, vless] maps to the three
+// sync jobs below. A second node (e.g. JP) sets CREDENTIAL_SYNC_CHANNELS
+// to its own three channel names in the same hy2,tuic,vless order;
+// unset/empty keeps the BWH names, so existing hosts see zero change.
+// A malformed value throws at startup (fail closed: no partial sync
+// against the wrong channels).
+export const DEFAULT_CREDENTIAL_SYNC_CHANNELS = Object.freeze([
   "channel-vultr-a-hy2",
   "channel-vultr-a-tuic",
   "channel-vultr-a-vless-reality-tcp",
-];
+]);
+
+export function resolveCredentialSyncChannels(env = process.env) {
+  const raw = String(env?.CREDENTIAL_SYNC_CHANNELS ?? "").trim();
+  if (!raw) return [...DEFAULT_CREDENTIAL_SYNC_CHANNELS];
+  const channels = raw.split(",").map((c) => c.trim()).filter(Boolean);
+  const safe = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+  if (channels.length !== 3
+      || new Set(channels).size !== 3
+      || channels.some((c) => !safe.test(c))) {
+    throw new Error(
+      "CREDENTIAL_SYNC_CHANNELS must be exactly 3 distinct channel refs "
+      + "in hy2,tuic,vless order");
+  }
+  return channels;
+}
+
+const CHANNELS = resolveCredentialSyncChannels();
 const dryRun = process.env.CREDENTIAL_SYNC_DRY_RUN === "1";
 
 function required(name) {
