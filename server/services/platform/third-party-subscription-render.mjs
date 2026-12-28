@@ -86,6 +86,7 @@ export const FLINK_AD_SERVERS = Object.freeze([
   tls: false,
   udp: false,
   thirdParty: true,
+  infoSlot: true,
   autoEligible: false,
   qualityClass: "",
   countryCode: "OTHER",
@@ -158,8 +159,12 @@ export function decorateThirdPartyServers(nodes, existingServers = []) {
           || base.includes(THIRD_PARTY_REGION_NAMES[country][1]))));
     const numbers = group.map(originalNumber)
       .filter((n) => Number.isSafeInteger(n));
-    const offset = hasReservation || !numbers.length
-      ? 0 : Math.min(...numbers) - 1;
+    const english = THIRD_PARTY_REGION_NAMES[country][1];
+    const existingCount = (existingServers || []).filter((server) =>
+      new RegExp(` ${english} [0-9]+$`)
+        .test(text(server.subscriptionDisplayName || server.name))).length;
+    const offset = (hasReservation || !numbers.length
+      ? 0 : Math.min(...numbers) - 1) - existingCount;
     for (const node of group) {
       const n = originalNumber(node);
       rankByNode.set(node, Number.isSafeInteger(n) ? n - offset : 1);
@@ -250,4 +255,23 @@ export function applyThirdPartyProxyConfig(state, result) {
     ...original,
     servers: [...existing, ...decorateThirdPartyServers(nodes, existing)]
   };
+}
+
+// Own-node display naming unified with third-party (Yi 2026-12-28).
+// Shared by subscription rendering and desktop node projection so a
+// label the client sends resolves to the same node in both paths.
+// Display only; server.name/id keys are untouched.
+export function nameOwnServers(servers) {
+  const counters = new Map();
+  return (servers || []).map((server) => {
+    const country = text(server.countryCode || server.region).toUpperCase();
+    if (!THIRD_PARTY_REGION_NAMES[country]) return server;
+    const next = (counters.get(country) || 0) + 1;
+    counters.set(country, next);
+    if (server.subscriptionDisplayName) return server;
+    return {
+      ...server,
+      subscriptionDisplayName: bilingualThirdPartyName(country, next),
+    };
+  });
 }

@@ -44,6 +44,7 @@ import {
   bilingualThirdPartyName,
   decorateThirdPartyServers,
   FLINK_AD_SERVERS,
+  nameOwnServers,
   THIRD_PARTY_NAME_INDEX,
   THIRD_PARTY_NAME_RESERVATIONS,
   thirdPartyDisplayNameBase,
@@ -186,22 +187,6 @@ async function tenantMaterials(env, tenant) {
     }
   } catch { /* material table absent: fail closed like before */ }
   return materials;
-}
-
-// Own-node display naming unified with third-party (Yi 2026-12-28):
-// flag + Chinese + English + continuous number, e.g. 🇯🇵 日本 Japan 01.
-// Display only; server.name/id (supply + material keys) are untouched.
-function nameOwnServers(servers) {
-  const counters = new Map();
-  return servers.map((server) => {
-    const country = String(server.countryCode || server.region || "")
-      .trim().toUpperCase();
-    const label = bilingualThirdPartyName(
-      country, (counters.get(country) || 0) + 1);
-    if (!label || server.subscriptionDisplayName) return server;
-    counters.set(country, (counters.get(country) || 0) + 1);
-    return { ...server, subscriptionDisplayName: label };
-  });
 }
 
 async function scopedProxyConfig(env, proxyConfig, tenant) {

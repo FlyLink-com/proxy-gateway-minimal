@@ -104,7 +104,9 @@ export function filterServersBySupply(servers, supply) {
       && supply.thirdParty.mode === "all")) {
     return servers;
   }
-  return servers.filter((server) => server.thirdParty
+  return servers.filter((server) => server.infoSlot
+    ? supply.thirdParty.mode !== "none"
+    : server.thirdParty
     ? categoryAdmits(supply.thirdParty, server.id)
     : categoryAdmits(supply.own, server.name)
       || categoryAdmits(supply.own, server.id));

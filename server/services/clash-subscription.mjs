@@ -488,7 +488,7 @@ function ownGroupServers(servers) {
 function thirdPartyCountryGroupEntries(servers) {
   const grouped = new Map();
   for (const server of servers) {
-    if (!isThirdPartyProxy(server)) continue;
+    if (!isThirdPartyProxy(server) || server.infoSlot) continue;
     const country = text(server.countryCode).toUpperCase() || "OTHER";
     const key = /^[A-Z]{2}$/.test(country) || country === "OTHER" ? country : "OTHER";
     if (!grouped.has(key)) grouped.set(key, []);

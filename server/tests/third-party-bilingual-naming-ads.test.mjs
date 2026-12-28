@@ -45,3 +45,37 @@ test("clash GLOBAL group carries F-mark icon", () => {
   assert.match(yaml,
     /icon: https:\/\/flinkvpn\.com\/apple-touch-icon\.png\?v=4/);
 });
+
+import { nameOwnServers } from "../services/platform/third-party-subscription-render.mjs";
+import { filterServersBySupply } from "../../workers/control-plane/src/subscription-supply.mjs";
+
+test("mixed own+third-party Japan numbering continues without collision", () => {
+  const own = nameOwnServers([1, 2, 3].map((i) => ({
+    name: `channel-jp-${i}`, countryCode: "JP", protocol: "vless",
+    host: "jp.example", port: 443,
+  })));
+  const tp = decorateThirdPartyServers([
+    node("🇯🇵Japan 01", "JP", "jp1.example"),
+    node("🇯🇵Japan 02", "JP", "jp2.example"),
+  ], own);
+  assert.deepEqual(
+    [...own, ...tp].map((n) => n.subscriptionDisplayName),
+    ["🇯🇵 日本 Japan 01", "🇯🇵 日本 Japan 02", "🇯🇵 日本 Japan 03",
+     "🇯🇵 日本 Japan 04", "🇯🇵 日本 Japan 05"]);
+});
+
+test("ads follow third-party presence, not list membership", () => {
+  const servers = [...FLINK_AD_SERVERS,
+    { id: "tp1", thirdParty: true, name: "x" },
+    { id: "own1", name: "own1" }];
+  const list = filterServersBySupply(servers, {
+    own: { mode: "none", ids: [] },
+    thirdParty: { mode: "list", ids: ["tp1"] },
+  });
+  assert.equal(list.filter((s) => s.infoSlot).length, 3);
+  const ownOnly = filterServersBySupply(servers, {
+    own: { mode: "all", ids: [] },
+    thirdParty: { mode: "none", ids: [] },
+  });
+  assert.equal(ownOnly.filter((s) => s.infoSlot).length, 0);
+});
