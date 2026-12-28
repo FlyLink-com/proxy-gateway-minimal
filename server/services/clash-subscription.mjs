@@ -223,6 +223,7 @@ function clashProxy(server, index) {
     channelRole: metadataToken(server.channelRole || server.role),
     autoEligible: optionalBoolField(server, "autoEligible", "auto-eligible") !== false,
     thirdParty: server.thirdParty === true,
+    infoSlot: server.infoSlot === true,
     countryCode: text(server.countryCode || server.country).toUpperCase()
   };
 
