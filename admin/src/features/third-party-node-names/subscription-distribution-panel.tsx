@@ -8,6 +8,7 @@ import {
 import "./subscription-distribution-panel.styles.css";
 
 const PLAN_LABELS: Record<DistributionPlan, string> = { monthly_basic: "基础月度", monthly_plus: "进阶月度", yearly: "年度" };
+const NODE_STATE_LABELS = { pending: "注册中", syncing: "同步中", ready: "就绪", degraded: "异常已摘除", disabled: "已停用", retired: "已退役" };
 const ERROR_COPY = {
   session: "Admin 登录已失效，请重新登录。", permission: "当前账户没有订阅分发管理权限。",
   unavailable: "统一订阅分发尚未启用或暂不可用；下方第三方来源管理可继续使用。",
@@ -233,7 +234,7 @@ export function SubscriptionDistributionPanel({ onSessionExpired, client: provid
                 <option value="">默认（{node.countryCode}）</option>{NODE_COUNTRY_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
               </select></td>
               <td>{node.protocol}</td><td><label><input aria-label={`${node.defaultName} 分发启用`} type="checkbox" checked={node.enabled} onChange={(event) => updateOwned(node.id, { enabled: event.target.checked })} />{node.enabled ? "启用" : "暂停"}</label></td>
-              <td>{node.available ? "可用" : "不可用"}</td>
+              <td>{node.available ? "可用" : "不可用"}{node.nodeState ? ` · ${NODE_STATE_LABELS[node.nodeState]}` : ""}{node.configUnreadable ? " · 配置解不开" : ""}</td>
             </tr>)}</tbody>
           </table></div> : <p>当前运行目录没有自有节点。</p>}
           <button type="button" disabled={!ownedDirty || routesDirty} onClick={() => setConfirmation("owned")}>保存自有分发</button>

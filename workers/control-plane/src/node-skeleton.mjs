@@ -2248,7 +2248,7 @@ export async function d1OwnedChannels({ db, env, now }) {
   const nowMs = Date.parse(at);
   const protector = protectorFromEnv(env);
   const { results } = await db.prepare(
-    `SELECT c.channel_ref, c.node_ref, c.priority,
+    `SELECT c.channel_ref, c.node_ref, c.protocol, c.priority,
             c.protected_server_config, s.state, s.render_authoritative,
             s.heartbeat_at, s.listener_receipt_at, s.sync_receipt_at,
             s.metering_receipt_at
@@ -2281,6 +2281,7 @@ export async function d1OwnedChannels({ db, env, now }) {
     channels.push({
       channelRef: row.channel_ref,
       nodeRef: row.node_ref,
+      protocol: row.protocol,
       priority: row.priority,
       server,
       ready,
@@ -2289,6 +2290,39 @@ export async function d1OwnedChannels({ db, env, now }) {
     });
   }
   return { channels, undecryptable };
+}
+
+// Single owned-server resolution shared by every surface that
+// distributes owned nodes -- subscription rendering, the desktop
+// Grant projection and the Admin distribution inventory -- so the
+// three can never disagree about D1 state. Flag off: the secret
+// list passes through untouched and D1 is not read. Flag on: D1
+// channels merge over the secret entries (mergeOwnedServers:
+// ready authoritative replaces/appends, degraded/disabled/retired
+// authoritative and disabled/retired adopted are removed even if
+// a stale secret entry remains, adopted-not-yet-ready keeps its
+// secret entry), and `shouldFail` carries the undecryptable
+// grading (channels that should render from D1 but whose blob
+// does not decrypt). Callers decide the failure shape: renders
+// fail the whole response, the Admin inventory shows the channel
+// as unavailable instead. `channels` is returned either way the
+// flag is on so inventory can annotate node state.
+export async function resolveOwnedServers({ db, env, secretServers, now }) {
+  const secret = secretServers ?? [];
+  if (!nodeRenderFromD1Enabled(env)) {
+    return {
+      fromD1: false, servers: secret, channels: [],
+      undecryptable: [], shouldFail: [],
+    };
+  }
+  const d1 = await d1OwnedChannels({ db, env, now });
+  return {
+    fromD1: true,
+    servers: mergeOwnedServers(secret, d1.channels),
+    channels: d1.channels,
+    undecryptable: d1.undecryptable,
+    shouldFail: undecryptableShouldFail(d1.undecryptable, secret),
+  };
 }
 
 function canonicalJson(value) {

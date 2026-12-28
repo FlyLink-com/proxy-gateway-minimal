@@ -21,7 +21,11 @@
 //   PLATFORM_METERING_WORKER_INGRESS_KEY
 //   NODE_INSTALL_TOKEN                enroll only
 //   NODE_API_TOKEN                    after enroll (env file)
-//   NODE_SKELETON_ENV_FILE            default /etc/flylink/node-skeleton.env
+//   NODE_SKELETON_ENV_FILE            default
+//                                     /etc/flylink-node/node-skeleton.env
+//                                     (same path the sync/metering
+//                                     systemd units load after their
+//                                     own EnvironmentFile)
 //   NODE_AGENT_VERSION / NODE_PROTOCOL_VERSION / NODE_SYNC_VERSION /
 //   NODE_METERING_VERSION             version strings to report
 //   NODE_SYNC_OK_FILE / NODE_METERING_OK_FILE
@@ -45,6 +49,8 @@ import {
 import { pathToFileURL } from "node:url";
 
 export const NODE_SKELETON_AGENT_VERSION = "node-skeleton-agent/1";
+export const DEFAULT_NODE_SKELETON_ENV_FILE =
+  "/etc/flylink-node/node-skeleton.env";
 
 export function resolveSkeletonAgentConfig(env = process.env) {
   const origin = String(env.PLATFORM_METERING_WORKER_ORIGIN || "")
@@ -61,7 +67,7 @@ export function resolveSkeletonAgentConfig(env = process.env) {
     installToken: String(env.NODE_INSTALL_TOKEN || "").trim(),
     apiToken: String(env.NODE_API_TOKEN || "").trim(),
     envFile: String(env.NODE_SKELETON_ENV_FILE
-      || "/etc/flylink/node-skeleton.env").trim(),
+      || DEFAULT_NODE_SKELETON_ENV_FILE).trim(),
     syncOkFile: String(env.NODE_SYNC_OK_FILE
       || "/var/lib/flylink-node/credential-sync.ok").trim(),
     meteringOkFile: String(env.NODE_METERING_OK_FILE

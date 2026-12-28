@@ -9,9 +9,13 @@ const PROTOCOLS = new Set(["ss", "vless", "hysteria2", "tuic"]);
 export const DISTRIBUTION_PLANS = ["monthly_basic", "monthly_plus", "yearly"] as const;
 export type DistributionPlan = typeof DISTRIBUTION_PLANS[number];
 export type DistributionRoute = { planId: DistributionPlan; mode: "owned" | "third-party"; nodeIds: string[] };
+export type OwnedNodeState = "pending" | "syncing" | "ready" | "degraded" | "disabled" | "retired";
 export type OwnedDistributionNode = {
   id: string; originalName: string; defaultName: string; customName: string | null; displayName: string;
   protocol: string; countryCode: string; customCountryCode?: string; enabled: boolean; available: boolean;
+  // Present only for D1-held channels once NODE_RENDER_FROM_D1_ENABLED
+  // is on: skeleton node identity/state behind `available`.
+  nodeRef?: string; nodeState?: OwnedNodeState; configUnreadable?: boolean;
 };
 export type DistributionCandidate = {
   id: string; sourceId: string; sourceName: string; displayName: string; protocol: string; countryCode: string;
@@ -78,6 +82,8 @@ function country(value: unknown, override = false): string {
   return value;
 }
 function protocol(value: unknown): string { if (typeof value !== "string" || !PROTOCOLS.has(value)) fail(); return value; }
+const NODE_STATES = new Set(["pending", "syncing", "ready", "degraded", "disabled", "retired"]);
+function nodeState(value: unknown): OwnedNodeState { if (typeof value !== "string" || !NODE_STATES.has(value)) fail(); return value as OwnedNodeState; }
 function array(value: unknown, max = 4096): unknown[] { if (!Array.isArray(value) || value.length > max) fail(); return value; }
 function unique<T extends { id: string }>(values: T[]): T[] { if (new Set(values.map((value) => value.id)).size !== values.length) fail(); return values; }
 function plan(value: unknown): DistributionPlan { if (!DISTRIBUTION_PLANS.includes(value as DistributionPlan)) fail(); return value as DistributionPlan; }
@@ -174,12 +180,15 @@ function parseSnapshot(value: unknown): DistributionSnapshot {
   const owned = object(data.owned); keys(owned, ["enabled", "items"]);
   const items = unique(array(owned.items, 256).map((value): OwnedDistributionNode => {
     const item = object(value);
-    keys(item, ["id", "originalName", "defaultName", "customName", "displayName", "protocol", "countryCode", "enabled", "available"], ["customCountryCode"]);
+    keys(item, ["id", "originalName", "defaultName", "customName", "displayName", "protocol", "countryCode", "enabled", "available"], ["customCountryCode", "nodeRef", "nodeState", "configUnreadable"]);
     return {
       id: id(item.id, OWNED_ID), originalName: text(item.originalName), defaultName: text(item.defaultName),
       customName: item.customName === null ? null : text(item.customName), displayName: text(item.displayName),
       protocol: protocol(item.protocol), countryCode: country(item.countryCode), enabled: bool(item.enabled), available: bool(item.available),
-      ...(Object.hasOwn(item, "customCountryCode") ? { customCountryCode: country(item.customCountryCode, true) } : {})
+      ...(Object.hasOwn(item, "customCountryCode") ? { customCountryCode: country(item.customCountryCode, true) } : {}),
+      ...(Object.hasOwn(item, "nodeRef") ? { nodeRef: text(item.nodeRef) } : {}),
+      ...(Object.hasOwn(item, "nodeState") ? { nodeState: nodeState(item.nodeState) } : {}),
+      ...(Object.hasOwn(item, "configUnreadable") ? { configUnreadable: bool(item.configUnreadable) } : {})
     };
   }));
   const candidates = unique(array(data.candidates).map((value): DistributionCandidate => {

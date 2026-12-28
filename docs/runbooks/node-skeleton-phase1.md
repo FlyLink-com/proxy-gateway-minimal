@@ -41,6 +41,19 @@ pending 节点不会成为默认发卡节点；停用/退役/degraded 清除。
 （ready 且 authoritative，或 ready 且无 secret 条目可兜底）整单
 503；其余渠道丢弃或保留 secret 条目，不拖垮全部订阅。
 
+三面同源（复评 P2 真修）：订阅渲染、desktop Grant 投影、Admin
+分发 inventory 共用同一套 owned 解析（`resolveOwnedServers`：
+`d1OwnedChannels` + `mergeOwnedServers` + undecryptable 分级）。
+开关开后：secret 瘦身删掉 JP 条目（甚至整个 secret 去掉）不影响
+desktop 发 JP、Admin inventory 仍列 JP；节点 degraded/disabled/
+retired 时 desktop 与订阅同时停发（现有连接不动，恢复 ready 后
+自动可发），Admin inventory 保留该 channel 并标
+`nodeState`（ready/degraded/disabled/retired 等）+ 不可用，配置
+解不开另标 `configUnreadable`，desktop 对 should-render 解不开
+按渲染口径整单拒发（GRANT_CONFIG_UNAVAILABLE）。开关关时三面都
+只读 secret、逐字节旧行为，所以瘦身 secret 必须在翻开关之后
+（日本顺序第 7 步），翻开关前禁止瘦身。
+
 ## 开关（全部默认关，逐个翻）
 
 | 开关 | 作用 | 翻开前提 |
@@ -60,7 +73,10 @@ pending 节点不会成为默认发卡节点；停用/退役/degraded 清除。
    （与现行 secret 包里 JP 三条目逐字段一致），拿一次性安装 token。
 4. JP 机装 skeleton agent（ops/node-skeleton/systemd 模板），
    env 放安装 token 跑一次 enroll → 得 per-node API token +
-   per-node protector key（落 0600 env 文件，不打印）。enroll
+   per-node protector key（落 0600 env 文件，不打印；默认路径
+   `/etc/flylink-node/node-skeleton.env`，与 sync/metering unit
+   加载的 enroll env 同一路径，不用另设
+   `NODE_SKELETON_ENV_FILE`）。enroll
    先验后消费：节点停用/主钥匙缺失等拒绝不烧一次性 token，
    修好后同一 token 还能兑；停用节点拒绝 enroll。
 5. credential-sync 与 node-metering 的 unit 模板已接线：各自
@@ -79,7 +95,8 @@ pending 节点不会成为默认发卡节点；停用/退役/degraded 清除。
    返回 `equivalent: true`（D1 合并渲染与 secret 包逐条目同序
    同字段、should-render 渠道无解不开；差异只报 channel 名）；
    ② 测试账号订阅在开关关/开下逐字节比对（full/provider/
-   profile 三格式，含 supply 勾选）；③ **告警送达证明**：
+   profile 三格式，含 supply 勾选），并核 desktop 投影与 Admin
+   分发 inventory 在开关开后仍列 JP 且状态 ready；③ **告警送达证明**：
    degraded 告警不能只落 ops outbox——翻开关前必须实证告警
    真送达 Yi（选定渠道 email/telegram 并收到一条测试
    node_degraded 告警，或等价的送达回执）。没有送达证明，

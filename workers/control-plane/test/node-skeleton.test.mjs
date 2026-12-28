@@ -26,6 +26,10 @@ import {
 import { handleSubscriptionArtifact }
   from "../src/subscription-runtime-routes.mjs";
 import { handleAdminBackend } from "../src/admin-backend-routes.mjs";
+import { resolveEntitledNodeProjection }
+  from "../src/desktop-grant-node-projection.mjs";
+import { handleAdminDistribution }
+  from "../src/admin-distribution-routes.mjs";
 import {
   handleNodeBackfillRun, handleNodeConfig, handleNodeEnroll,
   handleNodeReceipt,
@@ -797,6 +801,9 @@ test("agent helpers: config, listener parse, marker, enroll flow", async () => {
     NODE_INSTALL_TOKEN: "ninst_test",
   });
   assert.equal(config.origin, "https://relay.example.com");
+  // Enroll env default must match the path the sync/metering
+  // systemd units load (/etc/flylink-node/node-skeleton.env).
+  assert.equal(config.envFile, "/etc/flylink-node/node-skeleton.env");
   const ports = parseListeningPorts(
     "LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:*\n"
     + "UNCONN 0 0 [::]:8444 [::]:*\n");
@@ -823,6 +830,7 @@ test("agent helpers: config, listener parse, marker, enroll flow", async () => {
   });
   assert.equal(result.enrolled, true);
   assert.equal(writes.length, 1);
+  assert.equal(writes[0][0], "/etc/flylink-node/node-skeleton.env");
   assert.match(writes[0][1], /NODE_API_TOKEN=napi_test/);
   assert.equal(writes[0][2].mode, 0o600);
 });
@@ -1550,4 +1558,168 @@ test("render true path: flag on/off byte-identical, scoped material, supply, for
   });
   assert.equal(broken.equivalent, false);
   assert.deepEqual(broken.undecryptableShouldFail, [SIM_CHANNELS[0]]);
+});
+
+test("desktop + Admin inventory follow D1 state: slimmed secret, degrade, disable, retire", async (t) => {
+  const ctx = await setup(t, { carriers: 1 });
+  // Distribution/third-party tables (desktop third-party fallthrough
+  // and the Admin distribution snapshot read them).
+  const distSql = await readFile(new URL(
+    "../migrations/0010_subscription_runtime_distribution.sql",
+    import.meta.url), "utf8");
+  // Only the third-party/distribution tables: the fixture already
+  // carries a minimal subscription_tenants, so 0010's tenant
+  // indexes do not apply here.
+  await ctx.db.batch(splitMigrationStatements(distSql)
+    .filter((sql) => /platform_(third_party|subscription_distribution)/
+      .test(sql))
+    .map((sql) => ctx.db.prepare(sql)));
+  // JP adopted + ready, mirroring the secret package.
+  const jpServers = channelsInput(JP_CHANNELS)
+    .map((channel) => channel.serverConfig);
+  const bwhServer = serverConfig(
+    "channel-vultr-a-vless-reality-tcp", "vless", 443,
+    { displayName: "BWH VLESS" });
+  const adopted = await adoptLegacy(ctx, JP, JP_CHANNELS);
+  const enrolled = await enroll(ctx, adopted.installToken);
+  const token = enrolled.body.node.apiToken;
+  for (const kind of ["listener", "sync", "metering"]) {
+    await receipt(ctx, token, kind);
+  }
+  // Desktop entitlement binding + per-order material for req-1.
+  await ctx.db.batch([
+    ctx.db.prepare(
+      `INSERT INTO platform_issuance_requests
+         (id, account_id, entitlement_id, approval_ref, status, quantity,
+          node_id, purpose, requested_by_ref, created_at, updated_at)
+       VALUES ('req-1', 'acct', 'ent-1', 'approval-1', 'issued', 1,
+               ?, 'test', 'admin-1', ?, ?)`)
+      .bind(JP_CHANNELS[0], iso(NOW), iso(NOW)),
+    ctx.db.prepare(
+      `INSERT INTO platform_issued_subscription_links
+         (id, request_id, tenant_ref, artifact_ref, status,
+          created_at, updated_at)
+       VALUES ('link-1', 'req-1', 'tenant-1', 'art-1', 'active', ?, ?)`)
+      .bind(iso(NOW), iso(NOW)),
+  ]);
+  const protector = createPortalTotpSecretProtector({ key: PROTECTOR_KEY });
+  for (const channelRef of JP_CHANNELS) {
+    await ctx.db.batch([
+      ctx.db.prepare(
+        `INSERT INTO platform_portal_edge_credentials
+           (request_id, edge_channel_ref, edge_credential_ref)
+         VALUES ('req-1', ?, ?)`).bind(channelRef, `cred-${channelRef}`),
+      ctx.db.prepare(
+        `INSERT INTO subscription_credential_materials
+           (credential_ref, protected_material)
+         VALUES (?, ?)`).bind(`cred-${channelRef}`, protector.protect(
+          JSON.stringify({
+            uuid: "00000000-0000-4000-8000-000000000009",
+            password: "synthetic-material-password",
+          }))),
+    ]);
+  }
+  const desktopEnv = (servers, flag) => ({
+    ...ctx.env,
+    SUBSCRIPTION_PROXY_CONFIG_JSON: JSON.stringify({ servers }),
+    ...(flag ? { NODE_RENDER_FROM_D1_ENABLED: "true" } : {}),
+  });
+  const desktop = (servers, flag) => resolveEntitledNodeProjection(
+    desktopEnv(servers, flag), {
+      accountId: "acct",
+      entitlement: { id: "ent-1", plan: "plan50", traffic_limit_bytes: 1000 },
+      nodeId: JP_CHANNELS[0], mode: "auto",
+      resolveHostname: async () => ["45.33.32.156"],
+    });
+  const inventory = async (servers, flag) => {
+    const response = await handleAdminDistribution(
+      new Request(
+        "https://admin.test/api/admin/third-party-subscriptions/distribution"),
+      desktopEnv(servers, flag), { now: Date.now() }, null);
+    assert.equal(response.status, 200);
+    return (await response.json()).owned.items;
+  };
+  const jpItems = (items) => items.filter(
+    (item) => JP_CHANNELS.includes(item.originalName));
+
+  // Flag off + full secret: legacy path issues JP, inventory has no
+  // D1 state annotation.
+  assert.ok((await desktop([bwhServer, ...jpServers], false)).projection);
+  assert.ok(jpItems(await inventory([bwhServer, ...jpServers], false))
+    .every((item) => item.available && item.nodeState === undefined));
+  // Slimmed secret (JP only in D1): flag off loses JP on both
+  // surfaces; flag on serves JP from D1 on both.
+  assert.equal((await desktop([bwhServer], false)).code, "NODE_NOT_ENTITLED");
+  assert.equal(jpItems(await inventory([bwhServer], false)).length, 0);
+  const slimmed = await desktop([bwhServer], true);
+  assert.ok(slimmed.projection, JSON.stringify(slimmed));
+  assert.ok(new TextDecoder().decode(slimmed.projection)
+    .includes("45.33.32.156"));
+  let items = jpItems(await inventory([bwhServer], true));
+  assert.equal(items.length, 3);
+  assert.ok(items.every((item) => item.available
+    && item.nodeState === "ready" && item.nodeRef === JP));
+  // Secret gone entirely: D1-only still issues + lists JP.
+  assert.ok((await desktop([], true)).projection);
+  assert.equal(jpItems(await inventory([], true)).length, 3);
+
+  // Degraded (heartbeat stale, authoritative): desktop stops
+  // issuing even with a stale secret entry present; inventory
+  // keeps JP listed, unavailable, state degraded.
+  await ctx.db.prepare(
+    "UPDATE platform_node_skeleton SET heartbeat_at = ? WHERE node_ref = ?",
+  ).bind(iso(Date.now() - 16 * 60000), JP).run();
+  assert.equal((await desktop([bwhServer, ...jpServers], true)).code,
+    "NODE_NOT_ENTITLED");
+  items = jpItems(await inventory([bwhServer, ...jpServers], true));
+  assert.equal(items.length, 3);
+  assert.ok(items.every((item) => !item.available
+    && item.nodeState === "degraded"));
+  // Recovery: fresh heartbeat -> ready -> issued again.
+  await ctx.db.prepare(
+    "UPDATE platform_node_skeleton SET heartbeat_at = ? WHERE node_ref = ?",
+  ).bind(iso(Date.now()), JP).run();
+  assert.ok((await desktop([bwhServer], true)).projection);
+
+  // Undecryptable ready authoritative channel: desktop fails
+  // closed (render grading), inventory marks it unreadable +
+  // unavailable while siblings stay ready.
+  const savedBlob = (await ctx.db.prepare(
+    `SELECT protected_server_config FROM platform_node_channels
+      WHERE channel_ref = ?`).bind(JP_CHANNELS[0]).first())
+    .protected_server_config;
+  await ctx.db.prepare(
+    `UPDATE platform_node_channels SET protected_server_config = 'garbage'
+      WHERE channel_ref = ?`).bind(JP_CHANNELS[0]).run();
+  assert.equal((await desktop([bwhServer], true)).code,
+    "GRANT_CONFIG_UNAVAILABLE");
+  items = jpItems(await inventory([bwhServer], true));
+  const broken = items.find((item) => item.originalName === JP_CHANNELS[0]);
+  assert.equal(broken.available, false);
+  assert.equal(broken.configUnreadable, true);
+  assert.equal(broken.nodeState, "ready");
+  assert.ok(items.filter((item) => item.originalName !== JP_CHANNELS[0])
+    .every((item) => item.available && item.nodeState === "ready"));
+  await ctx.db.prepare(
+    `UPDATE platform_node_channels SET protected_server_config = ?
+      WHERE channel_ref = ?`).bind(savedBlob, JP_CHANNELS[0]).run();
+  assert.ok((await desktop([bwhServer], true)).projection);
+
+  // Disable, then retire: desktop never issues, inventory syncs
+  // the state and keeps the channels listed as unavailable.
+  assert.equal((await ctx.post(
+    `/api/admin/platform/nodes/${JP}/disable`, {})).body.state, "disabled");
+  assert.equal((await desktop([bwhServer, ...jpServers], true)).code,
+    "NODE_NOT_ENTITLED");
+  items = jpItems(await inventory([bwhServer, ...jpServers], true));
+  assert.equal(items.length, 3);
+  assert.ok(items.every((item) => !item.available
+    && item.nodeState === "disabled"));
+  assert.equal((await ctx.post(
+    `/api/admin/platform/nodes/${JP}/retire`, {})).body.state, "retired");
+  assert.equal((await desktop([bwhServer, ...jpServers], true)).code,
+    "NODE_NOT_ENTITLED");
+  items = jpItems(await inventory([bwhServer, ...jpServers], true));
+  assert.ok(items.every((item) => !item.available
+    && item.nodeState === "retired"));
 });

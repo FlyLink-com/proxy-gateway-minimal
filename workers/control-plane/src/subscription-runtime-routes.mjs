@@ -56,8 +56,7 @@ import {
 import { filterServersBySupply, supplyForTenant } from
   "./subscription-supply.mjs";
 import {
-  d1OwnedChannels, mergeOwnedServers, nodeRenderFromD1Enabled,
-  undecryptableShouldFail,
+  nodeRenderFromD1Enabled, resolveOwnedServers,
 } from "./node-skeleton.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(String(value), "utf8").digest("hex");
@@ -694,20 +693,19 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   // entirely (absent secret + D1 mode = D1 servers only). Default
   // off: rendering is byte-identical to the secret-only path.
   if (nodeRenderFromD1Enabled(env)) {
-    let d1;
+    const base = proxyConfig ?? { servers: [] };
+    let resolved;
     try {
-      d1 = await d1OwnedChannels({ db: env.CONTROL_DB, env });
+      resolved = await resolveOwnedServers({
+        db: env.CONTROL_DB, env, secretServers: base.servers,
+      });
     } catch {
       return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
     }
-    const base = proxyConfig ?? { servers: [] };
-    if (undecryptableShouldFail(d1.undecryptable, base.servers).length > 0) {
+    if (resolved.shouldFail.length > 0) {
       return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
     }
-    proxyConfig = {
-      ...base,
-      servers: mergeOwnedServers(base.servers, d1.channels),
-    };
+    proxyConfig = { ...base, servers: resolved.servers };
     if (proxyConfig.servers.length === 0) {
       return jsonError(403, "subscription_node_unavailable", "Subscription node unavailable");
     }

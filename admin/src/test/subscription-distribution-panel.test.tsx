@@ -47,6 +47,12 @@ describe("subscription distribution panel", () => {
     expect(client.setBwhSupply).not.toHaveBeenCalled();
     expect(client.saveBwhBandwidth).not.toHaveBeenCalled();
   });
+  it("shows D1 node state next to owned availability", async () => {
+    const value = fixture();
+    value.owned.items[0] = { ...value.owned.items[0], available: false, nodeRef: "node-vultr-jp-01", nodeState: "degraded" };
+    await loaded(makeClient(value));
+    expect(screen.getByText(/不可用 · 异常已摘除/)).toBeTruthy();
+  });
   it("requires separate confirmation for actual supply pause and adopts only the terminal response", async () => {
     const client = await loaded(makeClient(supplyFixture()));
     const supply = screen.getByRole("region", { name: "BWH 实际供流" });
