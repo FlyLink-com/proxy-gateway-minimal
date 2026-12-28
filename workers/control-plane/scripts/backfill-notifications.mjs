@@ -21,7 +21,7 @@
 // (backfill:support:{ticket}:{status}) are distinct from live
 // per-message keys, which is why the order below matters.
 //
-// Execution order (docs/NOTIFICATIONS.md): migration 0035 first,
+// Execution order (docs/NOTIFICATIONS.md): migration 0038 first,
 // then the Worker, then THIS backfill, then open
 // NOTIFICATION_WRITE_PRODUCTION_ENABLED. Running it after the
 // gate opens can duplicate a support notification semantically

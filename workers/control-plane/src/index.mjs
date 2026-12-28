@@ -394,7 +394,7 @@ export default {
       // POST /v1/internal/notifications/version-update. Writes sit
       // behind NOTIFICATION_WRITE_PRODUCTION_ENABLED (default off)
       // + the money gate inside the handlers; reads fail closed
-      // 503 until migration 0035 lands. Mounting deploys nothing.
+      // 503 until migration 0038 lands. Mounting deploys nothing.
       if (isNotificationPath(pathname)) {
         return await handleNotificationRequest(request, env, undefined);
       }

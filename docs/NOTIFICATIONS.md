@@ -1,7 +1,7 @@
 # User Notifications（消息通知）后端契约与运维顺序
 
 2026-12-28 通知工程后端。代码在 `workers/control-plane`：
-migration `0035_user_notifications_slice.sql`、路由
+migration `0038_user_notifications_slice.sql`、路由
 `src/notification-routes.mjs`、仓储
 `src/repositories/notification-repository.mjs`、写门
 `src/notification-write-gate.mjs`、事件文案
@@ -76,7 +76,7 @@ Cognito/`fldt_` Bearer 或内部 secret）；Admin 发送走
 
 顺序不可乱：
 
-1. 落地 migration 0035 到生产 D1（先 bookmark；单独门禁步骤）。
+1. 落地 migration 0038 到生产 D1（先 bookmark；单独门禁步骤）。
    必须在挂新路由的 Worker 接流量之前落地。
 2. 部署 Worker（写门仍关：读接口可读空表，写接口 503，
    事件零写入）。

@@ -1,4 +1,4 @@
-// User notifications (2026-12-28): migration 0035 applied twice,
+// User notifications (2026-12-28): migration 0038 applied twice,
 // visibility/version filtering, keyset pagination, read-marking,
 // write gate closed = 503 + zero writes, account isolation,
 // fldt_ desktop session, relay whitelist, Admin capability,
@@ -85,9 +85,9 @@ async function applySqlFile(db, relative) {
 async function setup(t, { withNotificationsTable = true } = {}) {
   const f = await fixture(t);
   if (withNotificationsTable) {
-    // Applied twice: re-running 0035 is a no-op.
-    await applySqlFile(f.db, "../migrations/0035_user_notifications_slice.sql");
-    await applySqlFile(f.db, "../migrations/0035_user_notifications_slice.sql");
+    // Applied twice: re-running 0038 is a no-op.
+    await applySqlFile(f.db, "../migrations/0038_user_notifications_slice.sql");
+    await applySqlFile(f.db, "../migrations/0038_user_notifications_slice.sql");
   }
   await f.db.prepare(
     "ALTER TABLE platform_accounts ADD COLUMN metadata_json TEXT").run();
@@ -158,7 +158,7 @@ async function listIds(env, query, sub = SUB) {
   return body;
 }
 
-test("migration 0035: idempotent, kind CHECK, dedup UNIQUE, indexes", async (t) => {
+test("migration 0038: idempotent, kind CHECK, dedup UNIQUE, indexes", async (t) => {
   const { db } = await setup(t);
   const indexes = (await db.prepare(
     "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'platform_user_notification%'")
@@ -957,7 +957,7 @@ test("history backfill SQL: per-account TOTAL cap 20 across sources, idempotent,
 });
 
 test("giftcard fulfillment notifications: coins + subscription credited, gate off zero", async (t) => {
-  // Real migrations (helpers createWorker) + 0035, driven through
+  // Real migrations (helpers createWorker) + 0038, driven through
   // the actual Admin create/publish and user redeem routes, so
   // both fulfillment batches (including the subscription
   // completeIndex credited check with the appended notification
@@ -966,7 +966,7 @@ test("giftcard fulfillment notifications: coins + subscription credited, gate of
   const worker = await createWorker({ seed: false });
   t.after(() => worker.mf.dispose());
   const db = worker.db;
-  await applySqlFile(db, "../migrations/0035_user_notifications_slice.sql");
+  await applySqlFile(db, "../migrations/0038_user_notifications_slice.sql");
   await db.prepare(
     `INSERT INTO platform_writer_authority_global
        (singleton, authority, phase, epoch, changed_at, receipt_ref)

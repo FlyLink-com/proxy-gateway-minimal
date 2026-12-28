@@ -12,7 +12,7 @@
 // reference the client deep-links to, and the authoritative
 // detail stays on that surface.
 //
-// dedup_key conventions (UNIQUE in migration 0035; the history
+// dedup_key conventions (UNIQUE in migration 0038; the history
 // backfill reuses the payment/giftcard/referral keys verbatim so
 // backfill-then-live and live-then-backfill both converge):
 // - support:  notification:{support outbox dedup_key}

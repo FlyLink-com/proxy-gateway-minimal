@@ -8,7 +8,7 @@
 //   giftcard credited, referral reward settled) consult
 //   notificationWritesEnabled(env) BEFORE assembling anything:
 //   with the switch off they add no statement to their epoch-fenced
-//   batch at all, so a missing notifications table (migration 0035
+//   batch at all, so a missing notifications table (migration 0038
 //   not yet landed) can never abort a payment/support/giftcard
 //   batch. Zero writes, zero extra SQL.
 // - The read-marking, Admin send and internal version-update
@@ -28,7 +28,7 @@
 // marker) via resolveMoneyWriteGate's productionFlag mechanism;
 // the returned epoch fences every notification write batch.
 //
-// Opening order (docs/NOTIFICATIONS.md): migration 0035 first,
+// Opening order (docs/NOTIFICATIONS.md): migration 0038 first,
 // then the Worker, then the history backfill, then this switch.
 // Opening the switch before the migration lands would put the
 // event INSERT into live payment batches against a missing table.

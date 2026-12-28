@@ -1,5 +1,5 @@
 // User notifications repository (2026-12-28 notifications
-// engineering; migration 0035 platform_user_notifications +
+// engineering; migration 0038 platform_user_notifications +
 // platform_user_notification_reads).
 //
 // Visibility contract (frozen with the clients; enforced here in

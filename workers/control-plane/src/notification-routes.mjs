@@ -1,5 +1,5 @@
 // User notifications routes (2026-12-28 notifications
-// engineering; migration 0035, gate in notification-write-gate.mjs,
+// engineering; migration 0038, gate in notification-write-gate.mjs,
 // visibility/pagination in repositories/notification-repository.mjs).
 //
 // User surface (account resolved from the token only — Cognito
@@ -27,7 +27,7 @@
 //
 // Write gate: NOTIFICATION_WRITE_PRODUCTION_ENABLED default off.
 // Closed gate -> every write here is 503 with zero writes; reads
-// keep working. Reads against a D1 where migration 0035 has not
+// keep working. Reads against a D1 where migration 0038 has not
 // landed fail closed 503 notifications_unavailable (the
 // business-read-routes convention: never fabricate an empty list,
 // never 500). Mounting these routes enables nothing by itself.
@@ -197,7 +197,7 @@ export async function handleListMyNotifications(request, env, options) {
     if (caught instanceof InvalidCursorError) {
       return jsonError(400, "invalid_query", "cursor is invalid");
     }
-    // Table absent (migration 0035 not landed) or any other D1
+    // Table absent (migration 0038 not landed) or any other D1
     // failure: fail closed 503, never a fabricated empty list.
     return jsonError(503, "notifications_unavailable", "notifications are unavailable");
   }
