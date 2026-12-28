@@ -1,6 +1,9 @@
 // Admin child-node skeleton surface (phase 1, 2026-12-28).
 //
 //   GET  /api/admin/platform/nodes                     list + health
+//   GET  /api/admin/platform/nodes/render-equivalence  D1-vs-secret
+//        render equivalence (the NODE_RENDER_FROM_D1_ENABLED flip
+//        gate; channel refs + digests only, no server configs)
 //   POST /api/admin/platform/nodes                     register
 //   GET  /api/admin/platform/nodes/:nodeRef            detail
 //   POST /api/admin/platform/nodes/:nodeRef/adopt      adopt legacy
@@ -36,7 +39,8 @@ import {
 } from "./node-capabilities.mjs";
 import {
   NodeSkeletonError, adoptNode, createBackfillJob, listNodesHealth,
-  nodeDetail, registerNode, reissueInstallToken, revokeApiToken,
+  nodeDetail, registerNode, reissueInstallToken, renderEquivalence,
+  revokeApiToken,
   rotateApiToken, rotateProtectorKey, runBackfillChunk,
   setVersionTarget, transitionNodeState,
 } from "./node-skeleton.mjs";
@@ -83,6 +87,11 @@ export async function handleAdminNodes(request, env, options, actor) {
     if (!write) {
       if (pathname === ROOT) {
         return jsonResponse(200, await listNodesHealth({
+          db: env.CONTROL_DB, env, now,
+        }));
+      }
+      if (pathname === `${ROOT}/render-equivalence`) {
+        return jsonResponse(200, await renderEquivalence({
           db: env.CONTROL_DB, env, now,
         }));
       }

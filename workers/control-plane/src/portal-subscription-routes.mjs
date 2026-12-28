@@ -582,9 +582,11 @@ export async function handleCredentialMaterialSync(request, env) {
   // Per-node protector (skeleton phase 1): a D1-token agent declares
   // the protector key id it holds; material is re-encrypted from the
   // global key to that node's own key in transit, so the node host
-  // never needs the global key. A stale/unknown key id fails closed
-  // (key rotation must land in the agent env first). Legacy global /
-  // secret-map callers (JP today) keep global encryption untouched.
+  // never needs the global key. The declared key id must be the
+  // active key or the previous key inside its rotation overlap
+  // window; a stale/unknown/expired-overlap id fails closed. Legacy
+  // global / secret-map callers (JP today) keep global encryption
+  // untouched.
   let nodeProtector = null;
   if (body.protectorKeyId !== undefined) {
     if (nodeAuth.kind !== "node" || nodeAuth.source !== "d1"
@@ -592,10 +594,10 @@ export async function handleCredentialMaterialSync(request, env) {
         || !REF_RE.test(body.protectorKeyId)) {
       return jsonError(403, "node_protector_forbidden");
     }
-    const { activeNodeProtector } = await import("./node-skeleton.mjs");
-    nodeProtector = await activeNodeProtector(
-      env.CONTROL_DB, env, nodeAuth.nodeRef);
-    if (!nodeProtector || nodeProtector.keyId !== body.protectorKeyId) {
+    const { nodeProtectorForSync } = await import("./node-skeleton.mjs");
+    nodeProtector = await nodeProtectorForSync(
+      env.CONTROL_DB, env, nodeAuth.nodeRef, body.protectorKeyId);
+    if (!nodeProtector) {
       return jsonError(409, "node_protector_key_mismatch");
     }
   }

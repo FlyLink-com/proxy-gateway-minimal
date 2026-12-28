@@ -27,6 +27,15 @@
 //   NODE_SYNC_OK_FILE / NODE_METERING_OK_FILE
 //                                     success marker files the sync /
 //                                     metering units touch on success
+//                                     (defaults under
+//                                     /var/lib/flylink-node/, matching
+//                                     the systemd templates; the
+//                                     sync/metering units set the
+//                                     same paths explicitly)
+//   NODE_PROTECTOR_KEY_ID             own protector key id (enroll
+//                                     env file); when the config pull
+//                                     reports a different active id,
+//                                     a rotation overlap is running
 //   NODE_SKELETON_BACKFILL_CHUNKS     max chunks per run (default 20)
 
 import { execFileSync } from "node:child_process";
@@ -54,9 +63,10 @@ export function resolveSkeletonAgentConfig(env = process.env) {
     envFile: String(env.NODE_SKELETON_ENV_FILE
       || "/etc/flylink/node-skeleton.env").trim(),
     syncOkFile: String(env.NODE_SYNC_OK_FILE
-      || "/var/lib/flylink/credential-sync.ok").trim(),
+      || "/var/lib/flylink-node/credential-sync.ok").trim(),
     meteringOkFile: String(env.NODE_METERING_OK_FILE
-      || "/var/lib/flylink/node-metering.ok").trim(),
+      || "/var/lib/flylink-node/node-metering.ok").trim(),
+    protectorKeyId: String(env.NODE_PROTECTOR_KEY_ID || "").trim(),
     backfillChunks: Number.isSafeInteger(chunks)
       ? Math.min(Math.max(chunks, 0), 200) : 20,
     versions: {
@@ -142,29 +152,57 @@ export async function enrollOnce(config, deps = {}) {
     throw new Error("enroll response missing node credentials");
   }
   // Credentials land in the env file (0600) only -- never stdout.
+  // The file doubles as the sync/metering wiring: their units load
+  // it after their own EnvironmentFile, so NODE_API_TOKEN (which
+  // both agents prefer over the legacy
+  // PLATFORM_METERING_WORKER_WRITE_TOKEN name), the protector
+  // key/id and the channel lists all come from enroll with no
+  // hand-edited second copy.
   const write = deps.writeFileSync ?? writeFileSync;
   const chmod = deps.chmodSync ?? chmodSync;
+  const channels = node.channels ?? [];
+  // credential-sync / node-metering take channels positionally as
+  // hy2,tuic,vless; enroll returns render-priority order, so
+  // re-order by protocol when the detail is present.
+  const byProtocol = new Map((node.channelDetails ?? [])
+    .map((channel) => [channel.protocol, channel.channelRef]));
+  const protocolChannels = ["hysteria2", "tuic", "vless"]
+    .map((protocol) => byProtocol.get(protocol)
+      ?? (protocol === "hysteria2" ? byProtocol.get("hy2") : undefined))
+    .filter(Boolean);
+  const positionalChannels = protocolChannels.length === channels.length
+    ? protocolChannels : channels;
   write(config.envFile, [
     `NODE_REF=${node.nodeRef}`,
     `NODE_API_TOKEN=${node.apiToken}`,
     `NODE_PROTECTOR_KEY=${node.protectorKey}`,
     `NODE_PROTECTOR_KEY_ID=${node.protectorKeyId}`,
-    `CREDENTIAL_SYNC_CHANNELS=${(node.channels ?? []).join(",")}`,
+    `CREDENTIAL_SYNC_CHANNELS=${positionalChannels.join(",")}`,
+    `NODE_METERING_CHANNELS=${positionalChannels.join(",")}`,
+    `NODE_METERING_NODE_REF=${node.nodeRef}`,
     "",
   ].join("\n"), { mode: 0o600 });
   chmod(config.envFile, 0o600);
-  return { nodeRef: node.nodeRef, channels: node.channels ?? [] };
+  config.apiToken = node.apiToken;
+  config.protectorKeyId = node.protectorKeyId;
+  return { nodeRef: node.nodeRef, channels };
 }
 
 export async function runSkeletonAgentOnce(config, deps = {}) {
   const fetchFn = deps.fetchFn ?? fetch;
   const nowMs = deps.nowMs ?? Date.now();
+  let enrolled = false;
   if (!config.apiToken) {
     if (!config.installToken) {
       throw new Error("NODE_API_TOKEN or NODE_INSTALL_TOKEN is required");
     }
-    const enrolled = await enrollOnce(config, deps);
-    return { enrolled: true, ...enrolled };
+    // Enroll, then continue in the same run (config/backfill/
+    // receipts with the fresh token) instead of waiting a timer
+    // tick; sync/metering markers may still be stale on this first
+    // run, which correctly reports ok=false receipts until those
+    // units have run with the new env file.
+    await enrollOnce(config, deps);
+    enrolled = true;
   }
   const token = config.apiToken;
   const configBody = await call(
@@ -210,21 +248,39 @@ export async function runSkeletonAgentOnce(config, deps = {}) {
     });
   }
   return {
+    ...(enrolled ? { enrolled: true } : {}),
     nodeRef: node.nodeRef ?? null,
     state: reported.at(-1)?.state ?? node.state ?? null,
     channels: channels.map((channel) => channel.channelRef),
     backfill,
     receipts: reported,
+    // Rotation visibility: config pull reports the active key id;
+    // a mismatch means our env key is in its overlap window.
+    ...(node.activeProtectorKeyId
+      ? {
+        activeProtectorKeyId: node.activeProtectorKeyId,
+        protectorRotationPending: Boolean(config.protectorKeyId)
+          && config.protectorKeyId !== node.activeProtectorKeyId,
+        ...(node.previousProtectorOverlapExpiresAt
+          ? {
+            previousProtectorOverlapExpiresAt:
+              node.previousProtectorOverlapExpiresAt,
+          } : {}),
+      } : {}),
   };
 }
 
 async function main() {
   const config = resolveSkeletonAgentConfig();
   // Enrolled credentials from the env file when not in process env.
-  if (!config.apiToken && existsSync(config.envFile)) {
+  if (existsSync(config.envFile)) {
     for (const line of readFileSync(config.envFile, "utf8").split("\n")) {
-      const match = /^NODE_API_TOKEN=(.+)$/.exec(line.trim());
-      if (match) config.apiToken = match[1].trim();
+      const token = /^NODE_API_TOKEN=(.+)$/.exec(line.trim());
+      if (token && !config.apiToken) config.apiToken = token[1].trim();
+      const keyId = /^NODE_PROTECTOR_KEY_ID=(.+)$/.exec(line.trim());
+      if (keyId && !config.protectorKeyId) {
+        config.protectorKeyId = keyId[1].trim();
+      }
     }
   }
   const result = await runSkeletonAgentOnce(config);

@@ -54,8 +54,10 @@
 -- the skeleton maintains (active while pending/syncing/ready/
 -- degraded so issuance mints material early, disabled/retired
 -- matching the skeleton state). alias_until protects rows that must
--- survive retirement sweeps (BWH vless alias until 2027-03-17):
--- retire is refused while alias_until is in the future.
+-- survive distribution stops (BWH vless alias until 2027-03-17,
+-- old gift cards claimable until then): BOTH retire and disable
+-- are refused while alias_until is in the future, because disable
+-- removes the channel from rendering unconditionally.
 CREATE TABLE IF NOT EXISTS platform_node_skeleton (
   node_ref TEXT PRIMARY KEY,
   state TEXT NOT NULL CHECK (state IN
@@ -153,16 +155,19 @@ CREATE INDEX IF NOT EXISTS platform_node_api_tokens_node_idx
 -- Worker master key. The plaintext key is returned exactly once, at
 -- enroll / rotation, to the node itself; the Worker unwraps it only
 -- to re-encrypt that node's material in transit during sync, so the
--- node host never needs the global protector key. Rotating retires
--- the previous key row (kept for audit; sync always uses the newest
--- active row the agent declares it holds).
+-- node host never needs the global protector key. Rotating moves
+-- the previous key to status='overlap' with expires_at = rotation
+-- + 24h: sync declaring the old key id keeps working through the
+-- window (agent env swap needs no perfect timing), after which the
+-- old id fails closed. Retired rows are kept for audit.
 CREATE TABLE IF NOT EXISTS platform_node_protector_keys (
   id TEXT PRIMARY KEY,
   node_ref TEXT NOT NULL,
   wrapped_key TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'active'
-    CHECK (status IN ('active', 'retired')),
+    CHECK (status IN ('active', 'overlap', 'retired')),
   created_at TEXT NOT NULL,
+  expires_at TEXT,
   retired_at TEXT
 );
 CREATE INDEX IF NOT EXISTS platform_node_protector_keys_node_idx
@@ -184,6 +189,11 @@ CREATE TABLE IF NOT EXISTS platform_node_backfill_jobs (
   done INTEGER NOT NULL DEFAULT 0 CHECK (done >= 0),
   failed INTEGER NOT NULL DEFAULT 0 CHECK (failed >= 0),
   cursor_request_id TEXT,
+  -- Chunk claim: one runner at a time (agent timer vs Admin). The
+  -- claim is a CAS on (cursor, claim) with a lease; a crashed
+  -- runner's claim expires and the chunk re-runs idempotently.
+  run_claim_id TEXT,
+  claim_expires_at TEXT,
   error_code TEXT,
   created_by TEXT NOT NULL,
   created_at TEXT NOT NULL,

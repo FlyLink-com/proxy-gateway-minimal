@@ -63,6 +63,9 @@ export const INSTALL_TOKEN_TTL_MS = 30 * 60_000;
 export const HEARTBEAT_STALE_MS = 15 * 60_000;
 export const RECEIPT_FRESH_MS = 15 * 60_000;
 export const TOKEN_ROTATION_GRACE_MS = 24 * 3600_000;
+export const PROTECTOR_ROTATION_GRACE_MS = 24 * 3600_000;
+export const RECEIPT_RETENTION_MS = 90 * 24 * 3600_000;
+export const BACKFILL_CLAIM_LEASE_MS = 5 * 60_000;
 // Cloudflare Workers secret size limit (5.1 kB). The whole-package
 // SUBSCRIPTION_PROXY_CONFIG_JSON must stay under it; D1-held channel
 // configs are the slimming path (slimProxyConfig drops D1 channels
@@ -213,15 +216,27 @@ export function slimProxyConfig(proxyConfig, d1ChannelRefs) {
 }
 
 // Merge D1 owned channels over secret-package servers.
-// d1Channels: [{ channelRef, server, ready, authoritative }]
+// d1Channels: [{ channelRef, server|null, ready, authoritative, state }]
 // Rules (order-preserving, byte-equivalence when D1 mirrors secret):
+// - disabled/retired: channel removed unconditionally, secret entry
+//   included -- even for an adopted node that never reached ready.
+//   An Admin stop must stop distribution; the secret fallback below
+//   only protects a live adopted node still coming up.
 // - authoritative + ready: D1 server replaces the secret entry in
 //   place (or appends by priority when the secret has none).
-// - authoritative + not ready (degraded/disabled/retired/syncing
-//   after first ready): channel removed, secret entry included.
-// - not authoritative (adopted legacy, never ready yet): secret
-//   entry wins untouched; D1 entry renders only when ready and no
-//   secret entry exists (new node reaching ready before flip).
+// - authoritative + not ready (degraded/syncing after first ready):
+//   channel removed, secret entry included.
+// - not authoritative (adopted legacy, never ready yet) in
+//   pending/syncing/degraded: secret entry wins untouched, so
+//   adoption (or a heartbeat gap before first ready) can never
+//   interrupt JP. The D1 entry renders only when ready and no
+//   secret entry exists (new node reaching ready before the flip).
+// - server === null (undecryptable D1 blob): never renders the D1
+//   entry; the rules above still decide the secret entry's fate, so
+//   a corrupt blob on a disabled/authoritative channel cannot let a
+//   stale secret entry resurrect it, while a not-yet-authoritative
+//   adopted channel keeps its secret entry (see
+//   undecryptableShouldFail for when the whole render must 503).
 export function mergeOwnedServers(secretServers, d1Channels) {
   const byChannel = new Map(
     (d1Channels ?? []).map((entry) => [entry.channelRef, entry]));
@@ -236,19 +251,44 @@ export function mergeOwnedServers(secretServers, d1Channels) {
     }
     seen.add(channelRef);
     const entry = byChannel.get(channelRef);
+    if (entry.state === "disabled" || entry.state === "retired") {
+      continue;
+    }
     if (entry.authoritative) {
-      if (entry.ready) merged.push(entry.server);
-      // not ready: dropped (auto-removal)
+      if (entry.ready && entry.server) merged.push(entry.server);
+      // not ready / undecryptable: dropped (auto-removal)
     } else {
       merged.push(server);
     }
   }
   const appended = (d1Channels ?? [])
-    .filter((entry) => !seen.has(entry.channelRef) && entry.ready)
+    .filter((entry) => !seen.has(entry.channelRef) && entry.ready
+      && entry.server
+      && entry.state !== "disabled" && entry.state !== "retired")
     .sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100)
       || (a.channelRef < b.channelRef ? -1 : 1));
   for (const entry of appended) merged.push(entry.server);
   return merged;
+}
+
+// Which undecryptable channels must fail the whole render (503)
+// instead of being dropped / secret-fallbacked: only a channel that
+// SHOULD render from D1 in this response -- ready, and either
+// authoritative (D1 entry replaces the secret entry, so a corrupt
+// blob would silently shrink the subscription) or with no secret
+// entry to fall back to. Every other undecryptable channel
+// (pending/syncing/degraded adopted with a secret entry,
+// degraded/disabled/retired authoritative) is handled by
+// mergeOwnedServers without taking the whole subscription down.
+export function undecryptableShouldFail(undecryptable, secretServers) {
+  const secretRefs = new Set();
+  for (const server of secretServers ?? []) {
+    if (server?.name) secretRefs.add(server.name);
+    if (server?.id) secretRefs.add(server.id);
+  }
+  return (undecryptable ?? []).filter((entry) => entry.ready
+    && entry.state !== "disabled" && entry.state !== "retired"
+    && (entry.authoritative || !secretRefs.has(entry.channelRef)));
 }
 
 // Quota burn projection: linear rate since cycle start. Returns
@@ -428,13 +468,81 @@ async function channelRows(db, nodeRef) {
   return results ?? [];
 }
 
-function auditStatement(db, { nodeRef, actorRef, action, detail, at }) {
+function auditStatement(db, { nodeRef, actorRef, action, detail, at, id }) {
   return db.prepare(
     `INSERT INTO platform_node_audit_log
        (id, node_ref, actor_ref, action, detail_json, created_at)
      VALUES (?, ?, ?, ?, ?, ?)`,
-  ).bind(newId("naudit"), nodeRef, actorRef, action,
+  ).bind(id ?? newId("naudit"), nodeRef, actorRef, action,
     JSON.stringify(detail ?? {}), at);
+}
+
+// Guarded audit insert: the row lands only when `guardSql` (an EXISTS
+// subquery over the pre-mutation state, with `guardBinds`) still
+// holds at batch time. Race rule for every state mutation below:
+// guarded side effects (audit, registry mirror, token revocation)
+// are ordered BEFORE the CAS update inside the same atomic batch and
+// each carries the pre-state guard, so a concurrent winner makes
+// the loser's whole batch a no-op -- no false audit, no registry
+// flip, no state resurrection. The CAS update's meta.changes is
+// then checked and a loser fails with a conflict instead of
+// reporting success.
+function guardedAuditStatement(db, {
+  nodeRef, actorRef, action, detail, at, id, guardSql, guardBinds = [],
+}) {
+  return db.prepare(
+    `INSERT INTO platform_node_audit_log
+       (id, node_ref, actor_ref, action, detail_json, created_at)
+     SELECT ?, ?, ?, ?, ?, ? WHERE ${guardSql}`,
+  ).bind(id ?? newId("naudit"), nodeRef, actorRef, action,
+    JSON.stringify(detail ?? {}), at, ...guardBinds);
+}
+
+// Registry metadata.autoIssuance mirror. The giftcard-mall default
+// node query keys off the registry flag, so it must track skeleton
+// readiness, not registration intent: a freshly registered node
+// stays autoIssuance=false in the registry until it first reaches
+// ready (pending nodes must never become the default issuance node
+// before backfill + receipts), and disable/retire/degraded clear it
+// again. An adopted live node keeps whatever the registry already
+// carries until a skeleton transition says otherwise.
+function registryAutoIssuanceStatement(db, nodeRef, enabled, at, guard) {
+  const value = enabled ? "json('true')" : "json('false')";
+  return db.prepare(
+    `UPDATE platform_edge_registered_nodes
+        SET metadata_json = json_set(
+              CASE WHEN json_valid(metadata_json)
+                   THEN metadata_json ELSE '{}' END,
+              '$.autoIssuance', ${value}),
+            updated_at = ?
+      WHERE node_ref = ?${guard ? ` AND ${guard.sql}` : ""}`,
+  ).bind(at, nodeRef, ...(guard?.binds ?? []));
+}
+
+// Claim pattern for issue-style mutations (rotate/reissue/create):
+// a guarded audit row lands only while the node is in an allowed
+// state at batch time; every other statement is guarded on that
+// unique audit id, so a concurrent disable/retire makes the whole
+// batch no-op and the caller fails on the audit CAS check instead
+// of issuing credentials for a stopped node.
+function claimAudit(db, { nodeRef, actorRef, action, detail, at,
+  forbidStates = ['disabled', 'retired'] }) {
+  const auditId = newId("naudit");
+  return {
+    auditId,
+    guard: {
+      sql: "EXISTS(SELECT 1 FROM platform_node_audit_log WHERE id = ?)",
+      binds: [auditId],
+    },
+    statement: guardedAuditStatement(db, {
+      id: auditId, nodeRef, actorRef, action, detail, at,
+      guardSql: `EXISTS(SELECT 1 FROM platform_node_skeleton
+                    WHERE node_ref = ?
+                      AND state NOT IN (${forbidStates
+                        .map((state) => `'${state}'`).join(", ")}))`,
+      guardBinds: [nodeRef],
+    }),
+  };
 }
 
 // autoIssuance mutual exclusion: at most one registry row may carry
@@ -498,17 +606,27 @@ function channelInsertStatements(db, env, nodeRef, channels, at) {
     protector.protect(JSON.stringify(channel.serverConfig)), at, at));
 }
 
-async function issueInstallTokenStatement(db, nodeRef, actorRef, at) {
+async function issueInstallTokenStatement(db, nodeRef, actorRef, at,
+  guard = null) {
   const token = `ninst_${randomBase64Url(32)}`;
   const expiresAt = new Date(Date.parse(at) + INSTALL_TOKEN_TTL_MS)
     .toISOString();
-  const statement = db.prepare(
-    `INSERT INTO platform_node_install_tokens
-       (id, node_ref, token_hash, expires_at, consumed_at,
-        created_by, created_at)
-     VALUES (?, ?, ?, ?, NULL, ?, ?)`,
-  ).bind(newId("ninst"), nodeRef, await sha256Hex(token), expiresAt,
-    actorRef, at);
+  const tokenHash = await sha256Hex(token);
+  const statement = guard
+    ? db.prepare(
+      `INSERT INTO platform_node_install_tokens
+         (id, node_ref, token_hash, expires_at, consumed_at,
+          created_by, created_at)
+       SELECT ?, ?, ?, ?, NULL, ?, ? WHERE ${guard.sql}`,
+    ).bind(newId("ninst"), nodeRef, tokenHash, expiresAt,
+      actorRef, at, ...guard.binds)
+    : db.prepare(
+      `INSERT INTO platform_node_install_tokens
+         (id, node_ref, token_hash, expires_at, consumed_at,
+          created_by, created_at)
+       VALUES (?, ?, ?, ?, NULL, ?, ?)`,
+    ).bind(newId("ninst"), nodeRef, tokenHash, expiresAt,
+      actorRef, at);
   return { token, expiresAt, statement };
 }
 
@@ -550,7 +668,11 @@ export async function registerNode({ db, env, actorRef, body, now }) {
     ).bind(input.nodeRef, input.providerRef, input.regionRef,
       JSON.stringify(channelRefs), at, at, JSON.stringify({
         displayName: input.displayName,
-        autoIssuance: input.autoIssuance,
+        // Ready gate: registry autoIssuance flips true only when
+        // the node first reaches ready (recordNodeReceipt), never
+        // at registration while it is still pending.
+        autoIssuance: false,
+        pendingAutoIssuance: input.autoIssuance,
         source: "node-skeleton-register",
         credentialMode: "per-order",
         noRuntimeMaterialStored: true,
@@ -670,14 +792,20 @@ export async function reissueInstallToken({ db, actorRef, nodeRef, now }) {
   const row = await skeletonRow(db, nodeRef);
   if (!row) fail(404, "node_not_found");
   if (row.state === "retired") fail(409, "node_retired");
-  const install = await issueInstallTokenStatement(db, nodeRef, actorRef, at);
-  await db.batch([
-    install.statement,
-    auditStatement(db, {
-      nodeRef, actorRef, action: "node.install_token_issued",
-      detail: { expiresAt: install.expiresAt }, at,
-    }),
-  ]);
+  if (row.state === "disabled") fail(409, "node_disabled");
+  const claim = claimAudit(db, {
+    nodeRef, actorRef, action: "node.install_token_issued",
+    detail: {
+      expiresAt: new Date(Date.parse(at) + INSTALL_TOKEN_TTL_MS)
+        .toISOString(),
+    }, at,
+  });
+  const install = await issueInstallTokenStatement(
+    db, nodeRef, actorRef, at, claim.guard);
+  const results = await db.batch([claim.statement, install.statement]);
+  if ((results[0]?.meta?.changes ?? 0) !== 1) {
+    fail(409, "node_state_conflict");
+  }
   return {
     nodeRef,
     installToken: install.token,
@@ -687,47 +815,95 @@ export async function reissueInstallToken({ db, actorRef, nodeRef, now }) {
 
 // ---- enrollment / tokens / protector keys ----------------------------
 
-async function issueApiTokenStatements(db, nodeRef, actorRef, scopes, at) {
+async function issueApiTokenStatements(db, nodeRef, actorRef, scopes, at,
+  guard = null) {
   const token = `napi_${randomBase64Url(32)}`;
   const tokenId = newId("napi");
+  const tokenHash = await sha256Hex(token);
   return {
     token,
     tokenId,
-    statement: db.prepare(
-      `INSERT INTO platform_node_api_tokens
-         (id, node_ref, token_hash, scopes_json, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).bind(tokenId, nodeRef, await sha256Hex(token),
-      JSON.stringify(scopes), actorRef, at),
+    statement: guard
+      ? db.prepare(
+        `INSERT INTO platform_node_api_tokens
+           (id, node_ref, token_hash, scopes_json, created_by, created_at)
+         SELECT ?, ?, ?, ?, ?, ? WHERE ${guard.sql}`,
+      ).bind(tokenId, nodeRef, tokenHash, JSON.stringify(scopes),
+        actorRef, at, ...guard.binds)
+      : db.prepare(
+        `INSERT INTO platform_node_api_tokens
+           (id, node_ref, token_hash, scopes_json, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).bind(tokenId, nodeRef, tokenHash, JSON.stringify(scopes),
+        actorRef, at),
   };
 }
 
-async function issueProtectorKeyStatements(db, env, nodeRef, at) {
+// Issue a fresh protector key. The previous active key does NOT die
+// instantly: it moves to status='overlap' for
+// PROTECTOR_ROTATION_GRACE_MS, during which material sync declaring
+// the old key id still re-encrypts to the old key, so the agent env
+// swap (Admin rotate -> update node env -> restart sync) has a real
+// overlap window instead of a fail-closed gap. After the window the
+// old key id is refused (nodeProtectorForSync). `guard` (EXISTS
+// subquery + binds) makes every statement conditional for the
+// enroll claim pattern below.
+function issueProtectorKeyStatements(db, env, nodeRef, at, guard = null) {
   const protector = requireProtector(env);
   const key = randomHex(32);
   const keyId = newId("nprot");
+  const overlapExpiresAt = new Date(
+    Date.parse(at) + PROTECTOR_ROTATION_GRACE_MS).toISOString();
+  const guardSql = guard ? ` AND ${guard.sql}` : "";
+  const guardBinds = guard?.binds ?? [];
   return {
     key,
     keyId,
+    overlapExpiresAt,
     statements: [
       db.prepare(
         `UPDATE platform_node_protector_keys
-            SET status = 'retired', retired_at = ?
-          WHERE node_ref = ? AND status = 'active'`,
-      ).bind(at, nodeRef),
-      db.prepare(
-        `INSERT INTO platform_node_protector_keys
-           (id, node_ref, wrapped_key, status, created_at)
-         VALUES (?, ?, ?, 'active', ?)`,
-      ).bind(keyId, nodeRef, protector.protect(key), at),
+            SET status = 'overlap', expires_at = ?
+          WHERE node_ref = ? AND status = 'active'${guardSql}`,
+      ).bind(overlapExpiresAt, nodeRef, ...guardBinds),
+      guard
+        ? db.prepare(
+          `INSERT INTO platform_node_protector_keys
+             (id, node_ref, wrapped_key, status, created_at)
+           SELECT ?, ?, ?, 'active', ? WHERE ${guard.sql}`,
+        ).bind(keyId, nodeRef, protector.protect(key), at, ...guardBinds)
+        : db.prepare(
+          `INSERT INTO platform_node_protector_keys
+             (id, node_ref, wrapped_key, status, created_at)
+           VALUES (?, ?, ?, 'active', ?)`,
+        ).bind(keyId, nodeRef, protector.protect(key), at),
     ],
   };
 }
 
-// Redeem a one-time install token: consumes it atomically (a second
-// redeem, an expired token, or a retired node all fail closed) and
-// issues the node's API token + per-node protector key, plaintext
-// returned exactly once to the enrolling agent.
+// Redeem a one-time install token and issue the node's API token +
+// per-node protector key, plaintext returned exactly once.
+//
+// Verify-before-consume: every check that can fail (token shape /
+// expiry / already consumed, node disabled or retired, channels
+// present, master protector available, credential material
+// pre-generated and pre-wrapped) runs BEFORE the token is consumed,
+// so a refused enroll never burns the one-time token -- fix the
+// cause (enable the node, restore the secret) and the same token
+// still redeems. Consumption itself is a single atomic batch using
+// the audit row as the claim: the guarded audit insert lands only
+// while the token is unconsumed and the node enrollable, and every
+// other statement (consume, old-token overlap, new credentials,
+// skeleton update) is guarded on that unique audit id. A concurrent
+// second redeem therefore no-ops end to end and fails on the CAS
+// check; exactly one enroll can win.
+//
+// Re-enroll (Admin re-issued an install token for a live node): the
+// previous API tokens move into the standard rotation overlap
+// (expires_at = now + grace) instead of staying immortal or dying
+// instantly, and the previous protector key enters its overlap
+// window -- the running sync/metering units keep working until
+// their next run picks up the new env file.
 export async function enrollNode({ db, env, installToken, versions, now }) {
   if (typeof installToken !== "string"
       || !/^ninst_[A-Za-z0-9_-]{16,128}$/.test(installToken)) {
@@ -741,25 +917,58 @@ export async function enrollNode({ db, env, installToken, versions, now }) {
        JOIN platform_node_skeleton s ON s.node_ref = t.node_ref
       WHERE t.token_hash = ?`,
   ).bind(tokenHash).first();
-  if (!row || row.consumed_at || Date.parse(row.expires_at) <= Date.parse(at)
-      || row.state === "retired") {
+  if (!row || row.consumed_at
+      || Date.parse(row.expires_at) <= Date.parse(at)) {
     fail(401, "node_install_token_invalid");
   }
-  const consumed = await db.batch([
+  if (row.state === "retired") fail(409, "node_retired");
+  if (row.state === "disabled") fail(409, "node_disabled");
+  const channels = await channelRows(db, row.node_ref);
+  if (channels.length === 0) fail(409, "node_has_no_channels");
+  // Pre-generate + pre-wrap everything before consuming (throws
+  // here leave the install token untouched).
+  requireProtector(env);
+  const claimAuditId = newId("naudit");
+  const guard = {
+    sql: "EXISTS(SELECT 1 FROM platform_node_audit_log WHERE id = ?)",
+    binds: [claimAuditId],
+  };
+  const api = await issueApiTokenStatements(
+    db, row.node_ref, "node:enroll", [...NODE_TOKEN_SCOPES], at, guard);
+  const protectorKey = issueProtectorKeyStatements(
+    db, env, row.node_ref, at, guard);
+  const versionSets = versionColumnSets(versions);
+  const overlapExpiresAt = new Date(
+    Date.parse(at) + TOKEN_ROTATION_GRACE_MS).toISOString();
+  const results = await db.batch([
+    guardedAuditStatement(db, {
+      id: claimAuditId,
+      nodeRef: row.node_ref, actorRef: "node:enroll",
+      action: "node.enrolled",
+      detail: {
+        installTokenId: row.id, tokenId: api.tokenId,
+        protectorKeyId: protectorKey.keyId,
+        previousTokensExpireAt: overlapExpiresAt,
+      },
+      at,
+      guardSql: `EXISTS(SELECT 1 FROM platform_node_install_tokens t
+        JOIN platform_node_skeleton s ON s.node_ref = t.node_ref
+        WHERE t.id = ? AND t.consumed_at IS NULL AND t.expires_at > ?
+          AND s.state NOT IN ('disabled', 'retired'))`,
+      guardBinds: [row.id, at],
+    }),
     db.prepare(
       `UPDATE platform_node_install_tokens SET consumed_at = ?
-        WHERE id = ? AND consumed_at IS NULL AND expires_at > ?`,
-    ).bind(at, row.id, at),
-  ]);
-  if ((consumed[0]?.meta?.changes ?? 0) !== 1) {
-    fail(401, "node_install_token_invalid");
-  }
-  const api = await issueApiTokenStatements(
-    db, row.node_ref, "node:enroll", [...NODE_TOKEN_SCOPES], at);
-  const protectorKey = await issueProtectorKeyStatements(
-    db, env, row.node_ref, at);
-  const versionSets = versionColumnSets(versions);
-  await db.batch([
+        WHERE id = ? AND consumed_at IS NULL AND expires_at > ?
+          AND ${guard.sql}`,
+    ).bind(at, row.id, at, ...guard.binds),
+    // Re-enroll overlap for the previous API tokens.
+    db.prepare(
+      `UPDATE platform_node_api_tokens SET expires_at = ?
+        WHERE node_ref = ? AND revoked_at IS NULL
+          AND (expires_at IS NULL OR expires_at > ?) AND ${guard.sql}`,
+    ).bind(overlapExpiresAt, row.node_ref, overlapExpiresAt,
+      ...guard.binds),
     api.statement,
     ...protectorKey.statements,
     db.prepare(
@@ -768,16 +977,20 @@ export async function enrollNode({ db, env, installToken, versions, now }) {
                            ELSE state END,
               enrolled_at = COALESCE(enrolled_at, ?),
               heartbeat_at = ?${versionSets.sql}, updated_at = ?
-        WHERE node_ref = ?`,
-    ).bind(at, at, ...versionSets.binds, at, row.node_ref),
-    auditStatement(db, {
-      nodeRef: row.node_ref, actorRef: "node:enroll",
-      action: "node.enrolled",
-      detail: { tokenId: api.tokenId, protectorKeyId: protectorKey.keyId },
-      at,
-    }),
+        WHERE node_ref = ? AND state NOT IN ('disabled', 'retired')
+          AND ${guard.sql}`,
+    ).bind(at, at, ...versionSets.binds, at, row.node_ref,
+      ...guard.binds),
   ]);
-  const channels = await channelRows(db, row.node_ref);
+  if ((results[1]?.meta?.changes ?? 0) !== 1) {
+    // Lost a concurrent redeem, or the node was disabled/retired
+    // between the pre-check and the batch. Token state decides the
+    // error; nothing was issued either way.
+    const current = await skeletonRow(db, row.node_ref);
+    if (current?.state === "disabled") fail(409, "node_disabled");
+    if (current?.state === "retired") fail(409, "node_retired");
+    fail(401, "node_install_token_invalid");
+  }
   return {
     nodeRef: row.node_ref,
     apiToken: api.token,
@@ -785,7 +998,16 @@ export async function enrollNode({ db, env, installToken, versions, now }) {
     scopes: [...NODE_TOKEN_SCOPES],
     protectorKey: protectorKey.key,
     protectorKeyId: protectorKey.keyId,
+    previousTokensExpireAt: overlapExpiresAt,
     channels: channels.map((channel) => channel.channel_ref),
+    // Protocol detail so the agent can order the positional
+    // hy2,tuic,vless channel lists sync/metering expect (priority
+    // order is render order, not protocol order).
+    channelDetails: channels.map((channel) => ({
+      channelRef: channel.channel_ref,
+      protocol: channel.protocol,
+      priority: channel.priority,
+    })),
   };
 }
 
@@ -885,20 +1107,28 @@ export async function rotateApiToken({ db, actorRef, nodeRef, body, now }) {
     ? TOKEN_ROTATION_GRACE_MS : body.graceMs;
   if (!Number.isSafeInteger(graceMs) || graceMs < 0
       || graceMs > 7 * 24 * 3600_000) fail(400, "invalid_node");
-  const api = await issueApiTokenStatements(db, nodeRef, actorRef, scopes, at);
   const overlapExpiresAt = new Date(Date.parse(at) + graceMs).toISOString();
-  await db.batch([
+  const claim = claimAudit(db, {
+    nodeRef, actorRef, action: "node.token_rotated",
+    detail: { scopes, overlapExpiresAt }, at,
+    forbidStates: ["retired"],
+  });
+  const api = await issueApiTokenStatements(
+    db, nodeRef, actorRef, scopes, at, claim.guard);
+  const results = await db.batch([
+    claim.statement,
     db.prepare(
       `UPDATE platform_node_api_tokens SET expires_at = ?
         WHERE node_ref = ? AND revoked_at IS NULL
-          AND (expires_at IS NULL OR expires_at > ?)`,
-    ).bind(overlapExpiresAt, nodeRef, overlapExpiresAt),
+          AND (expires_at IS NULL OR expires_at > ?)
+          AND ${claim.guard.sql}`,
+    ).bind(overlapExpiresAt, nodeRef, overlapExpiresAt,
+      ...claim.guard.binds),
     api.statement,
-    auditStatement(db, {
-      nodeRef, actorRef, action: "node.token_rotated",
-      detail: { tokenId: api.tokenId, scopes, overlapExpiresAt }, at,
-    }),
   ]);
+  if ((results[0]?.meta?.changes ?? 0) !== 1) {
+    fail(409, "node_state_conflict");
+  }
   return {
     nodeRef, apiToken: api.token, apiTokenId: api.tokenId, scopes,
     previousTokensExpireAt: overlapExpiresAt,
@@ -909,45 +1139,62 @@ export async function revokeApiToken({ db, actorRef, nodeRef, tokenId, now }) {
   requireRef(nodeRef);
   requireRef(tokenId, "invalid_node_token");
   const at = iso(now);
+  // Guarded audit first (pre-state: token live), CAS revoke last:
+  // a concurrent revoke makes this batch a no-op -- no duplicate
+  // false audit row for a revocation that did not happen here.
   const results = await db.batch([
+    guardedAuditStatement(db, {
+      nodeRef, actorRef, action: "node.token_revoked",
+      detail: { tokenId }, at,
+      guardSql: `EXISTS(SELECT 1 FROM platform_node_api_tokens
+        WHERE id = ? AND node_ref = ? AND revoked_at IS NULL)`,
+      guardBinds: [tokenId, nodeRef],
+    }),
     db.prepare(
       `UPDATE platform_node_api_tokens SET revoked_at = ?
         WHERE id = ? AND node_ref = ? AND revoked_at IS NULL`,
     ).bind(at, tokenId, nodeRef),
-    auditStatement(db, {
-      nodeRef, actorRef, action: "node.token_revoked",
-      detail: { tokenId }, at,
-    }),
   ]);
-  if ((results[0]?.meta?.changes ?? 0) !== 1) {
+  if ((results[1]?.meta?.changes ?? 0) !== 1) {
     fail(404, "node_token_not_found");
   }
   return { nodeRef, tokenId, revoked: true };
 }
 
 // Rotate the per-node protector key. Plaintext returned once to
-// Admin for the agent env swap; sync re-encryption always uses the
-// newest active key, so the agent must declare the new key id (see
-// node-agent config/receipt flow) -- until it does, material sync
-// with the old key id fails closed instead of silently mixing keys.
+// Admin for the agent env swap. The previous key enters the overlap
+// window (status='overlap', PROTECTOR_ROTATION_GRACE_MS): material
+// sync declaring the old key id keeps working until the window
+// closes, so rotation no longer needs a perfectly timed env swap;
+// after the window a stale key id fails closed. The node config
+// pull exposes the active key id so the agent can see a rotation is
+// pending before the window closes.
 export async function rotateProtectorKey({ db, env, actorRef, nodeRef, now }) {
   requireRef(nodeRef);
   const at = iso(now);
   const row = await skeletonRow(db, nodeRef);
   if (!row) fail(404, "node_not_found");
   if (row.state === "retired") fail(409, "node_retired");
-  const protectorKey = await issueProtectorKeyStatements(db, env, nodeRef, at);
-  await db.batch([
-    ...protectorKey.statements,
-    auditStatement(db, {
-      nodeRef, actorRef, action: "node.protector_rotated",
-      detail: { protectorKeyId: protectorKey.keyId }, at,
-    }),
+  const claim = claimAudit(db, {
+    nodeRef, actorRef, action: "node.protector_rotated",
+    detail: {
+      previousKeyOverlapExpiresAt: new Date(
+        Date.parse(at) + PROTECTOR_ROTATION_GRACE_MS).toISOString(),
+    }, at, forbidStates: ["retired"],
+  });
+  const protectorKey = issueProtectorKeyStatements(
+    db, env, nodeRef, at, claim.guard);
+  const results = await db.batch([
+    claim.statement, ...protectorKey.statements,
   ]);
+  if ((results[0]?.meta?.changes ?? 0) !== 1) {
+    fail(409, "node_state_conflict");
+  }
   return {
     nodeRef,
     protectorKey: protectorKey.key,
     protectorKeyId: protectorKey.keyId,
+    previousKeyOverlapExpiresAt: protectorKey.overlapExpiresAt,
   };
 }
 
@@ -980,14 +1227,116 @@ export async function activeNodeProtector(db, env, nodeRef) {
   }
 }
 
+// Protector for a material sync declaring `declaredKeyId`: the
+// active key, or the previous key while its rotation overlap window
+// is still open. Anything else (unknown id, retired key, expired
+// overlap) returns null and the sync fails closed.
+export async function nodeProtectorForSync(db, env, nodeRef, declaredKeyId, now) {
+  const master = protectorFromEnv(env);
+  if (!master || typeof declaredKeyId !== "string" || !declaredKeyId) {
+    return null;
+  }
+  const at = iso(now);
+  let row;
+  try {
+    row = await db.prepare(
+      `SELECT id, wrapped_key, status, expires_at
+         FROM platform_node_protector_keys
+        WHERE node_ref = ? AND id = ?
+          AND (status = 'active'
+               OR (status = 'overlap' AND expires_at > ?))`,
+    ).bind(nodeRef, declaredKeyId, at).first();
+  } catch {
+    return null;
+  }
+  if (!row) return null;
+  const key = master.unprotect(row.wrapped_key);
+  if (!key) return null;
+  try {
+    return {
+      keyId: row.id,
+      status: row.status,
+      overlapExpiresAt: row.status === "overlap" ? row.expires_at : null,
+      protector: createPortalTotpSecretProtector({ key }),
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Active protector key id (+ overlap deadline of the previous key)
+// for the node config pull: lets the agent/Admin see a pending
+// rotation without exposing key material.
+export async function nodeProtectorKeyStatus(db, nodeRef, now) {
+  const at = iso(now);
+  try {
+    const { results } = await db.prepare(
+      `SELECT id, status, expires_at FROM platform_node_protector_keys
+        WHERE node_ref = ?
+          AND (status = 'active'
+               OR (status = 'overlap' AND expires_at > ?))
+        ORDER BY created_at DESC, id DESC`,
+    ).bind(nodeRef, at).all();
+    const rows = results ?? [];
+    const active = rows.find((row) => row.status === "active");
+    const overlap = rows.find((row) => row.status === "overlap");
+    return {
+      activeProtectorKeyId: active?.id ?? null,
+      previousProtectorKeyId: overlap?.id ?? null,
+      previousProtectorOverlapExpiresAt: overlap?.expires_at ?? null,
+    };
+  } catch {
+    return {
+      activeProtectorKeyId: null,
+      previousProtectorKeyId: null,
+      previousProtectorOverlapExpiresAt: null,
+    };
+  }
+}
+
 // ---- state machine ----------------------------------------------------
 
+// Latest backfill job gate for ready promotion: the newest job must
+// be done, or there is no job at all (adopted legacy nodes create
+// none -- their carriers already hold material). A pending/running/
+// failed latest job blocks promotion even when receipts are
+// complete, so a node never renders before its stock carriers have
+// material for its channels.
+const BACKFILL_GATE_SQL = `NOT EXISTS(
+  SELECT 1 FROM platform_node_backfill_jobs
+   WHERE node_ref = ?
+     AND id = (SELECT id FROM platform_node_backfill_jobs
+                WHERE node_ref = ?
+                ORDER BY created_at DESC, id DESC LIMIT 1)
+     AND state <> 'done')`;
+
+async function latestBackfillJob(db, nodeRef) {
+  return await db.prepare(
+    `SELECT id, state, total, done, failed
+       FROM platform_node_backfill_jobs
+      WHERE node_ref = ? ORDER BY created_at DESC, id DESC LIMIT 1`,
+  ).bind(nodeRef).first() ?? null;
+}
+
 // Admin enable/disable/retire. Disable = stop distribution:
-// skeleton disabled + registry disabled (no rendering, no new
-// issuance; existing connections and material untouched). Retire is
-// terminal, revokes every token, and is refused while alias_until
-// is in the future (BWH vless alias row protection). Enable returns
-// to syncing; fresh receipts promote it back to ready.
+// skeleton disabled + registry disabled + registry autoIssuance
+// cleared (no rendering -- mergeOwnedServers removes the channels
+// unconditionally, secret entry included, even for an adopted node
+// that never reached ready; no new issuance; existing connections
+// and material untouched). Retire is terminal and revokes every
+// token. Enable returns to syncing; fresh receipts (plus the
+// backfill gate) promote it back to ready and only then does
+// registry autoIssuance return.
+//
+// Alias semantics (BWH vless alias row, old gift cards claimable
+// until 2027-03-17): while alias_until is in the future BOTH retire
+// and disable are refused (409 node_alias_protected). Disable is a
+// distribution stop, and stopping distribution of the alias channel
+// before the claim window closes would break those gift cards
+// exactly like retiring it; there is no "soft disable" that keeps
+// rendering, because a disabled node must not render. After
+// alias_until passes, disable/retire proceed normally and the
+// channel leaves rendering unconditionally.
 export async function transitionNodeState({
   db, actorRef, nodeRef, action, now,
 }) {
@@ -1000,45 +1349,64 @@ export async function transitionNodeState({
   if (!transition.from.includes(row.state)) {
     fail(409, "node_state_conflict");
   }
-  if (action === "retire" && row.alias_until
+  if ((action === "retire" || action === "disable") && row.alias_until
       && Date.parse(row.alias_until) > Date.parse(at)) {
     fail(409, "node_alias_protected");
   }
+  // Guarded side effects first (pre-state guard), CAS update last:
+  // a concurrent transition wins and this batch no-ops instead of
+  // flipping the registry / writing a false audit for a transition
+  // that never happened.
+  const guard = {
+    sql: `EXISTS(SELECT 1 FROM platform_node_skeleton
+            WHERE node_ref = ? AND state = ?)`,
+    binds: [nodeRef, row.state],
+  };
   const statements = [
-    db.prepare(
-      `UPDATE platform_node_skeleton
-          SET state = ?, degraded_since = NULL, updated_at = ?
-        WHERE node_ref = ? AND state = ?`,
-    ).bind(transition.to, at, nodeRef, row.state),
+    guardedAuditStatement(db, {
+      nodeRef, actorRef,
+      action: { enable: "node.enabled", disable: "node.disabled",
+        retire: "node.retired" }[action],
+      detail: { from: row.state, to: transition.to }, at,
+      guardSql: guard.sql, guardBinds: guard.binds,
+    }),
     db.prepare(
       `UPDATE platform_edge_registered_nodes
-          SET status = ?, updated_at = ? WHERE node_ref = ?`,
-    ).bind(registryStatusForState(transition.to), at, nodeRef),
+          SET status = ?, updated_at = ?
+        WHERE node_ref = ? AND ${guard.sql}`,
+    ).bind(registryStatusForState(transition.to), at, nodeRef,
+      ...guard.binds),
   ];
+  if (action === "disable" || action === "retire"
+      || action === "enable") {
+    // autoIssuance follows readiness: any Admin transition away
+    // from (or not yet back to) ready clears the registry flag.
+    statements.push(registryAutoIssuanceStatement(
+      db, nodeRef, false, at, guard));
+  }
   if (action === "retire") {
     statements.push(db.prepare(
       `UPDATE platform_node_api_tokens SET revoked_at = ?
-        WHERE node_ref = ? AND revoked_at IS NULL`,
-    ).bind(at, nodeRef));
+        WHERE node_ref = ? AND revoked_at IS NULL AND ${guard.sql}`,
+    ).bind(at, nodeRef, ...guard.binds));
     statements.push(db.prepare(
       `UPDATE platform_node_install_tokens SET consumed_at = ?
-        WHERE node_ref = ? AND consumed_at IS NULL`,
-    ).bind(at, nodeRef));
+        WHERE node_ref = ? AND consumed_at IS NULL AND ${guard.sql}`,
+    ).bind(at, nodeRef, ...guard.binds));
     statements.push(db.prepare(
       `UPDATE platform_ops_alerts
           SET state = 'resolved', resolved_at = ?
         WHERE node_ref = ? AND kind = 'node_degraded'
-          AND state = 'firing'`,
-    ).bind(at, nodeRef));
+          AND state = 'firing' AND ${guard.sql}`,
+    ).bind(at, nodeRef, ...guard.binds));
   }
-  statements.push(auditStatement(db, {
-    nodeRef, actorRef,
-    action: { enable: "node.enabled", disable: "node.disabled",
-      retire: "node.retired" }[action],
-    detail: { from: row.state, to: transition.to }, at,
-  }));
+  statements.push(db.prepare(
+    `UPDATE platform_node_skeleton
+        SET state = ?, degraded_since = NULL, updated_at = ?
+      WHERE node_ref = ? AND state = ?`,
+  ).bind(transition.to, at, nodeRef, row.state));
   const results = await db.batch(statements);
-  if ((results[0]?.meta?.changes ?? 0) !== 1) {
+  if ((results.at(-1)?.meta?.changes ?? 0) !== 1) {
     fail(409, "node_state_conflict");
   }
   return { nodeRef, state: transition.to, previousState: row.state };
@@ -1046,11 +1414,20 @@ export async function transitionNodeState({
 
 // Record an agent receipt and recompute readiness. Kinds:
 // listener/sync/metering feed the readiness gate, heartbeat is
-// liveness, version carries component versions. A complete fresh
-// set promotes syncing/degraded -> ready (first ready flips
-// render_authoritative) and resolves any firing degraded alert.
-// Disabled/retired nodes record nothing (fail closed: a stopped
-// node must not heartbeat itself back into rendering).
+// liveness, version carries component versions. Promotion to ready
+// requires BOTH a complete fresh receipt set AND the backfill gate
+// (latest job done, or no job -- adopted legacy). First ready flips
+// render_authoritative and registry autoIssuance, and resolves any
+// firing degraded alert.
+//
+// Race shape: the receipt insert and the skeleton update are
+// conditional on the node still accepting receipts at batch time
+// (state not disabled/retired), and the promote side effects
+// (alert resolve, autoIssuance, audit) are guarded on the exact
+// pre-state + backfill gate and ordered before the CAS update. A
+// node disabled concurrently therefore records nothing and can
+// never heartbeat itself back into rendering; a concurrent promote
+// makes this batch's side effects no-op instead of double-auditing.
 export async function recordNodeReceipt({
   db, nodeRef, kind, ok, detail, versions, now,
 }) {
@@ -1084,89 +1461,154 @@ export async function recordNodeReceipt({
   if (ok && column) projected[column] = at;
   if (ok) projected.heartbeat_at = at;
   const complete = receiptsComplete(projected, nowMs);
-  const promote = complete
+  const job = await latestBackfillJob(db, nodeRef);
+  const backfillGateOpen = !job || job.state === "done";
+  const promote = complete && backfillGateOpen
     && (row.state === "syncing" || row.state === "degraded"
       || row.state === "pending");
   const versionSets = versionColumnSets(versions);
-  const statements = [
-    db.prepare(
-      `INSERT INTO platform_node_receipts
-         (id, node_ref, kind, ok, detail_json, reported_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(newId("nrcpt"), nodeRef, kind, ok ? 1 : 0,
-      JSON.stringify(safeDetail), at, at),
-    db.prepare(
-      `UPDATE platform_node_skeleton
-          SET heartbeat_at = CASE WHEN ? = 1 THEN ? ELSE heartbeat_at END
-              ${ok && column ? `, ${column} = ?` : ""}
-              ${promote
-                ? `, state = 'ready', render_authoritative = 1,
-                    degraded_since = NULL` : ""}
-              ${versionSets.sql}, updated_at = ?
-        WHERE node_ref = ?`,
-    ).bind(ok ? 1 : 0, at,
-      ...(ok && column ? [at] : []), ...versionSets.binds, at, nodeRef),
-  ];
+  const accepting = `EXISTS(SELECT 1 FROM platform_node_skeleton
+    WHERE node_ref = ? AND state NOT IN ('disabled', 'retired'))`;
+  const statements = [];
   if (promote) {
+    const guard = {
+      sql: `EXISTS(SELECT 1 FROM platform_node_skeleton
+              WHERE node_ref = ? AND state = ?)
+            AND ${BACKFILL_GATE_SQL}`,
+      binds: [nodeRef, row.state, nodeRef, nodeRef],
+    };
+    statements.push(guardedAuditStatement(db, {
+      nodeRef, actorRef: "system", action: "node.ready",
+      detail: { from: row.state }, at,
+      guardSql: guard.sql, guardBinds: guard.binds,
+    }));
     statements.push(db.prepare(
       `UPDATE platform_ops_alerts
           SET state = 'resolved', resolved_at = ?
         WHERE node_ref = ? AND kind = 'node_degraded'
-          AND state = 'firing'`,
-    ).bind(at, nodeRef));
-    statements.push(auditStatement(db, {
-      nodeRef, actorRef: "system", action: "node.ready",
-      detail: { from: row.state }, at,
-    }));
+          AND state = 'firing' AND ${guard.sql}`,
+    ).bind(at, nodeRef, ...guard.binds));
+    if (row.auto_issuance === 1) {
+      statements.push(registryAutoIssuanceStatement(
+        db, nodeRef, true, at, guard));
+    }
   }
-  await db.batch(statements);
+  statements.push(db.prepare(
+    `INSERT INTO platform_node_receipts
+       (id, node_ref, kind, ok, detail_json, reported_at, created_at)
+     SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${accepting}`,
+  ).bind(newId("nrcpt"), nodeRef, kind, ok ? 1 : 0,
+    JSON.stringify(safeDetail), at, at, nodeRef));
+  statements.push(db.prepare(
+    `UPDATE platform_node_skeleton
+        SET heartbeat_at = CASE WHEN ? = 1 THEN ? ELSE heartbeat_at END
+            ${ok && column ? `, ${column} = ?` : ""}
+            ${promote
+              ? `, state = CASE WHEN state = ? THEN 'ready' ELSE state END,
+                  render_authoritative = CASE WHEN state = ?
+                    THEN 1 ELSE render_authoritative END,
+                  degraded_since = CASE WHEN state = ?
+                    THEN NULL ELSE degraded_since END` : ""}
+            ${versionSets.sql}, updated_at = ?
+      WHERE node_ref = ? AND state NOT IN ('disabled', 'retired')`,
+  ).bind(ok ? 1 : 0, at,
+    ...(ok && column ? [at] : []),
+    ...(promote ? [row.state, row.state, row.state] : []),
+    ...versionSets.binds, at, nodeRef));
+  const results = await db.batch(statements);
+  if ((results.at(-1)?.meta?.changes ?? 0) !== 1) {
+    fail(409, "node_not_accepting_receipts");
+  }
+  const current = await skeletonRow(db, nodeRef);
   return {
     nodeRef,
-    state: promote ? "ready" : row.state,
+    state: current?.state ?? row.state,
     receiptsComplete: complete,
+    backfillGateOpen,
+    backfill: job ? { jobId: job.id, state: job.state } : null,
   };
 }
 
 // Degraded evaluator (scheduled tick + Admin health read path):
 // ready nodes whose heartbeat is stale > 15 min flip to degraded
-// (rendering drops them via mergeOwnedServers), an audit row and an
-// ops-outbox alert (kind node_degraded, deduped by alert_key) are
-// written. Delivery follows the existing ops-alert channel config;
-// default is outbox-only, nothing sent.
+// (rendering drops them via mergeOwnedServers), registry
+// autoIssuance clears, an audit row and an ops-outbox alert (kind
+// node_degraded, deduped by alert_key) are written. Delivery
+// follows the existing ops-alert channel config; default is
+// outbox-only, nothing sent -- the render flip runbook requires a
+// delivery proof before NODE_RENDER_FROM_D1_ENABLED is flipped.
+//
+// Race shape: alert/audit/autoIssuance side effects are guarded on
+// (state='ready' AND heartbeat still stale) at batch time and the
+// CAS update re-checks both, so a heartbeat landing between the
+// scan and the batch keeps the node ready with zero side effects.
+// Receipt rows older than RECEIPT_RETENTION_MS are pruned on the
+// same tick (the skeleton row caches the latest timestamps, so
+// pruning never affects readiness).
 export async function evaluateDegradedNodes({ db, now }) {
   const at = iso(now);
   const nowMs = Date.parse(at);
+  const staleBefore = new Date(nowMs - HEARTBEAT_STALE_MS).toISOString();
   const { results } = await db.prepare(
     "SELECT * FROM platform_node_skeleton WHERE state = 'ready'",
   ).all();
   const degraded = (results ?? [])
     .filter((row) => heartbeatStale(row, nowMs));
+  const flipped = [];
   for (const row of degraded) {
-    await db.batch([
-      db.prepare(
-        `UPDATE platform_node_skeleton
-            SET state = 'degraded', degraded_since = ?, updated_at = ?
-          WHERE node_ref = ? AND state = 'ready'`,
-      ).bind(at, at, row.node_ref),
+    const stalePredicate = `(COALESCE(heartbeat_at, metering_receipt_at)
+        IS NULL
+      OR COALESCE(heartbeat_at, metering_receipt_at) < ?)`;
+    const results2 = await db.batch([
       db.prepare(
         `INSERT INTO platform_ops_alerts
            (id, alert_key, kind, node_ref, state, first_fired_at,
             delivery_state, payload_json)
-         VALUES (?, ?, 'node_degraded', ?, 'firing', ?, 'disabled', ?)
+         SELECT ?, ?, 'node_degraded', ?, 'firing', ?, 'disabled', ?
+          WHERE EXISTS(SELECT 1 FROM platform_node_skeleton
+                        WHERE node_ref = ? AND state = 'ready'
+                          AND ${stalePredicate})
          ON CONFLICT(alert_key) WHERE state = 'firing' DO NOTHING`,
       ).bind(newId("alert"), `node_degraded:${row.node_ref}`,
         row.node_ref, at, JSON.stringify({
           heartbeatAt: row.heartbeat_at ?? null,
           staleThresholdMinutes: HEARTBEAT_STALE_MS / 60000,
-        })),
-      auditStatement(db, {
+        }), row.node_ref, staleBefore),
+      guardedAuditStatement(db, {
         nodeRef: row.node_ref, actorRef: "system",
         action: "node.degraded",
         detail: { heartbeatAt: row.heartbeat_at ?? null }, at,
+        guardSql: `EXISTS(SELECT 1 FROM platform_node_skeleton
+                    WHERE node_ref = ? AND state = 'ready'
+                      AND ${stalePredicate})`,
+        guardBinds: [row.node_ref, staleBefore],
       }),
+      ...(row.auto_issuance === 1
+        ? [registryAutoIssuanceStatement(db, row.node_ref, false, at, {
+          sql: `EXISTS(SELECT 1 FROM platform_node_skeleton
+                  WHERE node_ref = ? AND state = 'ready'
+                    AND ${stalePredicate})`,
+          binds: [row.node_ref, staleBefore],
+        })]
+        : []),
+      db.prepare(
+        `UPDATE platform_node_skeleton
+            SET state = 'degraded', degraded_since = ?, updated_at = ?
+          WHERE node_ref = ? AND state = 'ready'
+            AND ${stalePredicate}`,
+      ).bind(at, at, row.node_ref, staleBefore),
     ]);
+    if ((results2.at(-1)?.meta?.changes ?? 0) === 1) {
+      flipped.push(row.node_ref);
+    }
   }
-  return { degraded: degraded.map((row) => row.node_ref) };
+  const pruneBefore = new Date(nowMs - RECEIPT_RETENTION_MS).toISOString();
+  await db.batch([
+    db.prepare(
+      "DELETE FROM platform_node_receipts WHERE reported_at < ?",
+    ).bind(pruneBefore),
+  ]);
+  return { degraded: flipped };
 }
 
 // ---- stock-carrier backfill -------------------------------------------
@@ -1199,20 +1641,27 @@ export async function createBackfillJob({ db, actorRef, nodeRef, now }) {
   const row = await skeletonRow(db, nodeRef);
   if (!row) fail(404, "node_not_found");
   if (row.state === "retired") fail(409, "node_retired");
+  if (row.state === "disabled") fail(409, "node_disabled");
   const jobId = newId("nbackfill");
   const total = await countCarriers(db, at);
-  await db.batch([
+  const claim = claimAudit(db, {
+    nodeRef, actorRef, action: "node.backfill_created",
+    detail: { jobId, total }, at,
+  });
+  const results = await db.batch([
+    claim.statement,
     db.prepare(
       `INSERT INTO platform_node_backfill_jobs
          (id, node_ref, state, total, done, failed, created_by,
           created_at, updated_at)
-       VALUES (?, ?, 'pending', ?, 0, 0, ?, ?, ?)`,
-    ).bind(jobId, nodeRef, total, actorRef, at, at),
-    auditStatement(db, {
-      nodeRef, actorRef, action: "node.backfill_created",
-      detail: { jobId, total }, at,
-    }),
+       SELECT ?, ?, 'pending', ?, 0, 0, ?, ?, ?
+        WHERE ${claim.guard.sql}`,
+    ).bind(jobId, nodeRef, total, actorRef, at, at,
+      ...claim.guard.binds),
   ]);
+  if ((results[0]?.meta?.changes ?? 0) !== 1) {
+    fail(409, "node_state_conflict");
+  }
   return { jobId, nodeRef, state: "pending", total, done: 0, failed: 0 };
 }
 
@@ -1235,6 +1684,25 @@ function randomMaterial() {
 // instead of re-minted, insert-or-ignore everywhere. Progress is
 // persisted per chunk (done = carriers processed), so x/y is
 // queryable mid-run and a crashed chunk simply re-runs.
+//
+// Concurrency + state gates:
+// - disabled/retired nodes mint nothing: the claim, every mint
+//   statement and the cursor advance all re-check skeleton state
+//   at batch time, so disabling mid-chunk stops the chunk.
+// - one runner at a time: a chunk first claims the job
+//   (run_claim_id + lease, CAS on the cursor it read). A second
+//   runner -- agent timer racing Admin, or two agent runs -- gets
+//   409 node_backfill_in_progress instead of double-counting done
+//   or regressing the cursor. A crashed runner's claim expires
+//   after BACKFILL_CLAIM_LEASE_MS and the chunk re-runs from the
+//   same cursor (minting is idempotent).
+// - failed counting: after the mint batch, the chunk verifies how
+//   many (carrier, channel) pairs actually hold material; the
+//   shortfall (entitlement/request deleted mid-chunk, material
+//   insert refused) accumulates into job.failed. A job that
+//   finishes with failed > 0 lands in state 'failed' (not 'done'),
+//   which also keeps the ready-promotion backfill gate closed
+//   until a fresh job converges clean.
 export async function runBackfillChunk({
   db, env, nodeRef, jobId, limit = 50, now,
 }) {
@@ -1242,6 +1710,11 @@ export async function runBackfillChunk({
   const at = iso(now);
   const chunkLimit = Number.isSafeInteger(limit)
     ? Math.min(Math.max(limit, 1), 200) : 50;
+  const skeleton = await skeletonRow(db, nodeRef);
+  if (!skeleton) fail(404, "node_not_found");
+  if (skeleton.state === "disabled" || skeleton.state === "retired") {
+    fail(409, "node_not_accepting_backfill");
+  }
   const job = jobId
     ? await db.prepare(
       "SELECT * FROM platform_node_backfill_jobs WHERE id = ? AND node_ref = ?",
@@ -1252,14 +1725,74 @@ export async function runBackfillChunk({
         ORDER BY created_at ASC, id ASC LIMIT 1`,
     ).bind(nodeRef).first();
   if (!job) fail(404, "node_backfill_not_found");
-  if (job.state === "done") {
-    return { jobId: job.id, nodeRef, state: "done",
+  if (job.state === "done" || job.state === "failed") {
+    return { jobId: job.id, nodeRef, state: job.state,
       total: job.total, done: job.done, failed: job.failed };
   }
   const channels = (await channelRows(db, nodeRef))
     .map((channel) => channel.channel_ref);
   if (channels.length === 0) fail(409, "node_has_no_channels");
   const protector = requireProtector(env);
+  // Claim the chunk (cursor CAS + lease + state gate).
+  const claimId = newId("nclaim");
+  const claimExpiresAt = new Date(
+    Date.parse(at) + BACKFILL_CLAIM_LEASE_MS).toISOString();
+  const claimGuard = {
+    sql: `EXISTS(SELECT 1 FROM platform_node_backfill_jobs
+            WHERE id = ? AND run_claim_id = ?)
+          AND EXISTS(SELECT 1 FROM platform_node_skeleton
+            WHERE node_ref = ?
+              AND state NOT IN ('disabled', 'retired'))`,
+    binds: [job.id, claimId, nodeRef],
+  };
+  const claimed = await db.batch([
+    db.prepare(
+      `UPDATE platform_node_backfill_jobs
+          SET state = 'running', run_claim_id = ?,
+              claim_expires_at = ?, updated_at = ?
+        WHERE id = ? AND state IN ('pending', 'running')
+          AND cursor_request_id IS ?
+          AND (run_claim_id IS NULL OR claim_expires_at IS NULL
+               OR claim_expires_at <= ?)
+          AND EXISTS(SELECT 1 FROM platform_node_skeleton
+                      WHERE node_ref = ?
+                        AND state NOT IN ('disabled', 'retired'))`,
+    ).bind(claimId, claimExpiresAt, at, job.id,
+      job.cursor_request_id ?? null, at, nodeRef),
+  ]);
+  if ((claimed[0]?.meta?.changes ?? 0) !== 1) {
+    const current = await skeletonRow(db, nodeRef);
+    if (current?.state === "disabled" || current?.state === "retired") {
+      fail(409, "node_not_accepting_backfill");
+    }
+    fail(409, "node_backfill_in_progress");
+  }
+  const releaseClaim = async ({ state, done, failed, errorCode }) => {
+    const results = await db.batch([
+      ...(state === "running" ? [] : [guardedAuditStatement(db, {
+        nodeRef, actorRef: "system",
+        action: state === "done" ? "node.backfill_done"
+          : "node.backfill_failed",
+        detail: { jobId: job.id, total: job.total, done, failed },
+        at,
+        guardSql: `EXISTS(SELECT 1 FROM platform_node_backfill_jobs
+                    WHERE id = ? AND run_claim_id = ?)`,
+        guardBinds: [job.id, claimId],
+      })]),
+      db.prepare(
+        `UPDATE platform_node_backfill_jobs
+            SET state = ?, failed = ?, error_code = ?,
+                finished_at = ?, run_claim_id = NULL,
+                claim_expires_at = NULL, updated_at = ?
+          WHERE id = ? AND run_claim_id = ?`,
+      ).bind(state, failed, errorCode ?? null,
+        state === "running" ? null : at, at, job.id, claimId),
+    ]);
+    const updateIndex = state === "running" ? 0 : 1;
+    if ((results[updateIndex]?.meta?.changes ?? 0) !== 1) {
+      fail(409, "node_backfill_in_progress");
+    }
+  };
   const cursor = job.cursor_request_id ?? "";
   const { results: carriers } = await db.prepare(
     `SELECT p.id AS request_id, p.entitlement_ref AS entitlement_ref,
@@ -1274,18 +1807,12 @@ export async function runBackfillChunk({
   ).bind(at, at, cursor, chunkLimit).all();
   const batch = carriers ?? [];
   if (batch.length === 0) {
-    await db.batch([
-      db.prepare(
-        `UPDATE platform_node_backfill_jobs
-            SET state = 'done', finished_at = ?, updated_at = ?
-          WHERE id = ?`,
-      ).bind(at, at, job.id),
-      auditStatement(db, {
-        nodeRef, actorRef: "system", action: "node.backfill_done",
-        detail: { jobId: job.id, total: job.total, done: job.done }, at,
-      }),
-    ]);
-    return { jobId: job.id, nodeRef, state: "done",
+    const state = job.failed > 0 ? "failed" : "done";
+    await releaseClaim({
+      state, done: job.done, failed: job.failed,
+      errorCode: state === "failed" ? "backfill_incomplete" : null,
+    });
+    return { jobId: job.id, nodeRef, state,
       total: job.total, done: job.done, failed: job.failed };
   }
   const requestIds = batch.map((carrier) => carrier.request_id);
@@ -1350,9 +1877,10 @@ export async function runBackfillChunk({
               created_at, updated_at)
            SELECT ?, ?, ?, ?, ?
             WHERE EXISTS(SELECT 1 FROM platform_entitlements WHERE id = ?)
+              AND ${claimGuard.sql}
            ON CONFLICT(credential_ref) DO NOTHING`,
         ).bind(ref, digest, protector.protect(JSON.stringify(material)),
-          at, at, carrier.entitlement_ref));
+          at, at, carrier.entitlement_ref, ...claimGuard.binds));
       }
       if (prior) {
         statements.push(db.prepare(
@@ -1361,8 +1889,10 @@ export async function runBackfillChunk({
             WHERE request_id = ? AND edge_channel_ref = ?
               AND EXISTS(SELECT 1 FROM subscription_credential_materials
                           WHERE credential_ref = ?
-                            AND material_digest = ?)`,
-        ).bind(ref, digest, carrier.request_id, channel, ref, digest));
+                            AND material_digest = ?)
+              AND ${claimGuard.sql}`,
+        ).bind(ref, digest, carrier.request_id, channel, ref, digest,
+          ...claimGuard.binds));
       } else {
         statements.push(db.prepare(
           `INSERT INTO platform_portal_edge_credentials
@@ -1376,34 +1906,71 @@ export async function runBackfillChunk({
                             AND material_digest = ?)
               AND NOT EXISTS(SELECT 1 FROM platform_portal_edge_credentials
                               WHERE request_id = ?
-                                AND edge_channel_ref = ?)`,
+                                AND edge_channel_ref = ?)
+              AND ${claimGuard.sql}`,
         ).bind(carrier.request_id, channel, ref, digest,
           (carrier.max_ordinal ?? -1) + 1 + index,
-          carrier.request_id, ref, digest, carrier.request_id, channel));
+          carrier.request_id, ref, digest, carrier.request_id, channel,
+          ...claimGuard.binds));
       }
     });
   }
   const done = job.done + batch.length;
   const lastRequestId = batch[batch.length - 1].request_id;
   const finished = batch.length < chunkLimit;
+  // Cursor advance is the chunk CAS: same claim, same cursor we
+  // claimed from, node still accepting. Claim stays held through
+  // the failed-count verification below.
   statements.push(db.prepare(
     `UPDATE platform_node_backfill_jobs
-        SET state = ?, done = ?, cursor_request_id = ?,
-            finished_at = ?, updated_at = ?
-      WHERE id = ?`,
-  ).bind(finished ? "done" : "running", done, lastRequestId,
-    finished ? at : null, at, job.id));
-  if (finished) {
-    statements.push(auditStatement(db, {
-      nodeRef, actorRef: "system", action: "node.backfill_done",
-      detail: { jobId: job.id, total: job.total, done }, at,
-    }));
+        SET done = ?, cursor_request_id = ?, updated_at = ?
+      WHERE id = ? AND run_claim_id = ?
+        AND cursor_request_id IS ?
+        AND EXISTS(SELECT 1 FROM platform_node_skeleton
+                    WHERE node_ref = ?
+                      AND state NOT IN ('disabled', 'retired'))`,
+  ).bind(done, lastRequestId, at, job.id, claimId,
+    job.cursor_request_id ?? null, nodeRef));
+  const mintResults = await db.batch(statements);
+  if ((mintResults.at(-1)?.meta?.changes ?? 0) !== 1) {
+    const current = await skeletonRow(db, nodeRef);
+    if (current?.state === "disabled" || current?.state === "retired") {
+      // Best-effort claim release so re-enable does not wait out
+      // the lease; mint statements were state-guarded, so nothing
+      // was minted for a stopped node.
+      try {
+        await db.batch([db.prepare(
+          `UPDATE platform_node_backfill_jobs
+              SET run_claim_id = NULL, claim_expires_at = NULL,
+                  updated_at = ?
+            WHERE id = ? AND run_claim_id = ?`,
+        ).bind(at, job.id, claimId)]);
+      } catch { /* lease expiry is the backstop */ }
+      fail(409, "node_not_accepting_backfill");
+    }
+    fail(409, "node_backfill_in_progress");
   }
-  await db.batch(statements);
+  // Failed counting: pairs that still hold no material after the
+  // chunk (mid-chunk deletions / refused inserts).
+  const present = await db.prepare(
+    `SELECT COUNT(*) AS n
+       FROM platform_portal_edge_credentials c
+       JOIN subscription_credential_materials m
+         ON m.credential_ref = c.edge_credential_ref
+      WHERE c.edge_channel_ref IN (${placeholders})
+        AND c.request_id IN (${idPlaceholders})`,
+  ).bind(...channels, ...requestIds).first();
+  const failedChunk = Math.max(0,
+    batch.length * channels.length - Number(present?.n ?? 0));
+  const failed = job.failed + failedChunk;
+  const state = !finished ? "running" : failed > 0 ? "failed" : "done";
+  await releaseClaim({
+    state, done, failed,
+    errorCode: state === "failed" ? "backfill_incomplete" : null,
+  });
   return {
-    jobId: job.id, nodeRef,
-    state: finished ? "done" : "running",
-    total: job.total, done, failed: job.failed, minted,
+    jobId: job.id, nodeRef, state,
+    total: job.total, done, failed, minted,
   };
 }
 
@@ -1429,6 +1996,10 @@ export async function setVersionTarget({
   }
   const version = requireText(latestVersion, 64, "invalid_node_version");
   const at = iso(now);
+  const previous = await db.prepare(
+    `SELECT latest_version FROM platform_node_version_targets
+      WHERE component = ?`,
+  ).bind(component).first();
   await db.batch([
     db.prepare(
       `INSERT INTO platform_node_version_targets
@@ -1439,6 +2010,17 @@ export async function setVersionTarget({
          updated_by = excluded.updated_by,
          updated_at = excluded.updated_at`,
     ).bind(component, version, actorRef, at),
+    // Version targets are fleet-wide Admin state: audit them like
+    // every other skeleton mutation (node_ref 'system').
+    auditStatement(db, {
+      nodeRef: "system", actorRef,
+      action: "node.version_target_set",
+      detail: {
+        component, latestVersion: version,
+        previousVersion: previous?.latest_version ?? null,
+      },
+      at,
+    }),
   ]);
   return { component, latestVersion: version };
 }
@@ -1653,11 +2235,14 @@ export function nodeRenderFromD1Enabled(env) {
 }
 
 // Decrypt every skeleton channel config for rendering. A channel
-// whose blob does not decrypt is dropped (fail closed for that
-// channel, same口径 as third-party nodes) and reported in
-// undecryptable so the caller can fail the whole render when an
-// authoritative ready channel is unreadable instead of silently
-// shrinking subscriptions.
+// whose blob does not decrypt stays in `channels` with server=null
+// (mergeOwnedServers then decides the secret entry's fate by state:
+// disabled/authoritative drops it, not-yet-authoritative adopted
+// keeps it) and is also reported in `undecryptable` with its
+// state/ready/authoritative flags. Only undecryptableShouldFail()
+// entries -- channels that should render from D1 in this response
+// -- may fail the whole render; the rest must not take every
+// subscription down with them.
 export async function d1OwnedChannels({ db, env, now }) {
   const at = iso(now);
   const nowMs = Date.parse(at);
@@ -1684,8 +2269,14 @@ export async function d1OwnedChannels({ db, env, now }) {
       } catch { server = null; }
     }
     if (!server || typeof server !== "object" || Array.isArray(server)) {
-      undecryptable.push(row.channel_ref);
-      continue;
+      server = null;
+      undecryptable.push({
+        channelRef: row.channel_ref,
+        nodeRef: row.node_ref,
+        state: effective,
+        ready,
+        authoritative: row.render_authoritative === 1,
+      });
     }
     channels.push({
       channelRef: row.channel_ref,
@@ -1698,4 +2289,91 @@ export async function d1OwnedChannels({ db, env, now }) {
     });
   }
   return { channels, undecryptable };
+}
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+function serverDigest(server) {
+  return createHash("sha256").update(canonicalJson(server)).digest("hex");
+}
+
+// D1-vs-secret render equivalence check -- the flip gate for
+// NODE_RENDER_FROM_D1_ENABLED. Compares, in order, the secret
+// package's server list with what D1-mode rendering would merge
+// (mergeOwnedServers over the same secret list), by canonical
+// per-server digest. Equivalent means flipping the flag changes
+// nothing a subscriber sees: same servers, same order, same
+// fields, and no should-render channel undecryptable. Differences
+// are reported as channel refs only (never server configs), so
+// Admin can see exactly which entries would appear/disappear/
+// change before anyone flips the switch. A deliberately added new
+// node shows up as an expected difference to review, not a pass.
+export async function renderEquivalence({ db, env, now }) {
+  const at = iso(now);
+  const raw = env?.SUBSCRIPTION_PROXY_CONFIG_JSON;
+  let secretServers = [];
+  let secretParseOk = true;
+  if (typeof raw === "string" && raw.length > 0) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+          || !Array.isArray(parsed.servers)) {
+        secretParseOk = false;
+      } else {
+        secretServers = parsed.servers;
+      }
+    } catch { secretParseOk = false; }
+  }
+  const d1 = await d1OwnedChannels({ db, env, now: at });
+  const merged = mergeOwnedServers(secretServers, d1.channels);
+  const refOf = (server) => server?.name ?? server?.id ?? null;
+  const secretDigests = secretServers.map(serverDigest);
+  const mergedDigests = merged.map(serverDigest);
+  const secretByRef = new Map(secretServers.map(
+    (server, index) => [refOf(server), secretDigests[index]]));
+  const mergedByRef = new Map(merged.map(
+    (server, index) => [refOf(server), mergedDigests[index]]));
+  const differences = [];
+  for (const [ref, digest] of secretByRef) {
+    if (!mergedByRef.has(ref)) {
+      differences.push({ channelRef: ref, change: "removed" });
+    } else if (mergedByRef.get(ref) !== digest) {
+      differences.push({ channelRef: ref, change: "changed" });
+    }
+  }
+  for (const ref of mergedByRef.keys()) {
+    if (!secretByRef.has(ref)) {
+      differences.push({ channelRef: ref, change: "added" });
+    }
+  }
+  const orderChanged = secretDigests.length === mergedDigests.length
+    && secretDigests.some((digest, index) => digest !== mergedDigests[index])
+    && differences.length === 0;
+  const shouldFail = undecryptableShouldFail(d1.undecryptable, secretServers)
+    .map((entry) => entry.channelRef);
+  const equivalent = secretParseOk && differences.length === 0
+    && !orderChanged && shouldFail.length === 0;
+  return {
+    schemaVersion: "admin-node-render-equivalence/v1",
+    generatedAt: at,
+    renderFromD1Enabled: nodeRenderFromD1Enabled(env),
+    equivalent,
+    secretParseOk,
+    secret: secretSizeGate(raw),
+    secretServerCount: secretServers.length,
+    mergedServerCount: merged.length,
+    orderChanged,
+    differences,
+    undecryptable: d1.undecryptable,
+    undecryptableShouldFail: shouldFail,
+  };
 }

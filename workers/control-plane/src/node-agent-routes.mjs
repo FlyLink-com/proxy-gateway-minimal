@@ -24,7 +24,8 @@ import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import { resolveInternalNodeAuth } from "./internal-node-auth.mjs";
 import {
   NODE_SKELETON_WRITE_FLAG, NodeSkeletonError, enrollNode,
-  internalAuthHasScope, recordNodeReceipt, runBackfillChunk,
+  internalAuthHasScope, nodeProtectorKeyStatus, recordNodeReceipt,
+  runBackfillChunk,
 } from "./node-skeleton.mjs";
 import { createPortalTotpSecretProtector } from
   "../../../shared/domain/security/portal-totp-verifier.mjs";
@@ -182,10 +183,16 @@ export async function handleNodeConfig(request, env) {
       `SELECT id, state, total, done, failed FROM platform_node_backfill_jobs
         WHERE node_ref = ? ORDER BY created_at DESC, id DESC LIMIT 1`,
     ).bind(nodeRef).first();
+    // Protector rotation visibility (ids + overlap deadline only,
+    // never key material): the agent can tell its env key id is in
+    // the overlap window and an env swap is due.
+    const protectorKeys = await nodeProtectorKeyStatus(
+      env.CONTROL_DB, nodeRef);
     return jsonResponse(200, {
       node: {
         nodeRef, state: skeleton.state,
         displayName: skeleton.display_name,
+        ...protectorKeys,
         channels,
         backfill: job ? {
           jobId: job.id, state: job.state,

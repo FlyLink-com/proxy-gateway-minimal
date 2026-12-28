@@ -34,9 +34,16 @@
 //   NODE_METERING_CHANNELS          csv hy2,tuic,vless (default JP)
 //   NODE_METERING_SOURCE_PREFIX     default "jp01"
 //   PLATFORM_METERING_WORKER_ORIGIN / _WRITE_TOKEN / _INGRESS_KEY
-//                                   (write token = this node's token
-//                                   once INTERNAL_NODE_TOKENS_JSON is
-//                                   configured on the Worker)
+//                                   (write token = this node's token;
+//                                   NODE_API_TOKEN from the skeleton
+//                                   enroll env file wins over the
+//                                   legacy _WRITE_TOKEN name)
+//   NODE_METERING_OK_FILE           success marker for the skeleton
+//                                   agent's metering receipt (systemd
+//                                   template sets
+//                                   /var/lib/flylink-node/node-metering.ok);
+//                                   touched only on a fully
+//                                   successful non-dry run
 //   EDGE_HYSTERIA2_TRAFFIC_STATS_LISTEN / _SECRET
 //   EDGE_MIHOMO_USAGE_CONTROLLER_URL (default http://127.0.0.1:19090)
 //   EDGE_MIHOMO_USAGE_CONTROLLER_SECRET
@@ -66,7 +73,10 @@
 //                                   run never eats a minute of usage.
 //                                   xray statsquery is cumulative and
 //                                   already read-only.
-import { readFileSync, renameSync } from "node:fs";
+import {
+  mkdirSync, readFileSync, renameSync, writeFileSync,
+} from "node:fs";
+import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHysteria2UsageCollector }
   from "../server/services/edge/hysteria2-usage-collector.mjs";
@@ -124,6 +134,29 @@ export function resolveNodeMeteringConfig(env = process.env) {
 }
 
 export const NODE_METERING_AGENT_VERSION = "node-metering-agent/2";
+
+export const DEFAULT_METERING_OK_FILE =
+  "/var/lib/flylink-node/node-metering.ok";
+
+// One token name across the node: NODE_API_TOKEN (skeleton enroll
+// env file, loaded last by the unit templates) wins over the legacy
+// PLATFORM_METERING_WORKER_WRITE_TOKEN.
+export function resolveMeteringToken(env = process.env) {
+  return String(env?.NODE_API_TOKEN || "").trim()
+    || String(env?.PLATFORM_METERING_WORKER_WRITE_TOKEN || "").trim();
+}
+
+export function writeSuccessMarker(path, deps = {}) {
+  const write = deps.writeFileSync ?? writeFileSync;
+  const mkdir = deps.mkdirSync ?? mkdirSync;
+  const rename = deps.renameSync ?? renameSync;
+  mkdir(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp-${process.pid}`;
+  write(tmp, `${new Date(deps.nowMs ?? Date.now()).toISOString()}\n`,
+    { mode: 0o644 });
+  rename(tmp, path);
+  return path;
+}
 
 // Canonical node ref per known channel set. Unknown channel sets
 // require an explicit NODE_METERING_NODE_REF; without one, node
@@ -369,10 +402,14 @@ export async function runNodeMeteringOnce({ env = process.env, deps = {} } = {})
   const dryRun = env.NODE_METERING_DRY_RUN === "1";
   const config = resolveNodeMeteringConfig(env);
   const recorder = deps.recorder
-    ?? (dryRun ? null : meteringWorkerRecorderFromEnv(env, deps.fetchFn));
+    ?? (dryRun ? null : meteringWorkerRecorderFromEnv({
+      ...env,
+      PLATFORM_METERING_WORKER_WRITE_TOKEN: resolveMeteringToken(env),
+    }, deps.fetchFn));
   if (!dryRun && !recorder) {
     throw new Error(
-      "PLATFORM_METERING_WORKER_ORIGIN and _WRITE_TOKEN are required");
+      "PLATFORM_METERING_WORKER_ORIGIN and NODE_API_TOKEN "
+      + "(or PLATFORM_METERING_WORKER_WRITE_TOKEN) are required");
   }
   const collectors = deps.collectors ?? buildCollectors(env, deps);
   const summary = {};
@@ -487,7 +524,21 @@ export async function runNodeMeteringOnce({ env = process.env, deps = {} } = {})
       }
     }
   }
-  return { ok, dryRun, baseline: config.baseline, summary };
+  // Success marker for the skeleton agent's metering receipt:
+  // only when every collector recorded cleanly AND the node-counter
+  // heartbeat actually reached the Worker (when enabled). A failed
+  // run leaves the marker stale so readiness lapses.
+  const countersOk = !config.nodeCountersEnabled
+    || summary.nodeCounters?.ok === true;
+  let marker = null;
+  const markerPath = String(env.NODE_METERING_OK_FILE || "").trim();
+  if (ok && countersOk && !dryRun && markerPath) {
+    marker = writeSuccessMarker(markerPath, deps);
+  }
+  return {
+    ok, dryRun, baseline: config.baseline, summary,
+    ...(marker ? { marker } : {}),
+  };
 }
 
 if (process.argv[1]

@@ -57,6 +57,7 @@ import { filterServersBySupply, supplyForTenant } from
   "./subscription-supply.mjs";
 import {
   d1OwnedChannels, mergeOwnedServers, nodeRenderFromD1Enabled,
+  undecryptableShouldFail,
 } from "./node-skeleton.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(String(value), "utf8").digest("hex");
@@ -683,7 +684,12 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   // receipt-gated (only ready nodes render), degraded/disabled
   // authoritative channels are removed even if a stale secret entry
   // remains, and an adopted legacy node keeps its secret entry until
-  // first ready so JP cannot be interrupted by adoption. The secret
+  // first ready so JP cannot be interrupted by adoption; a disabled/
+  // retired adopted node is removed unconditionally. An
+  // undecryptable D1 channel fails the whole render only when it
+  // should render from D1 (ready + authoritative, or ready with no
+  // secret fallback); other undecryptable channels drop / keep
+  // their secret entry per mergeOwnedServers. The secret
   // package may then shrink under the 5.1 kB limit or disappear
   // entirely (absent secret + D1 mode = D1 servers only). Default
   // off: rendering is byte-identical to the secret-only path.
@@ -694,10 +700,10 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
     } catch {
       return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
     }
-    if (d1.undecryptable.length > 0) {
+    const base = proxyConfig ?? { servers: [] };
+    if (undecryptableShouldFail(d1.undecryptable, base.servers).length > 0) {
       return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
     }
-    const base = proxyConfig ?? { servers: [] };
     proxyConfig = {
       ...base,
       servers: mergeOwnedServers(base.servers, d1.channels),
