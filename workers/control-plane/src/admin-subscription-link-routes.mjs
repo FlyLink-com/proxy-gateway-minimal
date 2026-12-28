@@ -1067,8 +1067,8 @@ async function collectionSelfTest(env, options, linkId) {
   if (row.entitlement_status !== "active") {
     add("entitlement", "fail", "权益状态",
       "权益不是有效状态，采集绑定要求权益有效，样本会被拒绝。");
-  } else if (item.status === "unactivated") {
-    add("entitlement", "warn", "权益状态",
+  } else if (item.activation && item.activation.state !== "activated") {
+    add("entitlement", item.status === "expired" ? "fail" : "warn", "权益状态",
       "权益待激活：首次拉取时有效期与用量周期一起从拉取时刻起算，"
       + "激活前的计量不计入额度。");
   } else if (validUntilMs <= nowMs) {

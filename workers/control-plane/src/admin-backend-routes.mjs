@@ -209,19 +209,19 @@ async function tenantCounts(db, options) {
                       OR (t.status = 'active' AND t.expires_at <= ?
                           AND NOT (COALESCE(act.state, '') = 'pending'
                                    AND act.activation_deadline_at > ?))
-                      OR act.state = 'voided'
-                      OR (act.state = 'pending'
-                          AND act.activation_deadline_at <= ?)
+                      OR (t.status = 'active' AND (act.state = 'voided'
+                          OR (act.state = 'pending'
+                              AND act.activation_deadline_at <= ?)))
                     THEN 1 ELSE 0 END) AS disabled_or_expired,
            SUM(CASE WHEN t.status = 'disabled' THEN 1 ELSE 0 END) AS disabled,
            SUM(CASE WHEN (t.status = 'active' AND t.expires_at <= ?
                           AND NOT (COALESCE(act.state, '') = 'pending'
                                    AND act.activation_deadline_at > ?))
-                      OR act.state = 'voided'
-                      OR (act.state = 'pending'
-                          AND act.activation_deadline_at <= ?)
+                      OR (t.status = 'active' AND (act.state = 'voided'
+                          OR (act.state = 'pending'
+                              AND act.activation_deadline_at <= ?)))
                     THEN 1 ELSE 0 END) AS expired,
-           SUM(CASE WHEN act.state = 'pending'
+           SUM(CASE WHEN t.status = 'active' AND act.state = 'pending'
                      AND act.activation_deadline_at > ?
                     THEN 1 ELSE 0 END) AS unactivated
       FROM subscription_tenants t
@@ -336,6 +336,7 @@ async function dashboardSummary(db, url, options) {
         active: counts.active,
         expiring: counts.expiring,
         disabledOrExpired: counts.disabledOrExpired,
+        unactivated: counts.unactivated,
       },
       registrationGrowth,
       // Collector observation lives on the BWH host; D1 has no source.
@@ -393,6 +394,11 @@ function textOrNull(value) {
 
 function entitlementUsable(row, nowMs) {
   if (row.status !== "active") return false;
+  // First-pull pending/voided: placeholder window is not usable
+  // (countdown not started / voided), Yi 2026-12-28.
+  if (row.activation_state && row.activation_state !== "activated") {
+    return false;
+  }
   const validUntil = Date.parse(row.valid_until ?? "");
   if (Number.isNaN(validUntil) || validUntil <= nowMs) return false;
   const validFrom = Date.parse(row.valid_from ?? "");
@@ -415,8 +421,18 @@ async function platformAccounts(db, url, options) {
      ORDER BY a.created_at ASC, a.id ASC
      LIMIT 1000`, status, status);
   const entitlements = await all(db, `
-    SELECT account_id, status, valid_from, valid_until
-      FROM platform_entitlements LIMIT 5000`);
+    SELECT e.account_id, e.status, e.valid_from, e.valid_until,
+           act.state AS activation_state
+      FROM platform_entitlements e
+      LEFT JOIN platform_subscription_activations act
+        ON act.entitlement_id = e.id
+     LIMIT 5000`).catch(async (error) => {
+    if (!/no such table/i.test(String(error?.message ?? error))) throw error;
+    return all(db, `
+      SELECT account_id, status, valid_from, valid_until,
+             NULL AS activation_state
+        FROM platform_entitlements LIMIT 5000`);
+  });
   const nowMs = Date.parse(nowIso(options));
   const usableByAccount = new Map();
   for (const row of entitlements) {
@@ -463,12 +479,25 @@ async function platformEntitlements(db, url, options) {
   const query = queryObject(url, new Set(["accountId"]));
   const accountId = textOrNull(query.accountId);
   const rows = await all(db, `
-    SELECT id, account_id, plan, status, valid_from, valid_until,
-           max_devices, traffic_limit_bytes, created_at, updated_at
-      FROM platform_entitlements
-     WHERE (? IS NULL OR account_id = ?)
-     ORDER BY created_at ASC, id ASC
-     LIMIT 1000`, accountId, accountId);
+    SELECT e.id, e.account_id, e.plan, e.status, e.valid_from, e.valid_until,
+           e.max_devices, e.traffic_limit_bytes, e.created_at, e.updated_at,
+           act.state AS activation_state
+      FROM platform_entitlements e
+      LEFT JOIN platform_subscription_activations act
+        ON act.entitlement_id = e.id
+     WHERE (? IS NULL OR e.account_id = ?)
+     ORDER BY e.created_at ASC, e.id ASC
+     LIMIT 1000`, accountId, accountId).catch(async (error) => {
+    if (!/no such table/i.test(String(error?.message ?? error))) throw error;
+    return all(db, `
+      SELECT id, account_id, plan, status, valid_from, valid_until,
+             max_devices, traffic_limit_bytes, created_at, updated_at,
+             NULL AS activation_state
+        FROM platform_entitlements
+       WHERE (? IS NULL OR account_id = ?)
+       ORDER BY created_at ASC, id ASC
+       LIMIT 1000`, accountId, accountId);
+  });
   const nowMs = Date.parse(nowIso(options));
   const items = rows.map((row) => {
     const quota = {};
