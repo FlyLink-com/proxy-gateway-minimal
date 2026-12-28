@@ -12,8 +12,8 @@ import {
   resolveCredentialSyncChannels, DEFAULT_CREDENTIAL_SYNC_CHANNELS,
 } from "../../../agent/credential-material-sync.mjs";
 import {
-  resolveNodeMeteringConfig, runNodeMeteringOnce,
-  tuicCredentialMapFromStore,
+  buildCollectors, resolveNodeMeteringConfig, runNodeMeteringOnce,
+  tuicCredentialMapFromStore, wrapTuicStateStore,
 } from "../../../agent/node-metering-agent.mjs";
 import {
   parseInternalNodeTokens, resolveInternalNodeAuth,
@@ -27,8 +27,8 @@ import {
   JP_CHANNELS, planBackfill, buildBackfillStatements, runBackfill,
 } from "../../../ops/jp-node/backfill-jp-materials.mjs";
 import {
-  assemblePackage, buildJpServers, comparePackages,
-  parseEnvFile, resolvePlaceholders,
+  assemblePackage, buildJpServers, comparePackages, parseEnvFile,
+  parseSgpFlag, resolvePlaceholders,
 } from "../../../ops/jp-node/build-subscription-secret-package.mjs";
 
 globalThis.crypto ??= webcrypto;
@@ -362,13 +362,11 @@ test("backfill dry-run selects only and reports counts", async () => {
   const db = {
     prepare(sql) {
       queries.push(sql);
-      return {
-        bind() { return { async all() { return { results: [] }; } }; },
-        async all() {
-          return { results: [{
-            request_id: "req1", entitlement_ref: "ent1", max_ordinal: 2 }] };
-        },
-      };
+      const all = async () => (sql.includes("platform_portal_access_requests")
+        ? { results: [{
+          request_id: "req1", entitlement_ref: "ent1", max_ordinal: 2 }] }
+        : { results: [] });
+      return { bind() { return { all }; }, all };
     },
     async batch() { throw new Error("dry-run must not write"); },
   };
@@ -442,4 +440,243 @@ test("registration SQL: one JP row, vless first, autoIssuance false", async () =
     "../../../ops/jp-node/rollback-node-vultr-jp-01.sql",
     import.meta.url), "utf8");
   assert.match(rollback, /status = 'retired'/);
+});
+
+test("backfill converges after material landed but edge row did not (M1)", async () => {
+  // In-memory D1 stand-in: materials ref->digest, edges key->row.
+  // First execute dies after the first material insert (partial
+  // failure between statements); re-run must bind the orphan digest
+  // and a final dry-run must report nothing left to backfill.
+  const materials = new Map();
+  const edges = new Map();
+  let failAfterFirstMaterial = true;
+  const protector = { protect: (text) => `protected(${text.length})` };
+  let seq = 0;
+  const materialFactory = () => {
+    seq += 1;
+    return { uuid: `uuid-${seq}`, password: `pass-${seq}` };
+  };
+  const db = {
+    prepare(sql) {
+      const all = async (...params) => {
+        if (sql.includes("platform_portal_access_requests")) {
+          return { results: [{ request_id: "req1",
+            entitlement_ref: "ent1", max_ordinal: 2 }] };
+        }
+        if (sql.includes("platform_portal_edge_credentials c")) {
+          return { results: [...edges.values()].map((e) => ({
+            request_id: e.requestId, channel: e.channel, ref: e.ref,
+            material_digest: materials.get(e.ref) ?? null,
+            has_material: materials.has(e.ref) ? 1 : 0 })) };
+        }
+        if (sql.includes("subscription_credential_materials")) {
+          return { results: params
+            .filter((ref) => materials.has(ref))
+            .map((ref) => ({ ref, digest: materials.get(ref) })) };
+        }
+        return { results: [] };
+      };
+      return {
+        bind(...params) {
+          return { sql, params, all: () => all(...params) };
+        },
+        all: () => all(),
+      };
+    },
+    async batch(statements) {
+      for (const st of statements) {
+        if (st.sql.includes("INSERT INTO subscription_credential_materials")) {
+          if (!materials.has(st.params[0])) {
+            materials.set(st.params[0], st.params[1]);
+          }
+          if (failAfterFirstMaterial) {
+            failAfterFirstMaterial = false;
+            throw new Error("simulated crash after material insert");
+          }
+        } else if (st.sql.includes("INSERT INTO platform_portal_edge_credentials")) {
+          const [requestId, channel, ref, digest] = st.params;
+          if (materials.get(ref) === digest
+              && !edges.has(`${requestId}\0${channel}`)) {
+            edges.set(`${requestId}\0${channel}`,
+              { requestId, channel, ref, digest });
+          }
+        } else if (st.sql.includes("UPDATE platform_portal_edge_credentials")) {
+          const [ref, digest, requestId, channel] = st.params;
+          if (materials.get(ref) === digest) {
+            edges.set(`${requestId}\0${channel}`,
+              { requestId, channel, ref, digest });
+          }
+        }
+      }
+    },
+  };
+  await assert.rejects(
+    runBackfill({ db, execute: true, protector, materialFactory }),
+    /simulated crash/);
+  assert.equal(materials.size, 1);
+  assert.equal(edges.size, 0);
+  const orphanDigest = [...materials.values()][0];
+  // Re-run: converges, orphan digest bound (not re-minted).
+  const second = await runBackfill(
+    { db, execute: true, protector, materialFactory });
+  assert.equal(second.toBackfill, 1);
+  assert.equal(edges.size, 3);
+  assert.equal(materials.size, 3);
+  assert.ok([...edges.values()].some((e) => e.digest === orphanDigest));
+  // Final dry-run: nothing left.
+  const dry = await runBackfill({ db, execute: false });
+  assert.equal(dry.toBackfill, 0);
+  assert.equal(dry.alreadyComplete, 1);
+});
+
+test("secret package: SGP keep without SGP in input warns, 6-entry keep retains", () => {
+  const bwh = { name: "channel-vultr-a-hy2", protocol: "hysteria2",
+    port: 10443, host: "bwh.example.test", password: "synthetic",
+    displayName: "BWH HY2", subscriptionBundleRef: "vultr-production-a",
+    credentialMode: "per-order", status: "online", lifecycle: "active",
+    channelPool: "weak-network", strategyPriority: 20 };
+  const sgp = { ...bwh, name: "channel-sgp-a-hy2",
+    displayName: "SGP HY2", host: "sgp.example.test" };
+  const noSgp = assemblePackage({
+    catalog: { servers: [bwh] }, envValues: {}, includeSgp: true });
+  assert.equal(noSgp.summary.sgpInInput, 0);
+  assert.match(noSgp.summary.sgpWarning, /bak-sgp-cleanup-20261211/);
+  const sixEntry = assemblePackage({
+    catalog: { servers: [bwh, sgp] }, envValues: {}, includeSgp: true });
+  assert.equal(sixEntry.summary.sgpInInput, 1);
+  assert.equal(sixEntry.summary.sgpKept, 1);
+  assert.equal(sixEntry.summary.sgpWarning, null);
+  assert.ok(sixEntry.servers.some((s) => s.name === "channel-sgp-a-hy2"));
+  const dropped = assemblePackage({
+    catalog: { servers: [bwh, sgp] }, envValues: {}, includeSgp: false });
+  assert.equal(dropped.summary.sgpKept, 0);
+  assert.equal(dropped.summary.sgpWarning, null);
+  // --sgp flag is strict: typos fail instead of silently keeping.
+  assert.equal(parseSgpFlag(undefined), true);
+  assert.equal(parseSgpFlag("keep"), true);
+  assert.equal(parseSgpFlag("drop"), false);
+  assert.throws(() => parseSgpFlag("Keep"), /--sgp must be keep or drop/);
+  assert.throws(() => parseSgpFlag("yes"), /--sgp must be keep or drop/);
+  // JP entries carry template fields, production posture preserved.
+  const jp = buildJpServers();
+  for (const server of jp) {
+    assert.deepEqual(server.credentialLifecycle, {
+      addCredential: true, disableCredential: true,
+      rotateCredential: true, restart: true });
+    assert.equal(server.lifecycle, "active");
+    assert.equal(server.requiresAppliedReceipt, undefined);
+  }
+  assert.equal(jp.find((s) => s.protocol === "vless")
+    .stableProtocolApproved, true);
+  assert.equal(jp.find((s) => s.protocol === "tuic")
+    .stableProtocolApproved, false);
+  assert.equal(jp.find((s) => s.protocol === "hysteria2")
+    .runtimePolicy.trafficStats.listenEnv,
+  "EDGE_HYSTERIA2_TRAFFIC_STATS_LISTEN");
+});
+
+test("metering dry-run strips hy2 clear and leaves TUIC state untouched (M4)", async () => {
+  const hy2Calls = [];
+  const tuicWrites = [];
+  const env = {
+    NODE_METERING_DRY_RUN: "1",
+    EDGE_HYSTERIA2_TRAFFIC_STATS_LISTEN: "127.0.0.1:26080",
+    EDGE_CREDENTIAL_MATERIAL_PATH: "/nonexistent/materials.json",
+  };
+  const collectors = buildCollectors(env, {
+    hy2TrafficReader: async (args) => {
+      hy2Calls.push(args);
+      return { cred1: { tx: 10, rx: 20 } };
+    },
+    tuicStateStore: {
+      async read() {
+        return { initialized: true, lastObservedAt: "2026-12-28T00:00:00.000Z",
+          connections: { c1: { edgeCredentialRef: "cred1",
+            uploadBytes: 100, downloadBytes: 200,
+            lastSeenAt: "2026-12-28T00:00:00.000Z" } } };
+      },
+      async write(state) { tuicWrites.push(state); },
+    },
+    fetchFn: async () => ({
+      ok: true,
+      json: async () => ({ connections: [{ id: "c1",
+        edgeCredentialRef: "cred1", upload: 150, download: 260 }] }),
+    }),
+    xraySnapshotReader: async () => ({
+      accountingMode: "cumulative", observations: [] }),
+  });
+  const result = await runNodeMeteringOnce({ env, deps: { collectors } });
+  assert.equal(result.dryRun, true);
+  assert.equal(hy2Calls.length, 1);
+  assert.equal(hy2Calls[0].clear, false);
+  assert.equal(tuicWrites.length, 0);
+  // Non-dry-run still clears (existing collector semantics).
+  hy2Calls.length = 0;
+  const liveCollectors = buildCollectors(
+    { ...env, NODE_METERING_DRY_RUN: "" }, {
+      hy2TrafficReader: async (args) => {
+        hy2Calls.push(args);
+        return {};
+      },
+      tuicStateStore: { async read() { return null; },
+        async write() {} },
+      fetchFn: async () => ({ ok: true,
+        json: async () => ({ connections: [] }) }),
+      xraySnapshotReader: async () => ({
+        accountingMode: "cumulative", observations: [] }),
+    });
+  await liveCollectors[0].collect({});
+  assert.equal(hy2Calls[0].clear, true);
+});
+
+test("TUIC state store wrapper self-heals corrupt state, dry-run read-only", async () => {
+  const corrupt = {
+    async read() { throw new SyntaxError("bad json"); },
+    async write() { throw new Error("must not write"); },
+  };
+  const dry = wrapTuicStateStore(corrupt, { dryRun: true });
+  assert.equal(await dry.read(), null);
+  await dry.write({ any: true }); // dropped, no throw
+  const live = wrapTuicStateStore(corrupt, { dryRun: false });
+  assert.equal(await live.read(), null);
+  const broken = {
+    async read() { throw new Error("disk gone"); },
+    async write() {},
+  };
+  await assert.rejects(
+    wrapTuicStateStore(broken, {}).read(), /disk gone/);
+});
+
+test("node token reused as global or shared across nodes fails closed", async () => {
+  const req = (token) => new Request("https://worker.test/x", {
+    headers: { authorization: `Bearer ${token}` } });
+  const sameAsGlobal = {
+    CONTROL_PLANE_WRITE_TOKEN: JP_TOKEN,
+    INTERNAL_NODE_TOKENS_JSON: NODE_TOKENS,
+  };
+  assert.equal(await resolveInternalNodeAuth(req(JP_TOKEN), sameAsGlobal),
+    null);
+  const shared = {
+    CONTROL_PLANE_WRITE_TOKEN: GLOBAL_TOKEN,
+    INTERNAL_NODE_TOKENS_JSON: JSON.stringify({
+      "node-a": { token: JP_TOKEN, channels: [JP_HY2] },
+      "node-b": { token: JP_TOKEN, channels: [JP_TUIC] },
+    }),
+  };
+  assert.equal(await resolveInternalNodeAuth(req(JP_TOKEN), shared), null);
+  assert.equal((await resolveInternalNodeAuth(req(GLOBAL_TOKEN), shared)).kind,
+    "global");
+});
+
+test("sync systemd unit creates material store directory (M3)", async () => {
+  const unit = await readFile(new URL(
+    "../../../ops/jp-node/systemd/flylink-credential-sync.service",
+    import.meta.url), "utf8");
+  assert.match(unit, /^StateDirectory=flylink-node$/m);
+  assert.match(unit,
+    /EDGE_CREDENTIAL_MATERIAL_PATH=\/var\/lib\/flylink-node\/credential-materials\.json/);
+  const health = await readFile(new URL(
+    "../../../ops/jp-node/jp-node-health-check.sh", import.meta.url), "utf8");
+  assert.match(health, /"diskUsedPct"/);
+  assert.ok(!health.includes("diskFreePct"));
 });

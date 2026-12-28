@@ -35,8 +35,16 @@
 //   EDGE_XRAY_BINARY                default /opt/xray/bin/xray
 //   EDGE_XRAY_STATS_SERVER          default 127.0.0.1:10085
 //   NODE_METERING_TUIC_STATE_PATH   default /var/lib/flylink-node-metering/tuic-delta-state.json
-//   NODE_METERING_DRY_RUN=1         collect + count, record nothing
-import { readFileSync } from "node:fs";
+//   NODE_METERING_DRY_RUN=1         collect + count, record nothing,
+//                                   and WITHOUT side effects: the hy2
+//                                   reader's clear flag is stripped
+//                                   (no read-and-clear) and the TUIC
+//                                   delta state store is read-only
+//                                   (cursor not advanced), so a dry
+//                                   run never eats a minute of usage.
+//                                   xray statsquery is cumulative and
+//                                   already read-only.
+import { readFileSync, renameSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { createHysteria2UsageCollector }
   from "../server/services/edge/hysteria2-usage-collector.mjs";
@@ -137,23 +145,62 @@ export function createHy2TrafficReader({ listen, secret, fetchFn = globalThis.fe
   };
 }
 
+// TUIC delta state store wrapper: dry-run writes are dropped (cursor
+// not advanced); a corrupt state file (JSON parse failure) self-heals
+// by backing the bad file aside and reporting no state, so the reader
+// warm-up path rebuilds it instead of erroring every minute until a
+// human deletes it. In dry-run the corrupt file is left untouched.
+export function wrapTuicStateStore(store, { dryRun = false, statePath = "" } = {}) {
+  return {
+    async read() {
+      try {
+        return await store.read();
+      } catch (error) {
+        if (error instanceof SyntaxError) {
+          if (!dryRun && statePath) {
+            try {
+              renameSync(statePath,
+                `${statePath}.corrupt-${new Date().toISOString().replace(/[:.]/g, "-")}`);
+            } catch { /* next write overwrites via atomic rename */ }
+          }
+          return null;
+        }
+        throw error;
+      }
+    },
+    async write(nextState) {
+      if (dryRun) return;
+      return store.write(nextState);
+    },
+  };
+}
+
 export function buildCollectors(env, deps = {}) {
+  const dryRun = env.NODE_METERING_DRY_RUN === "1";
   const config = resolveNodeMeteringConfig(env);
   const fetchFn = deps.fetchFn ?? globalThis.fetch;
+  const hy2BaseReader = deps.hy2TrafficReader ?? createHy2TrafficReader({
+    listen: env.EDGE_HYSTERIA2_TRAFFIC_STATS_LISTEN,
+    secret: String(env.EDGE_HYSTERIA2_TRAFFIC_STATS_SECRET ?? "").trim(),
+    fetchFn,
+  });
   const hy2 = createHysteria2UsageCollector({
     channelRef: config.channels.hy2,
-    trafficReader: deps.hy2TrafficReader ?? createHy2TrafficReader({
-      listen: env.EDGE_HYSTERIA2_TRAFFIC_STATS_LISTEN,
-      secret: String(env.EDGE_HYSTERIA2_TRAFFIC_STATS_SECRET ?? "").trim(),
-      fetchFn,
-    }),
+    // The collector always asks for read-and-clear; in dry-run strip
+    // clear so the counters survive for the next real collection.
+    trafficReader: dryRun
+      ? (args) => hy2BaseReader({ ...args, clear: false })
+      : hy2BaseReader,
     nowFn: deps.nowFn,
   });
-  const tuicStateStore = deps.tuicStateStore
-    ?? createFileMihomoConnectionDeltaStateStore({
-      statePath: String(env.NODE_METERING_TUIC_STATE_PATH ?? "").trim()
-        || "/var/lib/flylink-node-metering/tuic-delta-state.json",
-    });
+  const tuicStatePath = String(env.NODE_METERING_TUIC_STATE_PATH ?? "").trim()
+    || "/var/lib/flylink-node-metering/tuic-delta-state.json";
+  const tuicStateStore = wrapTuicStateStore(
+    deps.tuicStateStore
+      ?? createFileMihomoConnectionDeltaStateStore({
+        statePath: tuicStatePath,
+      }),
+    { dryRun, statePath: deps.tuicStateStore ? "" : tuicStatePath });
   const tuic = createMihomoTuicUsageCollector({
     channelRef: config.channels.tuic,
     sourceRef: config.sourceRefs.tuic,

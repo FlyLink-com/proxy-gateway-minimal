@@ -23,6 +23,10 @@
 //   exactly the legacy behaviour (global token only).
 // - Malformed entries never grant access: unparseable config, missing
 //   token, or an empty/invalid channel list simply does not match.
+// - A node token must differ from the global token and from every
+//   other node token: if the presented token matches both the global
+//   token and a node entry, or matches multiple node entries, auth
+//   fails closed (null) instead of silently widening scope.
 //   Tokens are compared over SHA-256 digests (constant time, no
 //   length leak), same as auth.mjs.
 
@@ -81,14 +85,25 @@ export async function resolveInternalNodeAuth(request, env) {
   if (!presented) return null;
   const presentedDigest = await sha256(presented);
   const globalToken = env?.CONTROL_PLANE_WRITE_TOKEN;
-  if (typeof globalToken === "string" && globalToken.length > 0
-      && digestsEqual(presentedDigest, await sha256(globalToken))) {
-    return { kind: "global", nodeRef: null, channels: null };
-  }
+  const matchesGlobal = typeof globalToken === "string"
+    && globalToken.length > 0
+    && digestsEqual(presentedDigest, await sha256(globalToken));
+  const nodeMatches = [];
   for (const entry of parseInternalNodeTokens(env)) {
     if (digestsEqual(presentedDigest, await sha256(entry.token))) {
-      return { kind: "node", nodeRef: entry.nodeRef, channels: entry.channels };
+      nodeMatches.push(entry);
     }
+  }
+  // Ambiguous identity (node token reused as global, or shared across
+  // nodes) fails closed: scope must never widen by configuration error.
+  if (nodeMatches.length > 1) return null;
+  if (nodeMatches.length === 1) {
+    if (matchesGlobal) return null;
+    const [entry] = nodeMatches;
+    return { kind: "node", nodeRef: entry.nodeRef, channels: entry.channels };
+  }
+  if (matchesGlobal) {
+    return { kind: "global", nodeRef: null, channels: null };
   }
   return null;
 }

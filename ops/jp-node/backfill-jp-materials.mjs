@@ -16,10 +16,18 @@
 //   (edgeCredentialRefForOrderChannel), material encrypted with the
 //   existing protector (THIRD_PARTY_SUBSCRIPTION_SECRET_KEY), digest
 //   shape identical to giftcard issuance. No new crypto.
-// - Idempotent: insert-or-ignore on material, guarded insert on the
-//   edge row; re-running after a partial failure converges. A request
+// - Idempotent and convergent under partial failure: statements run
+//   one HTTP query at a time (no transaction), so a crash can leave a
+//   material row without its edge row (or vice versa). Before planning,
+//   existing material digests are pre-read by deterministic ref,
+//   including orphan material rows with no edge row; the edge row then
+//   binds the EXISTING digest and no new material is minted. A request
 //   whose JP edge row exists but material row is missing gets material
 //   bound under the existing ref (same repair as giftcard issuance).
+// - Entitlement window: expired entitlements / expired tenants are
+//   excluded; not-yet-valid (queued) entitlements are kept, because
+//   they still need JP material when their window opens and issuance
+//   after registration already covers newer carriers.
 // - Batched (default 50 requests/batch), counts only in output.
 //
 // Preconditions (runbook docs/runbooks/jp-node-onboarding.md):
@@ -57,21 +65,32 @@ function randomMaterial() {
 }
 
 // Pure planner: requests = [{requestId, entitlementRef, maxOrdinal}],
-// existing = Map<`${requestId}\0${channel}`, {ref, hasMaterial}>.
+// existing = Map<`${requestId}\0${channel}`, {ref, hasMaterial}>,
+// orphanMaterials = Map<`${requestId}\0${channel}`, {ref, digest}>
+// for material rows already present under the deterministic ref
+// (possibly with no edge row yet, after a partial failure). When an
+// orphan digest exists the plan binds it (existingDigest) instead of
+// minting new material, which is what makes re-runs converge.
 // Returns per-request missing channels; no material values here.
-export function planBackfill(requests, existing, channels = JP_CHANNELS) {
+export function planBackfill(requests, existing, channels = JP_CHANNELS,
+  orphanMaterials = new Map()) {
   const plan = [];
   let alreadyComplete = 0;
   for (const request of requests) {
     const missing = [];
     channels.forEach((channel, index) => {
-      const prior = existing.get(`${request.requestId}\0${channel}`);
+      const key = `${request.requestId}\0${channel}`;
+      const prior = existing.get(key);
       if (prior?.hasMaterial) return;
+      const orphan = orphanMaterials.get(key);
+      const existingDigest = orphan?.digest ? orphan.digest : null;
       missing.push({
         channel,
-        ref: prior?.ref
-          ?? edgeCredentialRefForOrderChannel(request.requestId, channel),
+        ref: existingDigest ? orphan.ref
+          : (prior?.ref
+            ?? edgeCredentialRefForOrderChannel(request.requestId, channel)),
         repairOnly: Boolean(prior),
+        existingDigest,
         ordinal: (request.maxOrdinal ?? -1) + 1 + index,
       });
     });
@@ -98,24 +117,30 @@ export function buildBackfillStatements(db, planned, {
 } = {}) {
   const statements = [];
   for (const item of planned.missing) {
-    const material = materialFactory();
-    const digest = materialDigest(material);
-    statements.push(db.prepare(
-      `INSERT INTO subscription_credential_materials
-         (credential_ref, material_digest, protected_material, created_at, updated_at)
-       SELECT ?, ?, ?, ?, ?
-        WHERE EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)
-       ON CONFLICT(credential_ref) DO NOTHING`,
-    ).bind(item.ref, digest, protector.protect(JSON.stringify(material)),
-      at, at, planned.entitlementRef));
+    let digest = item.existingDigest || null;
+    if (!digest) {
+      const material = materialFactory();
+      digest = materialDigest(material);
+      statements.push(db.prepare(
+        `INSERT INTO subscription_credential_materials
+           (credential_ref, material_digest, protected_material, created_at, updated_at)
+         SELECT ?, ?, ?, ?, ?
+          WHERE EXISTS(SELECT 1 FROM platform_entitlements WHERE id=?)
+         ON CONFLICT(credential_ref) DO NOTHING`,
+      ).bind(item.ref, digest, protector.protect(JSON.stringify(material)),
+        at, at, planned.entitlementRef));
+    }
+    // existingDigest case: orphan material already landed after a
+    // partial failure; only the edge row is (re)bound, to that digest.
     if (item.repairOnly) {
       statements.push(db.prepare(
         `UPDATE platform_portal_edge_credentials
-            SET edge_material_digest = ?
+            SET edge_credential_ref = ?, edge_material_digest = ?
           WHERE request_id = ? AND edge_channel_ref = ?
             AND EXISTS(SELECT 1 FROM subscription_credential_materials
                         WHERE credential_ref = ? AND material_digest = ?)`,
-      ).bind(digest, planned.requestId, item.channel, item.ref, digest));
+      ).bind(item.ref, digest, planned.requestId, item.channel,
+        item.ref, digest));
     } else {
       statements.push(db.prepare(
         `INSERT INTO platform_portal_edge_credentials
@@ -146,12 +171,14 @@ const REQUESTS_SQL = `
    WHERE p.status IN ('delivered', 'issued')
      AND e.account_id = p.portal_user_ref
      AND e.status = 'active'
+     AND e.valid_until > ?
      AND t.status = 'active'
+     AND t.expires_at > ?
    ORDER BY p.id`;
 
 const EXISTING_SQL = `
   SELECT c.request_id AS request_id, c.edge_channel_ref AS channel,
-         c.edge_credential_ref AS ref,
+         c.edge_credential_ref AS ref, m.material_digest AS material_digest,
          CASE WHEN m.credential_ref IS NULL THEN 0 ELSE 1 END AS has_material
     FROM platform_portal_edge_credentials c
     LEFT JOIN subscription_credential_materials m
@@ -206,7 +233,8 @@ export async function runBackfill({
   db, execute = false, batchSize = 50, protector = null,
   at = new Date().toISOString(), materialFactory,
 } = {}) {
-  const { results: requestRows } = await db.prepare(REQUESTS_SQL).all();
+  const { results: requestRows } = await db.prepare(REQUESTS_SQL)
+    .bind(at, at).all();
   const requests = (requestRows || []).map((row) => ({
     requestId: row.request_id,
     entitlementRef: row.entitlement_ref,
@@ -218,7 +246,37 @@ export async function runBackfill({
     `${row.request_id}\0${row.channel}`,
     { ref: row.ref, hasMaterial: row.has_material === 1 },
   ]));
-  const { plan, counts } = planBackfill(requests, existing);
+  // Pre-read material digests under the deterministic refs, including
+  // orphan rows whose edge row never landed (partial failure). Without
+  // this, a re-run would mint new material whose digest can never
+  // match the orphan row and the edge insert would never converge.
+  const refToKey = new Map();
+  for (const request of requests) {
+    for (const channel of JP_CHANNELS) {
+      refToKey.set(
+        edgeCredentialRefForOrderChannel(request.requestId, channel),
+        `${request.requestId}\0${channel}`);
+    }
+  }
+  const orphanMaterials = new Map();
+  const refs = [...refToKey.keys()];
+  for (let i = 0; i < refs.length; i += 90) {
+    const chunk = refs.slice(i, i + 90);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const { results: materialRows } = await db.prepare(
+      `SELECT credential_ref AS ref, material_digest AS digest
+         FROM subscription_credential_materials
+        WHERE credential_ref IN (${placeholders})`,
+    ).bind(...chunk).all();
+    for (const row of materialRows || []) {
+      const key = refToKey.get(row.ref);
+      if (key && row.digest) {
+        orphanMaterials.set(key, { ref: row.ref, digest: row.digest });
+      }
+    }
+  }
+  const { plan, counts } = planBackfill(requests, existing,
+    JP_CHANNELS, orphanMaterials);
   if (!execute) return { dryRun: true, ...counts, batches: 0 };
   if (!protector) throw new Error("protector is required to execute");
   let batches = 0;

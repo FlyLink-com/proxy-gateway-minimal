@@ -20,9 +20,22 @@
 //
 // SGP: whether the live secret still contains the retired SGP three
 // entries is unknown. --sgp=keep (default) preserves any SGP entries
-// present in the input catalog; --sgp=drop removes them. The choice
-// must come from the equivalence check, never from assumption:
-// dropping entries users still see is a silent node shutdown.
+// present in the INPUT catalog; --sgp=drop removes them. The current
+// BWH catalog file was cleaned to 3 entries on 2026-12-10, so keep
+// against that file preserves nothing: if the live secret still holds
+// SGP, overwriting from the 3-entry catalog silently shuts SGP down
+// for carriers holding SGP material. To keep SGP for real, assemble
+// from the 6-entry backup catalog instead:
+//   --catalog=/etc/gccgw-bwh-catalog/proxy-servers.json.bak-sgp-cleanup-20261211
+//   --sgp=keep
+// (missing SGP placeholders then fail loudly by variable name, which
+// exposes any material gap before anything is uploaded.) When
+// includeSgp is true but the input has no SGP entries, assemblePackage
+// reports summary.sgpWarning and the CLI prints it to stderr; the
+// keep/drop decision itself is an explicit operator/Yi decision gate
+// in the runbook, never a silent default. The choice must come from
+// the equivalence check (a carrier WITH SGP material; a fresh test
+// carrier cannot see SGP either way), never from assumption.
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync, chmodSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -116,6 +129,15 @@ export function buildJpServers({
     subscriptionEligible: true,
     autoEligible: true,
     credentialMode: "per-order",
+    // Template fields (config/proxy-servers.vultr-jp-child.template.json)
+    // carried over so the package stays valid if an older chain reuses
+    // it. The template's private-validation posture fields (lifecycle,
+    // status, channelPool private/lab, requiresAppliedReceipt) are
+    // deliberately NOT copied: this package is the production render.
+    credentialLifecycle: {
+      addCredential: true, disableCredential: true,
+      rotateCredential: true, restart: true,
+    },
   };
   const vless = materialFactory();
   const hy2 = materialFactory();
@@ -148,7 +170,14 @@ export function buildJpServers({
       qualityClass: "weak-network", bbrProfile: "standard",
       network: "udp", udp: true,
       channelPool: "weak-network", channelRole: "weak-network",
-      strategyPriority: 25,
+      strategyPriority: 25, stableProtocolApproved: false,
+      runtimePolicy: {
+        sniff: { enabled: true, rewriteDomain: true,
+          tcpPorts: "80,443,8000-9000", udpPorts: "all" },
+        outbound: { mode: 4 },
+        trafficStats: { loopbackOnly: true,
+          listenEnv: "EDGE_HYSTERIA2_TRAFFIC_STATS_LISTEN" },
+      },
       runtimeAdapter: "hysteria2-explicit-restart",
     },
     {
@@ -163,7 +192,7 @@ export function buildJpServers({
       udpRelayMode: "native", congestionController: "bbr",
       qualityClass: "weak-network",
       channelPool: "canary", channelRole: "canary",
-      strategyPriority: 55,
+      strategyPriority: 55, stableProtocolApproved: false,
       runtimeAdapter: "mihomo-tuic-explicit-restart",
     },
   ];
@@ -183,7 +212,16 @@ export function assemblePackage({
   const resolved = resolvePlaceholders(catalog, envValues);
   const current = Array.isArray(resolved?.servers) ? resolved.servers : [];
   if (current.length === 0) throw new Error("catalog has no servers");
+  const sgpInInput = current.filter(isSgpServer).length;
   const kept = current.filter((s) => includeSgp || !isSgpServer(s));
+  const sgpKept = kept.filter(isSgpServer).length;
+  const sgpWarning = includeSgp && sgpInInput === 0
+    ? "sgp=keep but input catalog has no SGP entries: if the live "
+      + "secret still contains SGP, this package would silently drop "
+      + "it. Assemble from the 6-entry backup catalog "
+      + "(proxy-servers.json.bak-sgp-cleanup-20261211) to keep SGP, "
+      + "or record an explicit drop decision."
+    : null;
   const servers = [...kept, ...jpServers];
   const serialized = JSON.stringify(servers);
   if (serialized.includes("${")) {
@@ -204,7 +242,9 @@ export function assemblePackage({
     summary: {
       current: current.length,
       kept: kept.length,
+      sgpInInput, sgpKept,
       sgpDropped: current.length - kept.length,
+      sgpWarning,
       jpAdded: jpServers.length,
       total: servers.length,
       names,
@@ -234,6 +274,13 @@ export function comparePackages(a, b) {
   return { onlyInA, onlyInB, changed };
 }
 
+export function parseSgpFlag(value) {
+  const raw = value === undefined ? "keep" : String(value);
+  if (raw === "keep") return true;
+  if (raw === "drop") return false;
+  throw new Error(`--sgp must be keep or drop, got: ${raw}`);
+}
+
 function main() {
   const args = Object.fromEntries(process.argv.slice(2)
     .filter((a) => a.startsWith("--") && a.includes("="))
@@ -247,7 +294,7 @@ function main() {
     || "/opt/proxy-gateway-minimal-candidate/current/.env";
   const outPath = args.out;
   if (!outPath) throw new Error("--out=<path> is required");
-  const includeSgp = (args.sgp || "keep") !== "drop";
+  const includeSgp = parseSgpFlag(args.sgp);
   const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
   const envValues = parseEnvFile(readFileSync(envPath, "utf8"));
   const { servers, summary } = assemblePackage({
@@ -256,6 +303,10 @@ function main() {
   writeFileSync(outPath, `${JSON.stringify({ servers }, null, 2)}\n`,
     { mode: 0o600 });
   chmodSync(outPath, 0o600);
+  if (summary.sgpWarning) {
+    console.error(JSON.stringify(
+      { ok: false, warning: summary.sgpWarning }));
+  }
   console.log(JSON.stringify({ ok: true, includeSgp, ...summary }));
 }
 
