@@ -6,6 +6,7 @@
 //   GET /api/admin/platform/accounts | entitlements
 //   GET /api/admin/platform/subscription-usage-monitor
 //   GET /api/admin/platform/traffic-collector-status
+//   GET /api/admin/platform/node-traffic (node-traffic data layer)
 //   GET /api/admin/platform/user-monitor/growth | accounts | registrations
 //     accounts accepts q (server-side email/id substring), source
 //     (self_service|authority_portal|admin_generated|system_issuance|
@@ -30,6 +31,7 @@ import {
 } from "./admin-backend-shared.mjs";
 import { handleAdminDistribution } from "./admin-distribution-routes.mjs";
 import { handleAdminSubscriptionLinks } from "./admin-subscription-link-routes.mjs";
+import { nodeTrafficSummary } from "./admin-node-traffic-routes.mjs";
 import {
   EMAIL_DISPLAY_FALLBACK, maskEmail,
 } from "../../../server/services/platform/email-masking.mjs";
@@ -1361,6 +1363,7 @@ const READ_ROUTES = new Map([
   ["/api/admin/platform/user-monitor/accounts", userMonitorAccounts],
   ["/api/admin/platform/user-monitor/registrations", userMonitorRegistrations],
   ["/api/admin/platform/user-monitor/usage-ledger-summary", usageLedgerSummary],
+  ["/api/admin/platform/node-traffic", nodeTrafficSummary],
   ["/api/admin/user-commerce/orders", commerceOrders],
   ["/api/admin/user-commerce/ledger", (db, url) => commerceLedger(db, url)],
   ["/api/admin/user-commerce/share-users", (db, url) => commerceShareUsers(db, url)],
@@ -1438,7 +1441,7 @@ export async function handleAdminBackend(request, env, options) {
     const handler = READ_ROUTES.get(pathname);
     if (!handler) return bareError(404, "not_found");
     if (request.method !== "GET") return bareError(405, "method_not_allowed");
-    return await handler(db, url, options);
+    return await handler(db, url, { ...options, env });
   } catch (error) {
     if (error instanceof AdminRouteError) return bareError(error.status, error.code);
     return bareError(503, "source_unavailable");

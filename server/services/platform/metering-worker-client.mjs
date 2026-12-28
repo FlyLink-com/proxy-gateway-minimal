@@ -85,6 +85,7 @@ export function createMeteringWorkerRecorder({
           observedAt: record.observedAt,
           cumulativeUploadBytes: record.uploadBytes,
           cumulativeDownloadBytes: record.downloadBytes,
+          ...(record.baseline === true ? { baseline: true } : {}),
         }),
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -159,6 +160,7 @@ export function createMeteringWorkerRecorder({
           intervalEndedAt: record.intervalEndedAt,
           uploadBytes: record.uploadBytes,
           downloadBytes: record.downloadBytes,
+          ...(record.baseline === true ? { baseline: true } : {}),
         }),
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -201,6 +203,41 @@ export function createMeteringWorkerRecorder({
       },
     };
   };
+  // Node-level counters + heartbeats (node-traffic skeleton):
+  // cumulative NIC counters and per-collector heartbeats, reported
+  // every run even at zero traffic so collector stalls are visible.
+  recordCumulativeOnWorker.recordNodeCounters =
+    async function recordNodeCountersOnWorker(payload) {
+      const nodeEndpoint = new URL(
+        `${prefix}/v1/internal/metering/node-counters`, base).toString();
+      const idempotencyKey = [
+        "node-counters", payload.nodeRef, payload.observedAt,
+      ].join(":").slice(0, 128);
+      let response;
+      try {
+        response = await fetchFn(nodeEndpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${writeToken}`,
+            "idempotency-key": idempotencyKey,
+            ...(ingressKey ? { "x-flylink-ingress-key": ingressKey } : {}),
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch {
+        throw clientError("metering_worker_unavailable",
+          "metering worker is unavailable");
+      }
+      const body = await response.json().catch(() => null);
+      if (!response.ok || !body?.nodeMetering) {
+        const code = typeof body?.error?.code === "string"
+          ? body.error.code : "metering_worker_rejected";
+        throw clientError(code, "metering worker rejected node counters");
+      }
+      return body.nodeMetering;
+    };
   return recordCumulativeOnWorker;
 }
 

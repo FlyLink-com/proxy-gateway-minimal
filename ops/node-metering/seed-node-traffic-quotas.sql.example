@@ -1,0 +1,44 @@
+-- Example quota seed for platform_node_traffic_quotas.
+-- SOURCE ONLY: not executed by any PR. Run manually against
+-- production D1 only after (a) migration 0036 is applied under its
+-- own approval, and (b) quota bytes / cycle anchor / counting_mode
+-- are verified against the provider panel for that node.
+--
+-- counting_mode is how the PROVIDER counts: 'tx' | 'rx' | 'rx_tx' |
+-- 'max_rx_tx'. Do not guess from vendor habit: compare one panel
+-- reading against the NIC samples (Admin node-traffic data layer)
+-- and pick the mode that matches. Proxy traffic crosses the NIC
+-- twice, so rx_tx burns ~2x user-metered volume.
+--
+-- Keep enabled=0 until verified: counters/heartbeats/stall alerts
+-- work regardless; quota % alerts only fire for enabled=1 rows.
+-- JP known magnitude: Vultr 1 TB/month (decimal vs binary and the
+-- cycle anchor still need panel verification before enabling).
+INSERT INTO platform_node_traffic_quotas (
+  node_ref, provider_ref, quota_bytes, counting_mode,
+  cycle_anchor_at, cycle_months, interface_name,
+  warn_pct_1, warn_pct_2, enabled, updated_at, updated_by
+) VALUES (
+  'node-vultr-jp-01', 'provider-vultr',
+  0,              -- REPLACE: verified quota in BYTES
+  'tx',           -- REPLACE: verified counting mode
+  NULL,           -- REPLACE: verified cycle anchor ISO-8601 UTC
+  1, NULL, 80, 90, 0,
+  'REPLACE_WITH_EXECUTION_TIME_UTC', 'ops-manual'
+)
+ON CONFLICT(node_ref) DO UPDATE SET
+  provider_ref=excluded.provider_ref,
+  quota_bytes=excluded.quota_bytes,
+  counting_mode=excluded.counting_mode,
+  cycle_anchor_at=excluded.cycle_anchor_at,
+  cycle_months=excluded.cycle_months,
+  interface_name=excluded.interface_name,
+  warn_pct_1=excluded.warn_pct_1,
+  warn_pct_2=excluded.warn_pct_2,
+  enabled=excluded.enabled,
+  updated_at=excluded.updated_at,
+  updated_by=excluded.updated_by;
+
+-- Verify (read-only):
+-- SELECT node_ref, quota_bytes, counting_mode, cycle_anchor_at,
+--        enabled FROM platform_node_traffic_quotas ORDER BY node_ref;

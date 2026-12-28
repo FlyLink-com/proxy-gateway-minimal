@@ -620,7 +620,7 @@ async function authorizeMeteringScope(db, {
 export async function recordCumulativeUsageIsolated({
   db, epoch, sourceRef, channelRef, edgeCredentialRef, accountId,
   entitlementId, requestId, observedAt, cumulativeUploadBytes,
-  cumulativeDownloadBytes, gateMode = "synthetic",
+  cumulativeDownloadBytes, gateMode = "synthetic", baseline = false,
 }) {
   await assertIsolated(db, epoch, gateMode);
   for (const value of [sourceRef, channelRef, edgeCredentialRef]) assertRef(value);
@@ -657,6 +657,19 @@ export async function recordCumulativeUsageIsolated({
     accountId, entitlementId, requestId, portalUserRef: portalUserRef ?? null,
     ...(await quotaView(db, accountId, entitlementId, edgeCredentialRef)),
   });
+  // Explicit baseline (clean restart after a collector outage):
+  // move the cursor to the current cumulative value and record
+  // NOTHING. Traffic from the outage window is waived, never
+  // back-charged as a lump into the current cycle. One baseline
+  // run, then normal collection resumes from this point.
+  if (baseline === true) {
+    if (cursor && Date.parse(observedAt) <= Date.parse(cursor.observed_at)) {
+      return finish("stale_observation", false, cursor.epoch);
+    }
+    const baselineEpoch = cursor ? cursor.epoch + 1 : 0;
+    await f.batch([cursorUpsert(baselineEpoch)]);
+    return finish("baseline_recorded", false, baselineEpoch);
+  }
   try {
     if (!cursor) {
       await f.batch([s(
@@ -736,6 +749,7 @@ export async function recordDeltaUsageIsolated({
   db, epoch, sourceRef, channelRef, edgeCredentialRef, accountId,
   entitlementId, requestId, observedAt, intervalStartedAt,
   intervalEndedAt, uploadBytes, downloadBytes, gateMode = "synthetic",
+  baseline = false,
 }) {
   await assertIsolated(db, epoch, gateMode);
   for (const value of [sourceRef, channelRef, edgeCredentialRef]) assertRef(value);
@@ -761,6 +775,10 @@ export async function recordDeltaUsageIsolated({
     accountId, entitlementId, requestId, portalUserRef: portalUserRef ?? null,
     ...(await quotaView(db, accountId, entitlementId, edgeCredentialRef)),
   });
+  // Explicit baseline (clean restart): the collector has already
+  // read-and-cleared the accumulated delta; discard it here so the
+  // outage window is waived instead of landing as one lump.
+  if (baseline === true) return finish("baseline_discarded", false);
   const prior = await db.prepare(
     "SELECT id FROM platform_usage_samples WHERE sample_digest=?")
     .bind(sampleDigest).first().catch(() => null);

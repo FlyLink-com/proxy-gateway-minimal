@@ -90,6 +90,7 @@ import {
 } from "./support-assistant/routes.mjs";
 import { handleGiftcardRequest, isGiftcardPath } from "./giftcard-routes.mjs";
 import { handleTelegramRequest, isTelegramPath } from "./telegram-routes.mjs";
+import { handleNodeCounters } from "./node-metering-routes.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -487,6 +488,7 @@ export default {
       if (pathname === "/v1/internal/subscription/receipt") return await handleSubscriptionReceipt(request, env);
       if (pathname === "/v1/internal/metering/cumulative") return await handleMeteringCumulative(request, env);
       if (pathname === "/v1/internal/metering/delta") return await handleMeteringDelta(request, env);
+      if (pathname === "/v1/internal/metering/node-counters") return await handleNodeCounters(request, env);
       // Subscription runtime rendering (takeover batch): hash-auth
       // artifact/token routes mirroring BWH /sub/*; domain switch +
       // proxy-config secret gate inside the handler, fail closed.
@@ -575,6 +577,44 @@ export default {
           retentionDays: env.USAGE_SAMPLE_RETENTION_DAYS,
         }));
       } catch { /* fail closed: no prune on gate mismatch */ }
+    }
+    // Node-traffic evaluation tick (phase 1): stall + provider-quota
+    // alert evaluation into the ops outbox, at most every 5 minutes
+    // (self-throttled on the scheduled minute; evaluation itself is
+    // idempotent). Independent switch NODE_METERING_WRITE_PRODUCTION_
+    // ENABLED, default off. Alert DELIVERY defaults to no channel
+    // (OPS_ALERT_CHANNEL unset = outbox rows only, nothing sent).
+    // NOTE: production cron trigger period is not in this repo and
+    // must be verified at deploy time; if no trigger fires, this
+    // tick simply never runs and no alert is evaluated.
+    if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
+        && env.NODE_METERING_WRITE_PRODUCTION_ENABLED === "true"
+        && env.CONTROL_DB
+        && new Date(event?.scheduledTime ?? Date.now()).getUTCMinutes() % 5 === 0) {
+      try {
+        const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
+        const gate = await resolveMoneyWriteGate(env, {
+          allowProduction: true,
+          productionFlag: "NODE_METERING_WRITE_PRODUCTION_ENABLED",
+        });
+        const {
+          evaluateNodeTrafficAlertsIsolated,
+          pruneNodeTrafficSamplesIsolated,
+        } = await import("./commerce/node-traffic-metering-isolated.mjs");
+        const now = new Date(event?.scheduledTime ?? Date.now());
+        ctx.waitUntil((async () => {
+          await evaluateNodeTrafficAlertsIsolated({
+            db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
+            env, now,
+          });
+          if (now.getUTCMinutes() === 0) {
+            await pruneNodeTrafficSamplesIsolated({
+              db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
+              retentionDays: env.NODE_TRAFFIC_SAMPLE_RETENTION_DAYS, now,
+            });
+          }
+        })());
+      } catch { /* fail closed: no evaluation on gate mismatch */ }
     }
     // Referral batch tick: production mode + referral domain switch
     // open -> accrue missed first recharges and settle due rewards.
