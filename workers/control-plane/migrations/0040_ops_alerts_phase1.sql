@@ -26,10 +26,16 @@
 --     itself is dead and cannot write an alert row (self-monitoring
 --     surface; see src/ops-alerts.mjs).
 --
--- Apply order (production, separately approved): D1 bookmark first
--- (wrangler d1 time-travel info / bookmark), apply this migration,
--- then deploy the Worker that writes the new columns. The table is
--- small (ops outbox rows only); the rebuild preserves every row.
+-- HARD DEPLOY ORDER (production, separately approved):
+--   1. D1 bookmark (wrangler d1 time-travel info / bookmark)
+--   2. apply this migration (0040)
+--   3. deploy the Worker
+--   4. open OPS_ALERTS_WRITE_PRODUCTION_ENABLED
+-- Reversing 2/3 does not break node flips or the Admin node page
+-- (code degrades to the old alert shape), but phase-1 alert
+-- features stay inert and metering alerts lose severity/ack until
+-- 0040 lands. The table is small (ops outbox rows only); the
+-- rebuild preserves every row.
 --
 -- Rollback: restore the pre-apply D1 bookmark (Time Travel), or --
 -- if only this table must revert -- rebuild the 0039 shape copying

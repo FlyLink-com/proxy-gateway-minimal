@@ -43,6 +43,7 @@ import { createPortalTotpSecretProtector } from
 import { edgeCredentialRefForOrderChannel } from
   "../../../server/services/edge/order-credential-issuer.mjs";
 import { syncNodeDegradedAlerts } from "./ops-alert-evaluators.mjs";
+import { hasOpsAlertPhase1Columns } from "./ops-alerts.mjs";
 
 export const NODE_STATES = Object.freeze([
   "pending", "syncing", "ready", "degraded", "disabled", "retired",
@@ -1556,12 +1557,21 @@ export async function evaluateDegradedNodes({ db, now, env = {}, fetchFn }) {
   const degraded = (results ?? [])
     .filter((row) => heartbeatStale(row, nowMs));
   const flipped = [];
+  // Deploy-order guard: pre-0040 the alert insert uses the old
+  // shape so a missing severity/subject_ref column can never roll
+  // back the degraded flip batch. Hard order remains: bookmark +
+  // apply 0040 -> deploy Worker -> open the ops-alert switch.
+  const phase1Alerts = await hasOpsAlertPhase1Columns(db);
   for (const row of degraded) {
     const stalePredicate = `(COALESCE(heartbeat_at, metering_receipt_at)
         IS NULL
       OR COALESCE(heartbeat_at, metering_receipt_at) < ?)`;
-    const results2 = await db.batch([
-      db.prepare(
+    const alertPayload = JSON.stringify({
+      heartbeatAt: row.heartbeat_at ?? null,
+      staleThresholdMinutes: HEARTBEAT_STALE_MS / 60000,
+    });
+    const alertInsert = phase1Alerts
+      ? db.prepare(
         `INSERT INTO platform_ops_alerts
            (id, alert_key, kind, node_ref, subject_ref, severity,
             state, first_fired_at, delivery_state, payload_json)
@@ -1573,10 +1583,21 @@ export async function evaluateDegradedNodes({ db, now, env = {}, fetchFn }) {
          ON CONFLICT(alert_key) WHERE state IN ('firing', 'acked')
            DO NOTHING`,
       ).bind(newId("alert"), `node_degraded:${row.node_ref}`,
-        row.node_ref, row.node_ref, at, JSON.stringify({
-          heartbeatAt: row.heartbeat_at ?? null,
-          staleThresholdMinutes: HEARTBEAT_STALE_MS / 60000,
-        }), row.node_ref, staleBefore),
+        row.node_ref, row.node_ref, at, alertPayload,
+        row.node_ref, staleBefore)
+      : db.prepare(
+        `INSERT INTO platform_ops_alerts
+           (id, alert_key, kind, node_ref, state, first_fired_at,
+            delivery_state, payload_json)
+         SELECT ?, ?, 'node_degraded', ?, 'firing', ?, 'disabled', ?
+          WHERE EXISTS(SELECT 1 FROM platform_node_skeleton
+                        WHERE node_ref = ? AND state = 'ready'
+                          AND ${stalePredicate})
+         ON CONFLICT(alert_key) WHERE state = 'firing' DO NOTHING`,
+      ).bind(newId("alert"), `node_degraded:${row.node_ref}`,
+        row.node_ref, at, alertPayload, row.node_ref, staleBefore);
+    const results2 = await db.batch([
+      alertInsert,
       guardedAuditStatement(db, {
         nodeRef: row.node_ref, actorRef: "system",
         action: "node.degraded",

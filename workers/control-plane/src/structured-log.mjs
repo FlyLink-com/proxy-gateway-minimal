@@ -19,7 +19,11 @@
 // keys, tokens or full email addresses through any path.
 
 const LEVELS = new Set(["error", "warn", "info", "debug"]);
-const FORBIDDEN_KEY = /(secret|token|password|passwd|credential|code_?url|qr|subscription_?url|artifact|private|authorization|cookie|api_?key|sign)/i;
+const FORBIDDEN_KEY = /(secret|token|password|passwd|credential|code_?url|qr|subscription_?url|artifact|private|authorization|cookie|api_?key|sign|url|link|otp|session)/i;
+const FORBIDDEN_CODE_KEY = /(^|_)code($|_)/i;
+function isForbiddenKey(key) {
+  return FORBIDDEN_KEY.test(key) || FORBIDDEN_CODE_KEY.test(key);
+}
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const BEARER_RE = /Bearer\s+[A-Za-z0-9._~+/=-]+/gi;
 
@@ -69,7 +73,7 @@ function cleanValue(value, depth = 0) {
     if (depth >= 2) return "[object]";
     const out = {};
     for (const [key, v] of Object.entries(value).slice(0, 24)) {
-      if (FORBIDDEN_KEY.test(key)) continue;
+      if (isForbiddenKey(key)) continue;
       out[key] = cleanValue(v, depth + 1);
     }
     return out;
@@ -111,12 +115,15 @@ export function log(level, event, fields = {}) {
     req_id: typeof reqId === "string" ? reqId.slice(0, 64) : null,
     account_ref: maskAccountRef(accountRef),
     subject_ref: typeof subjectRef === "string"
-      ? subjectRef.slice(0, 128) : null,
+      ? (subjectRef.includes("@")
+        ? maskAccountRef(subjectRef)
+        : cleanValue(subjectRef).slice(0, 128))
+      : null,
     duration_ms: Number.isFinite(durationMs) ? Math.round(durationMs) : null,
     error_shape: errorShape ? errorShapeOf(errorShape) : null,
   };
   for (const [key, value] of Object.entries(rest).slice(0, 24)) {
-    if (FORBIDDEN_KEY.test(key) || key in line) continue;
+    if (isForbiddenKey(key) || key in line) continue;
     line[key] = cleanValue(value);
   }
   const text = JSON.stringify(line);

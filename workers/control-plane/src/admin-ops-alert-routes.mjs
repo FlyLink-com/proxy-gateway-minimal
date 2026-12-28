@@ -124,7 +124,8 @@ async function banner(db, now, env) {
   const yellow = open.filter((a) => a.severity === "P2");
   const deliveryFailed = open.filter((a) => a.deliveryFailed);
   const health = await opsHealthProjection(db, { now, env });
-  const evaluatorStale = health.evaluator.state === "stale";
+  const evaluatorStale = health.evaluator.state === "stale"
+    || health.evaluator.state === "error";
   return jsonResponse(200, {
     schemaVersion: "admin-ops-banner/v1",
     generatedAt: now,

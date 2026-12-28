@@ -19,6 +19,13 @@
 // metering evaluator used to resolve node_degraded rows it knew
 // nothing about.
 //
+// DEPLOY ORDER (hard): bookmark + apply migration 0040 -> deploy
+// Worker -> open OPS_ALERTS_WRITE_PRODUCTION_ENABLED. Code below
+// degrades gracefully if 0040 columns are missing (legacy-shape
+// writes / skipped alert writes), so a reversed order cannot break
+// node degraded flips or the Admin node page -- but phase-1 alert
+// features stay inert until 0040 lands.
+//
 // Delivery reuses the existing channel config: OPS_ALERT_CHANNEL
 // unset/"none" = outbox rows only, nothing sent (delivery_state
 // 'disabled'); selected-but-unconfigured = 'not_configured', never
@@ -60,6 +67,25 @@ function safeJson(text) {
   } catch { return {}; }
 }
 export { safeJson as parseAlertPayload };
+
+// 0040 column presence, cached only when positive (a later
+// migration in the same isolate is picked up on the next check).
+const phase1ColumnsCache = new WeakMap();
+export async function hasOpsAlertPhase1Columns(db) {
+  if (!db || typeof db.prepare !== "function") return false;
+  if (phase1ColumnsCache.get(db) === true) return true;
+  try {
+    // pragma_table_info as a plain SELECT so the epoch-fenced
+    // adapter (SELECT-only reads) accepts it.
+    const { results } = await db.prepare(
+      "SELECT name FROM pragma_table_info('platform_ops_alerts')").all();
+    const names = new Set((results ?? []).map((row) => row.name));
+    const ok = names.has("severity") && names.has("subject_ref")
+      && names.has("acked_by");
+    if (ok) phase1ColumnsCache.set(db, true);
+    return ok;
+  } catch { return false; }
+}
 
 // ---- delivery channel config (existing OPS_ALERT_* env) ------------
 export function resolveOpsAlertDelivery(env) {
@@ -324,6 +350,16 @@ export function shouldNotifyOpsAlert(alert, now) {
   // Failed delivery backs off 15 min between rounds (each round
   // already retried 3 times); no 5-minute hammering of a broken
   // channel.
+  if ((alert.delivery_state === "disabled"
+      || alert.delivery_state === "not_configured")
+      && alert.last_attempt_at) {
+    // No channel: record once, then at most hourly re-checks --
+    // never a DB write + log line every 5-minute tick.
+    const atMs = now instanceof Date ? now.getTime() : Date.parse(now);
+    if (atMs - Date.parse(alert.last_attempt_at) < 60 * 60_000) {
+      return false;
+    }
+  }
   if (alert.delivery_state === "failed" && alert.last_attempt_at) {
     const atMs = now instanceof Date ? now.getTime() : Date.parse(now);
     if (atMs - Date.parse(alert.last_attempt_at) < 15 * 60_000) {
@@ -349,6 +385,20 @@ export async function notifyOpsAlert({
     recovery ? { ...alert, state: "resolved",
       resolved_at: alert.resolved_at ?? atIso } : alert,
     env);
+  const deliveryMode = resolveOpsAlertDelivery(env);
+  if ((deliveryMode.mode === "none" || !deliveryMode.configured)
+      && alert.delivery_state === (deliveryMode.mode === "none"
+        ? "disabled" : "not_configured")
+      && alert.last_attempt_at
+      && Date.parse(atIso) - Date.parse(alert.last_attempt_at)
+        < 60 * 60_000) {
+    return {
+      deliveryState: alert.delivery_state, sent: false,
+      sentChannels: [], attempts: 0, skipped: true,
+      severity: alert.severity ?? "P1",
+      payload: safeJson(alert.payload_json ?? {}),
+    };
+  }
   const result = await deliverOpsAlertText(env, text, {
     fetchFn,
     idempotencyKey: `ops-alert:${alert.id}:${alert.notify_count ?? 0}:${recovery ? "recovery" : "firing"}`,
@@ -371,17 +421,31 @@ export async function notifyOpsAlert({
     }
   }
   if (recovery && result.sent) payload.recoveryNotifiedAt = atIso;
-  await db.batch([db.prepare(
-    `UPDATE platform_ops_alerts
-        SET delivery_state = ?, delivery_attempts = ?,
-            last_attempt_at = ?,
-            last_notified_at = CASE WHEN ? THEN ? ELSE last_notified_at END,
-            notify_count = notify_count + ?, severity = ?,
-            payload_json = ?
-      WHERE id = ?`,
-  ).bind(result.deliveryState, result.attempts, atIso,
-    result.sent ? 1 : 0, atIso, result.sent ? 1 : 0, severity,
-    JSON.stringify(payload), alert.id)]);
+  if (recovery && !result.sent) payload.recoveryAttemptAt = atIso;
+  if (await hasOpsAlertPhase1Columns(db)) {
+    await db.batch([db.prepare(
+      `UPDATE platform_ops_alerts
+          SET delivery_state = ?, delivery_attempts = ?,
+              last_attempt_at = ?,
+              last_notified_at = CASE WHEN ? THEN ? ELSE last_notified_at END,
+              notify_count = notify_count + ?, severity = ?,
+              payload_json = ?
+        WHERE id = ?`,
+    ).bind(result.deliveryState, result.attempts, atIso,
+      result.sent ? 1 : 0, atIso, result.sent ? 1 : 0, severity,
+      JSON.stringify(payload), alert.id)]);
+  } else {
+    // Pre-0040 shape: old columns only, never fail the caller.
+    await db.batch([db.prepare(
+      `UPDATE platform_ops_alerts
+          SET delivery_state = ?, last_attempt_at = ?,
+              last_notified_at = CASE WHEN ? THEN ? ELSE last_notified_at END,
+              notify_count = notify_count + ?, payload_json = ?
+        WHERE id = ?`,
+    ).bind(result.deliveryState, atIso,
+      result.sent ? 1 : 0, atIso, result.sent ? 1 : 0,
+      JSON.stringify(payload), alert.id)]);
+  }
   log(result.sent ? "info" : "warn", "ops_alert_delivery", {
     subjectRef: alert.subject_ref ?? alert.node_ref,
     alertKey: alert.alert_key, kind: alert.kind, severity,
@@ -414,6 +478,11 @@ export async function reconcileOpsAlerts({
         { code: "invalid_ops_alert_severity" });
     }
   }
+  if (!(await hasOpsAlertPhase1Columns(db))) {
+    return reconcileOpsAlertsLegacy({
+      db, env, desired, owned, now: at, fetchFn, silentResolveKeys,
+    });
+  }
   // Fail-closed reads: a failed read throws and writes nothing,
   // rather than resolving firing alerts on an empty guess.
   const open = (await db.prepare(
@@ -430,13 +499,37 @@ export async function reconcileOpsAlerts({
   for (const want of desired) {
     const existing = openByKey.get(want.alertKey);
     if (existing) {
+      const existingPayload = safeJson(existing.payload_json);
       const payload = {
-        ...safeJson(existing.payload_json), ...want.payload,
+        ...existingPayload, ...want.payload,
         ...(want.renotify === false ? { renotify: false } : {}),
       };
-      const severity = existing.state === "acked"
-        ? existing.severity
-        : higherSeverity(existing.severity, want.severity);
+      // Cooldown anti-flap (P1-1): a suppressed P3 row must NOT be
+      // upgraded by later ticks while still desired inside the
+      // cooldown window; only the 3rd-recurrence count (at creation
+      // time) or cooldown expiry restores the original severity.
+      const cooldownUntil = existingPayload.cooldownUntil
+        ? Date.parse(existingPayload.cooldownUntil)
+        : Date.parse(existing.first_fired_at) + COOLDOWN_MS;
+      let severity;
+      if (existing.state === "acked") {
+        severity = existing.severity;
+      } else if (existingPayload.cooldownSuppressed
+          && at.getTime() < cooldownUntil) {
+        severity = existing.severity; // stays P3, silent
+        payload.cooldownSuppressed = true;
+        payload.cooldownUntil = existingPayload.cooldownUntil
+          ?? new Date(cooldownUntil).toISOString();
+        payload.originalSeverity = existingPayload.originalSeverity
+          ?? want.severity;
+      } else if (existingPayload.cooldownSuppressed) {
+        severity = want.severity; // cooldown expired, still firing
+        delete payload.cooldownSuppressed;
+        delete payload.cooldownUntil;
+        delete payload.originalSeverity;
+      } else {
+        severity = higherSeverity(existing.severity, want.severity);
+      }
       statements.push(db.prepare(
         `UPDATE platform_ops_alerts
             SET severity = ?, payload_json = ?, last_evaluated_at = ?
@@ -462,16 +555,24 @@ export async function reconcileOpsAlerts({
       ...want.payload,
       ...(want.renotify === false ? { renotify: false } : {}),
       ...(suppressed
-        ? { cooldownSuppressed: true, originalSeverity: want.severity }
+        ? {
+          cooldownSuppressed: true, originalSeverity: want.severity,
+          cooldownUntil: new Date(at.getTime() + COOLDOWN_MS)
+            .toISOString(),
+        }
         : {}),
     };
+    const ackInherit = want.ackInherit?.ackedBy
+      ? want.ackInherit : null;
     const row = {
       id: newAlertId(), alert_key: want.alertKey, kind: want.kind,
       node_ref: want.nodeRef ?? null, subject_ref: want.subjectRef,
-      severity, state: "firing", first_fired_at: atIso,
+      severity, state: ackInherit ? "acked" : "firing",
+      first_fired_at: atIso,
       last_notified_at: null, last_attempt_at: null,
       last_evaluated_at: atIso, notify_count: 0, delivery_attempts: 0,
-      acked_by: null, acked_at: null, resolved_at: null,
+      acked_by: ackInherit?.ackedBy ?? null,
+      acked_at: ackInherit?.ackedAt ?? null, resolved_at: null,
       delivery_state: resolveOpsAlertDelivery(env).mode === "none"
         ? "disabled" : "pending",
       payload_json: JSON.stringify(payload),
@@ -479,13 +580,15 @@ export async function reconcileOpsAlerts({
     statements.push(db.prepare(
       `INSERT INTO platform_ops_alerts
          (id, alert_key, kind, node_ref, subject_ref, severity, state,
-          first_fired_at, last_evaluated_at, delivery_state, payload_json)
-       VALUES (?, ?, ?, ?, ?, ?, 'firing', ?, ?, ?, ?)
+          first_fired_at, last_evaluated_at, delivery_state,
+          acked_by, acked_at, payload_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(alert_key) WHERE state IN ('firing', 'acked')
        DO NOTHING`,
     ).bind(row.id, row.alert_key, row.kind, row.node_ref,
-      row.subject_ref, row.severity, atIso, atIso,
-      row.delivery_state, row.payload_json));
+      row.subject_ref, row.severity, row.state, atIso, atIso,
+      row.delivery_state, row.acked_by, row.acked_at,
+      row.payload_json));
     fired.push(want.alertKey);
     if (shouldNotifyOpsAlert(row, at)) toNotify.push(row);
   }
@@ -530,6 +633,93 @@ export async function reconcileOpsAlerts({
     resolved: resolvedRows.map((row) => row.alert_key),
     notified,
     open: desired.map((want) => want.alertKey),
+  };
+}
+
+// Pre-0040 fallback (deploy-order guard): old-shape rows only for
+// the kinds the old CHECK admits; newer kinds are skipped with a
+// log line instead of throwing. Delivery still works; severity /
+// ack / cooldown semantics wait for 0040.
+const LEGACY_KINDS = new Set([
+  "collector_stall", "node_quota", "node_degraded",
+]);
+async function reconcileOpsAlertsLegacy({
+  db, env, desired, owned, now, fetchFn, silentResolveKeys,
+}) {
+  const atIso = now.toISOString();
+  const open = (await db.prepare(
+    `SELECT * FROM platform_ops_alerts WHERE state = 'firing'`).all()
+    .then((r) => r.results)) ?? [];
+  const openOwned = open.filter((row) => owned.has(row.kind));
+  const openByKey = new Map(openOwned.map((row) => [row.alert_key, row]));
+  const desiredByKey = new Map();
+  const statements = [];
+  const toNotify = [];
+  const fired = [];
+  for (const want of desired) {
+    if (!LEGACY_KINDS.has(want.kind)) {
+      log("warn", "ops_alert_skipped_pre_0040", {
+        subjectRef: want.subjectRef, kind: want.kind,
+      });
+      continue;
+    }
+    desiredByKey.set(want.alertKey, want);
+    const existing = openByKey.get(want.alertKey);
+    if (existing) {
+      const merged = { ...existing, severity: want.severity };
+      if (shouldNotifyOpsAlert(merged, now)) toNotify.push(merged);
+      continue;
+    }
+    const row = {
+      id: newAlertId(), alert_key: want.alertKey, kind: want.kind,
+      node_ref: want.nodeRef ?? want.subjectRef, state: "firing",
+      severity: want.severity, first_fired_at: atIso,
+      last_notified_at: null, notify_count: 0,
+      delivery_state: "pending",
+      payload_json: JSON.stringify(want.payload),
+    };
+    statements.push(db.prepare(
+      `INSERT INTO platform_ops_alerts
+         (id, alert_key, kind, node_ref, state, first_fired_at,
+          delivery_state, payload_json)
+       VALUES (?, ?, ?, ?, 'firing', ?, 'pending', ?)
+       ON CONFLICT(alert_key) WHERE state = 'firing' DO NOTHING`,
+    ).bind(row.id, row.alert_key, row.kind, row.node_ref, atIso,
+      row.payload_json));
+    fired.push(want.alertKey);
+    if (shouldNotifyOpsAlert(row, now)) toNotify.push(row);
+  }
+  const resolvedRows = [];
+  for (const row of openOwned) {
+    if (desiredByKey.has(row.alert_key)) continue;
+    resolvedRows.push(row);
+    statements.push(db.prepare(
+      `UPDATE platform_ops_alerts
+          SET state = 'resolved', resolved_at = ?
+        WHERE id = ? AND state = 'firing'`,
+    ).bind(atIso, row.id));
+  }
+  if (statements.length > 0) await db.batch(statements);
+  let notified = 0;
+  for (const row of toNotify) {
+    const result = await notifyOpsAlert({
+      db, env, alert: row, now, fetchFn,
+    });
+    if (result.sent) notified += 1;
+  }
+  for (const row of resolvedRows) {
+    if (silentResolveKeys.has(row.alert_key)) continue;
+    const result = await notifyOpsAlert({
+      db, env,
+      alert: { ...row, severity: "P1", resolved_at: atIso },
+      now, fetchFn, recovery: true,
+    });
+    if (result.sent) notified += 1;
+  }
+  return {
+    fired, resolved: resolvedRows.map((row) => row.alert_key),
+    notified, open: [...desiredByKey.keys()],
+    legacyPre0040: true,
   };
 }
 

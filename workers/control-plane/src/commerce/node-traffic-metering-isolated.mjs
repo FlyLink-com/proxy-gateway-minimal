@@ -36,8 +36,8 @@ import { WriterAuthorityGlobalRepository, WriterAuthorityGlobalError }
 import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import { sha256Hex } from "../digests.mjs";
 import {
-  deliverOpsAlertText, formatOpsAlertText, reconcileOpsAlerts,
-  resolveOpsAlertDelivery, shouldNotifyOpsAlert,
+  deliverOpsAlertText, formatOpsAlertText, hasOpsAlertPhase1Columns,
+  reconcileOpsAlerts, resolveOpsAlertDelivery, shouldNotifyOpsAlert,
 } from "../ops-alerts.mjs";
 import { log } from "../structured-log.mjs";
 
@@ -616,11 +616,18 @@ export async function nodeTrafficAdminProjection(
     `SELECT * FROM platform_node_traffic_cursors
       ORDER BY node_ref, counter_kind, counter_key`).all()
     .then((r) => r.results)) ?? [];
-  const alerts = (await db.prepare(
-    `SELECT id,alert_key,kind,node_ref,subject_ref,severity,state,
+  // Deploy-order guard: pre-0040 columns must not break the Admin
+  // node page; fall back to the old shape with defaults.
+  const phase1Alerts = await hasOpsAlertPhase1Columns(db);
+  const alerts = (await db.prepare(phase1Alerts
+    ? `SELECT id,alert_key,kind,node_ref,subject_ref,severity,state,
             first_fired_at,last_notified_at,notify_count,
             delivery_state,acked_by,acked_at,payload_json
        FROM platform_ops_alerts WHERE state IN ('firing', 'acked')
+      ORDER BY first_fired_at`
+    : `SELECT id,alert_key,kind,node_ref,state,first_fired_at,
+            last_notified_at,notify_count,delivery_state,payload_json
+       FROM platform_ops_alerts WHERE state = 'firing'
       ORDER BY first_fired_at`).all()
     .then((r) => r.results)) ?? [];
 

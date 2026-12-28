@@ -587,10 +587,16 @@ export default {
     const out = new Response(response.body, response);
     out.headers.set("x-request-id", reqId);
     const pathname = new URL(request.url).pathname;
+    // Shared redaction for EVERY log branch: subscription artifact
+    // and referral code path segments are credentials and must
+    // never reach logs, including on 5xx.
+    const safePath = pathname
+      .replace(/\/sub\/a\/[^/]+/, "/sub/a/[artifact]")
+      .replace(/^\/r\/[^/]+/, "/r/[code]");
     if (response.status >= 500) {
       log("error", "http_request_failed", {
         reqId, durationMs: Date.now() - started,
-        path: pathname, status: response.status,
+        path: safePath, status: response.status,
       });
     } else if (pathname.startsWith("/sub/")
         || pathname.startsWith("/v1/auth/")
@@ -599,7 +605,7 @@ export default {
       // shape only, never the token/artifact in the URL.
       log(response.status >= 400 ? "warn" : "info", "key_path_request", {
         reqId, durationMs: Date.now() - started,
-        path: pathname.replace(/\/sub\/a\/[^/]+/, "/sub/a/[artifact]"),
+        path: safePath,
         status: response.status,
       });
     }

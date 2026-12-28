@@ -536,3 +536,231 @@ test("admin API: capability gate, list/banner/health, ack fresh MFA", async (t) 
   assert.equal(ackBody.alert.state, "acked");
   assert.equal(ackBody.alert.ackedBy, "cognito-admin:admin-1");
 });
+
+test("P1-1 cooldown: persistent desired stays P3 silent until expiry", async (t) => {
+  const { db } = await setup(t);
+  const tg = telegramCapture();
+  const desired = [{
+    alertKey: "payment_gateway:wechat_pay", kind: "payment_gateway",
+    subjectRef: "payment:wechat_pay", severity: "P1",
+    payload: { channel: "wechat_pay", channels: ["wechat_pay"], windowFailures: 3 },
+  }];
+  const run = (minute, want) => reconcileOpsAlerts({
+    db, env: TG_ENV, desired: want, ownedKinds: ["payment_gateway"],
+    now: new Date(T0 + minute * 60_000), fetchFn: tg.fetchFn,
+  });
+  await run(0, desired);
+  await run(1, []);
+  await run(2, desired); // recurrence -> P3 suppressed
+  const sentAfterRecurrence = tg.sent.length;
+  for (const minute of [7, 12, 17, 27]) {
+    await run(minute, desired); // still desired, inside cooldown
+    const rows = await alerts(db, "payment_gateway");
+    assert.equal(rows.at(-1).severity, "P3", `minute ${minute}`);
+    assert.equal(rows.at(-1).state, "firing");
+  }
+  assert.equal(tg.sent.length, sentAfterRecurrence); // never sent
+  await run(33, desired); // cooldown (until minute 32) expired
+  const rows = await alerts(db, "payment_gateway");
+  assert.equal(rows.at(-1).severity, "P1");
+  assert.equal(tg.sent.length, sentAfterRecurrence + 1);
+});
+
+test("P1-2 log redaction: subjectRef email, url/session/otp fields dropped", () => {
+  const lines = [];
+  const original = console.warn;
+  console.warn = (line) => lines.push(line);
+  try {
+    log("warn", "key_path_request", {
+      reqId: "req_x", subjectRef: "yi@example.com",
+      url: "https://x.test/sub/a/SECRET", aggregateUrl: "https://x.test/?t=1",
+      sessionId: "sess-1", otp: "123456", code: "999999",
+      path: "/sub/a/[artifact]", status: 503,
+    });
+  } finally { console.warn = original; }
+  const parsed = JSON.parse(lines[0]);
+  assert.equal(parsed.subject_ref, "yi***@example.com");
+  for (const key of ["url", "aggregateUrl", "sessionId", "otp", "code"]) {
+    assert.equal(key in parsed, false, key);
+  }
+  assert.doesNotMatch(lines[0], /SECRET|sess-1|123456|yi@example/);
+});
+
+test("P1-2 worker 5xx log never carries subscription artifact", async () => {
+  const worker = (await import("../src/index.mjs")).default;
+  const lines = [];
+  const original = console.error;
+  console.error = (line) => lines.push(String(line));
+  let response;
+  try {
+    response = await worker.fetch(
+      new Request("https://worker.test/sub/a/SECRETARTIFACT123"), {});
+  } finally { console.error = original; }
+  assert.equal(response.status, 503);
+  assert.ok(response.headers.get("x-request-id"));
+  assert.ok(lines.length > 0);
+  assert.doesNotMatch(lines.join("\n"), /SECRETARTIFACT123/);
+  assert.match(lines.join("\n"), /\[artifact\]/);
+});
+
+async function setupLegacy0039(t) {
+  const mf = new Miniflare({
+    host: "127.0.0.1", modules: true, script: "export default {}",
+    d1Databases: { DB: "ops-alerts-legacy" }, d1Persist: false,
+  });
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("DB");
+  await applyMigration(db, "0036_node_traffic_metering_slice.sql");
+  // 0039 alerts shape (kind widened, no phase-1 columns).
+  await db.batch([
+    `CREATE TABLE platform_ops_alerts_0039 (
+       id TEXT PRIMARY KEY, alert_key TEXT NOT NULL,
+       kind TEXT NOT NULL CHECK (kind IN
+         ('collector_stall', 'node_quota', 'node_degraded')),
+       node_ref TEXT NOT NULL,
+       state TEXT NOT NULL DEFAULT 'firing'
+         CHECK (state IN ('firing', 'resolved')),
+       first_fired_at TEXT NOT NULL, last_notified_at TEXT,
+       last_attempt_at TEXT,
+       notify_count INTEGER NOT NULL DEFAULT 0,
+       resolved_at TEXT,
+       delivery_state TEXT NOT NULL DEFAULT 'disabled',
+       payload_json TEXT NOT NULL DEFAULT '{}')`,
+    `INSERT INTO platform_ops_alerts_0039
+       SELECT * FROM platform_ops_alerts`,
+    "DROP TABLE platform_ops_alerts",
+    "ALTER TABLE platform_ops_alerts_0039 RENAME TO platform_ops_alerts",
+    `CREATE UNIQUE INDEX platform_ops_alerts_firing_key_uidx
+       ON platform_ops_alerts (alert_key) WHERE state = 'firing'`,
+  ].map((sql) => db.prepare(sql)));
+  return { db };
+}
+
+test("0039 shape with node_degraded row -> apply 0040 preserves it", async (t) => {
+  const { db } = await setupLegacy0039(t);
+  await db.prepare(`INSERT INTO platform_ops_alerts
+    (id, alert_key, kind, node_ref, state, first_fired_at,
+     delivery_state, payload_json)
+    VALUES ('deg-legacy', 'node_degraded:node-vultr-jp-01',
+      'node_degraded', 'node-vultr-jp-01', 'firing', ?, 'disabled', '{}')`)
+    .bind(iso(T0)).run();
+  await applyMigration(db, "0040_ops_alerts_phase1.sql");
+  const row = await db.prepare(
+    "SELECT * FROM platform_ops_alerts WHERE id = 'deg-legacy'").first();
+  assert.equal(row.kind, "node_degraded");
+  assert.equal(row.subject_ref, "node-vultr-jp-01");
+  assert.equal(row.severity, "P1");
+  assert.equal(row.state, "firing");
+});
+
+test("P1-3 pre-0040 degrade: skeleton flip + admin projection survive", async (t) => {
+  const { db } = await setupLegacy0039(t);
+  await db.batch([
+    `CREATE TABLE platform_node_skeleton (
+       node_ref TEXT PRIMARY KEY, state TEXT, heartbeat_at TEXT,
+       metering_receipt_at TEXT, degraded_since TEXT,
+       auto_issuance INTEGER DEFAULT 0, updated_at TEXT)`,
+    `CREATE TABLE platform_node_audit_log (
+       id TEXT PRIMARY KEY, node_ref TEXT, actor_ref TEXT,
+       action TEXT, detail_json TEXT, created_at TEXT)`,
+    `CREATE TABLE platform_node_receipts (
+       id TEXT PRIMARY KEY, node_ref TEXT, reported_at TEXT)`,
+    `INSERT INTO platform_node_skeleton VALUES
+       ('node-vultr-jp-01', 'ready', ?, NULL, NULL, 0, ?)`,
+  ].map((sql, i) => (i === 3
+    ? db.prepare(sql).bind(iso(T0 - 3600_000), iso(T0))
+    : db.prepare(sql))));
+  const { evaluateDegradedNodes } = await import("../src/node-skeleton.mjs");
+  const result = await evaluateDegradedNodes({
+    db, now: T0, env: {},
+  });
+  assert.deepEqual(result.degraded, ["node-vultr-jp-01"]);
+  const skeleton = await db.prepare(
+    "SELECT state FROM platform_node_skeleton WHERE node_ref = ?")
+    .bind("node-vultr-jp-01").first();
+  assert.equal(skeleton.state, "degraded");
+  const alert = await db.prepare(
+    "SELECT * FROM platform_ops_alerts WHERE kind = 'node_degraded'")
+    .first();
+  assert.equal(alert.state, "firing"); // old-shape row written
+  const { nodeTrafficAdminProjection } = await import(
+    "../src/commerce/node-traffic-metering-isolated.mjs");
+  const projection = await nodeTrafficAdminProjection(db, {
+    now: new Date(T0), env: {},
+  });
+  assert.ok(projection.nodes.length > 0); // Admin node page data ok
+});
+
+test("ack inheritance across payment merge and split", async (t) => {
+  const { db } = await setup(t);
+  const tg = telegramCapture();
+  for (let i = 0; i < 3; i += 1) await failOrder(db, "wechat_pay", T0 + i * 60_000);
+  await evaluatePaymentGatewayAlerts({
+    db, env: TG_ENV, now: new Date(T0 + 4 * 60_000), fetchFn: tg.fetchFn,
+  });
+  const [single] = await alerts(db, "payment_gateway");
+  await ackOpsAlert({
+    db, alertId: single.id, ackedBy: "cognito-admin:yi",
+    now: new Date(T0 + 5 * 60_000),
+  });
+  // Alipay starts failing too -> dual P0 inherits the ack, silent.
+  for (let i = 0; i < 3; i += 1) {
+    await failOrder(db, "alipay", T0 + (6 + i) * 60_000);
+  }
+  const sentBefore = tg.sent.length;
+  await evaluatePaymentGatewayAlerts({
+    db, env: TG_ENV, now: new Date(T0 + 10 * 60_000), fetchFn: tg.fetchFn,
+  });
+  const dual = (await alerts(db, "payment_gateway"))
+    .find((row) => row.alert_key === "payment_gateway:both");
+  assert.equal(dual.state, "acked");
+  assert.equal(dual.acked_by, "cognito-admin:yi");
+  assert.equal(tg.sent.length, sentBefore);
+});
+
+test("P2 digest failure backoff: hourly, not every tick", async (t) => {
+  const { db } = await setup(t);
+  let calls = 0;
+  const fetchFn = async () => { calls += 1; return { ok: false }; };
+  const first = await sendP2DigestIfDue({
+    db, env: TG_ENV, now: new Date(T0 + 60_000), fetchFn,
+  });
+  assert.equal(first.sent, false);
+  const callsAfterFirst = calls;
+  assert.ok(callsAfterFirst > 0);
+  const second = await sendP2DigestIfDue({
+    db, env: TG_ENV, now: new Date(T0 + 6 * 60_000), fetchFn,
+  });
+  assert.equal(second.reason, "digest_backoff");
+  assert.equal(calls, callsAfterFirst);
+});
+
+test("self-monitoring states: not_enabled vs error vs stale", async (t) => {
+  const { db } = await setup(t);
+  const fresh = await opsHealthProjection(db, { now: new Date(T0), env: {} });
+  assert.equal(fresh.evaluator.state, "not_enabled");
+  await db.prepare(`INSERT INTO platform_ops_evaluator_heartbeats
+    VALUES ('ops_tick', ?, ?, ?)`)
+    .bind(iso(T0), iso(T0 - 3600_000),
+      JSON.stringify({ errors: { payment: "Error:boom" } })).run();
+  const errored = await opsHealthProjection(db, {
+    now: new Date(T0 + 60_000), env: {},
+  });
+  assert.equal(errored.evaluator.state, "error");
+  assert.equal(errored.evaluator.errors.payment, "Error:boom");
+});
+
+test("admin dispatcher rejects unauthenticated session", async () => {
+  const { handleAdminBackend } = await import(
+    "../src/admin-backend-routes.mjs");
+  const response = await handleAdminBackend(
+    new Request("https://worker.test/api/admin/platform/ops-alerts"),
+    { CONTROL_DB: null },
+    {
+      sessionValidator: async () => ({
+        response: new Response(
+          JSON.stringify({ error: "unauthorized" }), { status: 401 }),
+      }),
+    });
+  assert.equal(response.status, 401);
+});

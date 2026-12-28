@@ -41,9 +41,10 @@
 // never blocks the others or any business path (scheduled only).
 
 import {
-  notifyOpsAlert, parseAlertPayload, reconcileOpsAlerts,
-  shouldNotifyOpsAlert,
+  hasOpsAlertPhase1Columns, notifyOpsAlert, parseAlertPayload,
+  reconcileOpsAlerts, shouldNotifyOpsAlert,
 } from "./ops-alerts.mjs";
+import { errorShapeOf } from "./structured-log.mjs";
 import { log } from "./structured-log.mjs";
 
 export const PAYMENT_CHANNELS = Object.freeze(["wechat_pay", "alipay"]);
@@ -172,6 +173,18 @@ export async function evaluatePaymentGatewayAlerts({
 
   const desired = [];
   const silentResolveKeys = new Set();
+  // Ack inheritance across merge/split: an acked single absorbed
+  // into the dual P0 (or acked dual splitting to a single) keeps
+  // the human confirmation -- no fresh notification storm.
+  const ackInheritFrom = (...keys) => {
+    for (const key of keys) {
+      const row = openByKey.get(key);
+      if (row?.state === "acked" && row.acked_by) {
+        return { ackedBy: row.acked_by, ackedAt: row.acked_at };
+      }
+    }
+    return null;
+  };
   const active = PAYMENT_CHANNELS.filter((c) => channelActive[c]);
   if (active.length === 2) {
     // Dual-channel merge: singles absorbed silently into one P0.
@@ -182,6 +195,8 @@ export async function evaluatePaymentGatewayAlerts({
       kind: "payment_gateway",
       subjectRef: "payment:both",
       severity: "P0",
+      ackInherit: ackInheritFrom(
+        "payment_gateway:wechat_pay", "payment_gateway:alipay"),
       payload: {
         channels: [...PAYMENT_CHANNELS],
         windowFailures: verdicts.wechat_pay.windowFailures
@@ -213,6 +228,7 @@ export async function evaluatePaymentGatewayAlerts({
         kind: "payment_gateway",
         subjectRef: `payment:${channel}`,
         severity: "P1",
+        ackInherit: ackInheritFrom("payment_gateway:both"),
         payload: {
           channel,
           channels: [channel],
@@ -257,10 +273,11 @@ export async function syncNodeDegradedAlerts({
       WHERE kind = 'node_degraded'
         AND state IN ('firing', 'acked')`).all()
     .then((r) => r.results)) ?? [];
+  const phase1 = await hasOpsAlertPhase1Columns(db);
   let notified = 0;
   for (const row of open) {
-    const merged = { ...row, severity };
-    if (row.severity !== severity || !row.subject_ref) {
+    const merged = { ...row, severity: row.severity ?? severity };
+    if (phase1 && (row.severity !== severity || !row.subject_ref)) {
       await db.batch([db.prepare(
         `UPDATE platform_ops_alerts
             SET severity = ?, subject_ref = COALESCE(subject_ref, node_ref),
@@ -268,9 +285,10 @@ export async function syncNodeDegradedAlerts({
           WHERE id = ?`,
       ).bind(severity, at.toISOString(), row.id)]);
     }
-    if (shouldNotifyOpsAlert(merged, at)) {
+    if (shouldNotifyOpsAlert(
+      { ...merged, severity }, at)) {
       const result = await notifyOpsAlert({
-        db, env, alert: merged, now: at, fetchFn,
+        db, env, alert: { ...merged, severity }, now: at, fetchFn,
       });
       if (result.sent) notified += 1;
     }
@@ -284,7 +302,12 @@ export async function syncNodeDegradedAlerts({
   ).bind(new Date(at.getTime() - 24 * 3600_000).toISOString()).all()
     .then((r) => r.results)) ?? [];
   for (const row of resolved) {
-    if (parseAlertPayload(row.payload_json).recoveryNotifiedAt) continue;
+    const payload = parseAlertPayload(row.payload_json);
+    if (payload.recoveryNotifiedAt) continue;
+    // Failed recovery notice backs off 60 min between rounds.
+    if (payload.recoveryAttemptAt
+        && at.getTime() - Date.parse(payload.recoveryAttemptAt)
+          < 60 * 60_000) continue;
     const result = await notifyOpsAlert({
       db, env, alert: row, now: at, fetchFn, recovery: true,
     });
@@ -304,9 +327,15 @@ export async function sendP2DigestIfDue({
   const marker = await db.prepare(
     `SELECT * FROM platform_ops_evaluator_heartbeats
       WHERE evaluator_key = 'p2_digest'`).first().catch(() => null);
-  if (marker
-      && parseAlertPayload(marker.detail_json).beijingDay === beijingDay) {
+  const markerDetail = marker
+    ? parseAlertPayload(marker.detail_json) : {};
+  if (markerDetail.beijingDay === beijingDay && markerDetail.sentAt) {
     return { sent: false, reason: "already_sent_today" };
+  }
+  if (markerDetail.lastAttemptAt
+      && at.getTime() - Date.parse(markerDetail.lastAttemptAt)
+        < 60 * 60_000) {
+    return { sent: false, reason: "digest_backoff" };
   }
   const firing = (await db.prepare(
     `SELECT * FROM platform_ops_alerts
@@ -333,18 +362,24 @@ export async function sendP2DigestIfDue({
   const result = await deliverOpsAlertText(env, lines.join("\n"), {
     fetchFn, idempotencyKey: `ops-p2-digest:${beijingDay}`,
   });
-  if (result.sent) {
-    await db.batch([db.prepare(
-      `INSERT INTO platform_ops_evaluator_heartbeats
-         (evaluator_key, last_evaluated_at, last_success_at, detail_json)
-       VALUES ('p2_digest', ?, ?, ?)
-       ON CONFLICT(evaluator_key) DO UPDATE SET
-         last_evaluated_at = excluded.last_evaluated_at,
-         last_success_at = excluded.last_success_at,
-         detail_json = excluded.detail_json`,
-    ).bind(at.toISOString(), at.toISOString(),
-      JSON.stringify({ beijingDay }))]);
-  }
+  // Marker on every attempt (sent or not): failures and
+  // unconfigured channels retry at most hourly, never every tick.
+  await db.batch([db.prepare(
+    `INSERT INTO platform_ops_evaluator_heartbeats
+       (evaluator_key, last_evaluated_at, last_success_at, detail_json)
+     VALUES ('p2_digest', ?, ?, ?)
+     ON CONFLICT(evaluator_key) DO UPDATE SET
+       last_evaluated_at = excluded.last_evaluated_at,
+       last_success_at = CASE WHEN excluded.last_success_at IS NOT NULL
+         THEN excluded.last_success_at
+         ELSE platform_ops_evaluator_heartbeats.last_success_at END,
+       detail_json = excluded.detail_json`,
+  ).bind(at.toISOString(), result.sent ? at.toISOString() : null,
+    JSON.stringify({
+      beijingDay, lastAttemptAt: at.toISOString(),
+      deliveryState: result.deliveryState,
+      ...(result.sent ? { sentAt: at.toISOString() } : {}),
+    }))]).catch(() => {});
   return { sent: result.sent, firing: firing.length,
     resolved: resolved.length, deliveryState: result.deliveryState };
 }
@@ -393,6 +428,12 @@ export async function evaluateOpsAlertsTick({
 }) {
   const at = now instanceof Date ? now : new Date(now);
   const started = Date.now();
+  if (!(await hasOpsAlertPhase1Columns(db))) {
+    log("warn", "ops_alert_tick_skipped_pre_0040", {
+      subjectRef: "evaluator:ops_tick",
+    });
+    return { evaluatedAt: at.toISOString(), skipped: "pre_0040" };
+  }
   const previous = await db.prepare(
     `SELECT * FROM platform_ops_evaluator_heartbeats
       WHERE evaluator_key = 'ops_tick'`).first().catch(() => null);
@@ -401,7 +442,10 @@ export async function evaluateOpsAlertsTick({
     try {
       results[name] = await fn();
     } catch (error) {
-      results[name] = { error: error?.code ?? "evaluator_failed" };
+      results[name] = {
+      error: error?.code ?? "evaluator_failed",
+      errorShape: errorShapeOf(error),
+    };
       log("error", "ops_alert_evaluator_failed", {
         subjectRef: `evaluator:${name}`, errorShape: error,
       });
@@ -446,6 +490,9 @@ export async function evaluateOpsAlertsTick({
     JSON.stringify({
       payment: results.payment?.open ?? null,
       certificate: results.certificate,
+      errors: Object.fromEntries(Object.entries(results)
+        .filter(([, r]) => r?.error)
+        .map(([name, r]) => [name, r.errorShape ?? r.error])),
     }))]);
   log("info", "ops_alert_tick", {
     subjectRef: "evaluator:ops_tick",
@@ -577,9 +624,23 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
   const heartbeat = await db.prepare(
     `SELECT * FROM platform_ops_evaluator_heartbeats
       WHERE evaluator_key = 'ops_tick'`).first().catch(() => null);
-  const evaluatorStale = !heartbeat?.last_evaluated_at
-    || at.getTime() - Date.parse(heartbeat.last_evaluated_at)
-      > EVALUATOR_STALE_MS;
+  const heartbeatDetail = heartbeat
+    ? parseAlertPayload(heartbeat.detail_json) : {};
+  const hasErrors = heartbeatDetail.errors
+    && Object.keys(heartbeatDetail.errors).length > 0;
+  // No heartbeat row at all = tick never enabled (deploy switch
+  // still off), which is NOT the same as a dead evaluator; the
+  // banner must not sit red forever before enablement. Once rows
+  // exist, ok requires a recent SUCCESS (all-rules-throwing ticks
+  // update last_evaluated_at but must not read green).
+  const evaluatorState = !heartbeat ? "not_enabled"
+    : hasErrors ? "error"
+      : !heartbeat.last_success_at
+        || at.getTime() - Date.parse(heartbeat.last_success_at)
+          > EVALUATOR_STALE_MS
+        || at.getTime() - Date.parse(heartbeat.last_evaluated_at)
+          > EVALUATOR_STALE_MS
+        ? "stale" : "ok";
 
   return {
     schemaVersion: "admin-ops-health/v1",
@@ -592,9 +653,10 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
       login,
     },
     evaluator: {
-      state: evaluatorStale ? "stale" : "ok",
+      state: evaluatorState,
       lastEvaluatedAt: heartbeat?.last_evaluated_at ?? null,
       lastSuccessAt: heartbeat?.last_success_at ?? null,
+      errors: heartbeatDetail.errors ?? {},
       staleThresholdMinutes: EVALUATOR_STALE_MS / 60_000,
     },
     certificate: {
