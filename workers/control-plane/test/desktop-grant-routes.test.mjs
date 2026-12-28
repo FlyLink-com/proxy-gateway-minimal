@@ -120,7 +120,7 @@ async function makeEnv(t, { mode = "isolated", maxDevices = 2,
     .run("node-plus", "src-plus", "fp-plus", "TP Plus", "JP", "tokyo",
       "hysteria2", tpConfig("node-plus"), "2026-12-19T00:00:00.000Z");
   // Real third-party labels are decorated at render time
-  // ("[3P] HK 1 | Hong Kong 03" from display_name "Hong Kong 03");
+  // ("🇭🇰 香港 Hong Kong 01" from display_name "Hong Kong 03");
   // the desktop sends that decorated label as node_id.
   sqlite.prepare("INSERT INTO platform_third_party_nodes VALUES (?,?,?,?,?,?,?,?,?,1)")
     .run("tp-hk-3", "src-basic", "fp-hk3", "Hong Kong 03",
@@ -527,7 +527,7 @@ test("node_id as full node name: Chinese and [3P] names issue; control chars and
   assert.ok(!cnEngine.includes("channel-vultr"), cnEngine);
   // Third-party node addressed by its bracket/pipe display name.
   const tp = await applyGrant(env, options, device, device_id,
-    { nodeId: "[3P] HK 1 | Hong Kong 03" });
+    { nodeId: "🇭🇰 香港 Hong Kong 01" });
   assert.equal(tp.res.status, 200, await tp.res.clone().text());
   const tpProjection = Buffer.from(
     (await tp.res.json()).config_projection, "base64url");
@@ -567,7 +567,7 @@ test("third-party domain host: DoH-pinned IP endpoint, TLS identity kept", async
   const { res, device } = await register(env, opts);
   const { device_id } = await res.json();
   const grant = await applyGrant(env, opts, device, device_id,
-    { nodeId: "[3P] SG 1 | Singapore 01" });
+    { nodeId: "🇸🇬 新加坡 Singapore 01" });
   assert.equal(grant.res.status, 200, await grant.res.clone().text());
   const body = await grant.res.json();
   const projection = Buffer.from(body.config_projection, "base64url");
@@ -581,7 +581,7 @@ test("third-party domain host: DoH-pinned IP endpoint, TLS identity kept", async
   assert.match(parsed.engineConfig, /reality-opts:/);
   // Proxy group references the decorated display name.
   assert.ok(parsed.engineConfig.includes(
-    'proxies: ["[3P] SG 1 | Singapore 01"]'), parsed.engineConfig);
+    'proxies: ["🇸🇬 新加坡 Singapore 01"]'), parsed.engineConfig);
   assert.match(parsed.engineConfig, /^dns:$/m);
   const hash = Buffer.from(await crypto.subtle.digest("SHA-256", projection))
     .toString("hex");

@@ -223,6 +223,7 @@ function clashProxy(server, index) {
     channelRole: metadataToken(server.channelRole || server.role),
     autoEligible: optionalBoolField(server, "autoEligible", "auto-eligible") !== false,
     thirdParty: server.thirdParty === true,
+    infoSlot: server.infoSlot === true,
     countryCode: text(server.countryCode || server.country).toUpperCase()
   };
 
@@ -488,7 +489,7 @@ function ownGroupServers(servers) {
 function thirdPartyCountryGroupEntries(servers) {
   const grouped = new Map();
   for (const server of servers) {
-    if (!isThirdPartyProxy(server)) continue;
+    if (!isThirdPartyProxy(server) || server.infoSlot) continue;
     const country = text(server.countryCode).toUpperCase() || "OTHER";
     const key = /^[A-Z]{2}$/.test(country) || country === "OTHER" ? country : "OTHER";
     if (!grouped.has(key)) grouped.set(key, []);
@@ -562,9 +563,11 @@ function distributionClientGroups(proxyConfig, servers, countryGroups) {
   // Clients test through the actual selected protocol. Control-plane rendering
   // does not probe, relay or claim server-side availability. Daily ordering is
   // a priority order only; url-test may retain the same fastest node each day.
+  const realServers = servers.filter((server) => !server.infoSlot);
+  if (realServers.length === 0) return [];
   return [
-    { name: reserve("3P-AUTO"), type: "url-test", servers },
-    { name: reserve("3P-FALLBACK"), type: "fallback", servers }
+    { name: reserve("3P-AUTO"), type: "url-test", servers: realServers },
+    { name: reserve("3P-FALLBACK"), type: "fallback", servers: realServers }
   ];
 }
 
@@ -717,6 +720,8 @@ export function generateClashProviderSubscription(proxyConfig, options = {}) {
   lines.push(
     "  - name: GLOBAL",
     "    type: select",
+    "    icon: https://flinkvpn.com/apple-touch-icon.png?v=4",
+
     "    proxies:",
     "      - AUTO",
     "      - WEAK-NETWORK",
@@ -751,6 +756,8 @@ function pushInlineGlobalGroup(lines, servers, clientGroups = []) {
   lines.push(
     "  - name: GLOBAL",
     "    type: select",
+    "    icon: https://flinkvpn.com/apple-touch-icon.png?v=4",
+
     "    proxies:"
   );
   pushGlobalSelectProxies(lines, servers, ownServers, countryGroups, { inline: true, clientGroups });
@@ -820,6 +827,8 @@ export function generateMihomoProviderTemplate(proxyConfig, options = {}) {
   lines.push(
     "  - name: GLOBAL",
     "    type: select",
+    "    icon: https://flinkvpn.com/apple-touch-icon.png?v=4",
+
     "    proxies:",
     "      - AUTO",
     "      - WEAK-NETWORK",
@@ -859,6 +868,8 @@ export function generateClashSubscription(proxyConfig, options = {}) {
   lines.push(
     "  - name: GLOBAL",
     "    type: select",
+    "    icon: https://flinkvpn.com/apple-touch-icon.png?v=4",
+
     "    proxies:"
   );
   pushGlobalSelectProxies(lines, servers, ownServers, countryGroups, { clientGroups });

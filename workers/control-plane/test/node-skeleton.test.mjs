@@ -1513,8 +1513,12 @@ test("render true path: flag on/off byte-identical, scoped material, supply, for
     assert.equal(on.text, off.text, `${kind} byte-identical`);
   }
   const full = await pull(true, "full");
-  for (const channelRef of SIM_CHANNELS) {
-    assert.ok(full.text.includes(channelRef), channelRef);
+  // Owned nodes render under the bilingual flag display name
+  // (PR #1196 naming), numbered per country in render order; the
+  // raw channel refs no longer appear in the subscription body.
+  for (const label of ["🇯🇵 日本 Japan 01", "🇯🇵 日本 Japan 02",
+    "🇯🇵 日本 Japan 03"]) {
+    assert.ok(full.text.includes(label), label);
   }
   // Scoped per-order material applied (placeholder passwords gone).
   const placeholder = serverConfig(SIM_CHANNELS[1], "hysteria2", 8444)

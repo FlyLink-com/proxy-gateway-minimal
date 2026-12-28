@@ -37,7 +37,7 @@ import { createNodeRegistry } from "../../../server/services/subscriptions/node-
 import { createPortalTotpSecretProtector } from "../../../shared/domain/security/portal-totp-verifier.mjs";
 import { resolveThirdPartyPlanIdFromBinding } from "../../../server/services/platform/third-party-subscription-tier.mjs";
 import { proxyDisplayName } from "../../../shared/domain/subscription/proxy-display-name.mjs";
-import { decorateThirdPartyServers } from "../../../server/services/platform/third-party-subscription-render.mjs";
+import { decorateThirdPartyServers, nameOwnServers } from "../../../server/services/platform/third-party-subscription-render.mjs";
 import {
   applyMaterial, proxyConfigFromEnv, requiresTenantMaterial,
   serverRenderable, thirdPartyServersForPlan,
@@ -503,8 +503,14 @@ export async function resolveEntitledNodeProjection(
       const registry = createNodeRegistry({
         proxyConfig: { ...(proxyConfig ?? {}), servers: resolved.servers },
       });
-      ownedServers = registry.subscriptionEligibleServers()
+      // Number owned nodes over the same default-pool set/order as
+      // subscription rendering, so a display label resolves to the
+      // same node in both paths.
+      const defaultServers = registry.defaultSubscriptionServers()
         .filter(serverRenderable);
+      ownedServers = nameOwnServers(defaultServers.length
+        ? defaultServers
+        : registry.subscriptionEligibleServers().filter(serverRenderable));
       const server = ownedServers.find((s, i) => nodeMatches(s, nodeId, i));
       if (server) {
         let effective = server;

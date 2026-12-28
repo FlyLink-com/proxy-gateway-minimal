@@ -41,7 +41,10 @@ import {
 } from "../../../shared/domain/subscription/subscription-expiry-notice.mjs";
 import { createPortalTotpSecretProtector } from "../../../shared/domain/security/portal-totp-verifier.mjs";
 import {
+  bilingualThirdPartyName,
   decorateThirdPartyServers,
+  FLINK_AD_SERVERS,
+  nameOwnServers,
   THIRD_PARTY_NAME_INDEX,
   THIRD_PARTY_NAME_RESERVATIONS,
   thirdPartyDisplayNameBase,
@@ -193,15 +196,17 @@ async function scopedProxyConfig(env, proxyConfig, tenant) {
   const registry = createNodeRegistry({ proxyConfig });
   const scoped = registry.cloneProxyConfigForSubscriptionOutput(tenant.node_id);
   const servers = (scoped.servers || []).filter(serverRenderable);
-  if (!servers.some(requiresTenantMaterial)) return { ...scoped, servers };
+  if (!servers.some(requiresTenantMaterial)) {
+    return { ...scoped, servers: nameOwnServers(servers) };
+  }
   const materials = await tenantMaterials(env, tenant);
   return {
     ...scoped,
-    servers: servers.flatMap((server) => {
+    servers: nameOwnServers(servers.flatMap((server) => {
       if (!requiresTenantMaterial(server)) return [server];
       const material = materials.get(server.name) || materials.get(server.id);
       return material ? [applyMaterial(server, material)] : [];
-    }),
+    })),
   };
 }
 
@@ -359,9 +364,9 @@ async function applyThirdPartyServers(env, tenant, status, scoped, pendingActiva
     try { selected = new Set(JSON.parse(route.node_ids_json)); } catch { return null; }
     const active = nodes.filter((node) => selected.has(node.id));
     if (!active.length || active.length !== selected.size) return null;
-    return { ...scoped, servers: decorateThirdPartyServers(active) };
+    return { ...scoped, servers: [...FLINK_AD_SERVERS, ...decorateThirdPartyServers(active)] };
   }
-  return { ...scoped, servers: [...scoped.servers, ...decorateThirdPartyServers(nodes, scoped.servers)] };
+  return { ...scoped, servers: [...scoped.servers, ...FLINK_AD_SERVERS, ...decorateThirdPartyServers(nodes, scoped.servers)] };
 }
 
 // Mirror BWH subscriptionTrafficUsage binding selection: the issued
@@ -733,7 +738,9 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
     ...composed,
     servers: filterServersBySupply(composed.servers, supply),
   };
-  if (!scoped.servers.length) {
+  // Ads-only (infoSlot) does not count as a node: fail before any
+  // first-pull activation is consumed.
+  if (!scoped.servers.some((server) => !server.infoSlot)) {
     return jsonError(403, "subscription_node_unavailable", "Subscription node unavailable");
   }
   let effectiveStatus = status;
