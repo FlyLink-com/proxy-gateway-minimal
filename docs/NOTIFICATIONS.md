@@ -1,5 +1,15 @@
 # User Notifications（消息通知）后端契约与运维顺序
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: user_notifications_backend_contract
+  superseded_by: null
+  last_verified_at: 2026-12-28
+  production_authority: false
+```
+
 2026-12-28 通知工程后端。代码在 `workers/control-plane`：
 migration `0038_user_notifications_slice.sql`、路由
 `src/notification-routes.mjs`、仓储
