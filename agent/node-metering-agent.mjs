@@ -183,7 +183,12 @@ export function readNicCounter({ env = {}, deps = {} } = {}) {
   const devText = deps.procNetDevText
     ?? readText(env.NODE_METERING_PROC_NET_DEV || "/proc/net/dev");
   const counters = parseProcNetDev(devText);
+  // M5: an explicitly configured (or default-route) interface with
+  // no counters is an ERROR (nic heartbeat reports it), never a
+  // silent fallback to some other interface (docker0 etc. would
+  // quietly corrupt the provider-quota ledger).
   let iface = String(env.NODE_METERING_INTERFACE ?? "").trim() || null;
+  const explicit = iface !== null;
   if (!iface) {
     try {
       const routeText = deps.procNetRouteText
@@ -191,11 +196,14 @@ export function readNicCounter({ env = {}, deps = {} } = {}) {
       iface = parseDefaultRouteInterface(routeText);
     } catch { iface = null; }
   }
-  if (!iface || !counters[iface]) {
-    iface = Object.keys(counters).find((name) => name !== "lo") ?? null;
+  if (!iface) {
+    throw new Error(
+      "no default-route interface; set NODE_METERING_INTERFACE");
   }
-  if (!iface || !counters[iface]) {
-    throw new Error("no network interface counters available");
+  if (!counters[iface]) {
+    throw new Error(
+      `${explicit ? "configured" : "default-route"} interface `
+      + `${iface} has no counters in /proc/net/dev`);
   }
   let bootId = null;
   try {
@@ -381,6 +389,7 @@ export async function runNodeMeteringOnce({ env = process.env, deps = {} } = {})
       ? collected.observations : [];
     let recorded = 0;
     let failed = 0;
+    const recordStatuses = [];
     for (const observation of observations) {
       if (dryRun) { recorded += 1; continue; }
       const record = {
@@ -388,10 +397,11 @@ export async function runNodeMeteringOnce({ env = process.env, deps = {} } = {})
         ...(config.baseline ? { baseline: true } : {}),
       };
       try {
-        if (collected.accountingMode === "cumulative") {
-          await recorder(record);
-        } else {
-          await recorder.recordDelta(record);
+        const result = collected.accountingMode === "cumulative"
+          ? await recorder(record)
+          : await recorder.recordDelta(record);
+        if (typeof result?.status === "string") {
+          recordStatuses.push(result.status);
         }
         recorded += 1;
       } catch { failed += 1; }
@@ -403,7 +413,7 @@ export async function runNodeMeteringOnce({ env = process.env, deps = {} } = {})
       status: collected?.status ?? null,
       accountingMode: collected?.accountingMode ?? null,
       observations: observations.length,
-      recorded, failed,
+      recorded, failed, recordStatuses,
       ...(config.baseline ? { baseline: true } : {}),
     };
     heartbeats.push({

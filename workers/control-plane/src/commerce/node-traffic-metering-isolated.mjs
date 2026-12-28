@@ -47,6 +47,7 @@ export const EXPECTED_COLLECTOR_KEYS = Object.freeze(
 export const DEFAULT_STALL_THRESHOLD_MS = 15 * 60_000;
 export const ALERT_RENOTIFY_COOLDOWN_MS = 6 * 60 * 60_000;
 export const DEFAULT_NODE_SAMPLE_RETENTION_DAYS = 395; // ~13 months
+export const MAX_OBSERVED_AT_FUTURE_MS = 5 * 60_000;
 
 export const NODE_TRAFFIC_NODE_CHANNELS = Object.freeze({
   "node-vultr-jp-01": Object.freeze([
@@ -151,18 +152,16 @@ export function quotaCycleWindow({ cycleAnchorAt, cycleMonths = 1 } = {}, now) {
   if (!anchor || !Number.isFinite(anchor.getTime())) {
     anchor = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1));
   }
-  let start = anchor;
-  // Walk forward/backward by whole cycles; anchors are near-term
-  // config, but bound the loop so a bad anchor cannot spin.
-  for (let i = 0; i < 600 && addMonthsUtc(start, months) <= at; i += 1) {
-    start = addMonthsUtc(start, months);
-  }
-  for (let i = 0; i < 600 && start > at; i += 1) {
-    start = addMonthsUtc(start, -months);
-  }
+  // Always derive boundaries from the ORIGINAL anchor day so a
+  // 31st anchor does not drift (Jan31 -> Feb28 -> Mar31, not Mar28).
+  let k = 0;
+  for (let i = 0; i < 600 && addMonthsUtc(anchor, (k + 1) * months) <= at;
+      i += 1) k += 1;
+  for (let i = 0; i < 600 && addMonthsUtc(anchor, k * months) > at;
+      i += 1) k -= 1;
   return {
-    cycleStartedAt: start.toISOString(),
-    cycleEndedAt: addMonthsUtc(start, months).toISOString(),
+    cycleStartedAt: addMonthsUtc(anchor, k * months).toISOString(),
+    cycleEndedAt: addMonthsUtc(anchor, (k + 1) * months).toISOString(),
   };
 }
 
@@ -206,8 +205,17 @@ export function evaluateStall({
 // a channel is configured), quota tiers once per cycle (the tier is
 // in the alert_key, so a sent quota alert never re-notifies), stall
 // alerts at most once per cooldown while still firing.
+export const ALERT_RETRY_BACKOFF_MS = 30 * 60_000;
 export function shouldNotifyAlert(alert, now) {
   if (!alert || alert.state !== "firing") return false;
+  const atMs = now instanceof Date ? now.getTime() : Date.parse(now);
+  // Failed delivery retries at most every 30 minutes (no 5-minute
+  // hammering of the provider while a channel is broken).
+  if (alert.delivery_state === "failed" && alert.last_attempt_at
+      && atMs - Date.parse(alert.last_attempt_at)
+        < ALERT_RETRY_BACKOFF_MS) {
+    return false;
+  }
   if (!alert.last_notified_at) return true;
   if (alert.kind === "node_quota") return false;
   const at = now instanceof Date ? now.getTime() : Date.parse(now);
@@ -279,13 +287,23 @@ function safeJson(text) {
 // provider detail; returns a delivery_state for the outbox row.
 export async function deliverOpsAlert(env, alert, fetchFn = globalThis.fetch) {
   const delivery = resolveOpsAlertDelivery(env);
-  if (delivery.mode === "none") return { deliveryState: "disabled", sent: false };
+  if (delivery.mode === "none") {
+    return { deliveryState: "disabled", sent: false, sentChannels: [] };
+  }
   if (!delivery.configured) {
-    return { deliveryState: "not_configured", sent: false };
+    return { deliveryState: "not_configured", sent: false, sentChannels: [] };
   }
   const text = alertText(alert);
+  // Channels already delivered for this alert (recorded in the
+  // outbox payload) are skipped on retry, so a partial
+  // email+telegram success never re-sends the successful leg
+  // (Telegram has no idempotency key).
+  const alreadySent = new Set(
+    safeJson(alert.payload_json ?? "{}").deliveredChannels ?? []);
+  const sentChannels = [...alreadySent];
   let sent = 0;
   for (const channel of delivery.channels) {
+    if (alreadySent.has(channel.kind)) { sent += 1; continue; }
     try {
       let response;
       if (channel.kind === "email") {
@@ -312,12 +330,12 @@ export async function deliverOpsAlert(env, alert, fetchFn = globalThis.fetch) {
             signal: AbortSignal.timeout(10_000),
           });
       }
-      if (response?.ok) sent += 1;
+      if (response?.ok) { sent += 1; sentChannels.push(channel.kind); }
     } catch { /* counted below as failure */ }
   }
   return sent === delivery.channels.length
-    ? { deliveryState: "sent", sent: true }
-    : { deliveryState: "failed", sent: false };
+    ? { deliveryState: "sent", sent: true, sentChannels }
+    : { deliveryState: "failed", sent: false, sentChannels };
 }
 
 // ---- DB writes ------------------------------------------------------
@@ -339,12 +357,27 @@ export async function recordNodeCountersIsolated({
   await assertIsolated(db, epoch, gateMode);
   assertRef(nodeRef, "invalid_node_ref");
   const observedIso = assertIso(observedAt);
+  // M3: a node clock running ahead must not park heartbeats/cursors
+  // in the future (that masks real stalls and makes every later
+  // honest report stale). Beyond tolerance: reject, record nothing.
+  const nowMs = (now instanceof Date ? now : new Date(now)).getTime();
+  if (Date.parse(observedIso) > nowMs + MAX_OBSERVED_AT_FUTURE_MS) {
+    reject("invalid_observed_at_future");
+  }
   if (bootId !== null && bootId !== undefined) assertRef(bootId, "invalid_boot_id");
   if (!Array.isArray(counters) || counters.length > 32) {
     reject("invalid_node_counters");
   }
   if (!Array.isArray(heartbeats) || heartbeats.length > 32) {
     reject("invalid_node_heartbeats");
+  }
+  const counterKeys = counters.map((c) => `${c?.kind}\0${c?.key}`);
+  if (new Set(counterKeys).size !== counterKeys.length) {
+    reject("invalid_node_counters_duplicate");
+  }
+  const heartbeatKeys = heartbeats.map((h) => h?.collectorKey);
+  if (new Set(heartbeatKeys).size !== heartbeatKeys.length) {
+    reject("invalid_node_heartbeats_duplicate");
   }
   const at = (now instanceof Date ? now : new Date(now)).toISOString();
   const f = createEpochFencedD1Global(db, epoch);
@@ -371,7 +404,7 @@ export async function recordNodeCountersIsolated({
     const cursor = await db.prepare(
       `SELECT * FROM platform_node_traffic_cursors
         WHERE node_ref=? AND counter_kind=? AND counter_key=?`)
-      .bind(nodeRef, kind, key).first().catch(() => null);
+      .bind(nodeRef, kind, key).first();
     const diff = diffNodeCounter(cursor, {
       cumulativeRxBytes: rx, cumulativeTxBytes: tx,
       bootId: bootId ?? null, observedAt: observedIso,
@@ -389,7 +422,7 @@ export async function recordNodeCountersIsolated({
       const sampleId = "nodesample_" + digest.slice(7, 31);
       const prior = await db.prepare(
         "SELECT id FROM platform_node_traffic_samples WHERE sample_digest=?")
-        .bind(digest).first().catch(() => null);
+        .bind(digest).first();
       if (prior) {
         results[results.length - 1].status = "already_recorded";
       } else {
@@ -445,8 +478,11 @@ export async function recordNodeCountersIsolated({
            THEN excluded.last_success_at
            ELSE platform_node_collector_heartbeats.last_success_at END,
          last_error_code=excluded.last_error_code,
-         agent_version=excluded.agent_version,
-         boot_id=excluded.boot_id, updated_at=excluded.updated_at
+         agent_version=COALESCE(excluded.agent_version,
+           platform_node_collector_heartbeats.agent_version),
+         boot_id=COALESCE(excluded.boot_id,
+           platform_node_collector_heartbeats.boot_id),
+         updated_at=excluded.updated_at
        WHERE excluded.last_seen_at
          >= platform_node_collector_heartbeats.last_seen_at`,
       nodeRef, collectorKey, observedIso, ok ? observedIso : null,
@@ -486,23 +522,35 @@ export async function evaluateNodeTrafficAlertsIsolated({
   const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
 
+  // M1 fail-closed: if any of these reads fail, throw and write
+  // NOTHING. Treating a failed read as empty would silently
+  // resolve firing quota alerts, mass-fire never_reported stalls,
+  // or re-notify every tick.
   const quotas = (await db.prepare(
     "SELECT * FROM platform_node_traffic_quotas").all()
-    .then((r) => r.results).catch(() => [])) ?? [];
+    .then((r) => r.results)) ?? [];
   const heartbeats = (await db.prepare(
     "SELECT * FROM platform_node_collector_heartbeats").all()
-    .then((r) => r.results).catch(() => [])) ?? [];
+    .then((r) => r.results)) ?? [];
   const firing = (await db.prepare(
     "SELECT * FROM platform_ops_alerts WHERE state='firing'").all()
-    .then((r) => r.results).catch(() => [])) ?? [];
+    .then((r) => r.results)) ?? [];
   const firingByKey = new Map(firing.map((row) => [row.alert_key, row]));
   const heartbeatByNodeKey = new Map(
     heartbeats.map((row) => [`${row.node_ref}\0${row.collector_key}`, row]));
 
+  // M2 retirement silence: a quota row with stall_enabled=0 marks
+  // the node decommissioned -- no stall evaluation, and存量 firing
+  // stall alerts resolve on the next tick. Nodes with no quota row
+  // that have heartbeated are still evaluated (stall alerting does
+  // not wait for quota configuration); silencing one means
+  // inserting a stall_enabled=0 row (runbook retirement steps).
+  const silenced = new Set(quotas
+    .filter((q) => q.stall_enabled === 0).map((q) => q.node_ref));
   const nodeRefs = new Set([
-    ...quotas.filter((q) => q.enabled === 1).map((q) => q.node_ref),
+    ...quotas.filter((q) => q.stall_enabled !== 0).map((q) => q.node_ref),
     ...heartbeats.map((h) => h.node_ref),
-  ]);
+  ].filter((nodeRef) => !silenced.has(nodeRef)));
   const desired = new Map(); // alert_key -> {kind,nodeRef,payload}
 
   for (const nodeRef of nodeRefs) {
@@ -513,7 +561,7 @@ export async function evaluateNodeTrafficAlertsIsolated({
       // collector on the same node has reported (partial death).
       const nodeSeen = heartbeats.some((h) => h.node_ref === nodeRef);
       const quotaEnabled = quotas.some(
-        (q) => q.node_ref === nodeRef && q.enabled === 1);
+        (q) => q.node_ref === nodeRef && q.stall_enabled !== 0);
       if (!row && !nodeSeen && !quotaEnabled) continue;
       const verdict = evaluateStall({
         lastSuccessAt: row?.last_success_at ?? null,
@@ -539,14 +587,23 @@ export async function evaluateNodeTrafficAlertsIsolated({
       cycleAnchorAt: quota.cycle_anchor_at,
       cycleMonths: quota.cycle_months,
     }, at);
+    // M5: when interface_name is configured, only that NIC key
+    // counts toward quota (interface rename / extra keys must not
+    // double-count). Unconfigured = single-key assumption, stated
+    // in the runbook; configure it before enabling quota alerts.
+    const ifaceFilter = quota.interface_name
+      ? " AND counter_key=?" : "";
     const sums = await db.prepare(
       `SELECT CAST(COALESCE(SUM(rx_delta_bytes),0) AS TEXT) AS rx,
               CAST(COALESCE(SUM(tx_delta_bytes),0) AS TEXT) AS tx
          FROM platform_node_traffic_samples
-        WHERE node_ref=? AND counter_kind='nic'
+        WHERE node_ref=? AND counter_kind='nic'${ifaceFilter}
           AND observed_at>=? AND observed_at<?`)
-      .bind(quota.node_ref, window.cycleStartedAt, window.cycleEndedAt)
-      .first().catch(() => null);
+      .bind(...(quota.interface_name
+        ? [quota.node_ref, quota.interface_name,
+          window.cycleStartedAt, window.cycleEndedAt]
+        : [quota.node_ref, window.cycleStartedAt, window.cycleEndedAt]))
+      .first();
     const used = countingBytes(
       quota.counting_mode, sums?.rx ?? "0", sums?.tx ?? "0");
     for (const pct of crossedQuotaTiers(
@@ -607,15 +664,38 @@ export async function evaluateNodeTrafficAlertsIsolated({
   let notified = 0;
   for (const row of toNotify) {
     const result = await deliverOpsAlert(env, row, fetchFn);
-    const update = [s(
+    const payload = safeJson(row.payload_json);
+    payload.deliveredChannels = result.sentChannels ?? [];
+    await f.batch([s(
       `UPDATE platform_ops_alerts SET delivery_state=?,
+         last_attempt_at=?,
          last_notified_at=CASE WHEN ? THEN ? ELSE last_notified_at END,
-         notify_count=notify_count + ?
+         notify_count=notify_count + ?, payload_json=?
        WHERE alert_key=? AND state='firing'`,
-      result.deliveryState, result.sent ? 1 : 0, atIso,
-      result.sent ? 1 : 0, row.alert_key)];
-    await f.batch(update);
+      result.deliveryState, atIso, result.sent ? 1 : 0, atIso,
+      result.sent ? 1 : 0, JSON.stringify(payload), row.alert_key)]);
     if (result.sent) notified += 1;
+  }
+  // N2: stall recovery notification (quota cycle rollover stays
+  // silent). Default channel none = deliverOpsAlert no-ops, so
+  // this sends nothing until Yi picks a channel.
+  for (const row of firing) {
+    if (desired.has(row.alert_key) || row.kind !== "collector_stall") {
+      continue;
+    }
+    const result = await deliverOpsAlert(env, {
+      ...row, state: "resolved",
+      payload_json: JSON.stringify({
+        ...safeJson(row.payload_json), deliveredChannels: [],
+      }),
+    }, fetchFn);
+    if (result.sent) {
+      notified += 1;
+      await f.batch([s(
+        `UPDATE platform_ops_alerts SET last_attempt_at=?,
+           last_notified_at=?, notify_count=notify_count+1
+         WHERE id=? AND state='resolved'`, atIso, atIso, row.id)]);
+    }
   }
   return {
     evaluatedAt: atIso, nodes: [...nodeRefs],
@@ -691,15 +771,21 @@ export async function nodeTrafficAdminProjection(
       cycleAnchorAt: quota?.cycle_anchor_at ?? null,
       cycleMonths: quota?.cycle_months ?? 1,
     }, at);
+    const ifaceFilter = quota?.interface_name
+      ? " AND counter_key=?" : "";
     const sums = await db.prepare(
       `SELECT COUNT(*) AS sample_count,
               CAST(COALESCE(SUM(rx_delta_bytes),0) AS TEXT) AS rx,
               CAST(COALESCE(SUM(tx_delta_bytes),0) AS TEXT) AS tx,
+              MIN(observed_at) AS earliest_observed_at,
               MAX(observed_at) AS latest_observed_at
          FROM platform_node_traffic_samples
-        WHERE node_ref=? AND counter_kind='nic'
+        WHERE node_ref=? AND counter_kind='nic'${ifaceFilter}
           AND observed_at>=? AND observed_at<?`)
-      .bind(nodeRef, window.cycleStartedAt, window.cycleEndedAt)
+      .bind(...(quota?.interface_name
+        ? [nodeRef, quota.interface_name,
+          window.cycleStartedAt, window.cycleEndedAt]
+        : [nodeRef, window.cycleStartedAt, window.cycleEndedAt]))
       .first();
     const countingMode = quota?.counting_mode ?? "tx";
     const used = countingBytes(countingMode, sums?.rx ?? "0", sums?.tx ?? "0");
@@ -742,6 +828,7 @@ export async function nodeTrafficAdminProjection(
         warnPct1: quota.warn_pct_1,
         warnPct2: quota.warn_pct_2,
         enabled: quota.enabled === 1,
+        stallEnabled: quota.stall_enabled !== 0,
         updatedAt: quota.updated_at,
         updatedBy: quota.updated_by ?? null,
       } : null,
@@ -761,6 +848,11 @@ export async function nodeTrafficAdminProjection(
             ? (BigInt(quota.quota_bytes) - used).toString() : "0")
           : null,
         latestObservedAt: sums?.latest_observed_at ?? null,
+        // N7: collection starting mid-cycle undercounts the cycle;
+        // flag it instead of presenting a partial sum as complete.
+        partialCycle: (sums?.sample_count ?? 0) > 0
+          && Date.parse(sums.earliest_observed_at)
+            > Date.parse(window.cycleStartedAt) + 86_400_000,
       },
       heartbeats: nodeHeartbeats,
       cursors: cursors.filter((c) => c.node_ref === nodeRef).map((c) => ({

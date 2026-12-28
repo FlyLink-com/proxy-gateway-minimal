@@ -15,6 +15,7 @@ import {
   nodeTrafficAdminProjection, quotaCycleWindow, quotaPercentUsed,
   recordNodeCountersIsolated, evaluateNodeTrafficAlertsIsolated,
   resolveOpsAlertDelivery, deliverOpsAlert, shouldNotifyAlert,
+  pruneNodeTrafficSamplesIsolated,
 } from "../src/commerce/node-traffic-metering-isolated.mjs";
 import { handleNodeCounters } from "../src/node-metering-routes.mjs";
 import {
@@ -112,6 +113,8 @@ test("pure quota math: counting modes, percent, tiers, cycle window", () => {
     { cycleAnchorAt: "2026-01-31T00:00:00.000Z", cycleMonths: 1 },
     new Date("2026-03-01T00:00:00.000Z"));
   assert.equal(clamped.cycleStartedAt, "2026-02-28T00:00:00.000Z");
+  // N3: no drift -- the next boundary is Mar 31, not Mar 28.
+  assert.equal(clamped.cycleEndedAt, "2026-03-31T00:00:00.000Z");
 });
 
 test("pure stall + notify dedupe", () => {
@@ -148,19 +151,20 @@ test("alert delivery defaults to sending nothing", async () => {
     node_ref: JP, state: "firing", payload_json: "{}",
   };
   assert.deepEqual(await deliverOpsAlert({}, alert, fetchFn),
-    { deliveryState: "disabled", sent: false });
+    { deliveryState: "disabled", sent: false, sentChannels: [] });
   assert.equal(calls, 0);
   // Selected but unconfigured: recorded, never a pretend send.
   assert.deepEqual(
     await deliverOpsAlert({ OPS_ALERT_CHANNEL: "telegram" }, alert, fetchFn),
-    { deliveryState: "not_configured", sent: false });
+    { deliveryState: "not_configured", sent: false, sentChannels: [] });
   assert.equal(calls, 0);
   const sent = await deliverOpsAlert({
     OPS_ALERT_CHANNEL: "email", OPS_ALERT_EMAIL_TO: "ops@example.test",
     OPS_ALERT_EMAIL_FROM: "Flink <ops@example.test>",
     RESEND_API_KEY: "synthetic-resend-key",
   }, alert, fetchFn);
-  assert.deepEqual(sent, { deliveryState: "sent", sent: true });
+  assert.deepEqual(sent,
+    { deliveryState: "sent", sent: true, sentChannels: ["email"] });
   assert.equal(calls, 1);
 });
 
@@ -224,7 +228,7 @@ test("evaluator: stall + quota alerts dedupe, resolve, default no-send", async (
   await db.prepare(
     `INSERT INTO platform_node_traffic_quotas VALUES
      (?, 'provider-vultr', 1000, 'tx', '2026-12-01T00:00:00.000Z', 1,
-      'eth0', 80, 90, 1, '2026-12-28T00:00:00.000Z', 'test')`)
+      'eth0', 80, 90, 1, 1, '2026-12-28T00:00:00.000Z', 'test')`)
     .bind(JP).run();
   // 20 minutes later: all collectors stalled + tx 900/1000 = 90%.
   const first = await evaluateNodeTrafficAlertsIsolated({
@@ -314,7 +318,7 @@ test("admin projection: usage, percent, heartbeat state, byte TEXT", async (t) =
   await db.prepare(
     `INSERT INTO platform_node_traffic_quotas VALUES
      (?, 'provider-vultr', 1000, 'tx', '2026-12-01T00:00:00.000Z', 1,
-      'eth0', 80, 90, 1, '2026-12-28T00:00:00.000Z', 'test')`)
+      'eth0', 80, 90, 1, 1, '2026-12-28T00:00:00.000Z', 'test')`)
     .bind(JP).run();
   const projection = await nodeTrafficAdminProjection(db, {
     now: new Date("2026-12-28T00:05:00.000Z"), env: {},
@@ -351,11 +355,21 @@ test("agent: NIC parsing, node ref derivation, zero-traffic heartbeat", async ()
     "eth1 00000000 0101A8C0 0003 0 0 10 00000000 0 0 0",
   ].join("\n");
   assert.equal(parseDefaultRouteInterface(route), "eth1");
+  // M5: default-route interface without counters is an error,
+  // never a silent fallback to another interface.
+  assert.throws(() => readNicCounter({
+    env: {}, deps: { procNetDevText: dev, procNetRouteText: route },
+  }), /default-route interface eth1 has no counters/);
+  assert.throws(() => readNicCounter({
+    env: { NODE_METERING_INTERFACE: "ens9" },
+    deps: { procNetDevText: dev, procNetRouteText: route },
+  }), /configured interface ens9 has no counters/);
   const nic = readNicCounter({
-    env: {}, deps: { procNetDevText: dev, procNetRouteText: route,
+    env: { NODE_METERING_INTERFACE: "eth0" },
+    deps: { procNetDevText: dev, procNetRouteText: route,
       bootIdText: "boot-xyz\n" },
   });
-  assert.equal(nic.interfaceName, "eth0"); // eth1 has no counters: fallback
+  assert.equal(nic.interfaceName, "eth0");
   assert.equal(nic.bootId, "boot-xyz");
 
   assert.equal(resolveNodeMeteringConfig({}).nodeRef, JP);
@@ -500,4 +514,270 @@ test("baseline clean restart: no lump, cursor moved, delta discarded", async (t)
   samples = await db.prepare(
     "SELECT COUNT(*) AS n FROM platform_usage_samples").first();
   assert.equal(samples.n, 1);
+});
+
+test("M1 evaluator query failure: throws, zero writes, no silent resolve", async (t) => {
+  const { db, epoch } = await setup(t);
+  const base = { db, epoch, gateMode: "synthetic", nodeRef: JP };
+  await recordNodeCountersIsolated({
+    ...base, observedAt: "2026-12-28T00:00:00.000Z", bootId: "boot-1",
+    counters: [nicCounter(0, 0)], heartbeats: heartbeats(),
+  });
+  await evaluateNodeTrafficAlertsIsolated({
+    db, epoch, gateMode: "synthetic", env: {},
+    now: new Date("2026-12-28T00:21:00.000Z"),
+  });
+  const firingBefore = (await db.prepare(
+    "SELECT COUNT(*) AS n FROM platform_ops_alerts WHERE state='firing'")
+    .first()).n;
+  assert.ok(firingBefore > 0);
+  await db.prepare("DROP TABLE platform_node_collector_heartbeats").run();
+  await assert.rejects(evaluateNodeTrafficAlertsIsolated({
+    db, epoch, gateMode: "synthetic", env: {},
+    now: new Date("2026-12-28T00:26:00.000Z"),
+  }));
+  const firingAfter = (await db.prepare(
+    "SELECT COUNT(*) AS n FROM platform_ops_alerts WHERE state='firing'")
+    .first()).n;
+  assert.equal(firingAfter, firingBefore); // nothing resolved/written
+});
+
+test("M2 retired node silence: stall_enabled=0 resolves and stays quiet", async (t) => {
+  const { db, epoch } = await setup(t);
+  const base = { db, epoch, gateMode: "synthetic", nodeRef: JP };
+  await recordNodeCountersIsolated({
+    ...base, observedAt: "2026-12-28T00:00:00.000Z", bootId: "boot-1",
+    counters: [nicCounter(0, 0)], heartbeats: heartbeats(),
+  });
+  const first = await evaluateNodeTrafficAlertsIsolated({
+    db, epoch, gateMode: "synthetic", env: {},
+    now: new Date("2026-12-28T00:21:00.000Z"),
+  });
+  assert.equal(first.firing.length, 4);
+  // Retirement: silence switch on (quota row inserted for the node).
+  await db.prepare(
+    `INSERT INTO platform_node_traffic_quotas
+       (node_ref, quota_bytes, counting_mode, cycle_months, warn_pct_1,
+        warn_pct_2, enabled, stall_enabled, updated_at)
+     VALUES (?, 0, 'tx', 1, 80, 90, 0, 0, '2026-12-28T00:22:00.000Z')`)
+    .bind(JP).run();
+  const second = await evaluateNodeTrafficAlertsIsolated({
+    db, epoch, gateMode: "synthetic", env: {},
+    now: new Date("2026-12-28T00:26:00.000Z"),
+  });
+  assert.equal(second.firing.length, 0);
+  assert.equal(second.resolved.length, 4);
+  const third = await evaluateNodeTrafficAlertsIsolated({
+    db, epoch, gateMode: "synthetic", env: {},
+    now: new Date("2026-12-28T06:26:00.000Z"),
+  });
+  assert.equal(third.firing.length, 0); // no 6h re-fire after retirement
+});
+
+test("M3 future observedAt rejected on node-counters route", async (t) => {
+  const { env } = await setup(t);
+  const future = new Date(Date.now() + 60 * 60_000).toISOString();
+  const res = await handleNodeCounters(new Request(
+    "https://worker.test/v1/internal/metering/node-counters", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${JP_TOKEN}`,
+        "idempotency-key": "node-counters-future-1",
+      },
+      body: JSON.stringify({
+        nodeRef: JP, observedAt: future,
+        counters: [nicCounter(1, 1)], heartbeats: heartbeats(),
+      }),
+    }), env);
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error.code, "invalid_observed_at_future");
+});
+
+test("M5 quota sums filter by interface_name; N7 partial cycle flag", async (t) => {
+  const { db, epoch } = await setup(t);
+  const base = { db, epoch, gateMode: "synthetic", nodeRef: JP };
+  await recordNodeCountersIsolated({
+    ...base, observedAt: "2026-12-28T00:00:00.000Z", bootId: "boot-1",
+    counters: [nicCounter(0, 0),
+      nicCounter(0, 0, { key: "docker0" })],
+    heartbeats: heartbeats(),
+  });
+  await recordNodeCountersIsolated({
+    ...base, observedAt: "2026-12-28T00:01:00.000Z", bootId: "boot-1",
+    counters: [nicCounter(100, 800),
+      nicCounter(9000, 9000, { key: "docker0" })],
+    heartbeats: heartbeats(),
+  });
+  await db.prepare(
+    `INSERT INTO platform_node_traffic_quotas VALUES
+     (?, 'provider-vultr', 1000, 'tx', '2026-12-01T00:00:00.000Z', 1,
+      'eth0', 80, 90, 1, 1, '2026-12-28T00:00:00.000Z', 'test')`)
+    .bind(JP).run();
+  const projection = await nodeTrafficAdminProjection(db, {
+    now: new Date("2026-12-28T00:05:00.000Z"), env: {},
+  });
+  const jp = projection.nodes.find((node) => node.nodeRef === JP);
+  assert.equal(jp.usage.nicTxBytes, "800"); // docker0 excluded
+  assert.equal(jp.usage.percentUsed, 80);
+  assert.equal(jp.usage.partialCycle, true); // collection began Dec 28
+  assert.equal(jp.quota.stallEnabled, true);
+});
+
+test("N1/N2 delivery backoff, per-channel dedupe, resolved notice", async (t) => {
+  const now = new Date("2026-12-28T01:00:00.000Z");
+  assert.equal(shouldNotifyAlert({
+    kind: "collector_stall", state: "firing", delivery_state: "failed",
+    last_attempt_at: "2026-12-28T00:50:00.000Z", last_notified_at: null,
+  }, now), false);
+  assert.equal(shouldNotifyAlert({
+    kind: "collector_stall", state: "firing", delivery_state: "failed",
+    last_attempt_at: "2026-12-28T00:29:00.000Z", last_notified_at: null,
+  }, now), true);
+  // Partial email+telegram success: retry skips the sent leg.
+  const calls = [];
+  const fetchFn = async (url) => {
+    calls.push(String(url));
+    return { ok: !String(url).includes("telegram") };
+  };
+  const env = {
+    OPS_ALERT_CHANNEL: "email+telegram",
+    OPS_ALERT_EMAIL_TO: "ops@example.test",
+    OPS_ALERT_EMAIL_FROM: "Flink <ops@example.test>",
+    RESEND_API_KEY: "synthetic-resend-key",
+    OPS_ALERT_TELEGRAM_BOT_TOKEN: "synthetic-bot-token",
+    OPS_ALERT_TELEGRAM_CHAT_ID: "12345",
+  };
+  const alert = {
+    id: "a2", alert_key: "stall:x:nic", kind: "collector_stall",
+    node_ref: JP, state: "firing", payload_json: "{}",
+  };
+  const first = await deliverOpsAlert(env, alert, fetchFn);
+  assert.deepEqual(first.sentChannels, ["email"]);
+  assert.equal(first.deliveryState, "failed");
+  calls.length = 0;
+  await deliverOpsAlert(env, {
+    ...alert,
+    payload_json: JSON.stringify({ deliveredChannels: first.sentChannels }),
+  }, fetchFn);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].includes("telegram")); // email not re-sent
+
+  // Resolved stall sends one recovery notice when channel configured.
+  const { db, epoch } = await setup(t);
+  const base = { db, epoch, gateMode: "synthetic", nodeRef: JP };
+  await recordNodeCountersIsolated({
+    ...base, observedAt: "2026-12-28T00:00:00.000Z", bootId: "boot-1",
+    counters: [nicCounter(0, 0)], heartbeats: heartbeats(),
+  });
+  const sentTexts = [];
+  const okFetch = async (url, init) => {
+    sentTexts.push(JSON.parse(init.body).text
+      ?? JSON.parse(init.body).subject);
+    return { ok: true };
+  };
+  await evaluateNodeTrafficAlertsIsolated({
+    db, epoch, gateMode: "synthetic", env, fetchFn: okFetch,
+    now: new Date("2026-12-28T00:21:00.000Z"),
+  });
+  const firingNotices = sentTexts.length;
+  assert.ok(firingNotices > 0);
+  await recordNodeCountersIsolated({
+    ...base, observedAt: "2026-12-28T00:30:00.000Z", bootId: "boot-1",
+    counters: [nicCounter(1, 1)], heartbeats: heartbeats(),
+  });
+  await evaluateNodeTrafficAlertsIsolated({
+    db, epoch, gateMode: "synthetic", env, fetchFn: okFetch,
+    now: new Date("2026-12-28T00:31:00.000Z"),
+  });
+  assert.ok(sentTexts.slice(firingNotices)
+    .some((text) => String(text).includes("resolved")));
+});
+
+test("N5 duplicate counter/heartbeat entries rejected explicitly", async (t) => {
+  const { db, epoch } = await setup(t);
+  await assert.rejects(recordNodeCountersIsolated({
+    db, epoch, gateMode: "synthetic", nodeRef: JP,
+    observedAt: "2026-12-28T00:00:00.000Z",
+    counters: [nicCounter(1, 1), nicCounter(2, 2)], heartbeats: [],
+  }), /invalid_node_counters_duplicate/);
+  await assert.rejects(recordNodeCountersIsolated({
+    db, epoch, gateMode: "synthetic", nodeRef: JP,
+    observedAt: "2026-12-28T00:00:00.000Z", counters: [],
+    heartbeats: [{ collectorKey: "nic", ok: true },
+      { collectorKey: "nic", ok: true }],
+  }), /invalid_node_heartbeats_duplicate/);
+});
+
+test("N8 production switch default off; prune isolation; 100 tier", async (t) => {
+  const { db, env, epoch } = await setup(t);
+  const prodEnv = {
+    ...env, BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true",
+    MONEY_PAYMENT_PROVIDER: "xsd",
+    // NODE_METERING_WRITE_PRODUCTION_ENABLED deliberately unset.
+  };
+  const res = await handleNodeCounters(new Request(
+    "https://worker.test/v1/internal/metering/node-counters", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${JP_TOKEN}`,
+        "idempotency-key": "node-counters-prod-off-1",
+      },
+      body: JSON.stringify({
+        nodeRef: JP, observedAt: "2026-12-28T00:00:00.000Z",
+        counters: [nicCounter(1, 1)], heartbeats: heartbeats(),
+      }),
+    }), prodEnv);
+  assert.equal(res.status, 503);
+
+  // Node prune never touches user samples.
+  const base = { db, epoch, gateMode: "synthetic", nodeRef: JP };
+  await recordNodeCountersIsolated({
+    ...base, observedAt: "2025-01-01T00:00:00.000Z", bootId: "boot-1",
+    counters: [nicCounter(0, 0)], heartbeats: heartbeats(),
+  });
+  await recordNodeCountersIsolated({
+    ...base, observedAt: "2025-01-01T00:01:00.000Z", bootId: "boot-1",
+    counters: [nicCounter(10, 10)], heartbeats: heartbeats(),
+  });
+  await db.prepare(
+    `INSERT INTO platform_usage_samples
+       (id,source_ref,channel_ref,edge_credential_ref,account_id,
+        entitlement_id,request_id,observed_at,interval_started_at,
+        interval_ended_at,upload_bytes,download_bytes,total_bytes,
+        sample_digest,created_at)
+     VALUES ('u1','src','chan','cred','acct','ent','req',
+       '2025-01-01T00:00:00.000Z','2025-01-01T00:00:00.000Z',
+       '2025-01-01T00:01:00.000Z',1,1,2,'digest-u1',
+       '2025-01-01T00:01:00.000Z')`).run();
+  const pruned = await pruneNodeTrafficSamplesIsolated({
+    db, epoch, gateMode: "synthetic", retentionDays: 30,
+    now: new Date("2026-12-28T00:00:00.000Z"),
+  });
+  assert.equal(pruned.deleted, 1);
+  assert.equal((await db.prepare(
+    "SELECT COUNT(*) AS n FROM platform_usage_samples").first()).n, 1);
+
+  // 100% tier fires in evaluation.
+  await recordNodeCountersIsolated({
+    ...base, observedAt: "2026-12-28T00:00:00.000Z", bootId: "boot-1",
+    counters: [nicCounter(10, 10)], heartbeats: heartbeats(),
+  });
+  await recordNodeCountersIsolated({
+    ...base, observedAt: "2026-12-28T00:01:00.000Z", bootId: "boot-1",
+    counters: [nicCounter(1010, 1010)], heartbeats: heartbeats(),
+  });
+  await db.prepare(
+    `INSERT INTO platform_node_traffic_quotas VALUES
+     (?, 'provider-vultr', 1000, 'tx', '2026-12-01T00:00:00.000Z', 1,
+      'eth0', 80, 90, 1, 1, '2026-12-28T00:00:00.000Z', 'test')`)
+    .bind(JP).run();
+  const evaluated = await evaluateNodeTrafficAlertsIsolated({
+    db, epoch, gateMode: "synthetic", env: {},
+    now: new Date("2026-12-28T00:02:00.000Z"),
+  });
+  assert.ok(evaluated.firing.includes(
+    `quota:${JP}:2026-12-01T00:00:00.000Z:100`));
 });

@@ -47,6 +47,13 @@ CREATE TABLE IF NOT EXISTS platform_node_traffic_quotas (
   warn_pct_2 INTEGER NOT NULL DEFAULT 90
     CHECK (warn_pct_2 >= 1 AND warn_pct_2 <= 100),
   enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+  -- Stall-alert expectation switch, independent of quota enabled:
+  -- 1 = this node is expected to heartbeat (stall alerts fire even
+  -- while quota alerts are disabled); 0 = retired/decommissioned,
+  -- evaluator stays silent and resolves存量 stall alerts. A node
+  -- with NO quota row that has heartbeated is still evaluated;
+  -- silencing such a node = insert a row with stall_enabled=0.
+  stall_enabled INTEGER NOT NULL DEFAULT 1 CHECK (stall_enabled IN (0, 1)),
   updated_at TEXT NOT NULL,
   updated_by TEXT
 );
@@ -132,6 +139,7 @@ CREATE TABLE IF NOT EXISTS platform_ops_alerts (
     CHECK (state IN ('firing', 'resolved')),
   first_fired_at TEXT NOT NULL,
   last_notified_at TEXT,
+  last_attempt_at TEXT,
   notify_count INTEGER NOT NULL DEFAULT 0 CHECK (notify_count >= 0),
   resolved_at TEXT,
   delivery_state TEXT NOT NULL DEFAULT 'disabled'

@@ -630,6 +630,12 @@ export async function recordCumulativeUsageIsolated({
   if (typeof observedAt !== "string" || !Number.isFinite(Date.parse(observedAt))) {
     reject("invalid_observed_at");
   }
+  // Future-dated observations (node clock ahead) would park the
+  // cursor in the future and make honest reports stale; reject
+  // beyond a 5-minute tolerance. Baseline path included.
+  if (Date.parse(observedAt) > Date.now() + 5 * 60_000) {
+    reject("invalid_observed_at_future");
+  }
   let portalUserRef;
   ({ accountId, entitlementId, requestId, portalUserRef } = await authorizeMeteringScope(db, {
     channelRef, edgeCredentialRef, accountId, entitlementId, requestId,
@@ -760,6 +766,9 @@ export async function recordDeltaUsageIsolated({
     if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) {
       reject("invalid_observed_at");
     }
+  }
+  if (Date.parse(observedAt) > Date.now() + 5 * 60_000) {
+    reject("invalid_observed_at_future");
   }
   let portalUserRef;
   ({ accountId, entitlementId, requestId, portalUserRef } = await authorizeMeteringScope(db, {
