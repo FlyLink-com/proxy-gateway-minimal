@@ -781,3 +781,13 @@ test("N8 production switch default off; prune isolation; 100 tier", async (t) =>
   assert.ok(evaluated.firing.includes(
     `quota:${JP}:2026-12-01T00:00:00.000Z:100`));
 });
+
+test("relay allowlist forwards node-counters like user metering", async () => {
+  const { resolveRelayMoneyRoute } = await import(
+    "../src/relay-money-entry.mjs");
+  assert.deepEqual(
+    resolveRelayMoneyRoute(
+      "/api/write/v1/internal/metering/node-counters", ""),
+    { workerPath: "/v1/internal/metering/node-counters",
+      kind: "metering_write", method: "POST" });
+});
