@@ -629,7 +629,14 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   // so they all see the shifted window. Past the deadline the link
   // voids here (same expired口径) even if no sweep has run yet.
   // Links without a row (all stock links) are untouched.
-  const activation = await activationForTenant(env.CONTROL_DB, tenant.id);
+  let activation;
+  try {
+    activation = await activationForTenant(env.CONTROL_DB, tenant.id);
+  } catch {
+    // Non-missing-table D1 read failure: fail the render instead of
+    // guessing "no activation row" (placeholder window / no void).
+    return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
+  }
   let pendingActivation = null;
   if (activation?.state === "pending") {
     if (Date.parse(activation.activation_deadline_at) <= Date.now()) {
@@ -674,7 +681,13 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   // only-third-party and single-node selections all render exactly
   // what was chosen. An empty result fails like node-unavailable
   // before any activation is consumed.
-  const supply = await supplyForTenant(env.CONTROL_DB, tenant.id);
+  let supply;
+  try {
+    supply = await supplyForTenant(env.CONTROL_DB, tenant.id);
+  } catch {
+    // Same fail-closed口径: never widen to all+all on a read error.
+    return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
+  }
   const composed = await applyThirdPartyServers(
     env, tenant, status, owned, Boolean(pendingActivation));
   if (!composed) {

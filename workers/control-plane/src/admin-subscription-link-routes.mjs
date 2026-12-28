@@ -111,7 +111,7 @@ async function requireIssuanceWriteAuth(env, options, actor) {
 
 async function runBatch(fenced, statements) {
   try {
-    await fenced.batch(statements);
+    return await fenced.batch(statements);
   } catch (error) {
     const denied = classifyAuthorityBatchFailure(error);
     if (denied) fail(409, denied.code);
@@ -913,34 +913,52 @@ async function editLinkTerms(request, env, options, actor, linkId) {
   const validUntil = validUntilForDuration(windowStart, body.durationDays);
   const trafficLimitBytes = body.trafficGb === null
     ? 0 : body.trafficGb * GIB;
+  // Race guard (pending branch): the row was read as pending, but a
+  // first pull may activate it — or the deadline void may land —
+  // before this batch runs. Every write then no-ops instead of
+  // clobbering the just-shifted window (or writing a voided link's
+  // window back), and the guard miss returns 409 so the admin
+  // retries against the fresh state instead of a silent 200.
+  const guard = pendingInWindow
+    ? ` AND EXISTS (SELECT 1 FROM platform_subscription_activations
+                      WHERE link_id = ? AND state = 'pending')`
+    : "";
+  const guardBind = pendingInWindow ? [linkId] : [];
   const s = gated.fenced;
   const statements = [
     s.prepare(
       `UPDATE platform_entitlements
           SET valid_until = ?, traffic_limit_bytes = ?, updated_at = ?
-        WHERE id = ?`,
-    ).bind(validUntil, trafficLimitBytes, at, row.entitlement_id),
+        WHERE id = ?${guard}`,
+    ).bind(validUntil, trafficLimitBytes, at, row.entitlement_id,
+      ...guardBind),
     s.prepare(
       `UPDATE subscription_tenants SET expires_at = ?, updated_at = ?
-        WHERE id = (SELECT tenant_ref FROM platform_issued_subscription_links WHERE id = ?)`,
-    ).bind(validUntil, at, linkId),
+        WHERE id = (SELECT tenant_ref FROM platform_issued_subscription_links WHERE id = ?)${guard}`,
+    ).bind(validUntil, at, linkId, ...guardBind),
     s.prepare(
       `UPDATE platform_portal_access_requests
           SET expires_at = ?, valid_until = ?, duration_days = ?,
               plan = ?, updated_at = ?
-        WHERE id = ?`,
+        WHERE id = ?${guard}`,
     ).bind(validUntil, validUntil, body.durationDays ?? 3650,
       body.durationDays === null || body.durationDays > 31
-        ? "yearly" : "monthly", at, row.request_id),
+        ? "yearly" : "monthly", at, row.request_id, ...guardBind),
   ];
   if (supply) {
     // Upsert: stock links have no row (all+all) until first edit.
+    // Pending branch inserts via SELECT so the same guard applies.
     statements.push(s.prepare(
       `INSERT INTO platform_subscription_supply
          (link_id, tenant_id, own_mode, own_ids_json,
           third_party_mode, third_party_ids_json, created_at, updated_at)
-       VALUES (?, (SELECT tenant_ref FROM platform_issued_subscription_links
-                    WHERE id = ?), ?, ?, ?, ?, ?, ?)
+       ${pendingInWindow
+        ? `SELECT ?, (SELECT tenant_ref FROM platform_issued_subscription_links
+                    WHERE id = ?), ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM platform_subscription_activations
+                           WHERE link_id = ? AND state = 'pending')`
+        : `VALUES (?, (SELECT tenant_ref FROM platform_issued_subscription_links
+                    WHERE id = ?), ?, ?, ?, ?, ?, ?)`}
        ON CONFLICT(link_id) DO UPDATE SET
          own_mode = excluded.own_mode,
          own_ids_json = excluded.own_ids_json,
@@ -948,19 +966,25 @@ async function editLinkTerms(request, env, options, actor, linkId) {
          third_party_ids_json = excluded.third_party_ids_json,
          updated_at = excluded.updated_at`,
     ).bind(linkId, linkId, supply.own.mode, JSON.stringify(supply.own.ids),
-      supply.thirdParty.mode, JSON.stringify(supply.thirdParty.ids), at, at));
+      supply.thirdParty.mode, JSON.stringify(supply.thirdParty.ids), at, at,
+      ...guardBind));
   }
   if (row.activation_state) {
     statements.push(s.prepare(
       `UPDATE platform_subscription_activations
-          SET duration_days = ?, updated_at = ? WHERE link_id = ?`,
+          SET duration_days = ?, updated_at = ? WHERE link_id = ?
+          ${pendingInWindow ? "AND state = 'pending'" : ""}`,
     ).bind(body.durationDays, at, linkId));
   }
   statements.push(s.prepare(
     `INSERT INTO subscription_audit_events(id, action, tenant_id, actor, created_at, metadata_json)
      SELECT ?, 'admin_link_terms_edited',
             (SELECT tenant_ref FROM platform_issued_subscription_links WHERE id = ?),
-            ?, ?, ?`,
+            ?, ?, ?
+     ${pendingInWindow
+      ? `WHERE EXISTS (SELECT 1 FROM platform_subscription_activations
+                        WHERE link_id = ? AND state = 'pending')`
+      : ""}`,
   ).bind(`audit_${randomHex(16)}`, linkId, actor?.accountRef ?? "admin", at,
     JSON.stringify({
       linkId, durationDays: body.durationDays, trafficGb: body.trafficGb,
@@ -968,8 +992,13 @@ async function editLinkTerms(request, env, options, actor, linkId) {
       previousValidUntil: row.valid_until,
       previousTrafficLimitBytes: Number(row.traffic_limit_bytes) || 0,
       validUntil,
-    })));
-  await runBatch(gated.fenced, statements);
+    }), ...guardBind));
+  const results = await runBatch(gated.fenced, statements);
+  if (pendingInWindow && !(results?.[0]?.meta?.changes > 0)) {
+    // Activated or voided between the read and the batch: nothing
+    // was written; the admin retries against the fresh state.
+    return bareError(409, "activation_state_changed");
+  }
   const fresh = await first(db, `${LINK_SELECT} WHERE l.id = ?`, linkId);
   const nowMs = Date.parse(nowIso(options));
   const usage = await usageByEntitlement(db, [fresh], nowMs);

@@ -68,7 +68,9 @@ export function supplyFromRow(row) {
 }
 
 // Missing table (code before migration 0037) reads as default
-// all+all, same tolerance as the activation lookup.
+// all+all, same tolerance as the activation lookup. Any other D1
+// read error propagates so the render path fails 503 instead of
+// silently widening a restricted link to full supply.
 export async function supplyForTenant(db, tenantId) {
   try {
     const row = await db.prepare(
@@ -79,7 +81,12 @@ export async function supplyForTenant(db, tenantId) {
          FROM platform_subscription_supply WHERE tenant_id = ?`,
     ).bind(tenantId).first();
     return supplyFromRow(row) ?? SUPPLY_ALL;
-  } catch { return SUPPLY_ALL; }
+  } catch (error) {
+    if (/no such table/i.test(String(error?.message ?? error))) {
+      return SUPPLY_ALL;
+    }
+    throw error;
+  }
 }
 
 function categoryAdmits(category, id) {

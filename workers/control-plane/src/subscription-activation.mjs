@@ -50,22 +50,34 @@ const SELECT_ACTIVATION = `
          activated_at, voided_at
     FROM platform_subscription_activations`;
 
-// Missing table (code deployed before migration 0037 is applied)
-// reads as "no activation row": pre-existing links render exactly
-// as before. Any other read error also fails open to null here;
-// the write path below fails closed for a known pending row.
+// Only a missing table (code deployed before migration 0037 is
+// applied) is tolerated on reads, as "no activation row" / default
+// supply. Any other D1 read error propagates: silently treating it
+// as no-row would render a pending link on its placeholder window
+// or a restricted link with full supply. Callers on the render
+// path turn it into a 503.
+export function isMissingTableError(error) {
+  return /no such table/i.test(String(error?.message ?? error));
+}
+
 export async function activationForTenant(db, tenantId) {
   try {
     return await db.prepare(`${SELECT_ACTIVATION} WHERE tenant_id = ?`)
       .bind(tenantId).first() ?? null;
-  } catch { return null; }
+  } catch (error) {
+    if (isMissingTableError(error)) return null;
+    throw error;
+  }
 }
 
 export async function activationForLink(db, linkId) {
   try {
     return await db.prepare(`${SELECT_ACTIVATION} WHERE link_id = ?`)
       .bind(linkId).first() ?? null;
-  } catch { return null; }
+  } catch (error) {
+    if (isMissingTableError(error)) return null;
+    throw error;
+  }
 }
 
 // Shift every validity surface to start at `at`. Guarded so only
@@ -177,7 +189,10 @@ export async function sweepVoidExpiredActivations(db, nowMs, limit = 200) {
         ORDER BY activation_deadline_at ASC LIMIT ?`,
     ).bind(at, limit).all();
     rows = results || [];
-  } catch { return { voided: 0 }; }
+  } catch (error) {
+    if (isMissingTableError(error)) return { voided: 0 };
+    throw error;
+  }
   let voided = 0;
   for (const row of rows) {
     await voidPendingLink(db, row, at);

@@ -1229,3 +1229,147 @@ test("supply selection filters owned and third-party rendering", async (t) => {
   assert.match(afterEdit, /tp\.example\.com/);
   assert.doesNotMatch(afterEdit, /node-a\.example\.com/);
 });
+
+test("terms edit racing first-pull activation or void returns 409, writes nothing", async (t) => {
+  const { db, env, call, actor } = await setup(t);
+  const options = { now: NOW, sessionValidator: async () => ({ actor }) };
+  // Flip the activation state inside the edit's write batch, i.e.
+  // after editLinkTerms read the row as pending: the exact race
+  // window a first pull / deadline void can land in.
+  const editRacing = async (item, flipSql) => {
+    let flipped = false;
+    const racingDb = {
+      prepare: (sql) => db.prepare(sql),
+      batch: async (statements) => {
+        if (!flipped) {
+          flipped = true;
+          for (const sql of flipSql) await db.prepare(sql).bind(item.id).run();
+        }
+        return db.batch(statements);
+      },
+    };
+    const response = await handleAdminBackend(
+      new Request(
+        `https://admin.test/api/admin/subscription-links/${item.id}/terms`, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            durationDays: 360, trafficGb: 500,
+            supply: {
+              own: { mode: "list", ids: ["node-a"] },
+              thirdParty: { mode: "none", ids: [] },
+            },
+          }),
+        }),
+      { ...env, CONTROL_DB: racingDb }, options);
+    return { status: response.status, body: await response.json() };
+  };
+  const windowOf = (id) => db.prepare(
+    `SELECT e.valid_from, e.valid_until, e.traffic_limit_bytes,
+            act.state, act.duration_days
+       FROM platform_subscription_activations act
+       JOIN platform_entitlements e ON e.id = act.entitlement_id
+      WHERE act.link_id = ?`).bind(id).first();
+
+  // Activated mid-edit: the shifted window must survive untouched.
+  const pulled = await mintLink(call, {
+    label: "竞态激活", durationDays: 60, trafficGb: 50,
+    activateOnFirstPull: true,
+  });
+  const activatedAt = new Date(NOW + DAY).toISOString();
+  const shiftedUntil = new Date(NOW + 61 * DAY).toISOString();
+  const raceActivated = await editRacing(pulled.item, [
+    `UPDATE platform_subscription_activations
+        SET state = 'activated', activated_at = '${activatedAt}'
+      WHERE link_id = ?`,
+    `UPDATE platform_entitlements
+        SET valid_from = '${activatedAt}', valid_until = '${shiftedUntil}'
+      WHERE id = (SELECT entitlement_id
+                    FROM platform_subscription_activations
+                   WHERE link_id = ?)`,
+  ]);
+  assert.equal(raceActivated.status, 409, JSON.stringify(raceActivated.body));
+  assert.equal(raceActivated.body.error, "activation_state_changed");
+  const afterPull = await windowOf(pulled.item.id);
+  assert.equal(afterPull.state, "activated");
+  assert.equal(afterPull.valid_from, activatedAt);
+  assert.equal(afterPull.valid_until, shiftedUntil);
+  assert.equal(afterPull.traffic_limit_bytes, 50 * 1024 ** 3);
+  assert.equal(afterPull.duration_days, 60);
+
+  // Voided mid-edit: the cut window must not be written back.
+  const voided = await mintLink(call, {
+    label: "竞态作废", durationDays: 60, trafficGb: 50,
+    activateOnFirstPull: true,
+  });
+  const deadline = new Date(NOW + 90 * DAY).toISOString();
+  const raceVoided = await editRacing(voided.item, [
+    `UPDATE platform_subscription_activations
+        SET state = 'voided', voided_at = '${deadline}'
+      WHERE link_id = ?`,
+    `UPDATE platform_entitlements SET valid_until = '${deadline}'
+      WHERE id = (SELECT entitlement_id
+                    FROM platform_subscription_activations
+                   WHERE link_id = ?)`,
+  ]);
+  assert.equal(raceVoided.status, 409, JSON.stringify(raceVoided.body));
+  assert.equal(raceVoided.body.error, "activation_state_changed");
+  const afterVoid = await windowOf(voided.item.id);
+  assert.equal(afterVoid.state, "voided");
+  assert.equal(afterVoid.valid_until, deadline);
+  assert.equal(afterVoid.duration_days, 60);
+
+  // Neither race rewrote the mint-time supply row or left an audit.
+  const supplyRows = await db.prepare(
+    `SELECT own_mode, third_party_mode FROM platform_subscription_supply
+      WHERE link_id IN (?, ?)`).bind(pulled.item.id, voided.item.id).all();
+  assert.deepEqual(supplyRows.results, [
+    { own_mode: "all", third_party_mode: "all" },
+    { own_mode: "all", third_party_mode: "all" },
+  ]);
+  const auditRows = await db.prepare(
+    `SELECT COUNT(*) AS n FROM subscription_audit_events
+      WHERE action = 'admin_link_terms_edited'`).first();
+  assert.equal(auditRows.n, 0);
+});
+
+test("supply/activation read errors fail render 503; missing table still tolerated", async (t) => {
+  const { db, env, call } = await setup(t);
+  const { secret } = await mintLink(call, {
+    label: "读容错", durationDays: 60, trafficGb: 50,
+    supply: {
+      own: { mode: "list", ids: ["node-a"] },
+      thirdParty: { mode: "none", ids: [] },
+    },
+  });
+  const failingDb = (table, error) => ({
+    prepare: (sql) => {
+      if (!sql.includes(table)) return db.prepare(sql);
+      const stub = {
+        bind: () => stub,
+        first: async () => { throw error; },
+        all: async () => { throw error; },
+        run: async () => { throw error; },
+      };
+      return stub;
+    },
+    batch: (statements) => db.batch(statements),
+  });
+  const generic = new Error("D1_ERROR: internal error");
+  for (const table of [
+    "platform_subscription_activations", "platform_subscription_supply",
+  ]) {
+    const rendered = await pull(
+      { ...env, CONTROL_DB: failingDb(table, generic) }, secret);
+    assert.equal(rendered.status, 503, table);
+  }
+  // Pre-migration missing tables keep the old default rendering.
+  for (const table of [
+    "platform_subscription_activations", "platform_subscription_supply",
+  ]) {
+    const rendered = await pull(
+      { ...env, CONTROL_DB: failingDb(
+        table, new Error(`no such table: ${table}`)) }, secret);
+    assert.equal(rendered.status, 200, table);
+    assert.match(await rendered.text(), /node-a\.example\.com/);
+  }
+});
