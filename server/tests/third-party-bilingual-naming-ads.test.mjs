@@ -35,6 +35,40 @@ test("ad slots are short, flag-free, safe placeholder", () => {
   for (const ad of FLINK_AD_SERVERS) {
     assert.equal(ad.host, "127.0.0.1");
     assert.equal(ad.thirdParty, true);
+    // Android SafeProxyConfig rejects the whole subscription when any
+    // supported vless node has tls != true (2026-12-28 OPPO outage).
+    assert.equal(ad.tls, true);
+    assert.equal(ad.serverName, "flinkvpn.com");
+  }
+});
+
+test("rendered ad nodes satisfy the Android vless validation contract", () => {
+  const yaml = generateClashSubscription({ servers: [...FLINK_AD_SERVERS] });
+  const blocks = yaml.split("\nproxy-groups:")[0]
+    .split("\n  - name: ").slice(1);
+  assert.equal(blocks.length, 3);
+  // Keys Android SafeProxyConfig admits for vless (base + vless-specific).
+  const allowed = new Set(["name", "type", "server", "port", "uuid", "udp",
+    "tls", "network", "servername", "client-fingerprint", "flow",
+    "packet-encoding", "reality-opts", "encryption", "skip-cert-verify"]);
+  for (const block of blocks) {
+    const fields = {};
+    for (const line of block.split("\n")) {
+      const match = line.match(/^(?:    )?([a-z-]+): (.+)$/);
+      if (match) fields[match[1]] = match[2].replace(/^"|"$/g, "");
+    }
+    fields.name = block.split("\n")[0].replace(/^"|"$/g, "");
+    for (const key of Object.keys(fields)) {
+      assert.ok(allowed.has(key), `unexpected key ${key} breaks Android parsing`);
+    }
+    assert.equal(fields.type, "vless");
+    assert.equal(fields.server, "127.0.0.1");
+    assert.equal(fields.tls, "true");
+    assert.equal(fields.network, "tcp");
+    assert.equal(fields.servername, "flinkvpn.com");
+    assert.match(fields.uuid,
+      /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/);
+    assert.ok([...fields.uuid.replaceAll("-", "")].some((c) => c !== "0"));
   }
 });
 
