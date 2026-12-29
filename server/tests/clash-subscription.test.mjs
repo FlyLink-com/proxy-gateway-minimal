@@ -368,7 +368,7 @@ test("generateClashSubscription emits long-haul quality groups without leaking m
     yaml,
     /name: STABLE\n    type: fallback\n    url: "https:\/\/www\.gstatic\.com\/generate_204"\n    interval: 300\n    proxies:\n      - "ss-stable"/
   );
-  assert.match(yaml, /name: GLOBAL\n    type: select\n    proxies:\n      - AUTO\n      - STABLE\n      - WEAK-NETWORK\n      - FALLBACK/);
+  assert.match(yaml, /name: GLOBAL\n    type: select\n    icon: https:\/\/flinkvpn\.com\/apple-touch-icon\.png\?v=4\n    proxies:\n      - AUTO\n      - STABLE\n      - WEAK-NETWORK\n      - FALLBACK/);
   assert.doesNotMatch(yaml, /qualityClass|weak-network|channelRole|baseline|candidate/);
 });
 
@@ -430,7 +430,7 @@ test("generateClashSubscription keeps auto-ineligible channels out of AUTO while
   );
   assert.match(
     yaml,
-    /name: GLOBAL\n    type: select\n    proxies:\n      - AUTO\n      - STABLE\n      - WEAK-NETWORK\n      - FALLBACK\n      - "vless-stable"\n      - "sgp-hy2-high-loss"\n      - "sgp-tuic-canary"/
+    /name: GLOBAL\n    type: select\n    icon: https:\/\/flinkvpn\.com\/apple-touch-icon\.png\?v=4\n    proxies:\n      - AUTO\n      - STABLE\n      - WEAK-NETWORK\n      - FALLBACK\n      - "vless-stable"\n      - "sgp-hy2-high-loss"\n      - "sgp-tuic-canary"/
   );
   assert.doesNotMatch(yaml, /autoEligible|auto-eligible/);
 });
@@ -462,7 +462,7 @@ test("generateClashProviderSubscription emits an auto-updating provider profile 
   );
   assert.match(
     yaml,
-    /name: GLOBAL\n    type: select\n    proxies:\n      - AUTO\n      - WEAK-NETWORK\n      - FALLBACK\n    use:\n      - "globalcircle-pool"/
+    /name: GLOBAL\n    type: select\n    icon: https:\/\/flinkvpn\.com\/apple-touch-icon\.png\?v=4\n    proxies:\n      - AUTO\n      - WEAK-NETWORK\n      - FALLBACK\n    use:\n      - "globalcircle-pool"/
   );
   assert.doesNotMatch(yaml, /- DIRECT/);
   assert.doesNotMatch(yaml, /proxies:\n  - name:/);

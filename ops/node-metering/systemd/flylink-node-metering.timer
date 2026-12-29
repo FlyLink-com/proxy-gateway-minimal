@@ -1,0 +1,14 @@
+# Source-only template. 1 minute. Do NOT enable until the runbook
+# preconditions are met (old in-process collector confirmed stopped,
+# dry-run checked, baseline run done if recovering from an outage).
+[Unit]
+Description=Run FlyLink node metering agent every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=flylink-node-metering.service
+
+[Install]
+WantedBy=timers.target

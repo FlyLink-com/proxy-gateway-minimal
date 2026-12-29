@@ -986,7 +986,7 @@ export class SupportTicketRepository {
   // status (ruling §三.1). version is optional: when supplied it is an
   // optimistic-lock predicate (WHERE version = ?); when absent the update
   // still bumps version by 1.
-  async appendAdminMessage({ epoch, ticketId, message, event, outbox, idempotency, version, nowMs }) {
+  async appendAdminMessage({ epoch, ticketId, message, event, outbox, idempotency, version, nowMs, notification = null }) {
     // Dependent rows are gated on changes() = 1, as in assignTicket
     // (the chain propagates: a 0 from the guarded UPDATE stops every
     // later insert). With no supplied version the UPDATE has no
@@ -1070,6 +1070,16 @@ export class SupportTicketRepository {
         true,
       ),
     );
+    // User notification (2026-12-28): appended AFTER the gated
+    // idempotency insert and itself gated on changes() = 1, so it
+    // lands atomically with the reply/status change, a
+    // stale-version batch writes none, and a dedup-ignored insert
+    // (0 changes) breaks nothing downstream. Null when the
+    // notification write gate is closed: the batch is then
+    // byte-identical to the pre-notification shape.
+    if (notification) {
+      statements.push(this.db.prepare(notification.sql).bind(...notification.args));
+    }
     const results = await this.db.batch(statements);
     // The ticket UPDATE is statement index 1; 0 affected rows means the
     // supplied version was stale.
@@ -1132,7 +1142,7 @@ export class SupportTicketRepository {
     return this.findTicketById(ticketId);
   }
 
-  async changeStatus({ epoch, ticketId, toStatus, version, reason, reasonDetail, events, outboxes, idempotency, nowMs }) {
+  async changeStatus({ epoch, ticketId, toStatus, version, reason, reasonDetail, events, outboxes, idempotency, nowMs, notification = null }) {
     const isClose = toStatus === "CLOSED";
     const isReopen = events.some((event) => event.type === "reopened");
     let setClause =
@@ -1219,6 +1229,16 @@ export class SupportTicketRepository {
         true,
       ),
     );
+    // User notification (2026-12-28): appended AFTER the gated
+    // idempotency insert and itself gated on changes() = 1, so it
+    // lands atomically with the reply/status change, a
+    // stale-version batch writes none, and a dedup-ignored insert
+    // (0 changes) breaks nothing downstream. Null when the
+    // notification write gate is closed: the batch is then
+    // byte-identical to the pre-notification shape.
+    if (notification) {
+      statements.push(this.db.prepare(notification.sql).bind(...notification.args));
+    }
     const results = await this.db.batch(statements);
     const updated = results?.[1]?.meta?.changes;
     if (updated !== 1) {

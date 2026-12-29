@@ -47,6 +47,59 @@ function safeManagedAlias(value) {
   return RESERVED_NAMES.has(alias.toUpperCase()) ? "" : alias;
 }
 
+// Yi 2026-12-28 naming: flag + Chinese region + English region + number,
+// e.g. "🇯🇵 日本 Japan 01". Renumbered continuously per region by the
+// original trailing number rank (Hong Kong 03-06 -> 01-04).
+export const THIRD_PARTY_REGION_NAMES = Object.freeze({
+  US: ["美国", "United States"], MY: ["马来西亚", "Malaysia"],
+  SG: ["新加坡", "Singapore"], JP: ["日本", "Japan"],
+  KR: ["韩国", "Korea"], NL: ["荷兰", "Netherlands"],
+  GB: ["英国", "United Kingdom"], HK: ["香港", "Hong Kong"],
+  TW: ["台湾", "Taiwan"], DE: ["德国", "Germany"],
+});
+
+export function bilingualThirdPartyName(countryCode, index) {
+  const names = THIRD_PARTY_REGION_NAMES[countryCode];
+  if (!names) return "";
+  const flag = [...countryCode].map(letter =>
+    String.fromCodePoint(0x1f1e6 + letter.charCodeAt(0) - 65)).join("");
+  return `${flag} ${names[0]} ${names[1]} ${String(index).padStart(2, "0")}`;
+}
+
+// Yi 2026-12-28 ad/info slots: short copy with domain wayfinding, no flag.
+// Safe placeholder exit (127.0.0.1) so selecting one never routes traffic
+// through a real node; marked thirdParty so supply selection governs them
+// (only-own links do not carry ads).
+// tls MUST stay true with a real serverName: Android SafeProxyConfig
+// requires vless tls==true for every supported node and rejects the whole
+// subscription otherwise (2026-12-28 OPPO outage: tls:false ads made every
+// node unusable on 0.4.9). serverName keeps the rendered shape identical
+// to a real vless node so Mihomo never derives SNI from the 127.0.0.1
+// literal; selecting an ad still only dials loopback and fails closed.
+export const FLINK_AD_SERVERS = Object.freeze([
+  "flinkvpn.com 新用户送10 Coins",
+  "安卓/Win/Mac 客户端 flinkvpn.com",
+  "售后支持：官网登录问AI",
+].map((label, i) => Object.freeze({
+  id: `flink-ad-${i + 1}`,
+  name: label,
+  subscriptionDisplayName: label,
+  protocol: "vless",
+  host: "127.0.0.1",
+  port: 443,
+  uuid: "00000000-0000-4000-8000-000000000000",
+  network: "tcp",
+  tls: true,
+  serverName: "flinkvpn.com",
+  udp: false,
+  thirdParty: true,
+  infoSlot: true,
+  autoEligible: false,
+  qualityClass: "",
+  countryCode: "OTHER",
+  region: "OTHER",
+})));
+
 export function thirdPartyDisplayNameBase({ countryCode, countryOverride, index, originalName, managedAlias }) {
   const country = text(countryCode).toUpperCase() || "OTHER";
   const prefix = `${THIRD_PARTY_NAME_MARKER} ${country} ${index}`;
@@ -79,6 +132,51 @@ export function decorateThirdPartyServers(nodes, existingServers = []) {
     (existingServers || []).map((server, index) => proxyDisplayName(server, index).toUpperCase())
   );
   const counters = new Map();
+  // Rank known-region nodes by their original trailing number so
+  // renumbering is continuous and stable regardless of row order.
+  const originalNumber = (node) => {
+    const match = /([0-9]+)\s*$/.exec(text(node.displayName || node.name));
+    return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER;
+  };
+  const rankByNode = new Map();
+  const byCountry = new Map();
+  for (const node of nodes || []) {
+    const country = text(node.countryCode || node.region).toUpperCase() || "OTHER";
+    if (!THIRD_PARTY_REGION_NAMES[country]) continue;
+    if (safeManagedAlias(node.thirdPartyDisplayAlias)) continue;
+    // Only rename nodes whose original label is the known English region
+    // pattern ("Japan 02", "Hong Kong 03"); arbitrary upstream labels
+    // keep the legacy [3P] projection.
+    const original = text(node.displayName || node.name)
+      .replace(/^[\u{1f1e6}-\u{1f1ff}]{2}\s*/u, "");
+    const english = THIRD_PARTY_REGION_NAMES[country][1];
+    if (!new RegExp(`^${english} [0-9]+$`).test(original)) continue;
+    if (!byCountry.has(country)) byCountry.set(country, []);
+    byCountry.get(country).push(node);
+  }
+  for (const [country, group] of byCountry) {
+    // Continuous renumbering (Hong Kong 03-06 -> 01-04) unless a paused
+    // tombstone reservation exists for this country, in which case the
+    // original numbers stay stable for survivors.
+    const hasReservation = (nodes || []).some((node) =>
+      Array.isArray(node[THIRD_PARTY_NAME_RESERVATIONS])
+      && node[THIRD_PARTY_NAME_RESERVATIONS].some((base) =>
+        typeof base === "string"
+        && (base.includes(` ${country} `)
+          || base.includes(THIRD_PARTY_REGION_NAMES[country][1]))));
+    const numbers = group.map(originalNumber)
+      .filter((n) => Number.isSafeInteger(n));
+    const english = THIRD_PARTY_REGION_NAMES[country][1];
+    const existingCount = (existingServers || []).filter((server) =>
+      new RegExp(` ${english} [0-9]+$`)
+        .test(text(server.subscriptionDisplayName || server.name))).length;
+    const offset = (hasReservation || !numbers.length
+      ? 0 : Math.min(...numbers) - 1) - existingCount;
+    for (const node of group) {
+      const n = originalNumber(node);
+      rankByNode.set(node, Number.isSafeInteger(n) ? n - offset : 1);
+    }
+  }
   const decorated = [];
   for (const node of nodes || []) {
     const {
@@ -102,14 +200,19 @@ export function decorateThirdPartyServers(nodes, existingServers = []) {
     const sequential = (counters.get(country) || 0) + 1;
     const next = Number.isSafeInteger(storedIndex) && storedIndex >= sequential ? storedIndex : sequential;
     counters.set(country, next);
-    const subscriptionDisplayName = assignDisplayName({
-      countryCode: country,
-      countryOverride,
-      index: next,
-      originalName: node.displayName || node.name,
-      managedAlias: node.thirdPartyDisplayAlias,
-      used
-    });
+    const bilingual = !safeManagedAlias(node.thirdPartyDisplayAlias)
+      && rankByNode.has(node)
+      ? bilingualThirdPartyName(country, rankByNode.get(node)) : "";
+    const subscriptionDisplayName = bilingual
+      ? reserveDisplayName(bilingual, used)
+      : assignDisplayName({
+        countryCode: country,
+        countryOverride,
+        index: next,
+        originalName: node.displayName || node.name,
+        managedAlias: node.thirdPartyDisplayAlias,
+        used
+      });
     decorated.push({
       ...server,
       thirdParty: true,
@@ -159,4 +262,23 @@ export function applyThirdPartyProxyConfig(state, result) {
     ...original,
     servers: [...existing, ...decorateThirdPartyServers(nodes, existing)]
   };
+}
+
+// Own-node display naming unified with third-party (Yi 2026-12-28).
+// Shared by subscription rendering and desktop node projection so a
+// label the client sends resolves to the same node in both paths.
+// Display only; server.name/id keys are untouched.
+export function nameOwnServers(servers) {
+  const counters = new Map();
+  return (servers || []).map((server) => {
+    const country = text(server.countryCode || server.region).toUpperCase();
+    if (!THIRD_PARTY_REGION_NAMES[country]) return server;
+    const next = (counters.get(country) || 0) + 1;
+    counters.set(country, next);
+    if (server.subscriptionDisplayName) return server;
+    return {
+      ...server,
+      subscriptionDisplayName: bilingualThirdPartyName(country, next),
+    };
+  });
 }

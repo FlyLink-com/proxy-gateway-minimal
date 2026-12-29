@@ -20,6 +20,18 @@
 // TUIC metering (P1-2): mihomo reports usage by runtime uuid, and the
 // collector resolves uuid -> credentialRef from the protected material
 // store file (EDGE_CREDENTIAL_MATERIAL_PATH, re-read every poll).
+// Node skeleton phase 1 wiring: the enroll env file
+// (/etc/flylink-node/node-skeleton.env, loaded after this unit's own
+// EnvironmentFile by the systemd templates) provides NODE_API_TOKEN
+// + NODE_PROTECTOR_KEY(_ID) + CREDENTIAL_SYNC_CHANNELS, which win
+// over the legacy PLATFORM_METERING_WORKER_WRITE_TOKEN / global
+// protector key. On every successful non-dry run the sync touches
+// the success marker (NODE_SYNC_OK_FILE, set by the systemd
+// template to /var/lib/flylink-node/credential-sync.ok) that the
+// skeleton agent
+// reads for its sync readiness receipt; a failed run leaves the
+// marker stale and the node degrades instead of rendering blind.
+//
 // Credentials issued only in D1 (giftcard/first purchase) have no
 // record there, so their TUIC traffic was unmetered. When the store
 // path is configured, sync merges the current TUIC materials into it
@@ -27,20 +39,73 @@
 // file from memory and drop merged records, the next sync re-adds).
 import { createDecipheriv, createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, chownSync, copyFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const CHANNELS = [
+// Channel order is positional: [hy2, tuic, vless] maps to the three
+// sync jobs below. A second node (e.g. JP) sets CREDENTIAL_SYNC_CHANNELS
+// to its own three channel names in the same hy2,tuic,vless order;
+// unset/empty keeps the BWH names, so existing hosts see zero change.
+// A malformed value throws at startup (fail closed: no partial sync
+// against the wrong channels).
+export const DEFAULT_CREDENTIAL_SYNC_CHANNELS = Object.freeze([
   "channel-vultr-a-hy2",
   "channel-vultr-a-tuic",
   "channel-vultr-a-vless-reality-tcp",
-];
-const dryRun = process.env.CREDENTIAL_SYNC_DRY_RUN === "1";
+]);
 
-function required(name) {
-  const value = String(process.env[name] || "").trim();
+export function resolveCredentialSyncChannels(env = process.env) {
+  const raw = String(env?.CREDENTIAL_SYNC_CHANNELS ?? "").trim();
+  if (!raw) return [...DEFAULT_CREDENTIAL_SYNC_CHANNELS];
+  const channels = raw.split(",").map((c) => c.trim()).filter(Boolean);
+  const safe = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+  if (channels.length !== 3
+      || new Set(channels).size !== 3
+      || channels.some((c) => !safe.test(c))) {
+    throw new Error(
+      "CREDENTIAL_SYNC_CHANNELS must be exactly 3 distinct channel refs "
+      + "in hy2,tuic,vless order");
+  }
+  return channels;
+}
+
+
+function required(name, env = process.env) {
+  const value = String(env[name] || "").trim();
   if (!value) throw new Error(`${name} is required`);
   return value;
+}
+
+// One token name across the node: the skeleton enroll env provides
+// NODE_API_TOKEN; the legacy metering name keeps working for hosts
+// that have not enrolled yet. NODE_API_TOKEN wins when both exist
+// (the enroll env file is loaded last by the unit templates).
+export function resolveCredentialSyncToken(env = process.env) {
+  const token = String(env.NODE_API_TOKEN || "").trim()
+    || String(env.PLATFORM_METERING_WORKER_WRITE_TOKEN || "").trim();
+  if (!token) {
+    throw new Error(
+      "NODE_API_TOKEN or PLATFORM_METERING_WORKER_WRITE_TOKEN is required");
+  }
+  return token;
+}
+
+export const DEFAULT_SYNC_OK_FILE = "/var/lib/flylink-node/credential-sync.ok";
+
+// Touch the success marker the skeleton agent reads. Atomic-ish
+// (write + rename in the same directory) so the agent never stats
+// a half-written file; content is just the timestamp.
+export function writeSuccessMarker(path, deps = {}) {
+  const write = deps.writeFileSync ?? writeFileSync;
+  const mkdir = deps.mkdirSync ?? mkdirSync;
+  const rename = deps.renameSync ?? renameSync;
+  mkdir(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp-${process.pid}`;
+  write(tmp, `${new Date(deps.nowMs ?? Date.now()).toISOString()}\n`,
+    { mode: 0o644 });
+  rename(tmp, path);
+  return path;
 }
 
 function protectorKey(value) {
@@ -66,22 +131,27 @@ function unprotect(value, key) {
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
 }
 
-async function fetchMaterials() {
-  const origin = required("PLATFORM_METERING_WORKER_ORIGIN")
+async function fetchMaterials(env, fetchFn, channels) {
+  const origin = required("PLATFORM_METERING_WORKER_ORIGIN", env)
     .replace(/\/$/, "").replace(/\/api\/write$/, "");
-  const retroCutoff = String(process.env.CREDENTIAL_SYNC_RETRO_CUTOFF || "").trim();
-  const response = await fetch(
+  const retroCutoff = String(env.CREDENTIAL_SYNC_RETRO_CUTOFF || "").trim();
+  // Node skeleton phase 1: when NODE_PROTECTOR_KEY_ID is set the
+  // Worker re-encrypts material to this node's own protector key;
+  // the global key then never needs to live on the node host.
+  const protectorKeyId = String(env.NODE_PROTECTOR_KEY_ID || "").trim();
+  const response = await fetchFn(
     `${origin}/api/write/v1/internal/subscription/credential-materials`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${required("PLATFORM_METERING_WORKER_WRITE_TOKEN")}`,
-        "x-flylink-ingress-key": required("PLATFORM_METERING_WORKER_INGRESS_KEY"),
+        authorization: `Bearer ${resolveCredentialSyncToken(env)}`,
+        "x-flylink-ingress-key": required("PLATFORM_METERING_WORKER_INGRESS_KEY", env),
         "content-type": "application/json",
         "idempotency-key": `credential-sync-${Date.now()}`,
       },
       body: JSON.stringify({
-        channels: CHANNELS,
+        channels,
         ...(retroCutoff ? { retroRotateCutoffIso: retroCutoff } : {}),
+        ...(protectorKeyId ? { protectorKeyId } : {}),
       }),
     });
   if (!response.ok) throw new Error(`material sync fetch failed: HTTP ${response.status}`);
@@ -403,9 +473,9 @@ export function mergeTuicMaterialRecords(parsed, materials) {
   return { next, added, updated };
 }
 
-function applyTuicMaterialMerge(materials) {
-  const path = String(process.env.EDGE_CREDENTIAL_MATERIAL_PATH
-    || process.env.CREDENTIAL_SYNC_MATERIAL_STORE_PATH || "").trim();
+function applyTuicMaterialMerge(materials, env, dryRun) {
+  const path = String(env.EDGE_CREDENTIAL_MATERIAL_PATH
+    || env.CREDENTIAL_SYNC_MATERIAL_STORE_PATH || "").trim();
   if (!path || !materials.length) return { added: 0, updated: 0, skipped: true };
   const parsed = existsSync(path)
     ? JSON.parse(readFileSync(path, "utf8")) : { records: [], pending: [] };
@@ -433,35 +503,58 @@ function applyConfig(path, nextText, validate) {
   renameSync(candidate, path);
 }
 
-async function main() {
-  const key = protectorKey(required("THIRD_PARTY_SUBSCRIPTION_SECRET_KEY"));
-  const { items, completeness, retro } = await fetchMaterials();
-  const byChannel = new Map(CHANNELS.map((c) => [c, []]));
+// One full sync run. Injectable env/fetch/exec for the agent-level
+// test (real Worker handlers behind fetchFn, temp config files,
+// systemctl stubbed at the exec boundary); production main() below
+// is this with process env and real systemctl.
+export async function runCredentialSync({
+  env = process.env, fetchFn = fetch, deps = {},
+} = {}) {
+  const dryRun = env.CREDENTIAL_SYNC_DRY_RUN === "1";
+  const channels = resolveCredentialSyncChannels(env);
+  const exec = deps.execFileSync ?? execFileSync;
+  // Per-node protector key (skeleton enroll) wins over the legacy
+  // global key; exactly one must be configured.
+  const nodeProtectorKey = String(env.NODE_PROTECTOR_KEY || "").trim();
+  const key = protectorKey(nodeProtectorKey
+    || required("THIRD_PARTY_SUBSCRIPTION_SECRET_KEY", env));
+  const { items, completeness, retro } = await fetchMaterials(
+    env, fetchFn, channels);
+  const byChannel = new Map(channels.map((c) => [c, []]));
+  let undecryptable = 0;
   for (const item of items) {
     try {
       const material = JSON.parse(unprotect(item.protected, key));
       if (material?.uuid && material?.password && byChannel.has(item.channel)) {
         byChannel.get(item.channel).push({ ref: item.ref, ...material });
+      } else {
+        undecryptable += 1;
       }
-    } catch { /* undecryptable row skipped, fail closed per entry */ }
+    } catch { undecryptable += 1; }
   }
-  const hy2 = new Map(byChannel.get(CHANNELS[0]).map((m) => [m.ref, m]));
-  const tuic = new Map(byChannel.get(CHANNELS[1]).map((m) => [m.uuid.toLowerCase(), m]));
-  const vless = new Map(byChannel.get(CHANNELS[2]).map((m) => [m.ref, m]));
+  const hy2 = new Map(byChannel.get(channels[0]).map((m) => [m.ref, m]));
+  const tuic = new Map(byChannel.get(channels[1]).map((m) => [m.uuid.toLowerCase(), m]));
+  const vless = new Map(byChannel.get(channels[2]).map((m) => [m.ref, m]));
 
   const jobs = [
-    { name: "hysteria2", path: "/etc/hysteria/config.yaml",
-      sync: (text) => syncHysteria(text, hy2, completeness[CHANNELS[0]]),
+    { name: "hysteria2",
+      path: String(env.CREDENTIAL_SYNC_HYSTERIA_CONFIG
+        || "/etc/hysteria/config.yaml"),
+      sync: (text) => syncHysteria(text, hy2, completeness[channels[0]]),
       service: "hysteria2.service" },
-    { name: "mihomo-tuic", path: "/etc/mihomo/config.yaml",
-      sync: (text) => syncTuic(text, tuic, completeness[CHANNELS[1]]),
+    { name: "mihomo-tuic",
+      path: String(env.CREDENTIAL_SYNC_MIHOMO_CONFIG
+        || "/etc/mihomo/config.yaml"),
+      sync: (text) => syncTuic(text, tuic, completeness[channels[1]]),
       service: "mihomo-tuic.service",
-      validate: (candidate) => execFileSync("/opt/mihomo/bin/mihomo",
+      validate: (candidate) => exec("/opt/mihomo/bin/mihomo",
         ["-t", "-d", "/etc/mihomo", "-f", candidate], { stdio: "pipe" }) },
-    { name: "xray-vless-reality", path: "/etc/xray/config.json",
-      sync: (text) => syncXray(text, vless, completeness[CHANNELS[2]]),
+    { name: "xray-vless-reality",
+      path: String(env.CREDENTIAL_SYNC_XRAY_CONFIG
+        || "/etc/xray/config.json"),
+      sync: (text) => syncXray(text, vless, completeness[channels[2]]),
       service: "xray-vless-reality.service",
-      validate: (candidate) => execFileSync("/opt/xray/bin/xray",
+      validate: (candidate) => exec("/opt/xray/bin/xray",
         ["run", "-test", "-config", candidate], { stdio: "pipe" }) },
   ];
   const summary = {};
@@ -475,26 +568,43 @@ async function main() {
     addedSummary[job.name] = added || 0;
     if ((!changed && !removed && !added) || dryRun) continue;
     applyConfig(job.path, text, job.validate);
-    execFileSync("systemctl", ["restart", job.service], { stdio: "pipe" });
-    const active = execFileSync("systemctl", ["is-active", job.service],
+    exec("systemctl", ["restart", job.service], { stdio: "pipe" });
+    const active = exec("systemctl", ["is-active", job.service],
       { encoding: "utf8" }).trim();
     if (active !== "active") throw new Error(`${job.service} not active after restart`);
   }
   let tuicMap = null;
   let tuicMapError = null;
   try {
-    tuicMap = applyTuicMaterialMerge(byChannel.get(CHANNELS[1]));
+    tuicMap = applyTuicMaterialMerge(byChannel.get(channels[1]), env, dryRun);
   } catch (error) {
     tuicMapError = String(error?.message || error).slice(0, 120);
   }
-  console.log(JSON.stringify({
-    ok: !tuicMapError, dryRun, materials: items.length,
+  // Undecryptable material (wrong/rotated protector key, corrupt
+  // row) is not a successful sync: no marker, readiness lapses.
+  const ok = !tuicMapError && undecryptable === 0;
+  // Success marker for the skeleton agent's sync receipt. Only a
+  // fully successful non-dry run touches it; failure leaves the
+  // marker stale so readiness lapses instead of rendering blind.
+  let marker = null;
+  const markerPath = String(env.NODE_SYNC_OK_FILE || "").trim();
+  if (ok && !dryRun && markerPath) {
+    marker = writeSuccessMarker(markerPath, deps);
+  }
+  return {
+    ok, dryRun, materials: items.length, undecryptable,
     changed: summary, removed: removedSummary, added: addedSummary,
     ...(tuicMap ? { tuicMap } : {}),
     ...(tuicMapError ? { tuicMapError } : {}),
+    ...(marker ? { marker } : {}),
     ...(retro ? { retro } : {}),
-  }));
-  if (tuicMapError) process.exitCode = 1;
+  };
+}
+
+async function main() {
+  const result = await runCredentialSync();
+  console.log(JSON.stringify(result));
+  if (!result.ok) process.exitCode = 1;
 }
 
 if (process.argv[1]

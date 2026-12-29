@@ -1,0 +1,12 @@
+# Source-only template. 1 minute.
+[Unit]
+Description=Run FlyLink node metering agent every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=flylink-node-metering.service
+
+[Install]
+WantedBy=timers.target

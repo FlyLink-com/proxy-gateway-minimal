@@ -52,11 +52,16 @@
 
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import { isWriteAuthorized } from "./auth.mjs";
+import {
+  internalAuthAllowsChannels, resolveInternalNodeAuth,
+} from "./internal-node-auth.mjs";
 import { WriterAuthorityError } from "./writer-authority.mjs";
 import { WriterAuthorityGlobalError } from "./writer-authority-global.mjs";
 import { BusinessWriteGateError, resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { projectOfferRow, projectOrderRow, projectQuoteResponse } from "./write-response-projection.mjs";
 import { moneyReceiptCodecFromEnv } from "./money-digest-construction.mjs";
+import { notificationWritesEnabled } from "./notification-write-gate.mjs";
+import { log, requestIdFrom } from "./structured-log.mjs";
 import {
   isWechatAmountSupported,
   WECHAT_AMOUNT_NOT_SUPPORTED_CODE,
@@ -481,10 +486,21 @@ export async function handleCreateRechargeOrder(request, env, options) {
         env, aggregateOrigin, result.order);
       if (aggregateUrl) result.order.nextAction.aggregateUrl = aggregateUrl;
     }
+    log("info", "payment_order_created", {
+      reqId: requestIdFrom(request), accountRef: gate.accountId,
+      subjectRef: `payment:${result.order?.paymentMethod ?? "unknown"}`,
+      status: result.order?.status ?? null,
+      replayed: result.replayed === true,
+    });
     return jsonResponse(201,
       { recharge: { order: result.order } },
       result.replayed ? { "idempotency-replayed": "true" } : {});
   } catch (error) {
+    log("error", "payment_order_create_failed", {
+      reqId: requestIdFrom(request), accountRef: gate.accountId,
+      subjectRef: `payment:${gate.optionalValue ?? "unknown"}`,
+      errorShape: error,
+    });
     return domainError(error);
   }
 }
@@ -554,6 +570,7 @@ export async function handleRechargeCallback(request, env) {
       "./commerce/recharge-referral-refund-isolated.mjs");
     const result = await acceptRechargeCallbackIsolated({
       db: env.CONTROL_DB, epoch,
+      notificationWriteEnabled: notificationWritesEnabled(env),
       paymentOrderRef: parsed.paymentOrderRef,
       providerEventRef: parsed.providerEventRef,
       amountMinor: parsed.amountMinor, currency: parsed.currency,
@@ -626,6 +643,7 @@ export async function handleRechargeReconcile(request, env, options) {
       db: env.CONTROL_DB, epoch: gated.gate.epoch, gateMode: gated.gate.mode,
       queryOrder, receiptCodec: moneyReceiptCodecFromEnv(env),
       paymentConfig: xsdPaymentConfig(env), paymentOrderRef,
+      notificationWriteEnabled: notificationWritesEnabled(env),
     });
     return jsonResponse(200, { reconcile: summary });
   } catch (error) {
@@ -667,7 +685,7 @@ export async function handleReferralStep(request, env, step) {
     const result = step === "accrue"
       ? await mod.accrueReferralIsolated({ db: env.CONTROL_DB, epoch, gateMode, accountId: parsed.accountId })
       : step === "settle"
-        ? await mod.settleReferralIsolated({ db: env.CONTROL_DB, epoch, gateMode, accountId: parsed.accountId })
+        ? await mod.settleReferralIsolated({ db: env.CONTROL_DB, epoch, gateMode, accountId: parsed.accountId, notificationWriteEnabled: notificationWritesEnabled(env) })
         : await mod.reverseReferralForRefundIsolated({
           db: env.CONTROL_DB, epoch, gateMode, accountId: parsed.accountId,
           cumulativeRefundedPaidUnits: parsed.cumulativeRefundedPaidUnits,
@@ -686,13 +704,20 @@ export async function handleReferralStep(request, env, step) {
 // (subscription by default; metering route passes its own), default
 // closed. Agent production start is separate and not implied.
 async function internalJson(request, env,
-  productionFlag = "SUBSCRIPTION_WRITE_PRODUCTION_ENABLED") {
+  productionFlag = "SUBSCRIPTION_WRITE_PRODUCTION_ENABLED",
+  { allowNodeToken = false } = {}) {
   if (request.method !== "POST") {
     return { response: jsonError(405, "method_not_allowed", "method not allowed") };
   }
   const gated = await gateOrResponse(env, true, productionFlag);
   if (gated.response) return { response: gated.response };
-  if (!(await isWriteAuthorized(request, env))) {
+  // Node-scoped tokens (INTERNAL_NODE_TOKENS_JSON) are accepted only
+  // where allowNodeToken is set (metering); distribution/lease/receipt
+  // stay on the legacy global write token. Channel subset is checked
+  // by the handler once the body is parsed.
+  const nodeAuth = allowNodeToken
+    ? await resolveInternalNodeAuth(request, env) : null;
+  if (!nodeAuth && !(await isWriteAuthorized(request, env))) {
     return { response: jsonError(401, "unauthorized", "a valid write token is required") };
   }
   const epoch = gated.gate.epoch;
@@ -713,7 +738,24 @@ async function internalJson(request, env,
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { response: jsonError(400, "invalid_body", "request body must be a JSON object") };
   }
-  return { epoch, gateMode: gated.gate.mode, idempotencyKey, parsed };
+  return { epoch, gateMode: gated.gate.mode, idempotencyKey, parsed, nodeAuth };
+}
+
+function nodeChannelForbidden(gate) {
+  if (!gate.nodeAuth) return null;
+  // Node skeleton phase 1: a scoped D1/legacy node token must hold
+  // metering.write; global auth (kind global, no scopes) is the
+  // transition path and stays unrestricted.
+  if (gate.nodeAuth.kind === "node"
+      && !(gate.nodeAuth.scopes instanceof Set
+        && gate.nodeAuth.scopes.has("metering.write"))) {
+    return jsonError(403, "node_scope_forbidden",
+      "node token is not authorized for metering");
+  }
+  const channelRef = gate.parsed.channelRef;
+  if (internalAuthAllowsChannels(gate.nodeAuth, [channelRef])) return null;
+  return jsonError(403, "node_channel_forbidden",
+    "node token is not authorized for this channel");
 }
 
 export async function handleSubscriptionDistribute(request, env) {
@@ -785,8 +827,11 @@ export async function handleSubscriptionReceipt(request, env) {
 
 export async function handleMeteringCumulative(request, env) {
   const gate = await internalJson(
-    request, env, "METERING_WRITE_PRODUCTION_ENABLED");
+    request, env, "METERING_WRITE_PRODUCTION_ENABLED",
+    { allowNodeToken: true });
   if (gate.response) return gate.response;
+  const forbidden = nodeChannelForbidden(gate);
+  if (forbidden) return forbidden;
   try {
     const { recordCumulativeUsageIsolated } = await import(
       "./commerce/subscription-metering-isolated.mjs");
@@ -798,6 +843,7 @@ export async function handleMeteringCumulative(request, env) {
       requestId: gate.parsed.requestId, observedAt: gate.parsed.observedAt,
       cumulativeUploadBytes: gate.parsed.cumulativeUploadBytes,
       cumulativeDownloadBytes: gate.parsed.cumulativeDownloadBytes,
+      baseline: gate.parsed.baseline === true,
     });
     return jsonResponse(200, { metering: result });
   } catch (error) {
@@ -807,8 +853,11 @@ export async function handleMeteringCumulative(request, env) {
 
 export async function handleMeteringDelta(request, env) {
   const gate = await internalJson(
-    request, env, "METERING_WRITE_PRODUCTION_ENABLED");
+    request, env, "METERING_WRITE_PRODUCTION_ENABLED",
+    { allowNodeToken: true });
   if (gate.response) return gate.response;
+  const forbidden = nodeChannelForbidden(gate);
+  if (forbidden) return forbidden;
   try {
     const { recordDeltaUsageIsolated } = await import(
       "./commerce/subscription-metering-isolated.mjs");
@@ -822,6 +871,7 @@ export async function handleMeteringDelta(request, env) {
       intervalEndedAt: gate.parsed.intervalEndedAt,
       uploadBytes: gate.parsed.uploadBytes,
       downloadBytes: gate.parsed.downloadBytes,
+      baseline: gate.parsed.baseline === true,
     });
     return jsonResponse(200, { metering: result });
   } catch (error) {
@@ -862,6 +912,7 @@ export async function handleXsdRechargeCallback(request, env) {
       "./commerce/recharge-referral-refund-isolated.mjs");
     const result = await acceptRechargeCallbackIsolated({
       db: env.CONTROL_DB, epoch: gated.gate.epoch, gateMode: gated.gate.mode,
+      notificationWriteEnabled: notificationWritesEnabled(env),
       paymentOrderRef: fact.paymentOrderRef,
       providerEventRef: fact.providerEventRef,
       amountMinor: fact.amountMinor, currency: fact.currency,

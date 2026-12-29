@@ -41,7 +41,10 @@ import {
 } from "../../../shared/domain/subscription/subscription-expiry-notice.mjs";
 import { createPortalTotpSecretProtector } from "../../../shared/domain/security/portal-totp-verifier.mjs";
 import {
+  bilingualThirdPartyName,
   decorateThirdPartyServers,
+  FLINK_AD_SERVERS,
+  nameOwnServers,
   THIRD_PARTY_NAME_INDEX,
   THIRD_PARTY_NAME_RESERVATIONS,
   thirdPartyDisplayNameBase,
@@ -50,6 +53,14 @@ import { resolveThirdPartyPlanIdFromBinding } from "../../../server/services/pla
 import {
   displayCycleUsageFromRollup, usageCycleFiltersForBinding,
 } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
+import {
+  activatePendingLink, activationForTenant, voidPendingLink,
+} from "./subscription-activation.mjs";
+import { filterServersBySupply, supplyForTenant } from
+  "./subscription-supply.mjs";
+import {
+  nodeRenderFromD1Enabled, resolveOwnedServers,
+} from "./node-skeleton.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(String(value), "utf8").digest("hex");
 
@@ -185,15 +196,17 @@ async function scopedProxyConfig(env, proxyConfig, tenant) {
   const registry = createNodeRegistry({ proxyConfig });
   const scoped = registry.cloneProxyConfigForSubscriptionOutput(tenant.node_id);
   const servers = (scoped.servers || []).filter(serverRenderable);
-  if (!servers.some(requiresTenantMaterial)) return { ...scoped, servers };
+  if (!servers.some(requiresTenantMaterial)) {
+    return { ...scoped, servers: nameOwnServers(servers) };
+  }
   const materials = await tenantMaterials(env, tenant);
   return {
     ...scoped,
-    servers: servers.flatMap((server) => {
+    servers: nameOwnServers(servers.flatMap((server) => {
       if (!requiresTenantMaterial(server)) return [server];
       const material = materials.get(server.name) || materials.get(server.id);
       return material ? [applyMaterial(server, material)] : [];
-    }),
+    })),
   };
 }
 
@@ -205,7 +218,7 @@ const safeTenantRef = (tenantId) =>
 // bound only when every latest link per alias is active/issued with
 // an active entitlement+account inside its validity window and no
 // concurrent live binding points at a different owner/entitlement.
-async function thirdPartyPlanForTenant(db, tenant, status) {
+async function thirdPartyPlanForTenant(db, tenant, status, pendingActivation = false) {
   const id = String(tenant.id || "").trim();
   if (!id || id.length > 512) return null;
   const refs = [...new Set([id, safeTenantRef(id)])];
@@ -233,7 +246,10 @@ async function thirdPartyPlanForTenant(db, tenant, status) {
       && row.account_id === row.entitlement_account_id
       && (row.portal_status == null || ["delivered", "issued"].includes(row.portal_status))
       && Number.isFinite(fromMs) && Number.isFinite(untilMs)
-      && fromMs <= atMs && atMs < untilMs;
+      // Pending first-pull activation: the placeholder window may
+      // already have passed inside the 90-day activation window;
+      // this pull shifts it, so eligibility must not key off it.
+      && (pendingActivation || (fromMs <= atMs && atMs < untilMs));
   };
   const latest = new Map();
   for (const row of rows) if (!latest.has(row.tenant_ref)) latest.set(row.tenant_ref, row);
@@ -322,9 +338,13 @@ export async function thirdPartyServersForPlan(env, planId) {
   return servers;
 }
 
-async function applyThirdPartyServers(env, tenant, status, scoped) {
+async function applyThirdPartyServers(env, tenant, status, scoped, pendingActivation = false) {
   let planId;
-  try { planId = await thirdPartyPlanForTenant(env.CONTROL_DB, tenant, status); }
+  try {
+    planId = await thirdPartyPlanForTenant(
+      env.CONTROL_DB, tenant, pendingActivation ? "active" : status,
+      pendingActivation);
+  }
   catch { return scoped; }
   if (!planId) return scoped;
   let route = null;
@@ -344,9 +364,9 @@ async function applyThirdPartyServers(env, tenant, status, scoped) {
     try { selected = new Set(JSON.parse(route.node_ids_json)); } catch { return null; }
     const active = nodes.filter((node) => selected.has(node.id));
     if (!active.length || active.length !== selected.size) return null;
-    return { ...scoped, servers: decorateThirdPartyServers(active) };
+    return { ...scoped, servers: [...FLINK_AD_SERVERS, ...decorateThirdPartyServers(active)] };
   }
-  return { ...scoped, servers: [...scoped.servers, ...decorateThirdPartyServers(nodes, scoped.servers)] };
+  return { ...scoped, servers: [...scoped.servers, ...FLINK_AD_SERVERS, ...decorateThirdPartyServers(nodes, scoped.servers)] };
 }
 
 // Mirror BWH subscriptionTrafficUsage binding selection: the issued
@@ -610,8 +630,39 @@ async function boundEntitlementExpired(db, tenant) {
 async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   const status = tenantStatus(tenant);
   if (status === "disabled") return jsonError(403, "subscription_disabled", "Subscription disabled");
-  if (status === "expired") return expiredResponse(kind === "provider");
-  if (await boundEntitlementExpired(env.CONTROL_DB, tenant)) {
+  // First-pull activation (opt-in Admin links): a pending row inside
+  // its 90-day window bypasses the placeholder-window expiry gates
+  // below and activates once rendering is known to be possible
+  // (owned servers resolved), before usage/quota/third-party reads
+  // so they all see the shifted window. Past the deadline the link
+  // voids here (same expired口径) even if no sweep has run yet.
+  // Links without a row (all stock links) are untouched.
+  let activation;
+  try {
+    activation = await activationForTenant(env.CONTROL_DB, tenant.id);
+  } catch {
+    // Non-missing-table D1 read failure: fail the render instead of
+    // guessing "no activation row" (placeholder window / no void).
+    return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
+  }
+  let pendingActivation = null;
+  if (activation?.state === "pending") {
+    if (Date.parse(activation.activation_deadline_at) <= Date.now()) {
+      try {
+        await voidPendingLink(
+          env.CONTROL_DB, activation, new Date().toISOString());
+      } catch { /* expired notice below either way */ }
+      return expiredResponse(kind === "provider");
+    }
+    pendingActivation = activation;
+  } else if (activation?.state === "voided") {
+    return expiredResponse(kind === "provider");
+  }
+  if (!pendingActivation && status === "expired") {
+    return expiredResponse(kind === "provider");
+  }
+  if (!pendingActivation
+      && await boundEntitlementExpired(env.CONTROL_DB, tenant)) {
     return expiredResponse(kind === "provider");
   }
   // Quota gate before any rendering: current-cycle usage in the same
@@ -623,19 +674,100 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   // distribution layer is the only place they can be stopped. A
   // missing binding / unreadable usage (null) keeps the established
   // rendering path; an unmetered limit (total 0) never blocks.
-  const usage = await usageForTenant(env.CONTROL_DB, tenant.id);
+  // While pending, quota is judged after activation re-anchors the
+  // cycle (pre-activation usage must not block the first pull).
+  let usage = pendingActivation
+    ? null : await usageForTenant(env.CONTROL_DB, tenant.id);
   if (usage && usage.totalBytes > 0 && usage.usedBytes >= usage.totalBytes) {
     return quotaExhaustedResponse(kind === "provider", tenant, usage);
   }
-  const proxyConfig = proxyConfigFromEnv(env);
+  let proxyConfig = proxyConfigFromEnv(env);
+  // Node skeleton phase 1: with NODE_RENDER_FROM_D1_ENABLED=true the
+  // owned-node list comes from D1 (platform_node_channels), merged
+  // over any remaining secret entries by mergeOwnedServers --
+  // receipt-gated (only ready nodes render), degraded/disabled
+  // authoritative channels are removed even if a stale secret entry
+  // remains, and an adopted legacy node keeps its secret entry until
+  // first ready so JP cannot be interrupted by adoption; a disabled/
+  // retired adopted node is removed unconditionally. An
+  // undecryptable D1 channel fails the whole render only when it
+  // should render from D1 (ready + authoritative, or ready with no
+  // secret fallback); other undecryptable channels drop / keep
+  // their secret entry per mergeOwnedServers. The secret
+  // package may then shrink under the 5.1 kB limit or disappear
+  // entirely (absent secret + D1 mode = D1 servers only). Default
+  // off: rendering is byte-identical to the secret-only path.
+  if (nodeRenderFromD1Enabled(env)) {
+    const base = proxyConfig ?? { servers: [] };
+    let resolved;
+    try {
+      resolved = await resolveOwnedServers({
+        db: env.CONTROL_DB, env, secretServers: base.servers,
+      });
+    } catch {
+      return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
+    }
+    if (resolved.shouldFail.length > 0) {
+      return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
+    }
+    proxyConfig = { ...base, servers: resolved.servers };
+    // An empty owned list (every owned channel removed by D1
+    // state, or no secret package and no D1 channels yet) is not
+    // by itself node-unavailable: third-party composition below
+    // may still yield a renderable subscription (mixed and
+    // third-party routes), and only the composed, supply-filtered
+    // scoped check decides the 403 -- before any first-pull
+    // activation is consumed, so an empty result never burns it.
+    // Route=owned / no third-party nodes still ends at that 403.
+  }
   if (!proxyConfig) return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
   const owned = await scopedProxyConfig(env, proxyConfig, tenant);
-  if (!owned.servers.length) return jsonError(403, "subscription_node_unavailable", "Subscription node unavailable");
-  const scoped = await applyThirdPartyServers(env, tenant, status, owned);
-  if (!scoped || !scoped.servers.length) {
+  // Per-link supply selection (default all+all for stock links):
+  // filter owned + third-party after composition, so only-own,
+  // only-third-party and single-node selections all render exactly
+  // what was chosen. An empty result fails like node-unavailable
+  // before any activation is consumed.
+  let supply;
+  try {
+    supply = await supplyForTenant(env.CONTROL_DB, tenant.id);
+  } catch {
+    // Same fail-closed口径: never widen to all+all on a read error.
     return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
   }
-  const lifecycle = { status, expiresAt: tenant.expires_at, validUntil: tenant.expires_at, usage };
+  const composed = await applyThirdPartyServers(
+    env, tenant, status, owned, Boolean(pendingActivation));
+  if (!composed) {
+    return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
+  }
+  const scoped = {
+    ...composed,
+    servers: filterServersBySupply(composed.servers, supply),
+  };
+  // Ads-only (infoSlot) does not count as a node: fail before any
+  // first-pull activation is consumed.
+  if (!scoped.servers.some((server) => !server.infoSlot)) {
+    return jsonError(403, "subscription_node_unavailable", "Subscription node unavailable");
+  }
+  let effectiveStatus = status;
+  if (pendingActivation) {
+    // Rendering is possible; this pull activates. A failed shift
+    // fails closed (503) instead of handing out nodes on the
+    // placeholder window. first_seen_at is stamped by the caller
+    // on the same 200, next to this hook.
+    try {
+      const shifted = await activatePendingLink(
+        env.CONTROL_DB, pendingActivation, new Date().toISOString());
+      tenant.expires_at = shifted.validUntil;
+    } catch {
+      return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
+    }
+    effectiveStatus = tenantStatus(tenant);
+    usage = await usageForTenant(env.CONTROL_DB, tenant.id);
+    if (usage && usage.totalBytes > 0 && usage.usedBytes >= usage.totalBytes) {
+      return quotaExhaustedResponse(kind === "provider", tenant, usage);
+    }
+  }
+  const lifecycle = { status: effectiveStatus, expiresAt: tenant.expires_at, validUntil: tenant.expires_at, usage };
   try {
     if (kind === "provider") {
       return yamlResponse(generateClashProxyProvider(scoped, { lifecycle }), tenant, usage);

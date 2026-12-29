@@ -68,7 +68,8 @@ const keysJson = (over = {}) => JSON.stringify([
 ]);
 
 async function makeEnv(t, { mode = "isolated", maxDevices = 2,
-  entitlement = "active", trafficLimit = 0, usedBytes = 0 } = {}) {
+  entitlement = "active", trafficLimit = 0, usedBytes = 0,
+  servers = null, boundNodeId = "node-1", extraBoundNodeIds = [] } = {}) {
   const sqlite = new DatabaseSync(":memory:");
   t.after(() => sqlite.close());
   sqlite.exec(`
@@ -85,7 +86,12 @@ async function makeEnv(t, { mode = "isolated", maxDevices = 2,
       entitlement_id TEXT NOT NULL, total_bytes INTEGER NOT NULL DEFAULT 0);
     INSERT INTO platform_accounts VALUES ('acct','active'),('other','active');
     CREATE TABLE platform_issuance_requests (
-      id TEXT PRIMARY KEY, account_id TEXT, entitlement_id TEXT, status TEXT);
+      id TEXT PRIMARY KEY, account_id TEXT, entitlement_id TEXT, status TEXT,
+      node_id TEXT);
+    CREATE TABLE platform_portal_edge_credentials (
+      request_id TEXT, edge_channel_ref TEXT, edge_credential_ref TEXT);
+    CREATE TABLE subscription_credential_materials (
+      credential_ref TEXT PRIMARY KEY, protected_material TEXT);
     CREATE TABLE platform_issued_subscription_links (
       id TEXT PRIMARY KEY, request_id TEXT, tenant_ref TEXT, status TEXT,
       created_at TEXT);
@@ -99,10 +105,20 @@ async function makeEnv(t, { mode = "isolated", maxDevices = 2,
       protected_config TEXT, last_seen_at TEXT, active INTEGER DEFAULT 1);
     CREATE TABLE platform_subscription_distribution_routes (
       plan_id TEXT PRIMARY KEY, mode TEXT, node_ids_json TEXT, updated_at TEXT);
-    INSERT INTO platform_issuance_requests VALUES ('req1','acct','ent1','issued');
-    INSERT INTO platform_issued_subscription_links
-      VALUES ('link1','req1','tenantref_x','active','2026-01-01T00:00:00.000Z');
   `);
+  // The issued binding's node_id scopes the owned set exactly like
+  // subscription rendering scopes a tenant (default pool head
+  // node-1 for the stock cases; P1 cases bind other nodes).
+  sqlite.prepare("INSERT INTO platform_issuance_requests VALUES ('req1','acct','ent1','issued',?)")
+    .run(boundNodeId);
+  sqlite.prepare(`INSERT INTO platform_issued_subscription_links
+    VALUES ('link1','req1','tenantref_x','active','2026-01-01T00:00:00.000Z')`).run();
+  extraBoundNodeIds.forEach((nodeId, i) => {
+    sqlite.prepare("INSERT INTO platform_issuance_requests VALUES (?, 'acct','ent1','issued',?)")
+      .run(`req-extra-${i}`, nodeId);
+    sqlite.prepare("INSERT INTO platform_issued_subscription_links VALUES (?,?,'tenantref_x','active','2026-01-01T00:00:00.000Z')")
+      .run(`link-extra-${i}`, `req-extra-${i}`);
+  });
   const protector = createPortalTotpSecretProtector({ key: TP_KEY });
   const tpConfig = (name) => protector.protect(JSON.stringify({
     name, host: "198.51.100.9", port: 443, protocol: "hysteria2",
@@ -120,7 +136,7 @@ async function makeEnv(t, { mode = "isolated", maxDevices = 2,
     .run("node-plus", "src-plus", "fp-plus", "TP Plus", "JP", "tokyo",
       "hysteria2", tpConfig("node-plus"), "2026-12-19T00:00:00.000Z");
   // Real third-party labels are decorated at render time
-  // ("[3P] HK 1 | Hong Kong 03" from display_name "Hong Kong 03");
+  // ("🇭🇰 香港 Hong Kong 01" from display_name "Hong Kong 03");
   // the desktop sends that decorated label as node_id.
   sqlite.prepare("INSERT INTO platform_third_party_nodes VALUES (?,?,?,?,?,?,?,?,?,1)")
     .run("tp-hk-3", "src-basic", "fp-hk3", "Hong Kong 03",
@@ -175,14 +191,15 @@ async function makeEnv(t, { mode = "isolated", maxDevices = 2,
     CONTROL_DB: db,
     DESKTOP_GRANT_MODE: mode,
     DESKTOP_GRANT_SIGNING_KEYS_JSON: keysJson(),
-    SUBSCRIPTION_PROXY_CONFIG_JSON: PROXY_CONFIG(),
+    SUBSCRIPTION_PROXY_CONFIG_JSON: servers
+      ? JSON.stringify({ servers }) : PROXY_CONFIG(),
     THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: TP_KEY,
   };
   const options = {
     nowMs: NOW,
     authenticator: async () => ({ account: { id: "acct", status: "active" } }),
   };
-  return { env, options, sqlite, db };
+  return { env, options, sqlite, db, protector };
 }
 const req = (path, body, headers = {}) => new Request(`https://worker.test${path}`, {
   method: "POST",
@@ -527,7 +544,7 @@ test("node_id as full node name: Chinese and [3P] names issue; control chars and
   assert.ok(!cnEngine.includes("channel-vultr"), cnEngine);
   // Third-party node addressed by its bracket/pipe display name.
   const tp = await applyGrant(env, options, device, device_id,
-    { nodeId: "[3P] HK 1 | Hong Kong 03" });
+    { nodeId: "🇭🇰 香港 Hong Kong 01" });
   assert.equal(tp.res.status, 200, await tp.res.clone().text());
   const tpProjection = Buffer.from(
     (await tp.res.json()).config_projection, "base64url");
@@ -567,7 +584,7 @@ test("third-party domain host: DoH-pinned IP endpoint, TLS identity kept", async
   const { res, device } = await register(env, opts);
   const { device_id } = await res.json();
   const grant = await applyGrant(env, opts, device, device_id,
-    { nodeId: "[3P] SG 1 | Singapore 01" });
+    { nodeId: "🇸🇬 新加坡 Singapore 01" });
   assert.equal(grant.res.status, 200, await grant.res.clone().text());
   const body = await grant.res.json();
   const projection = Buffer.from(body.config_projection, "base64url");
@@ -581,7 +598,7 @@ test("third-party domain host: DoH-pinned IP endpoint, TLS identity kept", async
   assert.match(parsed.engineConfig, /reality-opts:/);
   // Proxy group references the decorated display name.
   assert.ok(parsed.engineConfig.includes(
-    'proxies: ["[3P] SG 1 | Singapore 01"]'), parsed.engineConfig);
+    'proxies: ["🇸🇬 新加坡 Singapore 01"]'), parsed.engineConfig);
   assert.match(parsed.engineConfig, /^dns:$/m);
   const hash = Buffer.from(await crypto.subtle.digest("SHA-256", projection))
     .toString("hex");
@@ -605,4 +622,174 @@ test("third-party domain host: resolution failure and private answer fail closed
     device, device_id, { nodeId: "tp-sg-private" });
   assert.equal(priv.res.status, 503);
   assert.equal((await priv.res.json()).error.code, "GRANT_CONFIG_UNAVAILABLE");
+});
+
+// P1 (#1196 review): owned labels must resolve over the binding's
+// tenant node set (cloneProxyConfigForSubscriptionOutput(node_id)
+// + material drop/apply + nameOwnServers), not the whole default
+// pool. Binding the pool's second node renumbers it to 01 exactly
+// as its subscription renders; non-pool bundle nodes are entitled
+// with bundle numbering; unbound nodes stay NODE_NOT_ENTITLED; a
+// label mapping to different servers across bindings fails closed.
+test("owned projection scopes by binding node_id, not default pool", async (t) => {
+  const owned = (name, host, over = {}) => ({
+    name, id: name, host, port: 443, protocol: "hysteria2",
+    type: "hysteria2", password: `synthetic-${name}-pass`,
+    sni: `${name}.example.com`, status: "online", lifecycle: "active",
+    channelPool: "stable", countryCode: "JP", region: "nrt", ...over,
+  });
+  const JP_A = owned("jp-a", "203.0.113.11", { strategyPriority: 10 });
+  const JP_B = owned("jp-b", "203.0.113.12", { strategyPriority: 20 });
+  const BUNDLE_1 = owned("bundle-1", "203.0.113.21", {
+    strategyPriority: 10, channelPool: "private",
+    subscriptionBundleRef: "bundle-x", countryCode: "SG", region: "sin",
+  });
+  const BUNDLE_2 = owned("bundle-2", "203.0.113.22", {
+    strategyPriority: 20, channelPool: "private",
+    subscriptionBundleRef: "bundle-x", countryCode: "SG", region: "sin",
+  });
+  const POOL = [JP_A, JP_B, BUNDLE_1, BUNDLE_2];
+  const JP01 = "🇯🇵 日本 Japan 01";
+  const JP02 = "🇯🇵 日本 Japan 02";
+  const SG01 = "🇸🇬 新加坡 Singapore 01";
+  const SG02 = "🇸🇬 新加坡 Singapore 02";
+  const seedTpJapan = (sqlite, protector) => {
+    sqlite.prepare("INSERT INTO platform_third_party_nodes VALUES (?,?,?,?,?,?,?,?,?,1)")
+      .run("tp-jp", "src-basic", "fp-tp-jp", "Japan 01", "JP", "tokyo",
+        "hysteria2", protector.protect(JSON.stringify({
+          name: "tp-jp-internal", host: "198.51.100.21", port: 443,
+          protocol: "hysteria2", type: "hysteria2",
+          password: "synthetic-tp-jp-pass", sni: "tp-jp.example.com",
+        })), "2026-12-19T00:00:00.000Z");
+  };
+  const cases = [
+    // Bound to the default pool's second node: its subscription
+    // renders jp-b alone as Japan 01, so the label must project
+    // jp-b, never jp-a; Japan 02 does not exist for this binding.
+    { name: "bound jp-b: Japan 01 is jp-b", boundNodeId: "jp-b",
+      requests: [
+        { nodeId: JP01, status: 200, endpoint: "203.0.113.12" },
+        { nodeId: JP02, status: 403, code: "NODE_NOT_ENTITLED" },
+        { nodeId: "jp-a", status: 403, code: "NODE_NOT_ENTITLED" },
+      ] },
+    // Bound to the pool head: whole default pool, pool numbering
+    // (stock behaviour preserved).
+    { name: "bound jp-a: default pool numbering", boundNodeId: "jp-a",
+      requests: [
+        { nodeId: JP01, status: 200, endpoint: "203.0.113.11" },
+        { nodeId: JP02, status: 200, endpoint: "203.0.113.12" },
+        { nodeId: "bundle-1", status: 403, code: "NODE_NOT_ENTITLED" },
+      ] },
+    // Bound to a non-pool bundle node: bundle set entitled with
+    // bundle numbering; pool labels are not entitled.
+    { name: "bound bundle-2: bundle numbering", boundNodeId: "bundle-2",
+      requests: [
+        { nodeId: SG01, status: 200, endpoint: "203.0.113.21" },
+        { nodeId: SG02, status: 200, endpoint: "203.0.113.22" },
+        { nodeId: JP01, status: 403, code: "NODE_NOT_ENTITLED" },
+      ] },
+    // Two bindings whose scopes disagree on Japan 01 (pool head
+    // jp-a vs jp-b alone): fail closed, no projection. Japan 02
+    // exists in only one scope and still issues jp-b.
+    { name: "multi-binding label ambiguity fails closed",
+      boundNodeId: "jp-a", extraBoundNodeIds: ["jp-b"],
+      requests: [
+        { nodeId: JP01, status: 503, code: "GRANT_CONFIG_UNAVAILABLE" },
+        { nodeId: JP02, status: 200, endpoint: "203.0.113.12" },
+      ] },
+    // Two bindings into the same bundle: same label, same server,
+    // deduped and issued.
+    { name: "multi-binding same bundle dedupes",
+      boundNodeId: "bundle-1", extraBoundNodeIds: ["bundle-2"],
+      requests: [
+        { nodeId: SG01, status: 200, endpoint: "203.0.113.21" },
+        { nodeId: SG02, status: 200, endpoint: "203.0.113.22" },
+      ] },
+    // Per-order server without material drops before numbering
+    // (render口径): jp-b renumbers to Japan 01.
+    { name: "per-order missing material drops pre-naming",
+      boundNodeId: "jp-a",
+      servers: [{ ...JP_A, credentialMode: "per-order" }, JP_B],
+      requests: [
+        { nodeId: JP01, status: 200, endpoint: "203.0.113.12" },
+        { nodeId: JP02, status: 403, code: "NODE_NOT_ENTITLED" },
+      ] },
+    // With material, the per-order server keeps its number.
+    { name: "per-order with material keeps numbering",
+      boundNodeId: "jp-a",
+      servers: [{ ...JP_A, credentialMode: "per-order" }, JP_B],
+      setup: (sqlite, protector) => {
+        sqlite.prepare("INSERT INTO platform_portal_edge_credentials VALUES ('req1','jp-a','cred-jp-a')").run();
+        sqlite.prepare("INSERT INTO subscription_credential_materials VALUES ('cred-jp-a',?)")
+          .run(protector.protect(JSON.stringify({
+            uuid: "33333333-4444-5555-6666-777777777777",
+            password: "synthetic-material-pass",
+          })));
+      },
+      requests: [
+        { nodeId: JP01, status: 200, endpoint: "203.0.113.11" },
+        { nodeId: JP02, status: 200, endpoint: "203.0.113.12" },
+      ] },
+    // Third-party decoration offsets from the tenant-scoped owned
+    // set: bound jp-b renders Japan 01 owned, so the third-party
+    // Japan node decorates to Japan 02 (default-pool existing
+    // would push it to 03, empty existing would collide at 01).
+    { name: "third-party decorate uses tenant-scoped owned",
+      boundNodeId: "jp-b", setup: seedTpJapan,
+      requests: [
+        { nodeId: JP01, status: 200, endpoint: "203.0.113.12" },
+        { nodeId: JP02, status: 200, endpoint: "198.51.100.21" },
+      ] },
+    // Third-party-only route: no owned composition, decoration
+    // existing is [] and the third-party node keeps Japan 01.
+    { name: "third-party route decorates with empty existing",
+      boundNodeId: "jp-b",
+      setup: (sqlite, protector) => {
+        seedTpJapan(sqlite, protector);
+        sqlite.prepare(`INSERT INTO platform_subscription_distribution_routes
+          VALUES ('monthly_basic','third-party','["tp-jp"]','2026-12-19T00:00:00.000Z')`).run();
+      },
+      requests: [
+        { nodeId: JP01, status: 200, endpoint: "198.51.100.21" },
+        { nodeId: "jp-b", status: 403, code: "NODE_NOT_ENTITLED" },
+      ] },
+    // Binding node no longer in the resolved config: owned set is
+    // empty like its subscription; nothing owned is entitled.
+    { name: "bound node absent from config", boundNodeId: "node-gone",
+      requests: [
+        { nodeId: JP01, status: 403, code: "NODE_NOT_ENTITLED" },
+        { nodeId: "jp-a", status: 403, code: "NODE_NOT_ENTITLED" },
+      ] },
+  ];
+  for (const c of cases) {
+    await t.test(c.name, async (t2) => {
+      const { env, options, sqlite, protector } = await makeEnv(t2, {
+        servers: c.servers ?? POOL,
+        boundNodeId: c.boundNodeId,
+        extraBoundNodeIds: c.extraBoundNodeIds ?? [],
+      });
+      c.setup?.(sqlite, protector);
+      const { res, device } = await register(env, options);
+      assert.equal(res.status, 200, c.name);
+      const { device_id } = await res.json();
+      for (const r of c.requests) {
+        const grant = await applyGrant(env, options, device, device_id,
+          { nodeId: r.nodeId });
+        const body = await grant.res.json();
+        assert.equal(grant.res.status, r.status,
+          `${c.name} ${r.nodeId}: ${JSON.stringify(body)}`);
+        if (r.status === 200) {
+          const projection = JSON.parse(Buffer.from(
+            body.config_projection, "base64url").toString());
+          assert.equal(projection.endpoint, r.endpoint,
+            `${c.name} ${r.nodeId}`);
+          assert.ok(projection.engineConfig.includes(
+            `proxies: [${JSON.stringify(r.nodeId)}]`),
+            `${c.name} ${r.nodeId} label in engine config`);
+        } else {
+          assert.equal(body.error.code, r.code, `${c.name} ${r.nodeId}`);
+        }
+      }
+    });
+  }
 });

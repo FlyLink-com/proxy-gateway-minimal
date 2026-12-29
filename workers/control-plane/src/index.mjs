@@ -90,6 +90,14 @@ import {
 } from "./support-assistant/routes.mjs";
 import { handleGiftcardRequest, isGiftcardPath } from "./giftcard-routes.mjs";
 import { handleTelegramRequest, isTelegramPath } from "./telegram-routes.mjs";
+import { handleNodeCounters } from "./node-metering-routes.mjs";
+import {
+  handleNodeBackfillRun, handleNodeConfig, handleNodeEnroll,
+  handleNodeReceipt,
+} from "./node-agent-routes.mjs";
+import { handleNotificationRequest, isNotificationPath } from "./notification-routes.mjs";
+import { notificationWritesEnabled } from "./notification-write-gate.mjs";
+import { log, requestIdFrom } from "./structured-log.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -326,8 +334,7 @@ ${JSON.stringify({ allowedFactors: canonicalFactors })}`,
   return jsonResponse(201, body);
 }
 
-export default {
-  async fetch(request, env) {
+async function handleFetch(request, env) {
     const url = new URL(request.url);
     const { pathname } = url;
     try {
@@ -385,6 +392,15 @@ export default {
       if (isTelegramPath(pathname)) {
         const handled = await handleTelegramRequest(request, env, undefined);
         if (handled) return handled;
+      }
+      // User notifications (2026-12-28): /v1/me/notifications*
+      // read + read-marking, POST /v1/admin/notifications,
+      // POST /v1/internal/notifications/version-update. Writes sit
+      // behind NOTIFICATION_WRITE_PRODUCTION_ENABLED (default off)
+      // + the money gate inside the handlers; reads fail closed
+      // 503 until migration 0038 lands. Mounting deploys nothing.
+      if (isNotificationPath(pathname)) {
+        return await handleNotificationRequest(request, env, undefined);
       }
       // Worker fencing (batch 3): the global authority transition
       // route. Admin face only, behind fresh-MFA Admin auth + the
@@ -487,6 +503,15 @@ export default {
       if (pathname === "/v1/internal/subscription/receipt") return await handleSubscriptionReceipt(request, env);
       if (pathname === "/v1/internal/metering/cumulative") return await handleMeteringCumulative(request, env);
       if (pathname === "/v1/internal/metering/delta") return await handleMeteringDelta(request, env);
+      if (pathname === "/v1/internal/metering/node-counters") return await handleNodeCounters(request, env);
+      // Child-node skeleton (phase 1): enroll by one-time install
+      // token; receipts/config/backfill by scoped per-node D1 token.
+      // Production gate NODE_SKELETON_WRITE_PRODUCTION_ENABLED
+      // (default off) inside the handlers.
+      if (pathname === "/v1/internal/node/enroll") return await handleNodeEnroll(request, env);
+      if (pathname === "/v1/internal/node/receipts") return await handleNodeReceipt(request, env);
+      if (pathname === "/v1/internal/node/config") return await handleNodeConfig(request, env);
+      if (pathname === "/v1/internal/node/backfill/run") return await handleNodeBackfillRun(request, env);
       // Subscription runtime rendering (takeover batch): hash-auth
       // artifact/token routes mirroring BWH /sub/*; domain switch +
       // proxy-config secret gate inside the handler, fail closed.
@@ -546,6 +571,45 @@ export default {
       if (denied) return denied;
       return jsonError(500, "internal_error", "internal error");
     }
+}
+
+export default {
+  // request_id: generated (or accepted in bounded shape) at the
+  // entry, threaded via the x-request-id header into handlers and
+  // structured logs, and echoed on every response.
+  async fetch(request, env) {
+    const reqId = requestIdFrom(request);
+    const started = Date.now();
+    const headers = new Headers(request.headers);
+    headers.set("x-request-id", reqId);
+    const threaded = new Request(request, { headers });
+    const response = await handleFetch(threaded, env);
+    const out = new Response(response.body, response);
+    out.headers.set("x-request-id", reqId);
+    const pathname = new URL(request.url).pathname;
+    // Shared redaction for EVERY log branch: subscription artifact
+    // and referral code path segments are credentials and must
+    // never reach logs, including on 5xx.
+    const safePath = pathname
+      .replace(/\/sub\/a\/[^/]+/, "/sub/a/[artifact]")
+      .replace(/^\/r\/[^/]+/, "/r/[code]");
+    if (response.status >= 500) {
+      log("error", "http_request_failed", {
+        reqId, durationMs: Date.now() - started,
+        path: safePath, status: response.status,
+      });
+    } else if (pathname.startsWith("/sub/")
+        || pathname.startsWith("/v1/auth/")
+        || pathname.startsWith("/api/subscription/")) {
+      // Key-path milestone log (subscription pull / login): path
+      // shape only, never the token/artifact in the URL.
+      log(response.status >= 400 ? "warn" : "info", "key_path_request", {
+        reqId, durationMs: Date.now() - started,
+        path: safePath,
+        status: response.status,
+      });
+    }
+    return out;
   },
   // Isolated scheduler tick (expired-hold recovery, due claim/capture,
   // fulfillment delivery). Fail-closed no-op unless the deployment
@@ -555,7 +619,7 @@ export default {
   // stay pending. Not a production scheduler takeover.
   async scheduled(event, env, ctx) {
     // Metering prune tick: production mode + metering domain switch
-    // open -> prune usage samples past retention (90d default).
+    // open -> prune usage samples past retention (45d default).
     // Independent of the referral tick; gate fails closed.
     // Cron fires every minute; prune at most hourly (minute 0).
     if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
@@ -576,6 +640,117 @@ export default {
         }));
       } catch { /* fail closed: no prune on gate mismatch */ }
     }
+    // Node-traffic evaluation tick (phase 1): stall + provider-quota
+    // alert evaluation into the ops outbox, at most every 5 minutes
+    // (self-throttled on the scheduled minute; evaluation itself is
+    // idempotent). Independent switch NODE_METERING_WRITE_PRODUCTION_
+    // ENABLED, default off. Alert DELIVERY defaults to no channel
+    // (OPS_ALERT_CHANNEL unset = outbox rows only, nothing sent).
+    // NOTE: production cron trigger period is not in this repo and
+    // must be verified at deploy time; if no trigger fires, this
+    // tick simply never runs and no alert is evaluated.
+    if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
+        && env.NODE_METERING_WRITE_PRODUCTION_ENABLED === "true"
+        && env.CONTROL_DB
+        && new Date(event?.scheduledTime ?? Date.now()).getUTCMinutes() % 5 === 0) {
+      try {
+        const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
+        const gate = await resolveMoneyWriteGate(env, {
+          allowProduction: true,
+          productionFlag: "NODE_METERING_WRITE_PRODUCTION_ENABLED",
+        });
+        const {
+          evaluateNodeTrafficAlertsIsolated,
+          pruneNodeTrafficSamplesIsolated,
+        } = await import("./commerce/node-traffic-metering-isolated.mjs");
+        const now = new Date(event?.scheduledTime ?? Date.now());
+        ctx.waitUntil((async () => {
+          await evaluateNodeTrafficAlertsIsolated({
+            db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
+            env, now,
+          });
+          if (now.getUTCMinutes() === 0) {
+            await pruneNodeTrafficSamplesIsolated({
+              db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
+              retentionDays: env.NODE_TRAFFIC_SAMPLE_RETENTION_DAYS, now,
+            });
+          }
+        })());
+      } catch { /* fail closed: no evaluation on gate mismatch */ }
+    }
+    // Node-skeleton degraded evaluator (phase 1): ready nodes with
+    // heartbeat stale > 15 min flip to degraded (rendering drops
+    // them) + ops-outbox alert. Every 5 minutes, own default-off
+    // switch; rendering also derives degraded on read, so a missed
+    // tick never keeps a silent node in subscriptions.
+    if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
+        && env.NODE_SKELETON_WRITE_PRODUCTION_ENABLED === "true"
+        && env.CONTROL_DB
+        && new Date(event?.scheduledTime ?? Date.now()).getUTCMinutes() % 5 === 0) {
+      try {
+        const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
+        const gate = await resolveMoneyWriteGate(env, {
+          allowProduction: true,
+          productionFlag: "NODE_SKELETON_WRITE_PRODUCTION_ENABLED",
+        });
+        const { createEpochFencedD1Global } = await import("./epoch-fenced-d1.mjs");
+        const { evaluateDegradedNodes } = await import("./node-skeleton.mjs");
+        ctx.waitUntil(evaluateDegradedNodes({
+          db: createEpochFencedD1Global(env.CONTROL_DB, gate.epoch),
+          now: event?.scheduledTime ?? Date.now(), env,
+        }));
+      } catch { /* fail closed: no evaluation on gate mismatch */ }
+    }
+    // Unified ops-alert tick (alarm phase 1): payment dual-channel,
+    // node-degraded delivery sync, P2 daily digest, evaluator
+    // heartbeat/self-monitoring. Every 5 minutes, own default-off
+    // switch OPS_ALERTS_WRITE_PRODUCTION_ENABLED; try-isolated per
+    // rule inside, fail-closed gate outside. Requires migration
+    // 0040 applied before this switch is opened.
+    if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
+        && env.OPS_ALERTS_WRITE_PRODUCTION_ENABLED === "true"
+        && env.CONTROL_DB
+        && new Date(event?.scheduledTime ?? Date.now()).getUTCMinutes() % 5 === 0) {
+      try {
+        const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
+        const gate = await resolveMoneyWriteGate(env, {
+          allowProduction: true,
+          productionFlag: "OPS_ALERTS_WRITE_PRODUCTION_ENABLED",
+        });
+        const { createEpochFencedD1Global } = await import("./epoch-fenced-d1.mjs");
+        const { evaluateOpsAlertsTick } = await import(
+          "./ops-alert-evaluators.mjs");
+        ctx.waitUntil(evaluateOpsAlertsTick({
+          db: createEpochFencedD1Global(env.CONTROL_DB, gate.epoch),
+          env, now: event?.scheduledTime ?? Date.now(),
+        }).catch((error) => {
+          log("error", "ops_alert_tick_failed", { errorShape: error });
+        }));
+      } catch { /* fail closed: no evaluation on gate mismatch */ }
+    }
+    // First-pull activation void sweep: pending Admin links past
+    // their 90-day activation deadline void to plain expiry (the
+    // pull path also voids lazily; this keeps material回收 timely
+    // for links nobody ever pulls). Hourly, subscription domain
+    // switch, epoch-fenced like the other ticks; fail closed.
+    if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
+        && env.SUBSCRIPTION_WRITE_PRODUCTION_ENABLED === "true"
+        && env.CONTROL_DB
+        && new Date(event?.scheduledTime ?? Date.now()).getUTCMinutes() === 0) {
+      try {
+        const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
+        const gate = await resolveMoneyWriteGate(env, {
+          allowProduction: true,
+          productionFlag: "SUBSCRIPTION_WRITE_PRODUCTION_ENABLED",
+        });
+        const { createEpochFencedD1Global } = await import("./epoch-fenced-d1.mjs");
+        const { sweepVoidExpiredActivations } = await import(
+          "./subscription-activation.mjs");
+        ctx.waitUntil(sweepVoidExpiredActivations(
+          createEpochFencedD1Global(env.CONTROL_DB, gate.epoch),
+          event?.scheduledTime ?? Date.now()));
+      } catch { /* fail closed: no sweep on gate mismatch */ }
+    }
     // Referral batch tick: production mode + referral domain switch
     // open -> accrue missed first recharges and settle due rewards.
     // Gate resolution fails closed; no cron trigger is configured
@@ -592,6 +767,7 @@ export default {
             "./commerce/recharge-referral-refund-isolated.mjs");
           ctx.waitUntil(runReferralTickIsolated({
             db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
+            notificationWriteEnabled: notificationWritesEnabled(env),
           }));
         } catch { /* fail closed: no tick on gate mismatch */ }
       }
@@ -640,6 +816,7 @@ export default {
             const { moneyReceiptCodecFromEnv } = await import("./money-digest-construction.mjs");
             ctx.waitUntil(runRechargeReconcileTick({
               db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.mode,
+              notificationWriteEnabled: notificationWritesEnabled(env),
               queryOrder, receiptCodec: moneyReceiptCodecFromEnv(env),
               paymentConfig: env.XSD_PAYMENT_METHOD
                 ? { adapterKey: "xsd_v1", paymentMethod: env.XSD_PAYMENT_METHOD,

@@ -65,6 +65,22 @@
 // per-IP limiter), and the Worker applies its default-off
 // giftcard gate + generic-failure surface itself.
 //
+// User notifications (2026-12-28): independent kinds
+// "notification_read" / "notification_write" for the user surface
+// (list + unread-count reads carry the allowlisted query
+// limit/cursor/platform/appVersion/versionCode; read-marking
+// writes carry platform/appVersion/versionCode only), kind
+// "notification_admin_write" for POST /v1/admin/notifications
+// (Admin BFF entry, ingress key required like giftcard_write),
+// and kind "notification_internal_write" for the release
+// automation version-update entry (forwards only content-type +
+// x-flylink-notification-secret; the Worker verifies the secret
+// and the default-off notification write gate itself). User
+// read/write and the internal entry carry no BFF ingress key:
+// desktop/Android clients and release automation call the relay
+// directly and the Worker authenticates the Cognito/fldt_ Bearer
+// (or the internal secret) itself, like desktop_grant.
+//
 // Support Center (FL-SUPPORT-CENTER-002, B-05): independent kind
 // "support_write" (never "admin_write") for the three Admin write
 // entries, and kind "support_read" for the Admin read entries
@@ -341,6 +357,271 @@ export function resolveRelayGiftcardRoute(pathname, search = "") {
   });
 }
 
+// Child-node skeleton (phase 1, 2026-12-28): independent kinds
+// "node_admin_write" / "node_admin_read" (Admin register/adopt/
+// enable/disable/retire/token/backfill + list/detail) and
+// "node_write" / "node_read" (agent enroll/receipts/backfill-run/
+// config). Admin entries rewrite /api/{write,read}/v1/admin/platform
+// /nodes* onto the Worker /api/admin/platform/nodes* surface; agent
+// entries map /api/{write,read}/v1/internal/node/* onto
+// /v1/internal/node/*. Only Authorization forwards (Cognito Admin
+// Bearer or per-node API token; enroll carries its one-time token in
+// the body) -- no cookie, no Origin, no query string. The Worker
+// re-checks capability, fresh MFA, token scope and the default-off
+// skeleton gates itself; the whitelist alone enables nothing.
+const NODE_ADMIN_WRITE_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/nodes(?:\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/(adopt|enable|disable|retire|install-token|token\/rotate|protector\/rotate|backfill|backfill\/run))?$/;
+const NODE_ADMIN_REVOKE_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/nodes\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/token\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/revoke$/;
+const NODE_ADMIN_TARGET_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/node-version-targets\/(agent|protocol|sync|metering)$/;
+const NODE_ADMIN_READ_PATH =
+  /^\/api\/read\/v1\/admin\/platform\/nodes(?:\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127}))?$/;
+const NODE_AGENT_WRITE_PATH =
+  /^\/api\/write\/v1\/internal\/node\/(enroll|receipts|backfill\/run)$/;
+const NODE_AGENT_READ_PATH = /^\/api\/read\/v1\/internal\/node\/config$/;
+
+export function resolveRelayNodeRoute(pathname, search = "") {
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  if (search !== "") return null;
+  const revoke = NODE_ADMIN_REVOKE_PATH.exec(pathname);
+  if (revoke) {
+    return Object.freeze({
+      workerPath:
+        `/api/admin/platform/nodes/${revoke[1]}/token/${revoke[2]}/revoke`,
+      kind: "node_admin_write", method: "POST",
+    });
+  }
+  const target = NODE_ADMIN_TARGET_PATH.exec(pathname);
+  if (target) {
+    return Object.freeze({
+      workerPath: `/api/admin/platform/node-version-targets/${target[1]}`,
+      kind: "node_admin_write", method: "PUT",
+    });
+  }
+  const adminWrite = NODE_ADMIN_WRITE_PATH.exec(pathname);
+  if (adminWrite) {
+    return Object.freeze({
+      workerPath: adminWrite[1]
+        ? `/api/admin/platform/nodes/${adminWrite[1]}/${adminWrite[2]}`
+        : "/api/admin/platform/nodes",
+      kind: "node_admin_write", method: "POST",
+    });
+  }
+  const adminRead = NODE_ADMIN_READ_PATH.exec(pathname);
+  if (adminRead) {
+    return Object.freeze({
+      workerPath: adminRead[1]
+        ? `/api/admin/platform/nodes/${adminRead[1]}`
+        : "/api/admin/platform/nodes",
+      kind: "node_admin_read", method: "GET",
+    });
+  }
+  const agentWrite = NODE_AGENT_WRITE_PATH.exec(pathname);
+  if (agentWrite) {
+    return Object.freeze({
+      workerPath: `/v1/internal/node/${agentWrite[1]}`,
+      kind: "node_write", method: "POST",
+    });
+  }
+  if (NODE_AGENT_READ_PATH.test(pathname)) {
+    return Object.freeze({
+      workerPath: "/v1/internal/node/config",
+      kind: "node_read", method: "GET",
+    });
+  }
+  return null;
+}
+
+// Ops alerts (alarm phase 1, 2026-12-29): independent kinds
+// "ops_alert_read" / "ops_alert_write". Admin entries rewrite
+// /api/{read,write}/v1/admin/platform/ops-alerts* onto the Worker
+// /api/admin/platform/ops-alerts* surface. Only Authorization
+// forwards; the list entry may carry state/kind/subject/limit,
+// validated here and rebuilt in canonical order. The Worker
+// re-checks node.read/node.write, fresh MFA (ack) and the write
+// gate itself; the whitelist alone enables nothing.
+const OPS_ALERT_READ_PATH =
+  /^\/api\/read\/v1\/admin\/platform\/ops-alerts(?:\/(banner|health|payment-health))?$/;
+const OPS_ALERT_WRITE_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/ops-alerts\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/ack$/;
+const OPS_ALERT_KINDS = new Set([
+  "collector_stall", "node_quota", "node_degraded",
+  "payment_gateway", "certificate_expiry", "evaluator_stall",
+]);
+
+export function resolveRelayOpsAlertRoute(pathname, search = "") {
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  const write = OPS_ALERT_WRITE_PATH.exec(pathname);
+  if (write) {
+    if (search !== "") return null;
+    return Object.freeze({
+      workerPath: `/api/admin/platform/ops-alerts/${write[1]}/ack`,
+      kind: "ops_alert_write", method: "POST",
+    });
+  }
+  const read = OPS_ALERT_READ_PATH.exec(pathname);
+  if (!read) return null;
+  if (read[1]) {
+    if (search !== "") return null;
+    return Object.freeze({
+      workerPath: `/api/admin/platform/ops-alerts/${read[1]}`,
+      kind: "ops_alert_read", method: "GET",
+    });
+  }
+  let query = "";
+  if (search !== "") {
+    const params = new URLSearchParams(search);
+    const keys = [...params.keys()];
+    if (!keys.every((k) => ["state", "kind", "subject", "limit"].includes(k))
+        || keys.some((k) => params.getAll(k).length !== 1)) return null;
+    const out = new URLSearchParams();
+    const state = params.get("state");
+    if (state !== null) {
+      if (!["open", "firing", "acked", "resolved", "all"].includes(state)) {
+        return null;
+      }
+      out.set("state", state);
+    }
+    const kind = params.get("kind");
+    if (kind !== null) {
+      if (!OPS_ALERT_KINDS.has(kind)) return null;
+      out.set("kind", kind);
+    }
+    const subject = params.get("subject");
+    if (subject !== null) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(subject)) return null;
+      out.set("subject", subject);
+    }
+    const limit = params.get("limit");
+    if (limit !== null) {
+      if (!/^[1-9][0-9]{0,2}$/.test(limit) || Number(limit) > 200) return null;
+      out.set("limit", limit);
+    }
+    const rebuilt = out.toString();
+    query = rebuilt === "" ? "" : `?${rebuilt}`;
+  }
+  return Object.freeze({
+    workerPath: `/api/admin/platform/ops-alerts${query}`,
+    kind: "ops_alert_read", method: "GET",
+  });
+}
+
+const NOTIFICATION_READ_LIST_PATH =
+  /^\/(?:api\/read\/v1|api)\/me\/notifications$/;
+const NOTIFICATION_READ_UNREAD_PATH =
+  /^\/(?:api\/read\/v1|api)\/me\/notifications\/unread-count$/;
+const NOTIFICATION_WRITE_READ_ALL_PATH =
+  /^\/(?:api\/write\/v1|api)\/me\/notifications\/read-all$/;
+const NOTIFICATION_WRITE_READ_ONE_PATH =
+  /^\/(?:api\/write\/v1|api)\/me\/notifications\/(ntf_[A-Za-z0-9_-]{1,160})\/read$/;
+const NOTIFICATION_ADMIN_WRITE_PATH =
+  /^\/api\/write\/v1\/admin\/notifications$/;
+const NOTIFICATION_INTERNAL_WRITE_PATH =
+  /^\/api\/write\/v1\/internal\/notifications\/version-update$/;
+const NOTIFICATION_PLATFORMS = new Set(["windows", "macos", "android", "web"]);
+
+// Validate a notification view query against the Worker allowlist
+// (notification-routes.mjs parseClientView) and rebuild it in
+// canonical order; returns the rebuilt "?...", "" for no query,
+// or null when any key/value is outside the allowlist. The list
+// entry additionally allows limit/cursor.
+function notificationViewQuery(search, { list = false } = {}) {
+  if (search === "") return "";
+  const params = new URLSearchParams(search);
+  const allowed = list
+    ? ["limit", "cursor", "platform", "appVersion", "versionCode"]
+    : ["platform", "appVersion", "versionCode"];
+  const keys = [...params.keys()];
+  if (keys.length === 0) return null;
+  for (const key of keys) {
+    if (!allowed.includes(key) || params.getAll(key).length !== 1) return null;
+  }
+  const out = new URLSearchParams();
+  const limit = params.get("limit");
+  if (limit !== null && (!/^[1-9][0-9]{0,2}$/.test(limit)
+      || Number(limit) > 100)) return null;
+  if (limit !== null) out.set("limit", limit);
+  const cursor = params.get("cursor");
+  if (cursor !== null && !/^[A-Za-z0-9_-]{1,512}$/.test(cursor)) return null;
+  if (cursor !== null) out.set("cursor", cursor);
+  const platform = params.get("platform");
+  if (platform !== null && !NOTIFICATION_PLATFORMS.has(platform)) return null;
+  if (platform !== null) out.set("platform", platform);
+  const appVersion = params.get("appVersion");
+  if (appVersion !== null
+      && !/^[0-9]{1,3}\.[0-9]{1,3}(\.[0-9]{1,3})?$/.test(appVersion)) return null;
+  if (appVersion !== null) out.set("appVersion", appVersion);
+  const versionCode = params.get("versionCode");
+  if (versionCode !== null && !/^[1-9][0-9]{0,9}$/.test(versionCode)) return null;
+  if (versionCode !== null) out.set("versionCode", versionCode);
+  const rebuilt = out.toString();
+  return rebuilt === "" ? "" : `?${rebuilt}`;
+}
+
+export function resolveRelayNotificationRoute(pathname, search = "") {
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  if (NOTIFICATION_READ_LIST_PATH.test(pathname)) {
+    const query = notificationViewQuery(search, { list: true });
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/me/notifications${query}`,
+      kind: "notification_read", method: "GET",
+    });
+  }
+  if (NOTIFICATION_READ_UNREAD_PATH.test(pathname)) {
+    const query = notificationViewQuery(search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/me/notifications/unread-count${query}`,
+      kind: "notification_read", method: "GET",
+    });
+  }
+  if (NOTIFICATION_WRITE_READ_ALL_PATH.test(pathname)) {
+    const query = notificationViewQuery(search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/me/notifications/read-all${query}`,
+      kind: "notification_write", method: "POST",
+    });
+  }
+  const readOne = NOTIFICATION_WRITE_READ_ONE_PATH.exec(pathname);
+  if (readOne) {
+    const query = notificationViewQuery(search);
+    if (query === null) return null;
+    return Object.freeze({
+      workerPath: `/v1/me/notifications/${readOne[1]}/read${query}`,
+      kind: "notification_write", method: "POST",
+    });
+  }
+  if (search !== "") return null;
+  if (NOTIFICATION_ADMIN_WRITE_PATH.test(pathname)) {
+    return Object.freeze({
+      workerPath: "/v1/admin/notifications",
+      kind: "notification_admin_write", method: "POST",
+    });
+  }
+  if (NOTIFICATION_INTERNAL_WRITE_PATH.test(pathname)) {
+    return Object.freeze({
+      workerPath: "/v1/internal/notifications/version-update",
+      kind: "notification_internal_write", method: "POST",
+    });
+  }
+  return null;
+}
+
 export const RELAY_MONEY_ROUTES = Object.freeze({
   "/api/write/v1/me/checkout/quote": Object.freeze({
     workerPath: "/v1/me/checkout/quote", kind: "user_write", method: "POST",
@@ -407,6 +688,13 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
   }),
   "/api/write/v1/internal/metering/delta": Object.freeze({
     workerPath: "/v1/internal/metering/delta",
+    kind: "metering_write", method: "POST",
+  }),
+  // Node-level counters + heartbeats (2026-12-28, #1189): the node
+  // agent reports through the same relay origin as user metering;
+  // without this entry the relay 404s and stall detection is blind.
+  "/api/write/v1/internal/metering/node-counters": Object.freeze({
+    workerPath: "/v1/internal/metering/node-counters",
     kind: "metering_write", method: "POST",
   }),
   "/api/write/v1/internal/subscription/credential-materials": Object.freeze({
@@ -530,6 +818,12 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
   if (assistant) return assistant;
   const giftcard = resolveRelayGiftcardRoute(pathname, search);
   if (giftcard) return giftcard;
+  const node = resolveRelayNodeRoute(pathname, search);
+  if (node) return node;
+  const opsAlert = resolveRelayOpsAlertRoute(pathname, search);
+  if (opsAlert) return opsAlert;
+  const notification = resolveRelayNotificationRoute(pathname, search);
+  if (notification) return notification;
   if (search !== "") return null;
   if (Object.hasOwn(RELAY_MONEY_ROUTES, pathname)) {
     return RELAY_MONEY_ROUTES[pathname];
@@ -610,6 +904,16 @@ export function relayForwardHeaders(kind, headers = {}, route = null) {
     }
     return out;
   }
+  if (kind === "node_admin_write" || kind === "node_admin_read"
+      || kind === "node_write" || kind === "node_read"
+      || kind === "ops_alert_read" || kind === "ops_alert_write") {
+    // Node skeleton: only the Bearer (Cognito Admin or per-node API
+    // token). Enroll normally carries no Authorization (one-time
+    // token in body); a stray cookie/Origin must not reach Worker.
+    const authorization = get("authorization");
+    if (typeof authorization === "string" && authorization) out.authorization = authorization;
+    return out;
+  }
   if (kind === "giftcard_read") {
     // Giftcard Admin reads: only the Cognito Admin Bearer. No
     // Idempotency-Key (reads are not business writes), no session
@@ -617,6 +921,28 @@ export function relayForwardHeaders(kind, headers = {}, route = null) {
     // itself.
     const authorization = get("authorization");
     if (typeof authorization === "string" && authorization) out.authorization = authorization;
+    return out;
+  }
+  if (kind === "notification_internal_write") {
+    // Release automation: only the dedicated secret header. No
+    // Authorization, cookie or ingress key forwards; the Worker
+    // verifies the secret and the write gate itself.
+    const secret = get("x-flylink-notification-secret");
+    if (typeof secret === "string" && secret) {
+      out["x-flylink-notification-secret"] = secret;
+    }
+    return out;
+  }
+  if (kind === "notification_read" || kind === "notification_write"
+      || kind === "notification_admin_write") {
+    // Only the portal/Admin Cognito Bearer (or fldt_ desktop
+    // session on the user surface). No cookie, no Origin; the
+    // Worker resolves the account from the token and re-checks
+    // capability/gate itself.
+    const authorization = get("authorization");
+    if (typeof authorization === "string" && authorization) {
+      out.authorization = authorization;
+    }
     return out;
   }
   if (kind === "desktop_login") {

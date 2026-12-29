@@ -3,12 +3,31 @@
 // The projection is generated server-side from the same node
 // material the subscription renderer uses — never from a client
 // supplied template or an injected builder:
-//   owned nodes      SUBSCRIPTION_PROXY_CONFIG_JSON secret binding,
-//                    subscription-eligible set from the node
-//                    registry; per-order servers get the account's
-//                    own edge credential material decrypted from D1
-//                    (subscription_credential_materials), exactly
-//                    like subscription rendering.
+//   owned nodes      the same owned-server resolution subscription
+//                    rendering uses (resolveOwnedServers): secret
+//                    binding only while NODE_RENDER_FROM_D1_ENABLED
+//                    is off; once on, D1 channels merge over the
+//                    secret entries, so a slimmed secret still
+//                    serves ready D1 nodes and a degraded/disabled/
+//                    retired node stops being issued here exactly
+//                    when it leaves subscription rendering (an
+//                    undecryptable should-render channel fails the
+//                    projection as GRANT_CONFIG_UNAVAILABLE, the
+//                    render 503 grading). The entitled set is scoped
+//                    per active issued binding exactly like rendering
+//                    scopes a tenant: cloneProxyConfigForSubscription
+//                    Output(binding node_id) selects that binding's
+//                    node set (default pool / bundle / single node)
+//                    before display numbering, so a label resolves to
+//                    the same server the subscription showed --
+//                    numbering the whole default pool instead would
+//                    mis-map labels for bindings outside the pool's
+//                    first node and exclude non-pool nodes entirely.
+//                    Per-order servers get the account's own edge
+//                    credential material decrypted from D1
+//                    (subscription_credential_materials) and are
+//                    dropped before numbering when material is
+//                    missing, exactly like subscription rendering.
 //   third-party      D1 protected blobs for the entitlement's
 //                    distribution tier, honouring the stored
 //                    distribution route (owned-only / routed
@@ -27,25 +46,30 @@ import { createNodeRegistry } from "../../../server/services/subscriptions/node-
 import { createPortalTotpSecretProtector } from "../../../shared/domain/security/portal-totp-verifier.mjs";
 import { resolveThirdPartyPlanIdFromBinding } from "../../../server/services/platform/third-party-subscription-tier.mjs";
 import { proxyDisplayName } from "../../../shared/domain/subscription/proxy-display-name.mjs";
-import { decorateThirdPartyServers } from "../../../server/services/platform/third-party-subscription-render.mjs";
+import { decorateThirdPartyServers, nameOwnServers } from "../../../server/services/platform/third-party-subscription-render.mjs";
 import {
   applyMaterial, proxyConfigFromEnv, requiresTenantMaterial,
   serverRenderable, thirdPartyServersForPlan,
 } from "./subscription-runtime-routes.mjs";
+import { resolveOwnedServers } from "./node-skeleton.mjs";
 
 const enc = new TextEncoder();
 const NOT_ENTITLED = { code: "NODE_NOT_ENTITLED", status: 403 };
 const UNAVAILABLE = { code: "GRANT_CONFIG_UNAVAILABLE", status: 503 };
 
-async function hasIssuedBinding(db, accountId, entitlementId) {
-  const row = await db.prepare(
-    `SELECT l.id FROM platform_issued_subscription_links l
+// Distinct bound node ids over the account's active issued
+// bindings for this entitlement. Each one scopes an owned set the
+// same way subscription rendering scopes a tenant by node_id; an
+// empty list means no issued binding at all (NODE_NOT_ENTITLED).
+async function issuedBindingNodeIds(db, accountId, entitlementId) {
+  const { results } = await db.prepare(
+    `SELECT DISTINCT r.node_id AS node_id
+       FROM platform_issued_subscription_links l
        JOIN platform_issuance_requests r ON r.id = l.request_id
       WHERE l.status = 'active' AND r.status = 'issued'
-        AND r.account_id = ? AND r.entitlement_id = ?
-      LIMIT 1`,
-  ).bind(accountId, entitlementId).first();
-  return Boolean(row);
+        AND r.account_id = ? AND r.entitlement_id = ?`,
+  ).bind(accountId, entitlementId).all();
+  return (results || []).map((row) => String(row.node_id ?? "").trim());
 }
 
 async function accountMaterials(env, accountId, entitlementId) {
@@ -334,6 +358,31 @@ export async function projectionBytesForServer(server, mode, options = {}) {
     "  ipv6: false",
     "  enhanced-mode: fake-ip",
     "  fake-ip-range: 198.18.0.1/16",
+    // respect-rules: DNS upstream dials follow the routing
+    // rules, so the DoH nameservers below (1.1.1.1/8.8.8.8:443,
+    // unreachable direct from CN networks) match MATCH,FlyLink
+    // and resolve through the node. Without it Mihomo dials
+    // them DIRECT and every UDP destination that needs a local
+    // real-IP resolution (QUIC above all: UDP outbounds resolve
+    // the domain locally before relaying) dies with "can't
+    // resolve ip" in all split modes, while TCP survives on
+    // fake-ip domain relay. Isolated verification on the
+    // bundled Mihomo v1.19.35 (lucky, 2026-12-26): respect on
+    // + REJECT rule for the DoH IP -> instant SERVFAIL with
+    // "match IPCIDR using REJECT" log; respect off -> resolves;
+    // direct-nameserver dials are NOT rule-matched (domestic
+    // DIRECT resolution stays domestic); config test hard-fails
+    // without proxy-server-nameserver, hence the bootstrap
+    // resolver below. Node endpoints are pinned IPs above, so
+    // proxy-server-nameserver is bootstrap-only; #DIRECT pins
+    // it off the tunnel to avoid a resolve-the-node loop, and
+    // domestic endpoints keep the query off foreign resolvers
+    // (119.29.29.29 DoH IP endpoint fails cert/path checks in
+    // isolation, so it stays plain UDP as second choice).
+    "  respect-rules: true",
+    "  proxy-server-nameserver:",
+    "    - 'https://223.5.5.5/dns-query#DIRECT'",
+    "    - '119.29.29.29#DIRECT'",
     "  default-nameserver: [1.1.1.1, 8.8.8.8]",
     "  nameserver:",
     // IP-form DoH (SubLinkLocal parity): domain-form endpoints
@@ -356,23 +405,31 @@ export async function projectionBytesForServer(server, mode, options = {}) {
     "  direct-nameserver-follow-policy: true",
     // Intranet names must not get fake-ips, and must not leak
     // to the public DoH nameservers either: filter them out of
-    // fake-ip and refuse them in nameserver-policy so they
-    // fail fast locally. LAN access by IP and mDNS discovery
-    // are unaffected (neither uses unicast DNS here). NTP /
-    // STUN / NCSI / app-callback domains deliberately stay out
-    // of the filter until there is capture evidence for them:
-    // the filter only controls the answer form, not the route.
+    // fake-ip and answer them locally in nameserver-policy so
+    // they fail fast without leaving the machine. The answer
+    // is an empty NOERROR (rcode://success), not REFUSED:
+    // Mihomo answers either form in ~0ms (isolated v1.19.35
+    // check, A/AAAA/SVCB), but the Windows resolver treats
+    // REFUSED as a server failure and retries across servers
+    // and search suffixes, which is where the observed ~12s
+    // .lan/.local slow failure lives; an authoritative empty
+    // answer stops the retry. LAN access by IP and mDNS
+    // discovery are unaffected (neither uses unicast DNS
+    // here). NTP / STUN / NCSI / app-callback domains
+    // deliberately stay out of the filter until there is
+    // capture evidence for them: the filter only controls
+    // the answer form, not the route.
     "  fake-ip-filter:",
     "    - '+.lan'",
     "    - '+.local'",
     "    - '+.home.arpa'",
     "  nameserver-policy:",
     "    '+.lan':",
-    "      - rcode://refused",
+    "      - rcode://success",
     "    '+.local':",
-    "      - rcode://refused",
+    "      - rcode://success",
     "    '+.home.arpa':",
-    "      - rcode://refused",
+    "      - rcode://success",
     // Sniffer: a reconnect inside the OS DNS cache TTL hands
     // Mihomo cached real IPs (possibly poisoned pre-connect
     // answers) with no domain attached, so DOMAIN-SUFFIX rules
@@ -425,11 +482,11 @@ export async function resolveEntitledNodeProjection(
   env, { accountId, entitlement, nodeId, mode, resolveHostname },
 ) {
   const db = env.CONTROL_DB;
-  let bound;
+  let boundNodeIds;
   try {
-    bound = await hasIssuedBinding(db, accountId, entitlement.id);
+    boundNodeIds = await issuedBindingNodeIds(db, accountId, entitlement.id);
   } catch { return UNAVAILABLE; }
-  if (!bound) return NOT_ENTITLED;
+  if (!boundNodeIds.length) return NOT_ENTITLED;
 
   const planId = resolveThirdPartyPlanIdFromBinding(
     { plan: entitlement.plan, trafficLimitBytes: entitlement.traffic_limit_bytes },
@@ -441,20 +498,74 @@ export async function resolveEntitledNodeProjection(
   let ownedServers = [];
   if (route?.mode !== "third-party") {
     const proxyConfig = proxyConfigFromEnv(env);
-    if (proxyConfig) {
-      const registry = createNodeRegistry({ proxyConfig });
-      ownedServers = registry.subscriptionEligibleServers()
-        .filter(serverRenderable);
-      const server = ownedServers.find((s, i) => nodeMatches(s, nodeId, i));
-      if (server) {
-        let resolved = server;
-        if (requiresTenantMaterial(server)) {
-          const materials = await accountMaterials(env, accountId, entitlement.id);
-          const material = materials.get(server.name) || materials.get(server.id);
-          if (!material) return UNAVAILABLE;
-          resolved = applyMaterial(server, material);
+    let resolved;
+    try {
+      resolved = await resolveOwnedServers({
+        db, env, secretServers: proxyConfig?.servers ?? [],
+      });
+    } catch { return UNAVAILABLE; }
+    // Undecryptable grading, same as subscription rendering: a
+    // channel that should render from D1 but does not decrypt
+    // fails the whole response instead of silently shrinking the
+    // entitled set (its display label is unknowable, so the
+    // requested node cannot be matched against it). Other
+    // undecryptable channels already dropped / kept their secret
+    // entry inside the merge.
+    if (resolved.shouldFail.length > 0) return UNAVAILABLE;
+    if (proxyConfig || resolved.servers.length > 0) {
+      const registry = createNodeRegistry({
+        proxyConfig: { ...(proxyConfig ?? {}), servers: resolved.servers },
+      });
+      // Scope and number owned nodes per binding, mirroring
+      // subscription rendering (scopedProxyConfig): the binding's
+      // node_id selects the tenant node set via
+      // cloneProxyConfigForSubscriptionOutput (default pool for
+      // the pool's first node, its bundle, or the single node),
+      // unrenderable servers drop, per-order servers without
+      // material drop before numbering and the rest get material
+      // applied, then nameOwnServers numbers that exact set. A
+      // binding whose node is no longer in the resolved set
+      // contributes an empty set, exactly as its subscription
+      // would render no owned nodes. Identical label variants of
+      // the same server across bindings dedupe; the same server
+      // under different labels (different binding scopes) keeps
+      // each variant so either rendered label resolves.
+      let materials = null;
+      const seenVariants = new Set();
+      for (const boundNodeId of new Set(boundNodeIds.filter(Boolean))) {
+        const scoped = registry.cloneProxyConfigForSubscriptionOutput(boundNodeId);
+        const renderable = (scoped.servers || []).filter(serverRenderable);
+        let candidates = renderable;
+        if (renderable.some(requiresTenantMaterial)) {
+          materials ??= await accountMaterials(env, accountId, entitlement.id);
+          candidates = renderable.flatMap((server) => {
+            if (!requiresTenantMaterial(server)) return [server];
+            const material = materials.get(server.name) || materials.get(server.id);
+            return material ? [applyMaterial(server, material)] : [];
+          });
         }
-        const projection = await projectionBytesForServer(resolved, mode, { resolveHostname });
+        for (const server of nameOwnServers(candidates)) {
+          const variant = [server.name, server.id ?? "", displayNameOf(server)]
+            .join("\u0000");
+          if (seenVariants.has(variant)) continue;
+          seenVariants.add(variant);
+          ownedServers.push(server);
+        }
+      }
+      const matches = ownedServers.filter((s, i) => nodeMatches(s, nodeId, i));
+      if (matches.length) {
+        // The same requested label/id mapping to different
+        // servers under different binding scopes is ambiguous:
+        // fail closed instead of issuing whichever came first.
+        // The same server reached via several bindings is one.
+        const distinct = new Map(matches.map((server) => [
+          [server.name, server.id ?? "", server.host ?? server.server ?? "",
+            server.port ?? ""].join("\u0000"),
+          server,
+        ]));
+        if (distinct.size > 1) return UNAVAILABLE;
+        const [server] = distinct.values();
+        const projection = await projectionBytesForServer(server, mode, { resolveHostname });
         return projection ? { projection } : UNAVAILABLE;
       }
     }
@@ -473,7 +584,11 @@ export async function resolveEntitledNodeProjection(
       nodes = nodes.filter((n) => selected.has(n.id));
     }
     // Decorate exactly like subscription rendering so the
-    // "[3P] HK 1 | Hong Kong 03" label the client sends matches.
+    // "[3P] HK 1 | Hong Kong 03" label the client sends matches:
+    // the existing-owned argument is the tenant-scoped named set
+    // above (its labels reserve names and offset third-party
+    // numbering), and [] on the third-party-only route, where
+    // rendering composes no owned servers either.
     const decorated = decorateThirdPartyServers(
       nodes, route?.mode === "third-party" ? [] : ownedServers);
     const server = decorated.find((s, i) => nodeMatches(s, nodeId, i));

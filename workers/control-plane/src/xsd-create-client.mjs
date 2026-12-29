@@ -12,6 +12,7 @@
 // written. Secret values never logged.
 
 import { xsdFormSignature } from "./xsd-callback.mjs";
+import { log } from "./structured-log.mjs";
 import {
   isWechatAmountSupported,
   WECHAT_AMOUNT_NOT_SUPPORTED_CODE,
@@ -44,11 +45,11 @@ function logEntryFailure(stage, body, codeUrl) {
       entryHost = clean(parsed.hostname);
     } catch { entryScheme = "unparseable"; }
   }
-  console.error(JSON.stringify({
-    event: "xsd_create_entry_failed", stage,
+  log("error", "xsd_create_entry_failed", {
+    subjectRef: "payment:xsd", stage,
     providerCode: clean(body?.code), providerError: clean(body?.error),
     entryScheme, entryHost,
-  }));
+  });
 }
 
 function httpsUrl(value) {
