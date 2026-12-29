@@ -15,6 +15,8 @@
 //   GET /api/admin/platform/user-monitor/accounts/:id/coins | traffic
 //   GET /api/admin/platform/user-monitor/usage-ledger-summary
 //   GET /api/admin/user-commerce/orders | ledger | share-users | settlement
+//   GET /api/admin/recharge-ledger/orders | orders/export.csv
+//     (site-wide recharge流水; admin-recharge-ledger-routes.mjs)
 //   GET /api/admin/third-party-subscriptions/distribution | sources
 //   GET /api/admin/third-party-subscriptions/sources/:id/nodes
 // Distribution/third-party writes live in admin-distribution-routes.mjs.
@@ -31,6 +33,7 @@ import {
 } from "./admin-backend-shared.mjs";
 import { handleAdminDistribution } from "./admin-distribution-routes.mjs";
 import { handleAdminSubscriptionLinks } from "./admin-subscription-link-routes.mjs";
+import { handleAdminRechargeLedger } from "./admin-recharge-ledger-routes.mjs";
 import { nodeTrafficSummary } from "./admin-node-traffic-routes.mjs";
 import { handleAdminNodes } from "./admin-node-routes.mjs";
 import { handleAdminOpsAlerts } from "./admin-ops-alert-routes.mjs";
@@ -1499,6 +1502,10 @@ export async function handleAdminBackend(request, env, options) {
       request, env, options, session.actor,
     );
     if (subscriptionLinks) return subscriptionLinks;
+    const rechargeLedger = await handleAdminRechargeLedger(
+      request, db, url, options, session.actor,
+    );
+    if (rechargeLedger) return rechargeLedger;
     // Child-node skeleton (phase 1): register/adopt/enable/disable/
     // retire, install + API tokens, protector rotation, backfill,
     // health/version data. Capability + fresh-MFA + write gate live
