@@ -466,3 +466,56 @@ test("allTime=1: whole-history window past the 366-day cap, strict validation", 
   assert.equal(plain.status, 200);
   assert.equal(plain.body.filters.allTime, false);
 });
+
+test("email: production D1 shape (displayEmailMasked only) resolves, never raw", { timeout: 60_000 }, async (t) => {
+  // Regression (2026-12-29, Yi screenshot: email column all —):
+  // migrated production accounts carry ONLY displayEmailMasked in
+  // D1 metadata (loginRef/displayRef are source-only, stripped by
+  // the projection gate), and the original candidate list omitted
+  // it, so every production row was null while the loginRef-seeded
+  // fixtures above stayed green. Seed the production shapes:
+  // masked-only, displayName-email (operator-seeded), a raw address
+  // mistakenly stored under displayEmailMasked (must leave masked),
+  // and no email value at all (stays null, client shows —).
+  const order = (ref, acct) => `('${ref}','${acct}',10,1000,'CNY',2,'alipay','credited',
+    NULL,NULL,NULL,NULL,'2026-12-22T01:00:00.000Z',
+    '2026-12-22T00:00:00.000Z','2026-12-22T00:00:00.000Z')`;
+  const { call } = await setup(t, [
+    `INSERT INTO platform_accounts VALUES
+       ('acct-masked','acct-masked','active','2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z',
+        '{"displayEmailMasked":"ca***@masked.example"}'),
+       ('acct-dname','acct-dname','active','2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z',
+        '{"displayName":"dave@dname.example"}'),
+       ('acct-rawstored','acct-rawstored','active','2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z',
+        '{"displayEmailMasked":"erin@rawstored.example"}'),
+       ('acct-none','acct-none','active','2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z',
+        '{"registrationSource":"self_service_portal"}')`,
+    `INSERT INTO platform_payment_orders VALUES
+       ${order("ord-masked", "acct-masked")},
+       ${order("ord-dname", "acct-dname")},
+       ${order("ord-rawstored", "acct-rawstored")},
+       ${order("ord-none", "acct-none")}`,
+  ]);
+  const res = await call(`${LIST}&q=ord-`, ADMIN);
+  assert.equal(res.status, 200);
+  const emailOf = (id) => res.body.items.find((i) => i.orderId === id)?.email;
+  assert.equal(emailOf("ord-masked"), "ca***@masked.example");
+  assert.equal(emailOf("ord-dname"), "da***@dname.example");
+  assert.equal(emailOf("ord-rawstored"), "er***@rawstored.example");
+  assert.equal(emailOf("ord-none"), null);
+  // No raw address leaves in the response, whichever key held it.
+  const body = JSON.stringify(res.body);
+  assert.ok(!body.includes("dave@dname.example"));
+  assert.ok(!body.includes("erin@rawstored.example"));
+  // q finds the masked-only account by its visible masked value /
+  // domain (raw loginRef does not exist on that row to match).
+  const byMasked = await call(`${LIST}&q=masked.example`, ADMIN);
+  assert.deepEqual(byMasked.body.items.map((i) => i.orderId), ["ord-masked"]);
+  // CSV carries the same masked value, never the raw one.
+  const csv = await call(
+    `/api/admin/recharge-ledger/orders/export.csv?${RANGE}&q=ord-`, ADMIN);
+  assert.equal(csv.status, 200);
+  assert.ok(csv.text.includes("ord-masked,acct-masked,ca***@masked.example,10.00,"));
+  assert.ok(!csv.text.includes("erin@rawstored.example"));
+  assert.ok(!csv.text.includes("dave@dname.example"));
+});

@@ -20,11 +20,14 @@
 // list (limit <= 100 + cursor) and reconstruct the full masked
 // ledger the export would have produced; the ban only prevents the
 // one-click bulk file. Likewise q matches the raw login email
-// server-side, so an authenticated actor can probe the full email
-// by substring/prefix queries (the same q-oracle pattern the
-// existing user-monitor accounts search already exposes); masking
-// only keeps the raw email out of responses/files. Tightening
-// either would change the existing客服 workflow and needs its own
+// server-side where the account row carries one, and the stored
+// masked display (displayEmailMasked — the only email value
+// migrated production accounts carry in D1) everywhere, so an
+// authenticated actor can probe by substring/prefix queries (the
+// same q-oracle pattern the existing user-monitor accounts search
+// already exposes); masking only keeps the raw email out of
+// responses/files. Tightening either would change the existing
+// 客服 workflow and needs its own
 // ruling — deliberately not done here.
 //
 // Email display follows the existing Admin surface: every actor,
@@ -222,9 +225,16 @@ function filterSql(f) {
               LIKE ? ESCAPE '\\'
          OR lower(coalesce(json_extract(a.metadata_json, '$.displayRef'), ''))
               LIKE ? ESCAPE '\\'
+         OR lower(coalesce(json_extract(a.metadata_json, '$.displayEmailMasked'), ''))
+              LIKE ? ESCAPE '\\'
+         OR lower(coalesce(json_extract(a.metadata_json, '$.displayName'), ''))
+              LIKE ? ESCAPE '\\'
       ))
     )`);
-    binds.push(f.search, f.search, f.search, f.search, f.search, f.search);
+    binds.push(
+      f.search, f.search, f.search, f.search,
+      f.search, f.search, f.search, f.search,
+    );
   }
   return { sql: clauses.join(" AND "), binds };
 }
@@ -247,8 +257,27 @@ function isoOrNull(value) {
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
+// Candidate order mirrors every other Admin surface
+// (admin-backend-routes accounts/registrations,
+// admin-subscription-link-routes accountEmail,
+// support-capabilities assigneeDisplayName): the stored masked
+// display first, then displayName (operator-seeded accounts may
+// carry the email there), then the raw login/display refs and
+// owner_ref. Production D1 metadata for migrated accounts carries
+// ONLY displayEmailMasked — loginRef/displayRef are source-only
+// and stripped by the D1 projection gate
+// (control-json-contracts ACCOUNT_METADATA_SOURCE_ONLY_FIELDS) —
+// so omitting displayEmailMasked (the original #1186 shape) made
+// every production row's email null while loginRef-seeded tests
+// stayed green. Every candidate still goes through maskEmail, so
+// a raw address stored under any of these keys leaves masked;
+// maskEmail is idempotent on its own output, so the stored masked
+// value passes through unchanged.
 function maskedEmail(metadata, ownerRef) {
-  for (const candidate of [metadata.loginRef, metadata.displayRef, ownerRef]) {
+  for (const candidate of [
+    metadata.displayEmailMasked, metadata.displayName,
+    metadata.loginRef, metadata.displayRef, ownerRef,
+  ]) {
     if (typeof candidate !== "string" || !candidate.trim()) continue;
     const masked = maskEmail(candidate);
     if (masked !== EMAIL_DISPLAY_FALLBACK) return masked;
