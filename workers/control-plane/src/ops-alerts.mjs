@@ -460,7 +460,9 @@ export async function notifyOpsAlert({
 //            payload, renotify?}]
 // silentResolveKeys: open alerts to resolve without a recovery
 // notice (e.g. single-channel payment alerts absorbed into the
-// dual-channel P0). Returns {fired, resolved, notified, open}.
+// dual-channel P0). Such absorbed closes are stamped
+// payload.absorbedResolve and never count as cooldown recurrences.
+// Returns {fired, resolved, notified, open}.
 export async function reconcileOpsAlerts({
   db, env = {}, desired = [], ownedKinds, now = new Date(), fetchFn,
   silentResolveKeys = new Set(),
@@ -543,12 +545,24 @@ export async function reconcileOpsAlerts({
     }
     // Cooldown / anti-flap: recurrences within 30 min of a resolve
     // are P3 records until the third one restores the severity.
-    const recent = (await db.prepare(
-      `SELECT COUNT(*) AS n FROM platform_ops_alerts
+    // Absorbed closes (payload.absorbedResolve, e.g. a single
+    // payment channel merged into the dual-channel P0, or the dual
+    // splitting back to a single) are NOT recurrences: the fault
+    // never recovered, it only changed shape, so they must not
+    // feed the cooldown -- otherwise the surviving single comes
+    // back P3-silent while the channel is still down. Counted in
+    // JS via safeJson instead of json_extract so a malformed
+    // legacy payload_json counts as a real resolve instead of
+    // throwing inside the query.
+    const recentRows = (await db.prepare(
+      `SELECT payload_json FROM platform_ops_alerts
         WHERE alert_key = ? AND state = 'resolved'
           AND resolved_at > ?`,
     ).bind(want.alertKey,
-      new Date(at.getTime() - COOLDOWN_MS).toISOString()).first())?.n ?? 0;
+      new Date(at.getTime() - COOLDOWN_MS).toISOString()).all()
+      .then((r) => r.results)) ?? [];
+    const recent = recentRows.filter(
+      (row) => !safeJson(row.payload_json).absorbedResolve).length;
     const suppressed = recent > 0 && recent < 3;
     const severity = suppressed ? "P3" : want.severity;
     const payload = {
@@ -597,11 +611,26 @@ export async function reconcileOpsAlerts({
   for (const row of openOwned) {
     if (desiredByKey.has(row.alert_key)) continue;
     resolvedRows.push(row);
-    statements.push(db.prepare(
-      `UPDATE platform_ops_alerts
-          SET state = 'resolved', resolved_at = ?
-        WHERE id = ? AND state IN ('firing', 'acked')`,
-    ).bind(atIso, row.id));
+    if (silentResolveKeys.has(row.alert_key)) {
+      // Absorbed close: mark the row in the same UPDATE (keeping
+      // the rest of the payload, incl. any ack trail in the row's
+      // acked_by/acked_at columns) so the cooldown recurrence
+      // count above can tell it apart from a real recovery.
+      const payload = {
+        ...safeJson(row.payload_json), absorbedResolve: true,
+      };
+      statements.push(db.prepare(
+        `UPDATE platform_ops_alerts
+            SET state = 'resolved', resolved_at = ?, payload_json = ?
+          WHERE id = ? AND state IN ('firing', 'acked')`,
+      ).bind(atIso, JSON.stringify(payload), row.id));
+    } else {
+      statements.push(db.prepare(
+        `UPDATE platform_ops_alerts
+            SET state = 'resolved', resolved_at = ?
+          WHERE id = ? AND state IN ('firing', 'acked')`,
+      ).bind(atIso, row.id));
+    }
   }
   if (statements.length > 0) await db.batch(statements);
 

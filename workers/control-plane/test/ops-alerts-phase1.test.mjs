@@ -270,6 +270,126 @@ test("cooldown: recurrence P3 twice, third restores severity", async (t) => {
   assert.equal(tg.sent.length, sentBefore + 1);
 });
 
+// P1 (#1198 review): an absorbed close (single merged into the
+// dual P0, then split back within the cooldown) is not a
+// recurrence -- the surviving single must come back at full
+// severity, not P3 cooldown-suppressed, while still failing.
+for (const channel of ["wechat_pay", "alipay"]) {
+  test(`cooldown: absorbed merge/split does not suppress ${channel}`, async (t) => {
+    const { db } = await setup(t);
+    const tg = telegramCapture();
+    const single = [{
+      alertKey: `payment_gateway:${channel}`, kind: "payment_gateway",
+      subjectRef: `payment:${channel}`, severity: "P1",
+      payload: { channel, channels: [channel], windowFailures: 3 },
+    }];
+    const both = [{
+      alertKey: "payment_gateway:both", kind: "payment_gateway",
+      subjectRef: "payment:both", severity: "P0",
+      payload: { channels: ["wechat_pay", "alipay"], windowFailures: 6 },
+    }];
+    const run = (minute, desired, silentResolveKeys = new Set()) =>
+      reconcileOpsAlerts({
+        db, env: TG_ENV, desired, ownedKinds: ["payment_gateway"],
+        now: new Date(T0 + minute * 60_000), fetchFn: tg.fetchFn,
+        silentResolveKeys,
+      });
+    await run(0, single); // single P1 firing
+    await run(1, both, new Set([
+      "payment_gateway:wechat_pay", "payment_gateway:alipay",
+    ])); // absorbed into dual P0
+    await run(2, single, new Set(["payment_gateway:both"])); // split back
+    const rows = await alerts(db, "payment_gateway");
+    const absorbed = rows.filter((r) => r.state === "resolved");
+    assert.equal(absorbed.length, 2); // single + dual, both absorbed
+    for (const row of absorbed) {
+      assert.equal(JSON.parse(row.payload_json).absorbedResolve, true);
+    }
+    // Original payload fields survive the absorbed-close stamp.
+    assert.equal(
+      JSON.parse(absorbed[0].payload_json).channel, channel);
+    const open = rows.filter((r) => r.state === "firing");
+    assert.equal(open.length, 1);
+    assert.equal(open[0].alert_key, `payment_gateway:${channel}`);
+    assert.equal(open[0].severity, "P1"); // not P3-suppressed
+    assert.equal(
+      JSON.parse(open[0].payload_json).cooldownSuppressed, undefined);
+    // Single, dual, split-back single each notified; no recovery
+    // notice for either absorbed close.
+    assert.equal(tg.sent.length, 3);
+  });
+}
+
+test("cooldown: absorbed closes excluded from 3-recurrence count, real resolves still count", async (t) => {
+  const { db } = await setup(t);
+  const tg = telegramCapture();
+  const single = [{
+    alertKey: "payment_gateway:wechat_pay", kind: "payment_gateway",
+    subjectRef: "payment:wechat_pay", severity: "P1",
+    payload: { channel: "wechat_pay", channels: ["wechat_pay"], windowFailures: 3 },
+  }];
+  const both = [{
+    alertKey: "payment_gateway:both", kind: "payment_gateway",
+    subjectRef: "payment:both", severity: "P0",
+    payload: { channels: ["wechat_pay", "alipay"], windowFailures: 6 },
+  }];
+  const run = (minute, desired, silentResolveKeys = new Set()) =>
+    reconcileOpsAlerts({
+      db, env: TG_ENV, desired, ownedKinds: ["payment_gateway"],
+      now: new Date(T0 + minute * 60_000), fetchFn: tg.fetchFn,
+      silentResolveKeys,
+    });
+  const lastSingle = async () => (await alerts(db, "payment_gateway"))
+    .filter((r) => r.alert_key === "payment_gateway:wechat_pay").at(-1);
+  await run(0, single);
+  await run(1, both, new Set([
+    "payment_gateway:wechat_pay", "payment_gateway:alipay",
+  ])); // absorbed close (must not count)
+  await run(2, single, new Set(["payment_gateway:both"]));
+  assert.equal((await lastSingle()).severity, "P1");
+  await run(3, []); // real recovery
+  await run(4, single); // real recurrence 1 -> P3
+  assert.equal((await lastSingle()).severity, "P3");
+  assert.equal(
+    JSON.parse((await lastSingle()).payload_json).cooldownSuppressed, true);
+  await run(5, []);
+  await run(6, single); // real recurrence 2 -> still P3; counting
+  // the absorbed close would make this the 3rd and restore P1.
+  assert.equal((await lastSingle()).severity, "P3");
+  await run(7, []);
+  const sentBefore = tg.sent.length;
+  await run(8, single); // real recurrence 3 -> P1 restored + notify
+  assert.equal((await lastSingle()).severity, "P1");
+  assert.equal(tg.sent.length, sentBefore + 1);
+  // Only the absorbed single row carries the marker.
+  const singles = (await alerts(db, "payment_gateway"))
+    .filter((r) => r.alert_key === "payment_gateway:wechat_pay");
+  assert.deepEqual(singles.map(
+    (r) => JSON.parse(r.payload_json).absorbedResolve === true),
+  [true, false, false, false, false]);
+});
+
+test("cooldown: malformed legacy payload counts as real resolve, no throw", async (t) => {
+  const { db } = await setup(t);
+  await db.prepare(`INSERT INTO platform_ops_alerts
+    (id, alert_key, kind, subject_ref, severity, state,
+     first_fired_at, resolved_at, payload_json)
+    VALUES ('badjson1', 'payment_gateway:alipay', 'payment_gateway',
+      'payment:alipay', 'P1', 'resolved', ?, ?, 'not-json')`)
+    .bind(iso(T0), iso(T0)).run();
+  await reconcileOpsAlerts({
+    db, env: TG_ENV, ownedKinds: ["payment_gateway"],
+    now: new Date(T0 + 60_000), fetchFn: telegramCapture().fetchFn,
+    desired: [{
+      alertKey: "payment_gateway:alipay", kind: "payment_gateway",
+      subjectRef: "payment:alipay", severity: "P1",
+      payload: { channel: "alipay", channels: ["alipay"], windowFailures: 3 },
+    }],
+  });
+  const rows = await alerts(db, "payment_gateway");
+  assert.equal(rows.at(-1).severity, "P3");
+});
+
 test("delivery failure: 3 attempts, escalates P0, banner flag in payload", async (t) => {
   const { db } = await setup(t);
   let calls = 0;
