@@ -18,12 +18,16 @@
 //        ack = record who confirmed; stops re-notification, does
 //        not close the alert
 //
-// Authorization mirrors admin-node-routes: Admin session (in the
-// dispatcher) + node.read for reads (the existing ops capability;
-// plain admins without a grant get nothing), ack additionally
-// requires node.write + fresh MFA (15 min) + the business write
-// gate (ADMIN_WRITE_PRODUCTION_ENABLED, default closed) and runs
-// through the epoch-fenced D1 batch.
+// Authorization: Admin session (in the dispatcher) + ops.read for
+// reads (ops-capabilities.mjs; plain admins without a grant get
+// nothing), ack additionally requires ops.write + fresh MFA
+// (15 min) + the business write gate
+// (ADMIN_WRITE_PRODUCTION_ENABLED, default closed) and runs
+// through the epoch-fenced D1 batch. Backward compatibility: an
+// existing node.read still reads and node.write still acks, so
+// introducing the ops domain revokes no prior grant -- but new
+// grants should use ops_role/ops_capabilities, which do not carry
+// node registration/token issuance power.
 
 import {
   bareError, jsonResponse, nowIso,
@@ -33,6 +37,9 @@ import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import {
   NODE_READ, NODE_WRITE, hasNodeCapability, resolveNodeCapabilities,
 } from "./node-capabilities.mjs";
+import {
+  OPS_READ, OPS_WRITE, hasOpsCapability, resolveOpsCapabilities,
+} from "./ops-capabilities.mjs";
 import {
   ackOpsAlert, isOpsAlertKind, parseAlertPayload,
 } from "./ops-alerts.mjs";
@@ -148,16 +155,22 @@ export async function handleAdminOpsAlerts(request, env, options, actor) {
   const { pathname } = url;
   if (pathname !== ROOT && !pathname.startsWith(`${ROOT}/`)) return null;
   try {
-    let capabilities;
+    let opsCapabilities;
+    let nodeCapabilities;
     try {
-      capabilities = await resolveNodeCapabilities(
-        env.CONTROL_DB, actor.accountRef);
+      [opsCapabilities, nodeCapabilities] = await Promise.all([
+        resolveOpsCapabilities(env.CONTROL_DB, actor.accountRef),
+        resolveNodeCapabilities(env.CONTROL_DB, actor.accountRef),
+      ]);
     } catch {
-      return bareError(503, "node_capability_source_unavailable");
+      return bareError(503, "ops_capability_source_unavailable");
     }
     const write = request.method !== "GET";
-    if (!hasNodeCapability(capabilities, write ? NODE_WRITE : NODE_READ)) {
-      return bareError(403, "node_capability_forbidden");
+    const allowed = hasOpsCapability(
+      opsCapabilities, write ? OPS_WRITE : OPS_READ)
+      || hasNodeCapability(nodeCapabilities, write ? NODE_WRITE : NODE_READ);
+    if (!allowed) {
+      return bareError(403, "ops_capability_forbidden");
     }
     const now = nowIso(options);
     const nowMs = Date.parse(now);

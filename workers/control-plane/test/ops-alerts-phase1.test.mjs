@@ -23,6 +23,7 @@ import {
   syncNodeDegradedAlerts,
 } from "../src/ops-alert-evaluators.mjs";
 import { handleAdminOpsAlerts } from "../src/admin-ops-alert-routes.mjs";
+import { resolveOpsCapabilities } from "../src/ops-capabilities.mjs";
 import { resolveRelayOpsAlertRoute } from "../src/relay-money-entry.mjs";
 import { errorShapeOf, log, maskAccountRef } from "../src/structured-log.mjs";
 
@@ -655,6 +656,111 @@ test("admin API: capability gate, list/banner/health, ack fresh MFA", async (t) 
   const ackBody = await ack.json();
   assert.equal(ackBody.alert.state, "acked");
   assert.equal(ackBody.alert.ackedBy, "cognito-admin:admin-1");
+});
+
+test("ops capability domain: ops_role/ops_capabilities gate alerts, node grants stay compatible", async (t) => {
+  const f = await fixture(t);
+  const db = f.db;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS platform_entitlements (
+    id TEXT PRIMARY KEY, account_id TEXT, status TEXT, plan TEXT,
+    traffic_limit_bytes INTEGER, valid_from TEXT, valid_until TEXT)`).run();
+  await db.prepare(`CREATE TABLE IF NOT EXISTS checkout_fixture_legacy_mode (
+    account_id TEXT, entitlement_id TEXT, mode TEXT,
+    version INTEGER, purchase_allowed INTEGER)`).run();
+  await applyMigration(db, "0036_node_traffic_metering_slice.sql");
+  await applyMigration(db, "0040_ops_alerts_phase1.sql");
+  try {
+    await db.prepare(
+      "ALTER TABLE platform_accounts ADD COLUMN metadata_json TEXT").run();
+  } catch { /* exists */ }
+  await db.prepare(`INSERT INTO platform_ops_alerts
+    (id, alert_key, kind, subject_ref, severity, state, first_fired_at,
+     delivery_state, payload_json)
+    VALUES ('a1', 'payment_gateway:wechat_pay', 'payment_gateway',
+      'payment:wechat_pay', 'P1', 'firing', ?, 'sent', '{}')`)
+    .bind(iso(T0)).run();
+  const env = {
+    CONTROL_DB: db, BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+  };
+  const actor = {
+    subject: "admin-1", accountRef: "acct",
+    authTime: Math.floor(T0 / 1000) - 60,
+  };
+  const options = { now: T0 + 10 * 60_000 };
+  const setMetadata = (value) => db.prepare(
+    "UPDATE platform_accounts SET metadata_json = ? WHERE id = 'acct'")
+    .bind(typeof value === "string" ? value : JSON.stringify(value)).run();
+  const resetAlert = () => db.prepare(
+    `UPDATE platform_ops_alerts SET state = 'firing',
+       acked_by = NULL, acked_at = NULL WHERE id = 'a1'`).run();
+  const get = () => handleAdminOpsAlerts(
+    new Request("https://worker.test/api/admin/platform/ops-alerts"),
+    env, options, actor);
+  const ack = () => handleAdminOpsAlerts(
+    new Request("https://worker.test/api/admin/platform/ops-alerts/a1/ack",
+      { method: "POST" }), env, options, actor);
+
+  // Production repro (2026-12-29): support_agent + giftcard
+  // super_admin, no ops/node grant -> no alert access at all.
+  // Other domains are deliberately not consulted.
+  await setMetadata({
+    support_role: "support_agent",
+    support_capabilities: ["tickets.read", "tickets.write"],
+    giftcard_role: "super_admin",
+    notification_role: "super_admin",
+  });
+  const denied = await get();
+  assert.equal(denied.status, 403);
+  assert.equal((await denied.json()).error, "ops_capability_forbidden");
+  assert.equal((await ack()).status, 403);
+
+  // ops_role=super_admin (seeded alongside existing keys) reads
+  // and acks; ack still passes fresh MFA + write gate above.
+  await setMetadata({
+    support_role: "support_agent",
+    giftcard_role: "super_admin",
+    ops_role: "super_admin",
+  });
+  assert.equal((await get()).status, 200);
+  const opsAck = await ack();
+  assert.equal(opsAck.status, 200);
+  assert.equal((await opsAck.json()).alert.state, "acked");
+
+  // Explicit ops.read alone: read-only, ack forbidden.
+  await resetAlert();
+  await setMetadata({ ops_capabilities: ["ops.read"] });
+  assert.equal((await get()).status, 200);
+  assert.equal((await ack()).status, 403);
+
+  // Backward compatibility: existing node.read still reads (but
+  // does not ack), node super_admin still acks.
+  await setMetadata({ node_capabilities: ["node.read"] });
+  assert.equal((await get()).status, 200);
+  assert.equal((await ack()).status, 403);
+  await setMetadata({ node_role: "super_admin" });
+  assert.equal((await get()).status, 200);
+  assert.equal((await ack()).status, 200);
+
+  // Malformed metadata fails closed, never guesses a grant.
+  await resetAlert();
+  for (const bad of [
+    "{not json",
+    JSON.stringify(["ops_role", "super_admin"]),
+    JSON.stringify({ ops_role: 1, ops_capabilities: "ops.read" }),
+    JSON.stringify({ ops_capabilities: ["ops.admin", 42, null] }),
+    JSON.stringify({ ops_role: "admin" }),
+  ]) {
+    await setMetadata(bad);
+    assert.equal((await get()).status, 403, bad);
+    assert.equal((await ack()).status, 403, bad);
+  }
+
+  // Capability source failure propagates for a 503, not a grant.
+  await assert.rejects(
+    resolveOpsCapabilities({
+      prepare() { throw new Error("db down"); },
+    }, "acct"),
+    /ops_capability_source_unavailable/);
 });
 
 test("P1-1 cooldown: persistent desired stays P3 silent until expiry", async (t) => {
