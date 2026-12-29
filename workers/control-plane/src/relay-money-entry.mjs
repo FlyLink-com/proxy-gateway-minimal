@@ -437,6 +437,84 @@ export function resolveRelayNodeRoute(pathname, search = "") {
   return null;
 }
 
+// Ops alerts (alarm phase 1, 2026-12-29): independent kinds
+// "ops_alert_read" / "ops_alert_write". Admin entries rewrite
+// /api/{read,write}/v1/admin/platform/ops-alerts* onto the Worker
+// /api/admin/platform/ops-alerts* surface. Only Authorization
+// forwards; the list entry may carry state/kind/subject/limit,
+// validated here and rebuilt in canonical order. The Worker
+// re-checks node.read/node.write, fresh MFA (ack) and the write
+// gate itself; the whitelist alone enables nothing.
+const OPS_ALERT_READ_PATH =
+  /^\/api\/read\/v1\/admin\/platform\/ops-alerts(?:\/(banner|health|payment-health))?$/;
+const OPS_ALERT_WRITE_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/ops-alerts\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/ack$/;
+const OPS_ALERT_KINDS = new Set([
+  "collector_stall", "node_quota", "node_degraded",
+  "payment_gateway", "certificate_expiry", "evaluator_stall",
+]);
+
+export function resolveRelayOpsAlertRoute(pathname, search = "") {
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  const write = OPS_ALERT_WRITE_PATH.exec(pathname);
+  if (write) {
+    if (search !== "") return null;
+    return Object.freeze({
+      workerPath: `/api/admin/platform/ops-alerts/${write[1]}/ack`,
+      kind: "ops_alert_write", method: "POST",
+    });
+  }
+  const read = OPS_ALERT_READ_PATH.exec(pathname);
+  if (!read) return null;
+  if (read[1]) {
+    if (search !== "") return null;
+    return Object.freeze({
+      workerPath: `/api/admin/platform/ops-alerts/${read[1]}`,
+      kind: "ops_alert_read", method: "GET",
+    });
+  }
+  let query = "";
+  if (search !== "") {
+    const params = new URLSearchParams(search);
+    const keys = [...params.keys()];
+    if (!keys.every((k) => ["state", "kind", "subject", "limit"].includes(k))
+        || keys.some((k) => params.getAll(k).length !== 1)) return null;
+    const out = new URLSearchParams();
+    const state = params.get("state");
+    if (state !== null) {
+      if (!["open", "firing", "acked", "resolved", "all"].includes(state)) {
+        return null;
+      }
+      out.set("state", state);
+    }
+    const kind = params.get("kind");
+    if (kind !== null) {
+      if (!OPS_ALERT_KINDS.has(kind)) return null;
+      out.set("kind", kind);
+    }
+    const subject = params.get("subject");
+    if (subject !== null) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(subject)) return null;
+      out.set("subject", subject);
+    }
+    const limit = params.get("limit");
+    if (limit !== null) {
+      if (!/^[1-9][0-9]{0,2}$/.test(limit) || Number(limit) > 200) return null;
+      out.set("limit", limit);
+    }
+    const rebuilt = out.toString();
+    query = rebuilt === "" ? "" : `?${rebuilt}`;
+  }
+  return Object.freeze({
+    workerPath: `/api/admin/platform/ops-alerts${query}`,
+    kind: "ops_alert_read", method: "GET",
+  });
+}
+
 const NOTIFICATION_READ_LIST_PATH =
   /^\/(?:api\/read\/v1|api)\/me\/notifications$/;
 const NOTIFICATION_READ_UNREAD_PATH =
@@ -742,6 +820,8 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
   if (giftcard) return giftcard;
   const node = resolveRelayNodeRoute(pathname, search);
   if (node) return node;
+  const opsAlert = resolveRelayOpsAlertRoute(pathname, search);
+  if (opsAlert) return opsAlert;
   const notification = resolveRelayNotificationRoute(pathname, search);
   if (notification) return notification;
   if (search !== "") return null;
@@ -825,7 +905,8 @@ export function relayForwardHeaders(kind, headers = {}, route = null) {
     return out;
   }
   if (kind === "node_admin_write" || kind === "node_admin_read"
-      || kind === "node_write" || kind === "node_read") {
+      || kind === "node_write" || kind === "node_read"
+      || kind === "ops_alert_read" || kind === "ops_alert_write") {
     // Node skeleton: only the Bearer (Cognito Admin or per-node API
     // token). Enroll normally carries no Authorization (one-time
     // token in body); a stray cookie/Origin must not reach Worker.

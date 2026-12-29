@@ -35,6 +35,15 @@ import { WriterAuthorityGlobalRepository, WriterAuthorityGlobalError }
   from "../writer-authority-global.mjs";
 import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import { sha256Hex } from "../digests.mjs";
+import {
+  deliverOpsAlertText, formatOpsAlertText, hasOpsAlertPhase1Columns,
+  reconcileOpsAlerts, resolveOpsAlertDelivery, shouldNotifyOpsAlert,
+} from "../ops-alerts.mjs";
+import { log } from "../structured-log.mjs";
+
+// Delivery/format now live in the unified ops-alert core (phase 1);
+// re-exported here so existing importers keep working.
+export { formatOpsAlertText, resolveOpsAlertDelivery };
 
 const REF = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const COLLECTOR_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
@@ -45,7 +54,7 @@ export const COUNTING_MODES = Object.freeze(
 export const EXPECTED_COLLECTOR_KEYS = Object.freeze(
   ["user:hy2", "user:tuic", "user:vless", "nic"]);
 export const DEFAULT_STALL_THRESHOLD_MS = 15 * 60_000;
-export const ALERT_RENOTIFY_COOLDOWN_MS = 6 * 60 * 60_000;
+export const ALERT_RENOTIFY_COOLDOWN_MS = 60 * 60_000; // P1 re-notify (phase 1)
 export const DEFAULT_NODE_SAMPLE_RETENTION_DAYS = 395; // ~13 months
 export const MAX_OBSERVED_AT_FUTURE_MS = 5 * 60_000;
 
@@ -201,26 +210,16 @@ export function evaluateStall({
   };
 }
 
-// Whether a firing alert may notify again: first fire always (when
-// a channel is configured), quota tiers once per cycle (the tier is
-// in the alert_key, so a sent quota alert never re-notifies), stall
-// alerts at most once per cooldown while still firing.
+// Whether a firing alert may notify again. Phase 1 delegates to
+// the unified lifecycle: P0 every 15 min, P1 every 60 min while
+// unacked; quota tiers are one-shot (payload.renotify=false, set
+// by the evaluator below; legacy rows without severity read as P1
+// and quota kind stays one-shot for compatibility).
 export const ALERT_RETRY_BACKOFF_MS = 30 * 60_000;
 export function shouldNotifyAlert(alert, now) {
-  if (!alert || alert.state !== "firing") return false;
-  const atMs = now instanceof Date ? now.getTime() : Date.parse(now);
-  // Failed delivery retries at most every 30 minutes (no 5-minute
-  // hammering of the provider while a channel is broken).
-  if (alert.delivery_state === "failed" && alert.last_attempt_at
-      && atMs - Date.parse(alert.last_attempt_at)
-        < ALERT_RETRY_BACKOFF_MS) {
-    return false;
-  }
-  if (!alert.last_notified_at) return true;
-  if (alert.kind === "node_quota") return false;
-  const at = now instanceof Date ? now.getTime() : Date.parse(now);
-  return at - Date.parse(alert.last_notified_at)
-    >= ALERT_RENOTIFY_COOLDOWN_MS;
+  if (alert?.kind === "node_quota" && alert.last_notified_at) return false;
+  return shouldNotifyOpsAlert(
+    { severity: "P1", ...alert }, now);
 }
 
 export function stallAlertKey(nodeRef, collectorKey) {
@@ -230,169 +229,25 @@ export function quotaAlertKey(nodeRef, cycleStartedAt, pct) {
   return `quota:${nodeRef}:${cycleStartedAt}:${pct}`;
 }
 
-// ---- alert delivery channel (configurable, default off) ------------
-export function resolveOpsAlertDelivery(env) {
-  const raw = String(env?.OPS_ALERT_CHANNEL ?? "").trim().toLowerCase();
-  if (!raw || raw === "none" || raw === "off") {
-    return { mode: "none", channels: [], configured: false };
-  }
-  const wanted = raw.split("+").map((part) => part.trim()).filter(Boolean);
-  const channels = [];
-  for (const part of wanted) {
-    if (part === "email") {
-      const to = String(env?.OPS_ALERT_EMAIL_TO ?? "").trim();
-      const from = String(env?.OPS_ALERT_EMAIL_FROM ?? "").trim();
-      const apiKey = String(env?.RESEND_API_KEY ?? "").trim();
-      channels.push({
-        kind: "email", to, from, apiKey,
-        configured: Boolean(to && from && apiKey),
-      });
-    } else if (part === "telegram") {
-      const botToken = String(env?.OPS_ALERT_TELEGRAM_BOT_TOKEN ?? "").trim();
-      const chatId = String(env?.OPS_ALERT_TELEGRAM_CHAT_ID ?? "").trim();
-      channels.push({
-        kind: "telegram", botToken, chatId,
-        configured: Boolean(botToken && chatId),
-      });
-    } else {
-      return { mode: "invalid", channels: [], configured: false };
-    }
-  }
+// deliverOpsAlert compatibility wrapper over the unified sender
+// (3-attempt retry inside). New code calls notifyOpsAlert /
+// reconcileOpsAlerts from ops-alerts.mjs directly.
+export async function deliverOpsAlert(env, alert, fetchFn = globalThis.fetch) {
+  const result = await deliverOpsAlertText(
+    env, formatOpsAlertText(alert, env), {
+      fetchFn,
+      idempotencyKey: `ops-alert:${alert.id}:${alert.notify_count ?? 0}`,
+      alreadySentChannels: safeJson(alert.payload_json ?? "{}")
+        .deliveredChannels ?? [],
+    });
   return {
-    mode: wanted.join("+"), channels,
-    configured: channels.length > 0 && channels.every((c) => c.configured),
+    deliveryState: result.deliveryState, sent: result.sent,
+    sentChannels: result.sentChannels,
   };
-}
-
-// Yi 2026-12-28: ops alerts in plain Chinese. Node/collector
-// display names for known refs; unknown refs fall back to the raw
-// identifier so a new node is never mislabeled.
-const NODE_DISPLAY_NAMES = Object.freeze({
-  "node-vultr-jp-01": "日本东京节点",
-});
-const COLLECTOR_DISPLAY_NAMES = Object.freeze({
-  "user:hy2": "Hysteria2 用户计量",
-  "user:tuic": "TUIC 用户计量",
-  "user:vless": "VLESS 用户计量",
-  nic: "网卡流量",
-});
-function nodeDisplayName(nodeRef) {
-  return NODE_DISPLAY_NAMES[nodeRef] ?? String(nodeRef ?? "未知节点");
-}
-function collectorDisplayName(collectorKey) {
-  return COLLECTOR_DISPLAY_NAMES[collectorKey]
-    ?? String(collectorKey ?? "未知采集器");
-}
-function formatBytesGb(value) {
-  const bytes = Number(value);
-  if (!Number.isFinite(bytes) || bytes < 0) return null;
-  return `${(bytes / 1e9).toFixed(1)} GB`;
-}
-export function formatOpsAlertText(alert) {
-  const payload = typeof alert.payload_json === "string"
-    ? safeJson(alert.payload_json) : (alert.payload ?? {});
-  const node = nodeDisplayName(alert.node_ref);
-  const resolved = alert.state === "resolved";
-  const lines = [];
-  if (alert.kind === "collector_stall") {
-    const collector = collectorDisplayName(payload.collectorKey);
-    const threshold = payload.thresholdMinutes ?? 15;
-    if (resolved) {
-      lines.push("【飞连运维】计量已恢复");
-      lines.push(`${node}的${collector}已恢复正常上报。`);
-    } else {
-      lines.push("【飞连运维】计量停摆告警");
-      lines.push(payload.reason === "never_reported"
-        ? `${node}的${collector}从未上报过数据，请检查节点 agent 是否在运行。`
-        : `${node}的${collector}已超过 ${threshold} 分钟没有上报，请检查节点 agent 是否在运行。`);
-      if (payload.lastSuccessAt) {
-        lines.push(`最后一次成功上报：${payload.lastSuccessAt}`);
-      }
-      if (payload.lastErrorCode) {
-        lines.push(`最近一次错误：${String(payload.lastErrorCode).slice(0, 200)}`);
-      }
-    }
-  } else if (alert.kind === "node_quota") {
-    const pct = payload.percentUsed ?? payload.tierPct;
-    lines.push("【飞连运维】节点流量额度告警");
-    lines.push(`${node}本周期流量已用到 ${pct}%` +
-      (payload.tierPct >= 100
-        ? "，额度已用满，服务商可能暂停该节点，请尽快处理。"
-        : "，请留意额度，必要时提前升级或分流。"));
-    const used = formatBytesGb(payload.usedBytes);
-    const quota = formatBytesGb(payload.quotaBytes);
-    if (used && quota) lines.push(`已用 ${used} / 额度 ${quota}。`);
-    if (payload.cycleEndedAt) {
-      lines.push(`本周期到 ${payload.cycleEndedAt} 结束。`);
-    }
-  } else {
-    lines.push(`【飞连运维】${resolved ? "告警已恢复" : "运维告警"}`);
-    lines.push(`${node}出现运维告警（${alert.kind}）。`);
-  }
-  lines.push(`排查标识：${alert.alert_key}`);
-  return lines.join("\n");
-}
-function alertText(alert) {
-  return formatOpsAlertText(alert);
 }
 function safeJson(text) {
   try { const v = JSON.parse(text); return v && typeof v === "object" ? v : {}; }
   catch { return {}; }
-}
-
-// Deliver one alert through the configured channel(s). Never throws
-// provider detail; returns a delivery_state for the outbox row.
-export async function deliverOpsAlert(env, alert, fetchFn = globalThis.fetch) {
-  const delivery = resolveOpsAlertDelivery(env);
-  if (delivery.mode === "none") {
-    return { deliveryState: "disabled", sent: false, sentChannels: [] };
-  }
-  if (!delivery.configured) {
-    return { deliveryState: "not_configured", sent: false, sentChannels: [] };
-  }
-  const text = alertText(alert);
-  // Channels already delivered for this alert (recorded in the
-  // outbox payload) are skipped on retry, so a partial
-  // email+telegram success never re-sends the successful leg
-  // (Telegram has no idempotency key).
-  const alreadySent = new Set(
-    safeJson(alert.payload_json ?? "{}").deliveredChannels ?? []);
-  const sentChannels = [...alreadySent];
-  let sent = 0;
-  for (const channel of delivery.channels) {
-    if (alreadySent.has(channel.kind)) { sent += 1; continue; }
-    try {
-      let response;
-      if (channel.kind === "email") {
-        response = await fetchFn("https://api.resend.com/emails", {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${channel.apiKey}`,
-            "content-type": "application/json",
-            "idempotency-key": `ops-alert:${alert.id}:${alert.notify_count ?? 0}`,
-          },
-          body: JSON.stringify({
-            from: channel.from, to: [channel.to],
-            subject: text.split("\n")[0],
-            text,
-          }),
-          signal: AbortSignal.timeout(10_000),
-        });
-      } else {
-        response = await fetchFn(
-          `https://api.telegram.org/bot${channel.botToken}/sendMessage`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ chat_id: channel.chatId, text }),
-            signal: AbortSignal.timeout(10_000),
-          });
-      }
-      if (response?.ok) { sent += 1; sentChannels.push(channel.kind); }
-    } catch { /* counted below as failure */ }
-  }
-  return sent === delivery.channels.length
-    ? { deliveryState: "sent", sent: true, sentChannels }
-    : { deliveryState: "failed", sent: false, sentChannels };
 }
 
 // ---- DB writes ------------------------------------------------------
@@ -557,6 +412,10 @@ export async function recordNodeCountersIsolated({
       reject("node_metering_not_recorded");
     }
   }
+  log("info", "node_heartbeat_recorded", {
+    subjectRef: nodeRef, counters: results.length,
+    heartbeats: heartbeats.length,
+  });
   return { nodeRef, observedAt: observedIso, counters: results,
     heartbeats: heartbeats.length };
 }
@@ -590,9 +449,8 @@ export async function evaluateNodeTrafficAlertsIsolated({
     "SELECT * FROM platform_node_collector_heartbeats").all()
     .then((r) => r.results)) ?? [];
   const firing = (await db.prepare(
-    "SELECT * FROM platform_ops_alerts WHERE state='firing'").all()
+    "SELECT * FROM platform_ops_alerts WHERE state IN ('firing', 'acked')").all()
     .then((r) => r.results)) ?? [];
-  const firingByKey = new Map(firing.map((row) => [row.alert_key, row]));
   const heartbeatByNodeKey = new Map(
     heartbeats.map((row) => [`${row.node_ref}\0${row.collector_key}`, row]));
 
@@ -680,83 +538,35 @@ export async function evaluateNodeTrafficAlertsIsolated({
     }
   }
 
-  const statements = [];
-  const toNotify = [];
-  for (const [alertKey, want] of desired) {
-    const existing = firingByKey.get(alertKey);
-    if (!existing) {
-      const id = "opsalert_" + (await sha256Hex(
-        `${alertKey}\0${atIso}`)).slice(0, 24);
-      const row = {
-        id, alert_key: alertKey, kind: want.kind, node_ref: want.nodeRef,
-        state: "firing", first_fired_at: atIso, last_notified_at: null,
-        notify_count: 0, delivery_state: "pending",
-        payload_json: JSON.stringify(want.payload),
-      };
-      statements.push(s(
-        `INSERT INTO platform_ops_alerts(id,alert_key,kind,node_ref,state,
-           first_fired_at,last_notified_at,notify_count,resolved_at,
-           delivery_state,payload_json)
-         VALUES(?,?,?,?,?,?,?,?,NULL,?,?)
-         ON CONFLICT(alert_key) WHERE state='firing' DO NOTHING`,
-        row.id, row.alert_key, row.kind, row.node_ref, row.state,
-        row.first_fired_at, null, 0, row.delivery_state, row.payload_json));
-      toNotify.push(row);
-    } else if (shouldNotifyAlert(existing, at)) {
-      toNotify.push(existing);
-    }
-  }
-  const resolvedKeys = [];
-  for (const row of firing) {
-    if (desired.has(row.alert_key)) continue;
-    // Quota alerts for a past cycle resolve silently at cycle end;
-    // stall alerts resolve when the collector reports again.
-    resolvedKeys.push(row.alert_key);
-    statements.push(s(
-      `UPDATE platform_ops_alerts SET state='resolved', resolved_at=?
-        WHERE id=? AND state='firing'`, atIso, row.id));
-  }
-  if (statements.length > 0) await f.batch(statements);
-
-  let notified = 0;
-  for (const row of toNotify) {
-    const result = await deliverOpsAlert(env, row, fetchFn);
-    const payload = safeJson(row.payload_json);
-    payload.deliveredChannels = result.sentChannels ?? [];
-    await f.batch([s(
-      `UPDATE platform_ops_alerts SET delivery_state=?,
-         last_attempt_at=?,
-         last_notified_at=CASE WHEN ? THEN ? ELSE last_notified_at END,
-         notify_count=notify_count + ?, payload_json=?
-       WHERE alert_key=? AND state='firing'`,
-      result.deliveryState, atIso, result.sent ? 1 : 0, atIso,
-      result.sent ? 1 : 0, JSON.stringify(payload), row.alert_key)]);
-    if (result.sent) notified += 1;
-  }
-  // N2: stall recovery notification (quota cycle rollover stays
-  // silent). Default channel none = deliverOpsAlert no-ops, so
-  // this sends nothing until Yi picks a channel.
-  for (const row of firing) {
-    if (desired.has(row.alert_key) || row.kind !== "collector_stall") {
-      continue;
-    }
-    const result = await deliverOpsAlert(env, {
-      ...row, state: "resolved",
-      payload_json: JSON.stringify({
-        ...safeJson(row.payload_json), deliveredChannels: [],
-      }),
-    }, fetchFn);
-    if (result.sent) {
-      notified += 1;
-      await f.batch([s(
-        `UPDATE platform_ops_alerts SET last_attempt_at=?,
-           last_notified_at=?, notify_count=notify_count+1
-         WHERE id=? AND state='resolved'`, atIso, atIso, row.id)]);
-    }
-  }
+  // Unified lifecycle (phase 1): this evaluator owns ONLY
+  // collector_stall + node_quota. reconcileOpsAlerts resolves
+  // nothing outside ownedKinds -- the old loop resolved every
+  // firing row not in `desired`, including node_degraded alerts
+  // owned by the skeleton evaluator (known P2, regression-tested).
+  // Quota cycle rollover resolves silently; stall recovery
+  // notifies. Severity: stall P1; quota tier >=90 P1 one-shot,
+  // lower tiers P2 (daily digest).
+  const silentResolveKeys = new Set(
+    firing.filter((row) => row.kind === "node_quota")
+      .map((row) => row.alert_key));
+  const result = await reconcileOpsAlerts({
+    db: f, env, now: at, fetchFn, silentResolveKeys,
+    ownedKinds: ["collector_stall", "node_quota"],
+    desired: [...desired.entries()].map(([alertKey, want]) => ({
+      alertKey,
+      kind: want.kind,
+      subjectRef: want.nodeRef,
+      nodeRef: want.nodeRef,
+      severity: want.kind === "collector_stall" ? "P1"
+        : (want.payload.tierPct >= 90 ? "P1" : "P2"),
+      payload: want.payload,
+      ...(want.kind === "node_quota" ? { renotify: false } : {}),
+    })),
+  });
   return {
     evaluatedAt: atIso, nodes: [...nodeRefs],
-    firing: [...desired.keys()], resolved: resolvedKeys, notified,
+    firing: [...desired.keys()], resolved: result.resolved,
+    notified: result.notified,
     deliveryMode: resolveOpsAlertDelivery(env).mode,
   };
 }
@@ -806,10 +616,18 @@ export async function nodeTrafficAdminProjection(
     `SELECT * FROM platform_node_traffic_cursors
       ORDER BY node_ref, counter_kind, counter_key`).all()
     .then((r) => r.results)) ?? [];
-  const alerts = (await db.prepare(
-    `SELECT id,alert_key,kind,node_ref,state,first_fired_at,
+  // Deploy-order guard: pre-0040 columns must not break the Admin
+  // node page; fall back to the old shape with defaults.
+  const phase1Alerts = await hasOpsAlertPhase1Columns(db);
+  const alerts = (await db.prepare(phase1Alerts
+    ? `SELECT id,alert_key,kind,node_ref,subject_ref,severity,state,
+            first_fired_at,last_notified_at,notify_count,
+            delivery_state,acked_by,acked_at,payload_json
+       FROM platform_ops_alerts WHERE state IN ('firing', 'acked')
+      ORDER BY first_fired_at`
+    : `SELECT id,alert_key,kind,node_ref,state,first_fired_at,
             last_notified_at,notify_count,delivery_state,payload_json
-       FROM platform_ops_alerts WHERE state='firing'
+       FROM platform_ops_alerts WHERE state = 'firing'
       ORDER BY first_fired_at`).all()
     .then((r) => r.results)) ?? [];
 
@@ -919,6 +737,9 @@ export async function nodeTrafficAdminProjection(
       })),
       firingAlerts: alerts.filter((a) => a.node_ref === nodeRef).map((a) => ({
         id: a.id, alertKey: a.alert_key, kind: a.kind,
+        subjectRef: a.subject_ref ?? a.node_ref,
+        severity: a.severity ?? "P1", state: a.state,
+        ackedBy: a.acked_by ?? null, ackedAt: a.acked_at ?? null,
         firstFiredAt: a.first_fired_at,
         lastNotifiedAt: a.last_notified_at,
         notifyCount: a.notify_count,

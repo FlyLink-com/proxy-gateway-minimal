@@ -156,7 +156,8 @@ async function setup(t, { carriers = 3 } = {}) {
   ].map((sql) => f.db.prepare(sql)));
   for (const name of ["0009_subscription_metering_slice.sql",
     "0036_node_traffic_metering_slice.sql",
-    "0039_node_skeleton_phase1.sql"]) {
+    "0039_node_skeleton_phase1.sql",
+    "0040_ops_alerts_phase1.sql"]) {
     const sql = await readFile(
       new URL("../migrations/" + name, import.meta.url), "utf8");
     await f.db.batch(

@@ -39,9 +39,25 @@ const JP_TOKEN = "synthetic-jp-node-token-0001";
 
 async function setup(t) {
   const f = await fixture(t);
+  // Carrier tables first: 0040 rebuilds platform_ops_alerts, which
+  // makes SQLite reparse fixture trigger bodies (skeleton precedent).
+  await f.db.batch([
+    `CREATE TABLE IF NOT EXISTS platform_entitlements (
+       id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT NOT NULL,
+       status TEXT NOT NULL, valid_from TEXT NOT NULL,
+       valid_until TEXT NOT NULL,
+       max_artifacts INTEGER NOT NULL DEFAULT 1,
+       max_devices INTEGER NOT NULL DEFAULT 1,
+       traffic_limit_bytes INTEGER NOT NULL DEFAULT 0,
+       created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS checkout_fixture_legacy_mode (
+       account_id TEXT, entitlement_id TEXT, mode TEXT,
+       version INTEGER, purchase_allowed INTEGER)`,
+  ].map((sql) => f.db.prepare(sql)));
   for (const name of ["0009_subscription_metering_slice.sql",
     "0013_usage_rollup_cycle_baseline.sql",
-    "0036_node_traffic_metering_slice.sql"]) {
+    "0036_node_traffic_metering_slice.sql",
+    "0040_ops_alerts_phase1.sql"]) {
     const sql = await readFile(
       new URL("../migrations/" + name, import.meta.url), "utf8");
     await f.db.batch(
@@ -130,9 +146,10 @@ test("pure stall + notify dedupe", () => {
     kind: "collector_stall", state: "firing",
     last_notified_at: "2026-12-28T00:00:00.000Z",
   };
-  assert.equal(shouldNotifyAlert(stall, now), false); // <6h cooldown
+  // Phase 1: P1 re-notifies every 60 min while unacked.
+  assert.equal(shouldNotifyAlert(stall, now), true);
   assert.equal(shouldNotifyAlert(stall,
-    new Date("2026-12-28T06:00:00.000Z")), true);
+    new Date("2026-12-28T00:30:00.000Z")), false);
   const quota = {
     kind: "node_quota", state: "firing",
     last_notified_at: "2026-12-28T00:00:00.000Z",
@@ -177,7 +194,7 @@ test("ops alert text is plain Chinese (stall/quota/recovery)", () => {
       collectorKey: "user:hy2", reason: "never_reported",
       thresholdMinutes: 15 }),
   });
-  assert.match(stall, /【飞连运维】计量停摆告警/);
+  assert.match(stall, /【P1 计量】日本东京节点/);
   assert.match(stall, /日本东京节点的Hysteria2 用户计量从未上报/);
   assert.match(stall, /排查标识：stall:node-vultr-jp-01:user:hy2/);
   assert.doesNotMatch(stall, /collector_stall|never_reported/);
@@ -194,7 +211,7 @@ test("ops alert text is plain Chinese (stall/quota/recovery)", () => {
     alert_key: "stall:node-vultr-jp-01:user:tuic",
     payload_json: JSON.stringify({ collectorKey: "user:tuic" }),
   });
-  assert.match(recovered, /【飞连运维】计量已恢复/);
+  assert.match(recovered, /【P1 计量】日本东京节点/);
   assert.match(recovered, /TUIC 用户计量已恢复正常上报/);
   const quota = formatOpsAlertText({
     kind: "node_quota", state: "firing", node_ref: JP,
@@ -204,7 +221,7 @@ test("ops alert text is plain Chinese (stall/quota/recovery)", () => {
       usedBytes: "912000000000", quotaBytes: "1000000000000",
       cycleEndedAt: "2027-01-28T00:00:00.000Z" }),
   });
-  assert.match(quota, /【飞连运维】节点流量额度告警/);
+  assert.match(quota, /【P1 节点额度】日本东京节点本周期流量已用到/);
   assert.match(quota, /已用到 91\.2%/);
   assert.match(quota, /已用 912\.0 GB \/ 额度 1000\.0 GB/);
   // Unknown node/collector fall back to raw identifiers.
@@ -463,7 +480,7 @@ test("baseline clean restart: no lump, cursor moved, delta discarded", async (t)
   // Seed a binding the metering scope resolver accepts (rollup path
   // is production-only, so seed credential + issuance + link).
   await db.batch([
-    db.prepare(`CREATE TABLE platform_entitlements (
+    db.prepare(`CREATE TABLE IF NOT EXISTS platform_entitlements (
       id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT NOT NULL,
       status TEXT NOT NULL, valid_from TEXT NOT NULL, valid_until TEXT NOT NULL,
       max_artifacts INTEGER NOT NULL DEFAULT 1, max_devices INTEGER NOT NULL DEFAULT 1,
@@ -708,8 +725,9 @@ test("N1/N2 delivery backoff, per-channel dedupe, resolved notice", async (t) =>
     ...alert,
     payload_json: JSON.stringify({ deliveredChannels: first.sentChannels }),
   }, fetchFn);
-  assert.equal(calls.length, 1);
-  assert.ok(calls[0].includes("telegram")); // email not re-sent
+  // Phase 1 retries a failed round 3 times; email leg never re-sent.
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every((url) => url.includes("telegram")));
 
   // Resolved stall sends one recovery notice when channel configured.
   const { db, epoch } = await setup(t);
@@ -739,7 +757,7 @@ test("N1/N2 delivery backoff, per-channel dedupe, resolved notice", async (t) =>
     now: new Date("2026-12-28T00:31:00.000Z"),
   });
   assert.ok(sentTexts.slice(firingNotices)
-    .some((text) => String(text).includes("计量已恢复")));
+    .some((text) => String(text).includes("已恢复正常上报")));
 });
 
 test("N5 duplicate counter/heartbeat entries rejected explicitly", async (t) => {
@@ -838,4 +856,22 @@ test("relay allowlist forwards node-counters like user metering", async () => {
       "/api/write/v1/internal/metering/node-counters", ""),
     { workerPath: "/v1/internal/metering/node-counters",
       kind: "metering_write", method: "POST" });
+});
+
+test("P2 regression: metering evaluator never resolves node_degraded", async (t) => {
+  const { db, epoch } = await setup(t);
+  await db.prepare(`INSERT INTO platform_ops_alerts
+    (id, alert_key, kind, node_ref, subject_ref, severity, state,
+     first_fired_at, delivery_state, payload_json)
+    VALUES ('deg-regression', 'node_degraded:${JP}', 'node_degraded',
+      '${JP}', '${JP}', 'P0', 'firing', '2026-12-28T00:00:00.000Z',
+      'sent', '{}')`).run();
+  await evaluateNodeTrafficAlertsIsolated({
+    db, epoch, gateMode: "synthetic", env: {},
+    now: new Date("2026-12-28T00:05:00.000Z"),
+  });
+  const row = await db.prepare(
+    "SELECT state FROM platform_ops_alerts WHERE id = 'deg-regression'",
+  ).first();
+  assert.equal(row.state, "firing");
 });

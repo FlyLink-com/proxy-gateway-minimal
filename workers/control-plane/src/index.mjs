@@ -97,6 +97,7 @@ import {
 } from "./node-agent-routes.mjs";
 import { handleNotificationRequest, isNotificationPath } from "./notification-routes.mjs";
 import { notificationWritesEnabled } from "./notification-write-gate.mjs";
+import { log, requestIdFrom } from "./structured-log.mjs";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -333,8 +334,7 @@ ${JSON.stringify({ allowedFactors: canonicalFactors })}`,
   return jsonResponse(201, body);
 }
 
-export default {
-  async fetch(request, env) {
+async function handleFetch(request, env) {
     const url = new URL(request.url);
     const { pathname } = url;
     try {
@@ -571,6 +571,45 @@ export default {
       if (denied) return denied;
       return jsonError(500, "internal_error", "internal error");
     }
+}
+
+export default {
+  // request_id: generated (or accepted in bounded shape) at the
+  // entry, threaded via the x-request-id header into handlers and
+  // structured logs, and echoed on every response.
+  async fetch(request, env) {
+    const reqId = requestIdFrom(request);
+    const started = Date.now();
+    const headers = new Headers(request.headers);
+    headers.set("x-request-id", reqId);
+    const threaded = new Request(request, { headers });
+    const response = await handleFetch(threaded, env);
+    const out = new Response(response.body, response);
+    out.headers.set("x-request-id", reqId);
+    const pathname = new URL(request.url).pathname;
+    // Shared redaction for EVERY log branch: subscription artifact
+    // and referral code path segments are credentials and must
+    // never reach logs, including on 5xx.
+    const safePath = pathname
+      .replace(/\/sub\/a\/[^/]+/, "/sub/a/[artifact]")
+      .replace(/^\/r\/[^/]+/, "/r/[code]");
+    if (response.status >= 500) {
+      log("error", "http_request_failed", {
+        reqId, durationMs: Date.now() - started,
+        path: safePath, status: response.status,
+      });
+    } else if (pathname.startsWith("/sub/")
+        || pathname.startsWith("/v1/auth/")
+        || pathname.startsWith("/api/subscription/")) {
+      // Key-path milestone log (subscription pull / login): path
+      // shape only, never the token/artifact in the URL.
+      log(response.status >= 400 ? "warn" : "info", "key_path_request", {
+        reqId, durationMs: Date.now() - started,
+        path: safePath,
+        status: response.status,
+      });
+    }
+    return out;
   },
   // Isolated scheduler tick (expired-hold recovery, due claim/capture,
   // fulfillment delivery). Fail-closed no-op unless the deployment
@@ -658,7 +697,34 @@ export default {
         const { evaluateDegradedNodes } = await import("./node-skeleton.mjs");
         ctx.waitUntil(evaluateDegradedNodes({
           db: createEpochFencedD1Global(env.CONTROL_DB, gate.epoch),
-          now: event?.scheduledTime ?? Date.now(),
+          now: event?.scheduledTime ?? Date.now(), env,
+        }));
+      } catch { /* fail closed: no evaluation on gate mismatch */ }
+    }
+    // Unified ops-alert tick (alarm phase 1): payment dual-channel,
+    // node-degraded delivery sync, P2 daily digest, evaluator
+    // heartbeat/self-monitoring. Every 5 minutes, own default-off
+    // switch OPS_ALERTS_WRITE_PRODUCTION_ENABLED; try-isolated per
+    // rule inside, fail-closed gate outside. Requires migration
+    // 0040 applied before this switch is opened.
+    if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
+        && env.OPS_ALERTS_WRITE_PRODUCTION_ENABLED === "true"
+        && env.CONTROL_DB
+        && new Date(event?.scheduledTime ?? Date.now()).getUTCMinutes() % 5 === 0) {
+      try {
+        const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
+        const gate = await resolveMoneyWriteGate(env, {
+          allowProduction: true,
+          productionFlag: "OPS_ALERTS_WRITE_PRODUCTION_ENABLED",
+        });
+        const { createEpochFencedD1Global } = await import("./epoch-fenced-d1.mjs");
+        const { evaluateOpsAlertsTick } = await import(
+          "./ops-alert-evaluators.mjs");
+        ctx.waitUntil(evaluateOpsAlertsTick({
+          db: createEpochFencedD1Global(env.CONTROL_DB, gate.epoch),
+          env, now: event?.scheduledTime ?? Date.now(),
+        }).catch((error) => {
+          log("error", "ops_alert_tick_failed", { errorShape: error });
         }));
       } catch { /* fail closed: no evaluation on gate mismatch */ }
     }
