@@ -711,9 +711,14 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
       return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
     }
     proxyConfig = { ...base, servers: resolved.servers };
-    if (proxyConfig.servers.length === 0) {
-      return jsonError(403, "subscription_node_unavailable", "Subscription node unavailable");
-    }
+    // An empty owned list (every owned channel removed by D1
+    // state, or no secret package and no D1 channels yet) is not
+    // by itself node-unavailable: third-party composition below
+    // may still yield a renderable subscription (mixed and
+    // third-party routes), and only the composed, supply-filtered
+    // scoped check decides the 403 -- before any first-pull
+    // activation is consumed, so an empty result never burns it.
+    // Route=owned / no third-party nodes still ends at that 403.
   }
   if (!proxyConfig) return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
   const owned = await scopedProxyConfig(env, proxyConfig, tenant);

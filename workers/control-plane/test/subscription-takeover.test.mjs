@@ -554,3 +554,173 @@ test("entitlement expired but tenant in date: expired notice, no nodes", async (
   assert.equal(renewed.headers.get("x-subscription-status"), null);
   assert.match(await renewed.text(), /node-a\.example\.com/);
 });
+
+// P1 (#1195 review): with NODE_RENDER_FROM_D1_ENABLED on, an empty
+// owned list must not 403 before third-party composition -- mixed
+// and third-party routes still render their third-party nodes, and
+// only the composed scoped result decides node-unavailable (route
+// owned / no third-party nodes), before first-pull activation is
+// consumed. Parameterized over owned-removal shape, route, plan
+// tier and pending activation.
+test("D1 owned empty: third-party routes render, owned/no-third-party 403, activation not burned", async (t) => {
+  const cases = [
+    // Owned channel removed by D1 state, mixed route (no stored
+    // route): third-party nodes render, owned host is gone.
+    { name: "removed+mixed+basic", owned: "removed", route: null,
+      plan: "offerv_plan_30d_50gb_monthly_v1", gb: 50, tier: "monthly_basic",
+      tp: true, status: 200 },
+    { name: "removed+third-party-route+plus", owned: "removed",
+      route: "third-party", plan: "offerv_plan_30d_100gb_monthly_v1",
+      gb: 100, tier: "monthly_plus", tp: true, status: 200 },
+    // Route owned with no owned servers left: still 403 even
+    // though third-party nodes exist for the plan.
+    { name: "removed+owned-route", owned: "removed", route: "owned",
+      plan: "offerv_plan_30d_50gb_monthly_v1", gb: 50, tier: "monthly_basic",
+      tp: true, status: 403 },
+    // Owned removed and no third-party nodes for the plan: 403.
+    { name: "removed+mixed+no-tp", owned: "removed", route: null,
+      plan: "offerv_plan_30d_50gb_monthly_v1", gb: 50, tier: "monthly_basic",
+      tp: false, status: 403 },
+    // No secret package at all and D1 has no channels: same
+    // composition rules (not a 503, not an early 403).
+    { name: "no-secret+mixed+basic", owned: "no-secret", route: null,
+      plan: "offerv_plan_30d_50gb_monthly_v1", gb: 50, tier: "monthly_basic",
+      tp: true, status: 200 },
+    { name: "no-secret+owned-route", owned: "no-secret", route: "owned",
+      plan: "offerv_plan_30d_50gb_monthly_v1", gb: 50, tier: "monthly_basic",
+      tp: true, status: 403 },
+    { name: "no-secret+mixed+no-tp", owned: "no-secret", route: null,
+      plan: "offerv_plan_30d_50gb_monthly_v1", gb: 50, tier: "monthly_basic",
+      tp: false, status: 403 },
+    // Pending first-pull activation: an empty composed result
+    // 403s without consuming activation; a third-party-only
+    // result renders and does activate.
+    { name: "pending+removed+owned-route", owned: "removed",
+      route: "owned", plan: "offerv_plan_30d_50gb_monthly_v1", gb: 50,
+      tier: "monthly_basic", tp: true, pending: true, status: 403,
+      activation: "pending" },
+    { name: "pending+removed+mixed", owned: "removed", route: null,
+      plan: "offerv_plan_30d_50gb_monthly_v1", gb: 50, tier: "monthly_basic",
+      tp: true, pending: true, status: 200, activation: "activated" },
+  ];
+  for (const c of cases) {
+    await t.test(c.name, async (t2) => {
+      const { db, env } = await setup(t2);
+      const { createPortalTotpSecretProtector } = await import(
+        "../../../shared/domain/security/portal-totp-verifier.mjs");
+      const key = "ab".repeat(32);
+      const protector = createPortalTotpSecretProtector({ key });
+      const now = new Date().toISOString();
+      const past = new Date(Date.now() - 86_400_000).toISOString();
+      const future = new Date(Date.now() + 30 * 86_400_000).toISOString();
+      await db.batch([
+        db.prepare(`CREATE TABLE platform_entitlements (
+          id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan TEXT NOT NULL,
+          status TEXT NOT NULL, valid_from TEXT NOT NULL,
+          valid_until TEXT NOT NULL,
+          traffic_limit_bytes INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT)`),
+        db.prepare(`CREATE TABLE platform_portal_access_requests (
+          id TEXT PRIMARY KEY, status TEXT, tenant_id TEXT,
+          edge_credential_ref TEXT, expires_at TEXT, valid_until TEXT,
+          updated_at TEXT)`),
+        // Minimal skeleton tables resolveOwnedServers reads.
+        db.prepare(`CREATE TABLE platform_node_skeleton (
+          node_ref TEXT PRIMARY KEY, state TEXT,
+          render_authoritative INTEGER, heartbeat_at TEXT,
+          listener_receipt_at TEXT, sync_receipt_at TEXT,
+          metering_receipt_at TEXT)`),
+        db.prepare(`CREATE TABLE platform_node_channels (
+          channel_ref TEXT PRIMARY KEY, node_ref TEXT, protocol TEXT,
+          priority INTEGER, protected_server_config TEXT)`),
+      ]);
+      const tpNodeId = "tpnode_00000000000000000000000000000001";
+      await db.batch([
+        db.prepare(`INSERT INTO platform_entitlements VALUES
+          ('ent-p1','acct',?,'active',?,?,?,?)`)
+          .bind(c.plan, past, future, c.gb * 1024 ** 3, now),
+        db.prepare(`INSERT INTO platform_issuance_requests
+          (id,account_id,entitlement_id,approval_ref,status,quantity,node_id,purpose,requested_by_ref,created_at,updated_at)
+          VALUES ('req-p1','acct','ent-p1','appr','issued',1,'node-a','subscription','fixture',?,?)`)
+          .bind(now, now),
+        db.prepare(`INSERT INTO platform_issued_subscription_links
+          (id,request_id,tenant_ref,artifact_ref,status,created_at,updated_at)
+          VALUES ('link-p1','req-p1','tenant1','art1','active',?,?)`)
+          .bind(now, now),
+        db.prepare(`INSERT INTO platform_portal_access_requests VALUES
+          ('req-p1','delivered','tenant1','cred-p1',?,?,?)`)
+          .bind(future, future, now),
+        db.prepare(`INSERT INTO platform_third_party_sources
+          (id,name,protected_url,enabled,status,created_at,updated_at)
+          VALUES ('src1','Source One','v2:synthetic',1,'ready',?,?)`)
+          .bind(now, now),
+        db.prepare(
+          "INSERT INTO platform_third_party_source_tiers VALUES ('src1',?)")
+          .bind(c.tier),
+      ]);
+      if (c.tp) {
+        await db.prepare(`INSERT INTO platform_third_party_nodes
+          (id,source_id,fingerprint,display_name,country_code,region,protocol,protected_config,last_seen_at,active)
+          VALUES (?,'src1','fp1','TP One','JP','JP','hysteria2',?,?,1)`)
+          .bind(tpNodeId, protector.protect(JSON.stringify({
+            name: "tp-one", displayName: "TP One", host: "tp.example.com",
+            port: 443, protocol: "hysteria2", type: "hysteria2",
+            password: "synthetic-tp-pass", sni: "tp.example.com",
+          })), now).run();
+      }
+      if (c.route) {
+        await db.prepare(`INSERT INTO platform_subscription_distribution_routes
+          (plan_id,mode,node_ids_json,updated_at) VALUES (?,?,?,?)`)
+          .bind(c.tier, c.route,
+            c.route === "third-party" ? JSON.stringify([tpNodeId]) : "[]",
+            now).run();
+      }
+      if (c.owned === "removed") {
+        // The only owned channel is disabled in D1: merge removes
+        // its secret entry, leaving owned empty.
+        await db.batch([
+          db.prepare(`INSERT INTO platform_node_skeleton VALUES
+            ('node-sim','disabled',1,?,?,?,?)`).bind(now, now, now, now),
+          db.prepare(`INSERT INTO platform_node_channels VALUES
+            ('node-a','node-sim','hysteria2',10,'garbage')`),
+        ]);
+      }
+      if (c.pending) {
+        await db.batch([
+          db.prepare(`CREATE TABLE platform_subscription_activations (
+            link_id TEXT PRIMARY KEY, tenant_id TEXT, entitlement_id TEXT,
+            request_id TEXT, state TEXT, duration_days INTEGER,
+            generated_at TEXT, activation_deadline_at TEXT,
+            activated_at TEXT, voided_at TEXT, updated_at TEXT)`),
+          db.prepare(`INSERT INTO platform_subscription_activations VALUES
+            ('link-p1','tenant1','ent-p1','req-p1','pending',30,?,?,NULL,NULL,?)`)
+            .bind(now, future, now),
+        ]);
+      }
+      const renderEnv = {
+        ...env,
+        NODE_RENDER_FROM_D1_ENABLED: "true",
+        THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: key,
+        ...(c.owned === "no-secret"
+          ? { SUBSCRIPTION_PROXY_CONFIG_JSON: "" } : {}),
+      };
+      const res = await handleSubscriptionArtifact(
+        get("/sub/a/synthetic-artifact-secret"), renderEnv,
+        "synthetic-artifact-secret", "full");
+      const text = await res.text();
+      assert.equal(res.status, c.status, `${c.name}: ${text}`);
+      if (c.status === 200) {
+        assert.match(text, /tp\.example\.com/, c.name);
+        assert.doesNotMatch(text, /node-a\.example\.com/, c.name);
+      } else {
+        assert.match(text, /subscription_node_unavailable/, c.name);
+      }
+      if (c.pending) {
+        const row = await db.prepare(
+          "SELECT state FROM platform_subscription_activations WHERE link_id='link-p1'",
+        ).first();
+        assert.equal(row.state, c.activation, c.name);
+      }
+    });
+  }
+});
