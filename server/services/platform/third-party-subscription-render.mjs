@@ -70,6 +70,12 @@ export function bilingualThirdPartyName(countryCode, index) {
 // Safe placeholder exit (127.0.0.1) so selecting one never routes traffic
 // through a real node; marked thirdParty so supply selection governs them
 // (only-own links do not carry ads).
+// tls MUST stay true with a real serverName: Android SafeProxyConfig
+// requires vless tls==true for every supported node and rejects the whole
+// subscription otherwise (2026-12-28 OPPO outage: tls:false ads made every
+// node unusable on 0.4.9). serverName keeps the rendered shape identical
+// to a real vless node so Mihomo never derives SNI from the 127.0.0.1
+// literal; selecting an ad still only dials loopback and fails closed.
 export const FLINK_AD_SERVERS = Object.freeze([
   "flinkvpn.com 新用户送10 Coins",
   "安卓/Win/Mac 客户端 flinkvpn.com",
@@ -83,7 +89,8 @@ export const FLINK_AD_SERVERS = Object.freeze([
   port: 443,
   uuid: "00000000-0000-4000-8000-000000000000",
   network: "tcp",
-  tls: false,
+  tls: true,
+  serverName: "flinkvpn.com",
   udp: false,
   thirdParty: true,
   infoSlot: true,
