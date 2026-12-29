@@ -408,3 +408,61 @@ test("summary: non-CNY credited order excluded from revenue count and amount ali
   assert.equal(usd.currency, "USD");
   assert.equal(usd.creditedCoins, 50);
 });
+
+test("allTime=1: whole-history window past the 366-day cap, strict validation", { timeout: 60_000 }, async (t) => {
+  const { call } = await setup(t, [
+    // Credited order from 2024: outside any 366-day window ending
+    // in Dec 2026, so only allTime can see it.
+    `INSERT INTO platform_payment_orders VALUES
+       ('ord-ancient','acct-a',100,10000,'CNY',2,'wechat_pay','credited',
+        'rcpt-ancient','op-ancient','lot-a-ancient','xsd-ancient',
+        '2024-03-01T10:30:00.000Z',
+        '2024-03-01T10:00:00.000Z','2024-03-01T10:01:00.000Z')`,
+    `INSERT INTO platform_coin_ledger_entries VALUES
+       ('entry-ancient','wallet-a','lot-a-ancient','credit',100,'2024-03-01T10:01:05.000Z')`,
+  ]);
+  const res = await call(
+    "/api/admin/recharge-ledger/orders?allTime=1&limit=100", ADMIN);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.filters.allTime, true);
+  // 6 Dec rows + ord-old (Oct) + ord-ancient (2024).
+  assert.equal(res.body.summary.totalCount, 8);
+  // ¥80 Dec + ¥30 Oct + ¥100 ancient, credited CNY only as ever.
+  assert.equal(res.body.summary.creditedCount, 4);
+  assert.equal(res.body.summary.creditedAmountCny, "210.00");
+  assert.ok(res.body.items.some((i) => i.orderId === "ord-ancient"));
+  // Masking unchanged under allTime.
+  assert.ok(!JSON.stringify(res.body).includes("alice@example.com"));
+  // Cumulative-card shape: allTime + status=credited + limit=1.
+  const cumulative = await call(
+    "/api/admin/recharge-ledger/orders?allTime=1&status=credited&limit=1",
+    ADMIN);
+  assert.equal(cumulative.status, 200);
+  assert.equal(cumulative.body.summary.creditedAmountCny, "210.00");
+  // Export honours allTime too (role gate + row cap unchanged).
+  const csv = await call(
+    "/api/admin/recharge-ledger/orders/export.csv?allTime=1", ADMIN);
+  assert.equal(csv.status, 200);
+  assert.ok(csv.text.includes("ord-ancient"));
+  const denied = await call(
+    "/api/admin/recharge-ledger/orders/export.csv?allTime=1", SUPPORT);
+  assert.equal(denied.status, 403);
+  assert.equal(denied.body.error, "recharge_export_forbidden");
+  for (const bad of [
+    "/api/admin/recharge-ledger/orders?allTime=0",
+    "/api/admin/recharge-ledger/orders?allTime=true",
+    "/api/admin/recharge-ledger/orders?allTime=",
+    `/api/admin/recharge-ledger/orders?allTime=1&${RANGE}`,
+    "/api/admin/recharge-ledger/orders/export.csv?allTime=1&from=2026-12-01T00:00:00.000Z&to=2027-01-01T00:00:00.000Z",
+    // The plain >366-day range stays rejected.
+    "/api/admin/recharge-ledger/orders?from=2024-01-01T00:00:00.000Z&to=2027-01-01T00:00:00.000Z",
+  ]) {
+    const badRes = await call(bad, ADMIN);
+    assert.equal(badRes.status, 400, bad);
+    assert.equal(badRes.body.error, "invalid_query", bad);
+  }
+  // Default (no allTime, no range) still reports allTime=false.
+  const plain = await call("/api/admin/recharge-ledger/orders", ADMIN);
+  assert.equal(plain.status, 200);
+  assert.equal(plain.body.filters.allTime, false);
+});

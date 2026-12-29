@@ -72,10 +72,20 @@
 // audited yet; that gap is explicit in the PR/report and awaits a
 // separate ruling, not silently implied covered.
 //
+// allTime=1 (2026-12-29, cumulative summary card): explicit opt-in
+// that lifts the 366-day range cap for the whole history
+// [1970-01-01, tomorrow UTC). Mutually exclusive with from/to; any
+// other value is 400. Same口径 everywhere else (credited-only CNY
+// revenue, masked email, export role gate + 5000-row cap unchanged)
+// — it only widens the date window, so the scan below walks the
+// full orders table once per query (order volume is small; the
+// created_at index follow-up covers this too).
+//
 // Performance: orders have only (account_id, created_at) index, so
 // the site-wide created_at scan + summary aggregate each walk the
-// filtered range once (bounded to 366 days; order volume is small
-// — accepted for now, index follow-up below). Receipt lookup is a
+// filtered range once (bounded to 366 days unless allTime=1; order
+// volume is small — accepted for now, index follow-up below).
+// Receipt lookup is a
 // per-row indexed probe ((payment_order_ref, accepted_at)). The
 // ledger credit aggregate has NO lot_ref index, so it must never
 // be a per-row correlated subquery (that was ~2 full ledger scans
@@ -105,7 +115,7 @@ const ORDER_STATUSES = new Set([
 ]);
 const PAYMENT_METHODS = new Set(["wechat_pay", "alipay"]);
 const FILTER_PARAMS = [
-  "from", "to", "status", "paymentMethod", "q",
+  "from", "to", "allTime", "status", "paymentMethod", "q",
   "amountMinCny", "amountMaxCny",
 ];
 
@@ -115,9 +125,20 @@ function parseFilters(url, options, { paged }) {
   const hasFrom = Object.hasOwn(query, "from");
   const hasTo = Object.hasOwn(query, "to");
   if (hasFrom !== hasTo) fail(400, "invalid_query");
+  // allTime=1: whole-history window for the cumulative card; the
+  // only way past the 366-day cap, and never combined with from/to.
+  const allTime = query.allTime !== undefined;
+  if (allTime && (query.allTime !== "1" || hasFrom)) {
+    fail(400, "invalid_query");
+  }
   let from;
   let to;
-  if (hasFrom) {
+  if (allTime) {
+    const now = new Date(nowIso(options));
+    const todayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    from = "1970-01-01T00:00:00.000Z";
+    to = new Date(todayStart + DAY_MS).toISOString();
+  } else if (hasFrom) {
     from = parseIsoQuery(query.from);
     to = parseIsoQuery(query.to);
     if (!(Date.parse(from) < Date.parse(to))
@@ -163,7 +184,7 @@ function parseFilters(url, options, { paged }) {
   if (amountMinMinor !== null && amountMaxMinor !== null
       && amountMinMinor > amountMaxMinor) fail(400, "invalid_query");
   return {
-    from, to, statuses, paymentMethod, search, amountMinMinor, amountMaxMinor,
+    from, to, allTime, statuses, paymentMethod, search, amountMinMinor, amountMaxMinor,
     limit: paged ? parseLimit(query.limit, 50, 100) : null,
     cursorRaw: paged ? query.cursor : undefined,
   };
@@ -443,7 +464,7 @@ async function listOrders(db, url, options) {
     schemaVersion: "admin-recharge-ledger/v1",
     generatedAt: nowIso(options),
     filters: {
-      from: f.from, to: f.to, status: f.statuses,
+      from: f.from, to: f.to, allTime: f.allTime, status: f.statuses,
       paymentMethod: f.paymentMethod,
       amountMinCny: f.amountMinMinor === null ? null
         : `${Math.floor(f.amountMinMinor / 100)}.${String(f.amountMinMinor % 100).padStart(2, "0")}`,
