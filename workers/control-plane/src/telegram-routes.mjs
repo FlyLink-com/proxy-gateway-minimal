@@ -9,21 +9,46 @@
 //   stored in the Worker or D1 and this slice never sends messages.
 // Admin read-only surface (canonical + /api/admin alias, same
 // handlers, support.tickets.read capability re-checked here):
-//   GET /v1/admin/telegram/conversations
+//   GET /v1/admin/telegram/conversations[?scope=private|group|channel|unknown]
 //   GET /v1/admin/telegram/conversations/:chatId/messages
 // Agent read-only reservation: a future agent surface may read the
 // same two projections behind its own gate; phase 1 deliberately
 // mounts no agent route and no outbound/send path at all.
 //
-// Idempotency: update_id is the messages primary key, so Telegram
-// webhook retries store nothing twice. An edited_message carries a
-// NEW update_id for an EXISTING (chat_id, message_id): it updates
-// the stored row in place and never increments the conversation
-// count (inserting it would collide with UNIQUE(chat_id,
-// message_id) and 500, making Telegram retry the edit forever).
-// Only display fields are
-// kept (chat/from names, kind, text/caption capped at 4096 chars);
-// media file ids, raw update JSON and tokens are never stored.
+// Phase A hardening (2026-12-29 review §3/§6-A):
+// - Redaction: subscription links, binding parameters, verification
+//   codes and access credentials are replaced with placeholders in
+//   the projection, before the preview is derived and before any
+//   row is written; nothing in this module logs message text. Admin
+//   reads redact again so pre-existing rows are masked on return
+//   without modifying stored data. Raw verification/binding values
+//   exist only in memory during webhook processing, never in the
+//   projection, storage, summary or logs.
+// - Private/group split: a chat counts as private only when the
+//   update explicitly says chat.type=private AND the sender is a
+//   valid human (from.id present, is_bot === false). A missing or
+//   unknown chat type is stored as "unknown", never inferred as
+//   private; group/supergroup/channel keep their own marking and
+//   the list can be filtered by scope so group chats never enter
+//   the private口径.
+// - Duplicate/late/edit handling: first-processing is decided
+//   before any summary or count is touched. A duplicate update_id
+//   or (chat_id, message_id) changes nothing; a late older message
+//   is stored and counted but never overwrites the newer preview
+//   or last_message_at; an edit only updates the already-redacted
+//   display fields and never re-executes anything.
+// - Media: kinds are displayed by label （图片/语音/文件…); no media
+//   file ids are stored, so no attachment entry is ever offered
+//   (attachmentAvailable is always false in this phase).
+//
+// Idempotency: update_id is the messages primary key and
+// (chat_id, message_id) is unique, so Telegram webhook retries
+// store nothing twice. An edited_message carries a NEW update_id
+// for an EXISTING (chat_id, message_id): it updates the stored row
+// in place and never increments the conversation count. Only
+// display fields are kept (chat/from names, kind, redacted
+// text/caption capped at 4096 chars); media file ids, raw update
+// JSON and tokens are never stored.
 
 import { authenticateAdmin } from "./admin-auth.mjs";
 import {
@@ -31,9 +56,15 @@ import {
   resolveSupportCapabilitiesAndRole,
   hasSupportCapability,
 } from "./support-capabilities.mjs";
+import {
+  isTelegramMediaKind,
+  redactTelegramText,
+  telegramKindLabel,
+} from "./telegram-redaction.mjs";
 
 const MAX_BODY_BYTES = 65536;
 const MAX_TEXT_CHARS = 4096;
+const MAX_PREVIEW_CHARS = 120;
 const LIST_LIMIT_DEFAULT = 50;
 const LIST_LIMIT_MAX = 100;
 const CHAT_ID_PATTERN = /^-?[0-9]{1,20}$/;
@@ -41,6 +72,8 @@ const WEBHOOK_PATH = "/v1/internal/telegram/webhook";
 const ADMIN_LIST_RE = /^\/(?:v1|api)\/admin\/telegram\/conversations$/;
 const ADMIN_MESSAGES_RE =
   /^\/(?:v1|api)\/admin\/telegram\/conversations\/(-?[0-9]{1,20})\/messages$/;
+const KNOWN_CHAT_TYPES = new Set(["private", "group", "supergroup", "channel"]);
+const LIST_SCOPES = new Set(["private", "group", "channel", "unknown"]);
 
 function jsonResponse(status, body) {
   return new Response(JSON.stringify(body), {
@@ -66,9 +99,12 @@ async function sha256Hex(text) {
     .map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function capText(value) {
-  if (typeof value !== "string" || value.length === 0) return null;
-  return [...value].slice(0, MAX_TEXT_CHARS).join("");
+// Redact first, then cap: capping first could split a secret at the
+// boundary and leave a usable fragment in storage.
+function redactedCap(value, max = MAX_TEXT_CHARS) {
+  const redacted = redactTelegramText(value);
+  if (redacted === null || redacted.length === 0) return null;
+  return [...redacted].slice(0, max).join("");
 }
 
 function optString(value, max = 256) {
@@ -77,16 +113,51 @@ function optString(value, max = 256) {
 }
 
 function messageKind(message) {
-  for (const kind of ["photo", "video", "voice", "audio", "document",
-    "sticker", "animation", "location", "contact", "poll"]) {
+  for (const kind of ["photo", "video", "video_note", "voice", "audio",
+    "document", "sticker", "animation", "location", "contact", "poll"]) {
     if (message[kind] !== undefined) return kind;
   }
   return "text";
 }
 
-// Extract the storable projection from one Telegram update, or
-// null for update kinds phase 1 does not store (callbacks, member
-// changes, reactions...). Exported for tests.
+// Scope口径 shared by storage classification and read projection.
+// Only an explicitly private chat with a verified human sender is
+// "private"; anything unrecognised is "unknown", never private.
+export function telegramChatScope(chatType) {
+  if (chatType === "private") return "private";
+  if (chatType === "group" || chatType === "supergroup") return "group";
+  if (chatType === "channel") return "channel";
+  return "unknown";
+}
+
+function classifyChat(chat, from) {
+  const rawType = optString(chat.type, 32)?.toLowerCase() ?? null;
+  const senderIsHuman = Boolean(from)
+    && Number.isSafeInteger(from.id) && from.id > 0
+    && from.is_bot === false;
+  const isPrivateHuman = rawType === "private" && senderIsHuman;
+  // A private-typed chat whose sender is a bot, missing, or not
+  // explicitly human is not admitted to the private口径; it is
+  // stored as unknown until a verified human private message
+  // classifies the conversation.
+  const chatType = isPrivateHuman
+    ? "private"
+    : (rawType !== null && rawType !== "private" && KNOWN_CHAT_TYPES.has(rawType)
+      ? rawType : "unknown");
+  return {
+    chatType,
+    chatScope: telegramChatScope(chatType),
+    senderIsHuman,
+    isPrivateHuman,
+  };
+}
+
+// Extract the storable, already-redacted projection from one
+// Telegram update, or null for update kinds phase 1 does not store
+// (callbacks, member changes, reactions...). Exported for tests.
+// The raw text never leaves this function: binding/verification
+// parameters inside it are replaced by placeholders here, so no
+// caller can persist or log them by accident.
 export function projectTelegramUpdate(update) {
   if (!update || typeof update !== "object" || Array.isArray(update)) return null;
   const updateId = update.update_id;
@@ -106,21 +177,36 @@ export function projectTelegramUpdate(update) {
   const sentAt = Number.isSafeInteger(message.date)
     ? new Date(message.date * 1000).toISOString()
     : new Date().toISOString();
+  const classification = classifyChat(chat, from);
+  const kind = messageKind(message);
+  const text = redactedCap(message.text) ?? redactedCap(message.caption);
+  // Preview is derived from the redacted text only; media without a
+  // caption previews as its type label, never as an attachment.
+  const preview = text
+    ? [...text].slice(0, MAX_PREVIEW_CHARS).join("")
+    : (isTelegramMediaKind(kind) ? telegramKindLabel(kind) : null);
   return {
     updateId,
     edited,
     messageId: message.message_id,
     chatId: chat.id,
-    chatType: optString(chat.type, 32) ?? "private",
-    title: optString(chat.title),
+    chatType: classification.chatType,
+    chatScope: classification.chatScope,
+    senderIsHuman: classification.senderIsHuman,
+    isPrivateHuman: classification.isPrivateHuman,
+    title: redactedCap(chat.title, 256),
+    // Telegram usernames are public [A-Za-z0-9_] identifiers and
+    // cannot carry a link or code; they are kept as-is.
     username: optString(chat.username, 64),
-    firstName: optString(chat.first_name),
-    lastName: optString(chat.last_name),
+    firstName: redactedCap(chat.first_name, 256),
+    lastName: redactedCap(chat.last_name, 256),
     fromId: from && Number.isSafeInteger(from.id) ? from.id : null,
     fromUsername: from ? optString(from.username, 64) : null,
-    fromFirstName: from ? optString(from.first_name) : null,
-    kind: messageKind(message),
-    text: capText(message.text) ?? capText(message.caption),
+    fromFirstName: from ? redactedCap(from.first_name, 256) : null,
+    kind,
+    kindLabel: telegramKindLabel(kind),
+    text,
+    preview,
     sentAt,
   };
 }
@@ -165,18 +251,42 @@ export async function handleTelegramWebhook(request, env, options) {
   const nowIso = new Date(
     Number.isSafeInteger(options?.nowMs) ? options.nowMs : Date.now(),
   ).toISOString();
-  const preview = projected.text
-    ? [...projected.text].slice(0, 120).join("") : null;
   try {
-    if (projected.edited) {
-      // Edit of an already-stored message: update in place, no new
-      // row, no message_count increment. The edit's update_id is
-      // the version: it must exceed the stored one, so a retried or
-      // out-of-order older edit can never overwrite a newer edit
-      // (it falls through to the conflict-ack path below). Preview
-      // refreshes only if the edited message is the conversation's
-      // latest by message_id identity, not by second-granular
-      // sent_at (same-second messages would alias).
+    // Decide first-processing BEFORE touching any summary or count:
+    // a duplicate delivery must not bump, overwrite, or re-order
+    // the conversation, and a stale edit must not overwrite a
+    // newer one. The unique keys below remain the atomic backstop
+    // for concurrent deliveries of the same update.
+    const { results: existingRows } = await env.CONTROL_DB.prepare(
+      `SELECT update_id, message_id, chat_id
+         FROM platform_telegram_messages
+        WHERE update_id = ? OR (chat_id = ? AND message_id = ?)`,
+    ).bind(projected.updateId, projected.chatId, projected.messageId).all();
+    const existing = (existingRows ?? []).find(
+      (row) => row.chat_id === projected.chatId
+        && row.message_id === projected.messageId)
+      ?? (existingRows ?? [])[0] ?? null;
+    // An update_id already owned by a different message can never be
+    // applied (it would collide with the primary key); acknowledge
+    // it as a duplicate instead of erroring into a retry loop.
+    const updateIdTaken = (existingRows ?? []).some(
+      (row) => row.update_id === projected.updateId
+        && !(row.chat_id === projected.chatId
+          && row.message_id === projected.messageId));
+    if (existing) {
+      const sameMessage = existing.chat_id === projected.chatId
+        && existing.message_id === projected.messageId;
+      const isNewerEdit = projected.edited && sameMessage && !updateIdTaken
+        && existing.update_id < projected.updateId;
+      if (!isNewerEdit) {
+        return jsonResponse(200,
+          { ok: true, stored: false, duplicate: true });
+      }
+      // Edit of an already-stored message: update the redacted
+      // display fields in place only. No new row, no count change,
+      // no re-execution of anything the original message implied.
+      // The update_id version guard keeps a retried or out-of-order
+      // older edit from overwriting a newer edit.
       const updated = await env.CONTROL_DB.prepare(
         `UPDATE platform_telegram_messages
             SET update_id = ?, from_id = ?, from_username = ?,
@@ -185,22 +295,42 @@ export async function handleTelegramWebhook(request, env, options) {
       ).bind(projected.updateId, projected.fromId, projected.fromUsername,
         projected.fromFirstName, projected.kind, projected.text,
         projected.chatId, projected.messageId, projected.updateId).run();
-      if ((updated?.meta?.changes ?? 0) > 0) {
-        await env.CONTROL_DB.prepare(
-          `UPDATE platform_telegram_conversations
-              SET last_message_preview = ?, updated_at = ?
-            WHERE chat_id = ?
-              AND ? = (SELECT MAX(message_id)
-                         FROM platform_telegram_messages
-                        WHERE chat_id = ?)`,
-        ).bind(preview, nowIso, projected.chatId,
-          projected.messageId, projected.chatId).run();
+      if ((updated?.meta?.changes ?? 0) === 0) {
         return jsonResponse(200,
-          { ok: true, stored: true, edited: true, duplicate: false });
+          { ok: true, stored: false, duplicate: true });
       }
-      // Original never stored (edit arrived first / pre-webhook
-      // message): fall through and store it as a new message.
+      // Preview refreshes only if the edited message is still the
+      // conversation's latest by message_id identity (sent_at is
+      // second-granular and same-second messages would alias).
+      // Classification only ever upgrades unknown -> known here.
+      await env.CONTROL_DB.prepare(
+        `UPDATE platform_telegram_conversations
+            SET last_message_preview = CASE
+                  WHEN ? = (SELECT MAX(message_id)
+                              FROM platform_telegram_messages
+                             WHERE chat_id = ?)
+                  THEN ? ELSE last_message_preview END,
+                chat_type = CASE
+                  WHEN chat_type = 'unknown' AND ? <> 'unknown'
+                  THEN ? ELSE chat_type END,
+                updated_at = ?
+          WHERE chat_id = ?`,
+      ).bind(projected.messageId, projected.chatId, projected.preview,
+        projected.chatType, projected.chatType, nowIso,
+        projected.chatId).run();
+      return jsonResponse(200,
+        { ok: true, stored: true, edited: true, duplicate: false });
     }
+    // First processing of this message (an edit whose original was
+    // never stored also lands here and is stored once). The
+    // conversation summary follows the latest message_id only: a
+    // late older message is stored and counted, but its preview,
+    // last_message_at and chat classification never overwrite the
+    // newer summary. message_count is recomputed from the stored
+    // rows, so even a concurrent duplicate delivery cannot inflate
+    // it.
+    const isLatest = "(? >= (SELECT COALESCE(MAX(message_id), -1)"
+      + " FROM platform_telegram_messages WHERE chat_id = ?))";
     const results = await env.CONTROL_DB.batch([
       env.CONTROL_DB.prepare(
         `INSERT INTO platform_telegram_messages
@@ -218,29 +348,35 @@ export async function handleTelegramWebhook(request, env, options) {
             created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
          ON CONFLICT(chat_id) DO UPDATE SET
-           chat_type = excluded.chat_type,
+           chat_type = CASE
+             WHEN excluded.chat_type = 'unknown'
+               THEN platform_telegram_conversations.chat_type
+             WHEN platform_telegram_conversations.chat_type = 'unknown'
+               THEN excluded.chat_type
+             WHEN ${isLatest} THEN excluded.chat_type
+             ELSE platform_telegram_conversations.chat_type END,
            title = COALESCE(excluded.title, platform_telegram_conversations.title),
            username = COALESCE(excluded.username, platform_telegram_conversations.username),
            first_name = COALESCE(excluded.first_name, platform_telegram_conversations.first_name),
            last_name = COALESCE(excluded.last_name, platform_telegram_conversations.last_name),
-           message_count = platform_telegram_conversations.message_count + 1,
-           last_message_at = excluded.last_message_at,
-           last_message_preview = excluded.last_message_preview,
+           message_count = (SELECT COUNT(*)
+                              FROM platform_telegram_messages
+                             WHERE chat_id = excluded.chat_id),
+           last_message_at = CASE WHEN ${isLatest}
+             THEN excluded.last_message_at
+             ELSE platform_telegram_conversations.last_message_at END,
+           last_message_preview = CASE WHEN ${isLatest}
+             THEN excluded.last_message_preview
+             ELSE platform_telegram_conversations.last_message_preview END,
            updated_at = excluded.updated_at`,
       ).bind(projected.chatId, projected.chatType, projected.title,
         projected.username, projected.firstName, projected.lastName,
-        projected.sentAt, preview, nowIso, nowIso),
+        projected.sentAt, projected.preview, nowIso, nowIso,
+        projected.messageId, projected.chatId,
+        projected.messageId, projected.chatId,
+        projected.messageId, projected.chatId),
     ]);
     const inserted = (results?.[0]?.meta?.changes ?? 0) > 0;
-    if (!inserted) {
-      // Duplicate update_id: roll back the conversation bump so a
-      // Telegram retry never inflates the count.
-      await env.CONTROL_DB.prepare(
-        `UPDATE platform_telegram_conversations
-           SET message_count = MAX(message_count - 1, 0)
-         WHERE chat_id = ?`,
-      ).bind(projected.chatId).run();
-    }
     return jsonResponse(200, { ok: true, stored: inserted, duplicate: !inserted });
   } catch (error) {
     if (isSchemaMissing(error)) {
@@ -296,43 +432,62 @@ export async function handleListTelegramConversations(request, env, options) {
   const auth = await adminAuth(request, env, options);
   if (auth.response) return auth.response;
   const url = new URL(request.url);
-  const unknown = checkUnknownQuery(url, ["q", "limit"]);
+  const unknown = checkUnknownQuery(url, ["q", "limit", "scope"]);
   if (unknown) return jsonError(400, "validation_error", `unknown query parameter: ${unknown}`);
   const limit = parseLimit(url.searchParams.get("limit"));
   if (limit === null) return jsonError(400, "validation_error", "limit is invalid");
+  const scope = url.searchParams.get("scope");
+  if (scope !== null && !LIST_SCOPES.has(scope)) {
+    return jsonError(400, "validation_error", "scope is invalid");
+  }
   const qRaw = url.searchParams.get("q");
   const q = qRaw === null ? null : qRaw.trim();
   if (q !== null && (q.length < 1 || [...q].length > 100)) {
     return jsonError(400, "validation_error", "q is invalid");
   }
   try {
-    const like = q ? `%${q.replace(/[%_\\]/g, "\\$&")}%` : null;
-    const stmt = q
-      ? env.CONTROL_DB.prepare(
-        `SELECT chat_id, chat_type, title, username, first_name, last_name,
-                message_count, last_message_at, last_message_preview
-           FROM platform_telegram_conversations
-          WHERE CAST(chat_id AS TEXT) LIKE ? ESCAPE '\\'
-             OR title LIKE ? ESCAPE '\\' OR username LIKE ? ESCAPE '\\'
-             OR first_name LIKE ? ESCAPE '\\'
-          ORDER BY last_message_at DESC LIMIT ?`).bind(like, like, like, like, limit)
-      : env.CONTROL_DB.prepare(
-        `SELECT chat_id, chat_type, title, username, first_name, last_name,
-                message_count, last_message_at, last_message_preview
-           FROM platform_telegram_conversations
-          ORDER BY last_message_at DESC LIMIT ?`).bind(limit);
+    const clauses = [];
+    const binds = [];
+    // Scope分流: private口径 contains only explicitly private chats;
+    // group/supergroup, channel and unknown are separate buckets.
+    if (scope === "private") clauses.push("chat_type = 'private'");
+    if (scope === "group") clauses.push("chat_type IN ('group', 'supergroup')");
+    if (scope === "channel") clauses.push("chat_type = 'channel'");
+    if (scope === "unknown") {
+      clauses.push(
+        "chat_type NOT IN ('private', 'group', 'supergroup', 'channel')");
+    }
+    if (q) {
+      const like = `%${q.replace(/[%_\\]/g, "\\$&")}%`;
+      clauses.push(
+        "(CAST(chat_id AS TEXT) LIKE ? ESCAPE '\\'"
+        + " OR title LIKE ? ESCAPE '\\' OR username LIKE ? ESCAPE '\\'"
+        + " OR first_name LIKE ? ESCAPE '\\')");
+      binds.push(like, like, like, like);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const stmt = env.CONTROL_DB.prepare(
+      `SELECT chat_id, chat_type, title, username, first_name, last_name,
+              message_count, last_message_at, last_message_preview
+         FROM platform_telegram_conversations
+        ${where}
+        ORDER BY last_message_at DESC LIMIT ?`).bind(...binds, limit);
     const { results } = await stmt.all();
     return jsonResponse(200, {
       items: (results ?? []).map((row) => ({
         chatId: row.chat_id,
         chatType: row.chat_type,
-        title: row.title,
+        chatScope: telegramChatScope(row.chat_type),
+        isPrivateChat: row.chat_type === "private",
+        // Historical rows are masked on read; stored data is not
+        // modified by this projection.
+        title: redactedCap(row.title, 256),
         username: row.username,
-        firstName: row.first_name,
-        lastName: row.last_name,
+        firstName: redactedCap(row.first_name, 256),
+        lastName: redactedCap(row.last_name, 256),
         messageCount: row.message_count,
         lastMessageAt: row.last_message_at,
-        lastMessagePreview: row.last_message_preview,
+        lastMessagePreview: redactedCap(row.last_message_preview, MAX_PREVIEW_CHARS),
       })),
       // Phase 1 is read-only for humans; agent read access is
       // reserved behind a future gate and is not mounted yet.
@@ -388,17 +543,28 @@ export async function handleListTelegramMessages(request, env, options, chatIdRa
     const rows = [...(results ?? [])].reverse();
     return jsonResponse(200, {
       chatId,
-      items: rows.map((row) => ({
-        updateId: row.update_id,
-        messageId: row.message_id,
-        fromId: row.from_id,
-        fromUsername: row.from_username,
-        fromFirstName: row.from_first_name,
-        direction: row.direction,
-        kind: row.kind,
-        text: row.text,
-        sentAt: row.sent_at,
-      })),
+      items: rows.map((row) => {
+        // Historical masking on read only; the stored row is
+        // returned nowhere and modified nowhere.
+        const text = redactedCap(row.text);
+        const kindLabel = telegramKindLabel(row.kind);
+        return {
+          updateId: row.update_id,
+          messageId: row.message_id,
+          fromId: row.from_id,
+          fromUsername: row.from_username,
+          fromFirstName: redactedCap(row.from_first_name, 256),
+          direction: row.direction,
+          kind: row.kind,
+          kindLabel,
+          text,
+          // Media displays as its type label; there is no stored
+          // attachment to open in this phase.
+          displayText: text ?? kindLabel,
+          attachmentAvailable: false,
+          sentAt: row.sent_at,
+        };
+      }),
       nextBefore: rows.length === limit ? rows[0].update_id : null,
     });
   } catch (error) {
