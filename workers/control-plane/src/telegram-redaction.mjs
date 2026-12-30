@@ -56,8 +56,9 @@ const LINK_TAIL = "[^\\s<>\"'()，。；：、）】》」』]+";
 // bare assignment) using any of these is treated as a subscription /
 // credential link, never shown as-is.
 const SENSITIVE_PARAM =
-  "(?:token|access[_-]?token|refresh[_-]?token|auth|authorization|secret|"
-  + "password|passwd|pwd|api[_-]?key|key|uuid|sub|subscription|sign|signature|"
+  "(?:token|access[_-]?token|refresh[_-]?token|auth|authorization|"
+  + "secret[ _-]?key|private[ _-]?key|secret|"
+  + "password|passwd|pwd|api[ _-]?key|key|uuid|sub|subscription|sign|signature|"
   + "credential|session|code|otp)";
 
 const SUBSCRIPTION_HINT =
@@ -230,8 +231,8 @@ export function redactTelegramText(value) {
     PLACEHOLDER_BIND);
   const BIND_VALUE = "[A-Za-z0-9][A-Za-z0-9_-]{3,}";
   const BIND_LABEL_EN =
-    "(?:bind(?:ing)?(?:[ _-]?(?:code|token|param))?"
-    + "|start[ _-]?(?:code|token|param))(?![A-Za-z])";
+    "(?:bind(?:ing)?(?:[ _-]?(?:code|token|param(?:eter)?))?"
+    + "|start[ _-]?(?:code|token|param(?:eter)?))(?![A-Za-z])";
   // Chinese label: connector sequence, bracket, space, or the value
   // glued straight on — all label the value.
   out = out.replace(
@@ -272,7 +273,8 @@ export function redactTelegramText(value) {
 
   // Verification codes, labelled in either order. Common shapes:
   // 验证码为【483920】, 验证码是：739201, 验证码是 48 39 20
-  // (space/dash-grouped), verification code is 739201, your code is
+  // (space/dash-grouped), 验证码是-804-613 (leading dash before a
+  // grouped code), verification code is 739201, your code is
   // 739201, 4 8 3 9 2 0, and reverse 483920（验证码）. The code must
   // sit right next to the label (optional connector sequence and
   // brackets), so 验证码收不到 / 验证码有效期5分钟 never match.
@@ -286,7 +288,7 @@ export function redactTelegramText(value) {
       + "(?:验证码|校验码|动态码|短信码|verification\\s*code|otp|code)"
       + `\\s*${BRACKET_CLOSE}?`
       + `(?:${CONNECTOR_COPULA_OR_PUNCT}|${CONNECTOR_IS})?\\s*`
-      + `${BRACKET_OPEN}?\\s*${CODE_VALUE}\\s*${BRACKET_CLOSE}?(?![A-Za-z0-9])`,
+      + `${BRACKET_OPEN}?\\s*-?${CODE_VALUE}\\s*${BRACKET_CLOSE}?(?![A-Za-z0-9])`,
       "gi"),
     PLACEHOLDER_CODE);
   out = out.replace(
@@ -299,15 +301,20 @@ export function redactTelegramText(value) {
 
   // Labelled credentials and bearer tokens. A Chinese copula or
   // explicit punctuation labels any value (密码是：…, 兑换码是：…,
-  // password: …); an English "is" or a bare space after an English
+  // password: …, api key: …, secret key: …, private key: … — the
+  // two-word key labels allow a space, hyphen, underscore or no
+  // separator); an English "is" or a bare space after an English
   // label only counts for credential-shaped values, so "password
-  // manager recommendation" and "token economy is growing fast"
-  // survive while "password is P9xQw8Er7" does not.
+  // manager recommendation", "token economy is growing fast",
+  // "api key is required" and "api key management guide" survive
+  // while "password is P9xQw8Er7" and "my api key is Mn8Bv6Cx4Z9"
+  // do not.
   out = out.replace(
     /\bBearer\s+\S+/gi, PLACEHOLDER_CREDENTIAL);
   const CREDENTIAL_LABEL =
-    "(?:密码|口令|密钥|凭据|兑换码|卡密|password|passwd|pwd|secret"
-    + "|api[_-]?key|access[_-]?token|authorization|token)";
+    "(?:密码|口令|密钥|凭据|兑换码|卡密|password|passwd|pwd"
+    + "|secret[ _-]?key|private[ _-]?key|api[ _-]?key|secret"
+    + "|access[_-]?token|authorization|token)";
   const CREDENTIAL_VALUE = "[^\\s，。；：、）】》」』]+";
   const MIXED_CREDENTIAL_VALUE =
     "(?=[A-Za-z0-9!@#$%^&*_+.-]*[0-9])"
@@ -330,7 +337,8 @@ export function redactTelegramText(value) {
   // credential-shaped one (see above).
   out = out.replace(
     new RegExp(
-      "(?:密码|口令|密钥|凭据|兑换码|卡密|password|passwd|token)"
+      "(?:密码|口令|密钥|凭据|兑换码|卡密|password|passwd|token"
+      + "|secret[ _-]?key|private[ _-]?key|api[ _-]?key)"
       + `\\s*(?:就是|是|为)?\\s*${BRACKET_OPEN}\\s*${CREDENTIAL_VALUE}`
       + `\\s*${BRACKET_CLOSE}`,
       "gi"),
@@ -340,7 +348,8 @@ export function redactTelegramText(value) {
     PLACEHOLDER_CREDENTIAL);
   out = out.replace(
     new RegExp(
-      `(?:password|passwd|token)\\s+${MIXED_CREDENTIAL_VALUE}`, "gi"),
+      "(?:password|passwd|token|secret[ _-]?key|private[ _-]?key"
+      + `|api[ _-]?key)\\s+${MIXED_CREDENTIAL_VALUE}`, "gi"),
     PLACEHOLDER_CREDENTIAL);
   // Bare sensitive assignments (token=…, uuid=…, auth=…) outside a URL.
   out = out.replace(

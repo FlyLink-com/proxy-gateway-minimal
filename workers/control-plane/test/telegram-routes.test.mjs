@@ -637,6 +637,22 @@ test("phase A fix: labelled secrets in common word orders, short links", () => {
     // Short-link prefix threshold is 6 mixed chars, not 8.
     ["https://example.com/s/AbC123", "AbC123", "「订阅链接已隐藏」"],
     ["example.com/link/xYz789", "xYz789", "「订阅链接已隐藏」"],
+    // Third re-verification P1: two-word key labels written with a
+    // space (api-key/apikey/api_key already covered), plus the P2
+    // same-family secret/private key labels.
+    ["api key: Mn8Bv6Cx4Z9", "Mn8Bv6Cx4Z9", "「凭据已隐藏」"],
+    ["api key is Mn8Bv6Cx4Z9", "Mn8Bv6Cx4Z9", "「凭据已隐藏」"],
+    ["API Key: Mn8Bv6Cx4Z9", "Mn8Bv6Cx4Z9", "「凭据已隐藏」"],
+    ["my api key is Mn8Bv6Cx4Z9", "Mn8Bv6Cx4Z9", "「凭据已隐藏」"],
+    ["secret key: Mn8Bv6Cx4Z9", "Mn8Bv6Cx4Z9", "「凭据已隐藏」"],
+    ["secret key is Mn8Bv6Cx4Z9", "Mn8Bv6Cx4Z9", "「凭据已隐藏」"],
+    ["private key: Mn8Bv6Cx4Z9", "Mn8Bv6Cx4Z9", "「凭据已隐藏」"],
+    // Binding label with the full word "parameter", not just param.
+    ["binding parameter: XyZ9Ab12Qw", "XyZ9Ab12Qw", "「绑定请求」"],
+    ["bind parameter: XyZ9Ab12Qw", "XyZ9Ab12Qw", "「绑定请求」"],
+    ["start parameter is XyZ9Ab12Qw", "XyZ9Ab12Qw", "「绑定请求」"],
+    // Leading dash before a grouped code after the copula.
+    ["验证码是-804-613", "804-613", "「验证码已隐藏」"],
   ];
   for (const [text, secret, placeholder] of cases) {
     const p = projectTelegramUpdate(synthUpdate(970001, 1, text));
@@ -664,6 +680,15 @@ test("phase A fix: labelled secrets in common word orders, short links", () => {
     "please bind account first",
     "token economy is growing fast",
     "password manager recommendation",
+    // Two-word key labels followed by ordinary prose survive: an
+    // "is" connector or bare space only counts for a
+    // credential-shaped value.
+    "api key is required",
+    "api key is wrong",
+    "api key management guide",
+    "secret key management guide",
+    "private key is required",
+    "binding parameter is required",
   ];
   for (const text of plain) {
     assert.equal(projectTelegramUpdate(synthUpdate(970002, 2, text)).text,
