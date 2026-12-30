@@ -443,7 +443,8 @@ export function resolveRelayNodeRoute(pathname, search = "") {
 // /api/admin/platform/ops-alerts* surface. Only Authorization
 // forwards; the list entry may carry state/kind/subject/limit,
 // validated here and rebuilt in canonical order. The Worker
-// re-checks node.read/node.write, fresh MFA (ack) and the write
+// re-checks ops.read/ops.write (node.read/node.write still
+// accepted for backward compatibility), fresh MFA (ack) and the write
 // gate itself; the whitelist alone enables nothing.
 const OPS_ALERT_READ_PATH =
   /^\/api\/read\/v1\/admin\/platform\/ops-alerts(?:\/(banner|health|payment-health))?$/;
