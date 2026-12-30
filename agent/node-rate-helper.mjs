@@ -447,6 +447,13 @@ export function inspectCurrent(config, runner = defaultRunner) {
     // tracked separately so a half-removed inbound setup is
     // visible to removal plans and release verification.
     ingressTree,
+    // Any ingress qdisc present at all (own or foreign).
+    // Additive field: applyRatePolicy records it before
+    // executing so rollback can tell an ingress qdisc this
+    // run created (absent before, present after) from one
+    // that pre-existed and must never be deleted (#1215
+    // review).
+    ingressPresent: Boolean(ingressLine),
     nftTable,
   };
 }
@@ -579,12 +586,50 @@ export function applyRatePolicy({
       fail("inbound_protocol_classification_unsupported");
     }
   }
-  const steps = planApply({
-    config, policy, current: inspectCurrent(config, runner),
-  });
+  // Record the pre-execution state (#1215 review): if no
+  // ingress qdisc existed before this run and this run's
+  // ingress-replace step succeeds, the qdisc is provably
+  // ours even before its redirect filter lands -- the
+  // window where inspectCurrent alone would call the empty
+  // qdisc foreign and rollback would strand it, blocking
+  // every later inbound plan. A pre-existing ingress (own
+  // tree or foreign) never sets the mark, so rollback
+  // semantics for those are unchanged, and hold/watchdog
+  // removal (which never creates) cannot delete a foreign
+  // qdisc through this path.
+  const preCurrent = inspectCurrent(config, runner);
+  const steps = planApply({ config, policy, current: preCurrent });
+  let createdIngress = false;
+  const runStep = (step) => {
+    runner(step.argv, { stdin: step.stdin });
+    if (!preCurrent.ingressPresent
+        && step.argv.join(" ") === "tc qdisc replace dev "
+          + `${config.iface} handle ffff: ingress`) {
+      createdIngress = true;
+    }
+  };
+  // Delete only this run's still-unverified (empty) ingress
+  // qdisc. Once the redirect filter is in, ingressTree is
+  // true and the ordinary removal/restore plans own it.
+  const deleteCreatedEmptyIngress = () => {
+    if (!createdIngress || preCurrent.ingressPresent) return;
+    try {
+      const now = inspectCurrent(config, runner);
+      if (now.foreignIngress && !now.ingressTree) {
+        runner(["tc", "qdisc", "del", "dev", config.iface,
+          "ingress"]);
+      }
+    } catch { /* best effort; retried after restore below */ }
+  };
   // Roll back to the last confirmed policy, else strip ours.
   const rollback = () => {
     try {
+      // Clear the empty qdisc first so a restore plan that
+      // re-enables inbound is not refused as foreign, then
+      // again after the restore attempt: if restoring
+      // inbound re-created the qdisc but its filter failed
+      // again, the residual is still this run's to remove.
+      deleteCreatedEmptyIngress();
       const restore = previous?.policy
         ? validateRatePolicy(previous.policy)
         : disabledPolicy(0);
@@ -593,16 +638,17 @@ export function applyRatePolicy({
         current: inspectCurrent(config, runner),
       })) {
         try {
-          runner(step.argv, { stdin: step.stdin });
+          runStep(step);
         } catch { /* best effort rollback */ }
       }
     } catch { /* rollback failure surfaces via failed receipt */ }
+    deleteCreatedEmptyIngress();
   };
   let readback;
   try {
     for (const step of steps) {
       try {
-        runner(step.argv, { stdin: step.stdin });
+        runStep(step);
       } catch (error) {
         if (!step.ignoreError) throw error;
       }
