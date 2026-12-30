@@ -1,5 +1,15 @@
 # 节点配速 B 批：节点侧执行层（source-only，未安装）
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: node_rate_agent_helper
+  superseded_by: null
+  last_verified_at: 2026-12-30
+  production_authority: false
+```
+
 设计：`node-rate-control-design-20261230.md` 第 3 节。本目录
 与 `agent/node-rate-helper.mjs`、`agent/node-rate-agent.mjs`
 是 B 批交付；**本批不装日本生产节点**，安装与灰度是 D 批，
