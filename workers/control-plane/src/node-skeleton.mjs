@@ -51,7 +51,7 @@ export const NODE_STATES = Object.freeze([
 
 export const NODE_TOKEN_SCOPES = Object.freeze([
   "metering.write", "materials.read", "receipts.write",
-  "backfill.run", "config.read",
+  "backfill.run", "config.read", "rate.read", "rate.receipt.write",
 ]);
 
 // Legacy INTERNAL_NODE_TOKENS_JSON entries (JP today) keep exactly

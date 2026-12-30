@@ -44,6 +44,7 @@ export const OPS_ALERT_KINDS = Object.freeze([
   "payment_gateway",
   "certificate_expiry",
   "evaluator_stall",
+  "node_rate_policy",
 ]);
 const KIND_SET = new Set(OPS_ALERT_KINDS);
 export const OPS_ALERT_SEVERITIES = Object.freeze(["P0", "P1", "P2", "P3"]);
@@ -200,6 +201,7 @@ const KIND_LABELS = Object.freeze({
   payment_gateway: "支付",
   certificate_expiry: "证书",
   evaluator_stall: "告警系统",
+  node_rate_policy: "节点配速",
 });
 const CHANNEL_LABELS = Object.freeze({
   wechat_pay: "微信", alipay: "支付宝",

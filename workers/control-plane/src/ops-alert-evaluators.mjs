@@ -457,6 +457,10 @@ export async function evaluateOpsAlertsTick({
   await run("node_degraded", () => syncNodeDegradedAlerts({
     db, env, now: at, fetchFn,
   }));
+  await run("node_rate_policy", async () => {
+    const { syncRatePolicyAlerts } = await import("./node-rate-policy.mjs");
+    return syncRatePolicyAlerts({ db, env, now: at, fetchFn });
+  });
   // Certificate expiry: registered kind, no data source in repo.
   results.certificate = { skipped: "no_certificate_expiry_source" };
   await run("p2_digest", () => sendP2DigestIfDue({
