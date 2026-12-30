@@ -1,5 +1,12 @@
 # Admin Workspace
 
+> **退役标记（2026-12-30）**：生产 Admin 前端在分仓 `flylink-admin`
+> （Vercel 部署），不在本树。仓内 `admin/` 是分仓前的历史本体，
+> **冻结新增功能，勿在此施工**——改错地方不会上线。Admin 后端由
+> Cloudflare Worker（`workers/control-plane/`）提供。背景与旧代码
+> 保护清单见
+> [`docs/PROTECTED_LEGACY_DEPENDENCIES.md`](../docs/PROTECTED_LEGACY_DEPENDENCIES.md)。
+
 This file is a responsibility and navigation entrypoint. It does not establish
 global, release, deployment, runtime, or production authority.
 
