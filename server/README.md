@@ -1,5 +1,12 @@
 # Server Workspace
 
+> **退役标记（2026-12-30）**：生产控制面是 Cloudflare Worker + D1
+> （`workers/control-plane/`），不在本树。本 `server/` 树是 BWH 时代旧
+> Node 服务，**冻结新增功能**，勿在此施工新功能；其中 15 个文件仍被
+> 生产 Worker / 计量 Agent 引用，归档前必须先处理，清单见
+> [`docs/PROTECTED_LEGACY_DEPENDENCIES.md`](../docs/PROTECTED_LEGACY_DEPENDENCIES.md)。
+> 移动/删除不在当前批次，等观测与恢复证明后一次一个目录、独立 PR。
+
 This file is a responsibility and navigation entry point. It does not establish
 global, release, deployment, runtime, or production authority.
 
