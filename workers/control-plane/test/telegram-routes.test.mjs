@@ -653,6 +653,21 @@ test("phase A fix: labelled secrets in common word orders, short links", () => {
     ["start parameter is XyZ9Ab12Qw", "XyZ9Ab12Qw", "「绑定请求」"],
     // Leading dash before a grouped code after the copula.
     ["验证码是-804-613", "804-613", "「验证码已隐藏」"],
+    // Sweep P1 (#1205 review): JSON quoted credential field names
+    // defeat the label rules and short values slip under every
+    // length rule; hy2:// was missing from the protocol list.
+    ['{"password":"Ab12Cd"}', "Ab12Cd", "「凭据已隐藏」"],
+    ['{"token": "Xy9Zq8"}', "Xy9Zq8", "「凭据已隐藏」"],
+    ['"api_key":"Mn8Bv6"', "Mn8Bv6", "「凭据已隐藏」"],
+    ["{'secret':'s3cr3t99'}", "s3cr3t99", "「凭据已隐藏」"],
+    ['{"密码":"Ab12Cd"}', "Ab12Cd", "「凭据已隐藏」"],
+    ['{"code":"483920"}', "483920", "「验证码已隐藏」"],
+    ['{\\"password\\":\\"Ab12Cd\\"}', "Ab12Cd", "「凭据已隐藏」"],
+    ['{"password":Ab12Cd}', "Ab12Cd", "「凭据已隐藏」"],
+    ["hy2://Ab12Cd@example.com:443?insecure=1#node",
+      "Ab12Cd", "「订阅链接已隐藏」"],
+    ["hy2://shortpw@host.example:10443",
+      "shortpw", "「订阅链接已隐藏」"],
   ];
   for (const [text, secret, placeholder] of cases) {
     const p = projectTelegramUpdate(synthUpdate(970001, 1, text));
@@ -689,6 +704,12 @@ test("phase A fix: labelled secrets in common word orders, short links", () => {
     "secret key management guide",
     "private key is required",
     "binding parameter is required",
+    // JSON with no credential field, an API status code, and
+    // protocol prose survive the quoted-field / hy2 rules.
+    '{"name":"flink","region":"jp"}',
+    '{"code":200,"msg":"ok"}',
+    '"password" is wrong',
+    "hy2 protocol is fast",
   ];
   for (const text of plain) {
     assert.equal(projectTelegramUpdate(synthUpdate(970002, 2, text)).text,
