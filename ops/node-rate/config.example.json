@@ -1,0 +1,10 @@
+{
+  "iface": "eth0",
+  "ifb": "ifb0",
+  "lineRateMbps": 10000,
+  "services": {
+    "vless": "system.slice/flylink-xray.service",
+    "hysteria2": "system.slice/flylink-hysteria2.service",
+    "tuic": "system.slice/flylink-mihomo.service"
+  }
+}

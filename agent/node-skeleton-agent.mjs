@@ -47,6 +47,7 @@ import {
   chmodSync, existsSync, readFileSync, statSync, writeFileSync,
 } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { DEFAULT_RATE_HELPER, runRateStep } from "./node-rate-agent.mjs";
 
 export const NODE_SKELETON_AGENT_VERSION = "node-skeleton-agent/1";
 export const DEFAULT_NODE_SKELETON_ENV_FILE =
@@ -73,6 +74,11 @@ export function resolveSkeletonAgentConfig(env = process.env) {
     meteringOkFile: String(env.NODE_METERING_OK_FILE
       || "/var/lib/flylink-node/node-metering.ok").trim(),
     protectorKeyId: String(env.NODE_PROTECTOR_KEY_ID || "").trim(),
+    rateHelperPath: String(env.NODE_RATE_HELPER
+      || DEFAULT_RATE_HELPER).trim(),
+    // Helper runs via the single-command sudoers whitelist;
+    // NODE_RATE_SUDO=0 only for root-run layouts / drills.
+    rateUseSudo: env.NODE_RATE_SUDO !== "0",
     backfillChunks: Number.isSafeInteger(chunks)
       ? Math.min(Math.max(chunks, 0), 200) : 20,
     versions: {
@@ -253,7 +259,14 @@ export async function runSkeletonAgentOnce(config, deps = {}) {
       state: result?.receipt?.state ?? null,
     });
   }
+  // Rate policy step (B batch): pull desired, apply via root
+  // helper, receipt readback every round. Non-fatal to the
+  // skeleton heartbeat; failures surface in the summary and as
+  // failed receipts / alerts server-side.
+  const rate = await runRateStep(config,
+    (cfg, path, opts) => call(cfg, path, opts, fetchFn), deps);
   return {
+    rate,
     ...(enrolled ? { enrolled: true } : {}),
     nodeRef: node.nodeRef ?? null,
     state: reported.at(-1)?.state ?? node.state ?? null,
