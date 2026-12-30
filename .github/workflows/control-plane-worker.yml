@@ -46,6 +46,11 @@ on:
       - "server/services/platform/third-party-subscription-tier.mjs"
       - "server/services/subscriptions/node-registry.mjs"
       - "server/services/platform/email-masking.mjs"
+      # Protected legacy dependencies (docs/PROTECTED_LEGACY_DEPENDENCIES.md):
+      # two more direct Worker imports of server modules; a server-only
+      # change to either must trigger this workflow.
+      - "server/services/clash-subscription.mjs"
+      - "server/services/edge/order-credential-issuer.mjs"
       # P0-1 dependency inversion: shared domain layer imported by both
       # Server and Worker; any change under it must trigger this workflow.
       - "shared/domain/**"
