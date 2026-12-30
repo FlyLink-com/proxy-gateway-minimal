@@ -3,8 +3,10 @@
 //
 // Installed on an owned node as /usr/local/lib/flylink/rate-apply
 // (root-owned, 0755). The skeleton agent (non-root in the target
-// layout) may run exactly this one command via sudoers, no argv:
-//   agent ALL=(root) NOPASSWD: /usr/local/lib/flylink/rate-apply
+// layout) may run exactly this one command via sudoers, no argv
+// (trailing "" pins zero arguments, so --watchdog/--status stay
+// root-only):
+//   agent ALL=(root) NOPASSWD: /usr/local/lib/flylink/rate-apply ""
 // Policy arrives as structured JSON on stdin. The helper:
 //   - validates every field itself (enums + integer Mbps ranges,
 //     same limits as the backend) -- third validation layer;
@@ -267,6 +269,12 @@ export function planApply({ config, policy, current }) {
   const steps = [];
   const outActive = directionActive(policy.rows, "out");
   const inActive = directionActive(policy.rows, "in");
+  // A foreign ingress qdisc on the iface blocks only plans that
+  // would touch ingress (inbound shaping on, or removing ours);
+  // outbound-only plans leave it alone.
+  if (current.foreignIngress && (inActive || current.inTree)) {
+    fail("foreign_ingress_qdisc");
+  }
   if (outActive || inActive) {
     steps.push({ argv: ["nft", "-f", "-"],
       stdin: `flush table inet flylink_rate\n`
@@ -367,9 +375,15 @@ export function inspectCurrent(config, runner = defaultRunner) {
   };
   const rootLine = (text) => text.split("\n")
     .find((line) => line.includes("root")) ?? "";
-  const outRoot = rootLine(qdisc(config.iface));
+  const ifaceQdisc = qdisc(config.iface);
+  const outRoot = rootLine(ifaceQdisc);
   const inRoot = rootLine(qdisc(config.ifb));
   const ours = (line) => line.includes("htb") && line.includes("1:");
+  // Our ingress redirect qdisc carries handle ffff:; any other
+  // ingress qdisc on the iface is foreign and must not be
+  // replaced or deleted by inbound plans.
+  const ingressLine = ifaceQdisc.split("\n")
+    .find((line) => line.includes("ingress")) ?? "";
   let nftTable = false;
   try {
     runner(["nft", "list", "table", "inet", "flylink_rate"]);
@@ -384,6 +398,8 @@ export function inspectCurrent(config, runner = defaultRunner) {
       && !/fq_codel|noqueue|pfifo_fast/.test(outRoot),
     foreignRootIn: Boolean(inRoot) && !ours(inRoot)
       && !/fq_codel|noqueue|pfifo_fast/.test(inRoot),
+    foreignIngress: Boolean(ingressLine)
+      && !ingressLine.includes("ffff:"),
     nftTable,
   };
 }
@@ -427,16 +443,8 @@ export function applyRatePolicy({
   const steps = planApply({
     config, policy, current: inspectCurrent(config, runner),
   });
-  try {
-    for (const step of steps) {
-      try {
-        runner(step.argv, { stdin: step.stdin });
-      } catch (error) {
-        if (!step.ignoreError) throw error;
-      }
-    }
-  } catch {
-    // Roll back to the last confirmed policy, else strip ours.
+  // Roll back to the last confirmed policy, else strip ours.
+  const rollback = () => {
     try {
       const restore = previous?.policy
         ? validateRatePolicy(previous.policy)
@@ -457,13 +465,30 @@ export function applyRatePolicy({
         } catch { /* best effort rollback */ }
       }
     } catch { /* rollback failure surfaces via failed receipt */ }
-    fail("apply_failed");
-  }
-  const readback = collectReadback(config, policy, runner);
-  // Enabled rows must read back a real ceil; a missing class is
-  // a failed apply even though every command exited 0.
-  for (const row of readback) {
-    if (row.enabled && !(row.readbackMbps >= 1)) fail("readback_missing");
+  };
+  let readback;
+  try {
+    for (const step of steps) {
+      try {
+        runner(step.argv, { stdin: step.stdin });
+      } catch (error) {
+        if (!step.ignoreError) throw error;
+      }
+    }
+    readback = collectReadback(config, policy, runner);
+    // Enabled rows must read back a real ceil; a missing class
+    // is a failed apply even though every command exited 0, and
+    // rolls back like any other failure -- never leave the new
+    // (unconfirmed) tree in place.
+    for (const row of readback) {
+      if (row.enabled && !(row.readbackMbps >= 1)) {
+        fail("readback_missing");
+      }
+    }
+  } catch (error) {
+    rollback();
+    fail(error instanceof RateHelperError
+      ? error.code : "apply_failed");
   }
   writeState(statePath, {
     version: policy.version,
@@ -543,12 +568,28 @@ function loadConfig(path = DEFAULT_RATE_CONFIG) {
   return validateRateConfig(JSON.parse(readFileSync(path, "utf8")));
 }
 
+// Env path overrides are a root-operator convenience only: honor
+// them solely for a direct root invocation (watchdog timer,
+// manual drill). Under sudo (SUDO_USER set) the agent must not be
+// able to redirect config/state paths, so defaults always win.
+export function resolveRatePaths(
+  env = process.env,
+  uid = typeof process.getuid === "function"
+    ? process.getuid() : null,
+) {
+  const honorEnv = uid === 0 && !env.SUDO_USER;
+  return {
+    configPath: honorEnv && env.FLYLINK_RATE_CONFIG
+      ? env.FLYLINK_RATE_CONFIG : DEFAULT_RATE_CONFIG,
+    statePath: honorEnv && env.FLYLINK_RATE_STATE
+      ? env.FLYLINK_RATE_STATE : DEFAULT_RATE_STATE,
+  };
+}
+
 async function main() {
   const arg = process.argv[2];
-  const config = loadConfig(
-    process.env.FLYLINK_RATE_CONFIG || DEFAULT_RATE_CONFIG);
-  const statePath = process.env.FLYLINK_RATE_STATE
-    || DEFAULT_RATE_STATE;
+  const { configPath, statePath } = resolveRatePaths();
+  const config = loadConfig(configPath);
   if (arg === "--watchdog") {
     console.log(JSON.stringify(runWatchdog({ config, statePath })));
     return;

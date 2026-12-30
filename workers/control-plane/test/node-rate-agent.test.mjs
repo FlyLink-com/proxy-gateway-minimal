@@ -9,12 +9,13 @@
 // behaviour is D-batch grayscale evidence, not claimed here.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   applyRatePolicy, parseTcClassCeils, planNftRuleset,
-  runWatchdog, validateRateConfig, validateRatePolicy,
+  resolveRatePaths, runWatchdog, validateRateConfig,
+  validateRatePolicy,
 } from "../../../agent/node-rate-helper.mjs";
 import {
   helperPolicyFromDesired, receiptRowsFromDesired, runRateStep,
@@ -56,10 +57,13 @@ const OFF = () => validateRatePolicy({
 
 // Fake kernel: per-dev root qdisc + class ceils, nft table flag,
 // one pre-existing foreign rule that must survive untouched.
-function fakeKernel({ foreignRoot = false, failOn = null } = {}) {
+function fakeKernel({
+  foreignRoot = false, foreignIngress = false, failOn = null,
+} = {}) {
   const state = {
     root: { eth0: foreignRoot ? "cake" : "fq_codel", ifb0: null },
     ingress: false,
+    foreignIngress,
     classes: { eth0: new Map(), ifb0: new Map() },
     nftTable: false,
     foreignFilter: "filter parent 1: protocol ip pref 99 u32",
@@ -87,10 +91,17 @@ function fakeKernel({ foreignRoot = false, failOn = null } = {}) {
     if (cmd === "tc" && args[0] === "qdisc" && args[1] === "show") {
       const dev = args[args.indexOf("dev") + 1];
       const root = state.root[dev];
-      return root
+      let out = root
         ? `qdisc ${root} ${root === "htb" ? "1:" : "8001:"} root`
           + " refcnt 2\n"
         : "";
+      if (dev === "eth0" && state.ingress) {
+        out += "qdisc ingress ffff: parent ffff:fff1\n";
+      }
+      if (dev === "eth0" && state.foreignIngress) {
+        out += "qdisc ingress 1234: parent 1234:fff1\n";
+      }
+      return out;
     }
     if (cmd === "tc" && args[0] === "qdisc" && args[1] === "replace") {
       const dev = args[args.indexOf("dev") + 1];
@@ -212,6 +223,72 @@ test("drill: foreign root qdisc refused, failure rolls back", () => {
   }), /apply_failed/);
   // Rolled back to the previous confirmed 100 Mbps ceiling.
   assert.equal(state.classes.eth0.get("1:1"), "100mbit");
+});
+
+test("drill: readback missing rolls back to previous policy", () => {
+  const { state, runner } = fakeKernel();
+  const path = statePath();
+  applyRatePolicy({
+    config: CONFIG, policy: policy(), runner, statePath: path,
+    nowMs: 1_000_000,
+  });
+  // Commands exit 0 but the class readback comes back empty once:
+  // the new tree must not stay, previous 100 Mbps is restored.
+  let blind = true;
+  const blindRunner = (argv, opts) => {
+    if (blind && argv[0] === "tc" && argv[1] === "-s") {
+      blind = false;
+      return "";
+    }
+    return runner(argv, opts);
+  };
+  assert.throws(() => applyRatePolicy({
+    config: CONFIG, policy: policy({ machineOut: 300 }),
+    runner: blindRunner, statePath: path, nowMs: 2_000_000,
+  }), /readback_missing/);
+  assert.equal(state.classes.eth0.get("1:1"), "100mbit");
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(saved.version, 7);
+});
+
+test("drill: foreign ingress blocks inbound only", () => {
+  const inbound = fakeKernel({ foreignIngress: true });
+  assert.throws(() => applyRatePolicy({
+    config: CONFIG, policy: policy({ machineIn: 80 }),
+    runner: inbound.runner, statePath: statePath(),
+  }), /foreign_ingress_qdisc/);
+  assert.equal(inbound.state.ingress, false);
+  // Outbound-only shaping leaves the foreign ingress untouched.
+  const outbound = fakeKernel({ foreignIngress: true });
+  const applied = applyRatePolicy({
+    config: CONFIG, policy: policy(), runner: outbound.runner,
+    statePath: statePath(),
+  });
+  assert.equal(applied.ok, true);
+  assert.equal(outbound.state.foreignIngress, true);
+});
+
+test("sudoers template pins zero argv; env paths root-only", () => {
+  const sudoers = readFileSync(new URL(
+    "../../../ops/node-rate/sudoers.flylink-rate",
+    import.meta.url), "utf8");
+  assert.match(sudoers,
+    /NOPASSWD: \/usr\/local\/lib\/flylink\/rate-apply ""\s*$/m);
+  const env = {
+    FLYLINK_RATE_CONFIG: "/tmp/evil.json",
+    FLYLINK_RATE_STATE: "/tmp/evil-state.json",
+  };
+  // Under sudo the agent cannot redirect config/state paths.
+  assert.deepEqual(
+    resolveRatePaths({ ...env, SUDO_USER: "flylink-agent" }, 0),
+    {
+      configPath: "/etc/flylink-rate/config.json",
+      statePath: "/var/lib/flylink-rate/state.json",
+    });
+  assert.equal(resolveRatePaths(env, 1000).configPath,
+    "/etc/flylink-rate/config.json");
+  // Direct root (watchdog timer / manual drill) may override.
+  assert.equal(resolveRatePaths(env, 0).configPath, "/tmp/evil.json");
 });
 
 test("drill: watchdog releases after 24h unconfirmed only", () => {
