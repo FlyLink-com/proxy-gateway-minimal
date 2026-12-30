@@ -109,10 +109,10 @@ const SEED = [
      ('entry-1','wallet-1','lot-paid','credit',500,'2026-12-09T10:00:00.000Z','verified_payment_capture'),
      ('entry-2','wallet-1','lot-paid','held_to_consumed',20,'2026-12-10T09:00:00.000Z','spend')`,
   `INSERT INTO platform_payment_orders VALUES
-     ('pay-1','acct-1','paid',1999,'USD',2,'2026-12-09T10:00:00.000Z')`,
+     ('pay-1','acct-1','credited',1999,'USD',2,'2026-12-09T10:00:00.000Z')`,
   `INSERT INTO platform_coin_commerce_offer_versions VALUES ('ver-1','subscription_plan')`,
   `INSERT INTO platform_coin_commerce_orders VALUES
-     ('ord-1','acct-1','paid',300,'ver-1','2026-12-09T11:00:00.000Z')`,
+     ('ord-1','acct-1','captured',300,'ver-1','2026-12-09T11:00:00.000Z')`,
   `INSERT INTO platform_referral_bindings VALUES ('acct-2','acct-1','2026-12-08T10:00:00.000Z')`,
   `INSERT INTO platform_referral_origins VALUES ('acct-2')`,
   `INSERT INTO platform_referral_policies VALUES
@@ -862,7 +862,7 @@ test("user management phase1 views, stats, detail, commerce pagination", async (
     const at = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 60000)
       .toISOString();
     bulkOrders.push(db.prepare(
-      "INSERT INTO platform_payment_orders VALUES (?, 'acct-1', 'paid', 100, 'USD', 2, ?)",
+      "INSERT INTO platform_payment_orders VALUES (?, 'acct-1', 'credited', 100, 'USD', 2, ?)",
     ).bind(`pay-bulk-${String(i).padStart(3, "0")}`, at));
     bulkLedger.push(db.prepare(
       "INSERT INTO platform_coin_ledger_entries VALUES (?, 'wallet-1', 'lot-paid', 'credit', 1, ?, 'verified_payment_capture')",
@@ -899,4 +899,48 @@ test("user management phase1 views, stats, detail, commerce pagination", async (
     + `&cursor=${encodeURIComponent(share1.body.nextCursor)}`);
   assert.equal(share2.body.users.length, 6);
   assert.equal(share2.body.nextCursor, null);
+
+  // R1: a full 100-account page must stay inside the D1 bound
+  // parameter budget (summary queries chunk ids at 90), and the
+  // detail entitlement projection must cover all rows, not the
+  // first 100 detail rows.
+  const bulkAccounts = [];
+  for (let i = 0; i < 100; i++) {
+    bulkAccounts.push(db.prepare(
+      "INSERT INTO platform_accounts VALUES (?, ?, 'active', ?, ?, '{}')",
+    ).bind(`acct-bulk-${i}`, `owner-bulk-${i}`,
+      "2026-12-01T00:00:00.000Z", "2026-12-01T00:00:00.000Z"));
+  }
+  await db.batch(bulkAccounts);
+  const fullPage = await call(`${base}?view=all&limit=100`);
+  assert.equal(fullPage.status, 200, JSON.stringify(fullPage.body));
+  assert.equal(fullPage.body.items.length, 100);
+
+  await db.prepare(
+    "INSERT INTO platform_accounts VALUES ('acct-r1','owner-r1','active',"
+    + "'2026-12-01T00:00:00.000Z','2026-12-01T00:00:00.000Z','{}')",
+  ).run();
+  const bulkEnts = [db.prepare(
+    "INSERT INTO platform_entitlements VALUES ('ent-r1-usable','acct-r1',"
+    + "'yearly','active','2026-01-01T00:00:00.000Z',"
+    + "'2027-06-01T00:00:00.000Z',5,0,'2026-01-01T00:00:00.000Z',"
+    + "'2026-01-01T00:00:00.000Z')",
+  )];
+  for (let i = 0; i < 100; i++) {
+    bulkEnts.push(db.prepare(
+      "INSERT INTO platform_entitlements VALUES (?, 'acct-r1', 'monthly',"
+      + "'active','2026-11-01T00:00:00.000Z','2026-12-01T00:00:00.000Z',"
+      + "3,0,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z')",
+    ).bind(`ent-r1-expired-${i}`));
+  }
+  await db.batch(bulkEnts);
+  const detailR1 = await call(`${base}/acct-r1/detail`);
+  assert.equal(detailR1.status, 200, JSON.stringify(detailR1.body));
+  assert.equal(detailR1.body.usability.entitlementCount, 101);
+  assert.equal(detailR1.body.usability.usableEntitlementCount, 1);
+  assert.equal(detailR1.body.usability.entitlementUsable, true);
+  assert.equal(detailR1.body.usability.lastUsableExpiryAt,
+    "2027-06-01T00:00:00.000Z");
+  assert.equal(detailR1.body.paidEvents.entitlementGranted.count, 101);
+  assert.equal(detailR1.body.subscriptions.length, 100);
 });
