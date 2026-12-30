@@ -66,6 +66,10 @@ function fakeKernel({
   const state = {
     root: { eth0: foreignRoot ? "cake" : "fq_codel", ifb0: null },
     ingress: false,
+    // Redirect filter under the ingress qdisc, tracked
+    // separately so an empty qdisc (filter install failed,
+    // #1215 review) is distinguishable from our tree.
+    ingressFilter: false,
     foreignIngress,
     foreignFfff,
     classes: { eth0: new Map(), ifb0: new Map() },
@@ -111,7 +115,7 @@ function fakeKernel({
       return out;
     }
     if (cmd === "tc" && args[0] === "filter" && args[1] === "show") {
-      if (state.ingress) {
+      if (state.ingress && state.ingressFilter) {
         return "filter parent ffff: protocol all pref 1 u32"
           + " chain 0\n"
           + "        action order 1: mirred (Egress Redirect"
@@ -131,8 +135,10 @@ function fakeKernel({
     if (cmd === "tc" && args[0] === "qdisc" && args[1] === "replace") {
       const dev = args[args.indexOf("dev") + 1];
       if (args.includes("ingress")) {
-        // Replacing ingress stomps any foreign ffff: qdisc.
+        // Replacing ingress stomps any foreign ffff: qdisc
+        // and starts empty until the redirect filter lands.
         state.ingress = true;
+        state.ingressFilter = false;
         state.foreignFfff = null;
         return "";
       }
@@ -144,6 +150,7 @@ function fakeKernel({
       if (args.includes("ingress")) {
         // Deleting ingress removes whoever's qdisc it is.
         state.ingress = false;
+        state.ingressFilter = false;
         state.foreignFfff = null;
       } else {
         state.root[dev] = "fq_codel"; state.classes[dev].clear();
@@ -163,7 +170,12 @@ function fakeKernel({
         .map(([id, ceil]) => `class htb ${id} root rate ${ceil} ceil ${ceil}`)
         .join("\n");
     }
-    if (cmd === "tc" && args[0] === "filter") return "";
+    if (cmd === "tc" && args[0] === "filter") {
+      if (args.includes("ffff:") && args.includes("mirred")) {
+        state.ingressFilter = true;
+      }
+      return "";
+    }
     throw new Error(`unexpected argv ${argv.join(" ")}`);
   };
   return { state, runner };
@@ -935,4 +947,153 @@ test("sweep P2 (#1214): plan gate for foreign + own IFB tree",
       config: CONFIG, policy: OFF(),
       current: { ...current, ingressTree: true },
     }), /foreign_ingress_qdisc/);
+  });
+
+test("sweep P2 (#1215): empty ingress created this run rolls back",
+  () => {
+    // Filter-install failure injection: the ingress qdisc
+    // replace lands, the mirred redirect filter replace
+    // throws. inspectCurrent alone then sees a foreign
+    // empty qdisc; rollback must still delete exactly the
+    // qdisc this run created so inbound can be re-planned.
+    const flakyFilter = (kernel) => {
+      const control = { fail: true };
+      const runner = (argv, opts) => {
+        if (control.fail && argv.join(" ").includes("action mirred")) {
+          kernel.state.log.push(argv.join(" "));
+          throw new Error("simulated filter install failure");
+        }
+        return kernel.runner(argv, opts);
+      };
+      return { control, runner };
+    };
+    const ingressDeletes = (kernel) => kernel.state.log.filter(
+      (l) => l === "tc qdisc del dev eth0 ingress").length;
+
+    for (const [name, seed] of [
+      // First inbound enable, no previous policy.
+      ["no previous policy", () => statePath()],
+      // Previous outbound-only policy is restored.
+      ["previous outbound", (kernel, runner) => {
+        const path = statePath();
+        applyRatePolicy({
+          config: CONFIG, policy: policy(), runner,
+          statePath: path, nowMs: 1_000_000,
+        });
+        return path;
+      }],
+      // Previous inbound policy but its ingress qdisc is
+      // gone before this run (half-removed): rollback
+      // restore re-creates the qdisc, its filter fails
+      // again, and that second empty qdisc is removed too.
+      ["previous inbound, ingress missing", (kernel, runner) => {
+        const path = statePath();
+        applyRatePolicy({
+          config: CONFIG, policy: policy({ machineIn: 80 }),
+          runner, statePath: path, nowMs: 1_000_000,
+        });
+        kernel.state.ingress = false;
+        return path;
+      }],
+    ]) {
+      const kernel = fakeKernel();
+      const { control, runner } = flakyFilter(kernel);
+      control.fail = false;
+      const path = seed(kernel, runner);
+      kernel.state.log.length = 0;
+      control.fail = true;
+      assert.throws(() => applyRatePolicy({
+        config: CONFIG, policy: policy({ machineIn: 80 }),
+        runner, statePath: path, nowMs: 2_000_000,
+      }), /apply_failed/, name);
+      // No residual empty ingress, nothing classified
+      // foreign, and the delete targeted only the ingress.
+      assert.equal(kernel.state.ingress, false, name);
+      const after = inspectCurrent(CONFIG, kernel.runner);
+      assert.equal(after.ingressPresent, false, name);
+      assert.equal(after.foreignIngress, false, name);
+      assert.equal(after.ingressTree, false, name);
+      assert.ok(ingressDeletes(kernel) >= 1, name);
+      if (name === "previous outbound") {
+        assert.equal(kernel.state.classes.eth0.get("1:1"),
+          "100mbit", name);
+      }
+      // Transient failure over: inbound re-plans and applies.
+      control.fail = false;
+      const applied = applyRatePolicy({
+        config: CONFIG, policy: policy({ machineIn: 80 }),
+        runner, statePath: path, nowMs: 3_000_000,
+      });
+      assert.equal(applied.ok, true, name);
+      assert.equal(kernel.state.ingress, true, name);
+      assert.equal(new Map(applied.readback.map(
+        (r) => [`${r.protocol}:${r.direction}`,
+          r.readbackMbps])).get("all:in"), 80, name);
+    }
+
+    // Pre-existing foreign ingress survives a failure
+    // rollback: outbound apply fails mid-tree, rollback
+    // strips only our objects, no ingress delete is issued.
+    for (const mode of ["other-device", "no-filter",
+      "unreadable"]) {
+      const kernel = fakeKernel({
+        foreignFfff: mode, failOn: "classid 1:30",
+      });
+      assert.throws(() => applyRatePolicy({
+        config: CONFIG, policy: policy(),
+        runner: kernel.runner, statePath: statePath(),
+      }), /apply_failed/, mode);
+      assert.equal(kernel.state.foreignFfff, mode, mode);
+      assert.equal(ingressDeletes(kernel), 0, mode);
+      assert.equal(kernel.state.root.eth0, "fq_codel", mode);
+    }
+    // Pre-existing non-ffff: foreign ingress likewise.
+    const foreign = fakeKernel({
+      foreignIngress: true, failOn: "classid 1:30",
+    });
+    assert.throws(() => applyRatePolicy({
+      config: CONFIG, policy: policy(),
+      runner: foreign.runner, statePath: statePath(),
+    }), /apply_failed/);
+    assert.equal(foreign.state.foreignIngress, true);
+    assert.equal(ingressDeletes(foreign), 0);
+
+    // Normal inbound apply does not regress, and
+    // inspectCurrent exposes ingress presence additively.
+    const normal = fakeKernel();
+    const before = inspectCurrent(CONFIG, normal.runner);
+    assert.equal(before.ingressPresent, false);
+    const appliedIn = applyRatePolicy({
+      config: CONFIG, policy: policy({ machineIn: 80 }),
+      runner: normal.runner, statePath: statePath(),
+    });
+    assert.equal(appliedIn.ok, true);
+    const during = inspectCurrent(CONFIG, normal.runner);
+    assert.equal(during.ingressPresent, true);
+    assert.equal(during.ingressTree, true);
+    assert.equal(during.foreignIngress, false);
+
+    // Watchdog hold never deletes a foreign ingress: it
+    // strips our outbound tree beside it and verifies.
+    const heldKernel = fakeKernel();
+    const heldPath = statePath();
+    applyRatePolicy({
+      config: CONFIG, policy: policy(),
+      runner: heldKernel.runner, statePath: heldPath,
+      nowMs: 1_000_000,
+    });
+    const seeded = JSON.parse(readFileSync(heldPath, "utf8"));
+    writeFileSync(heldPath, JSON.stringify(
+      { ...seeded, watchdogReleased: true }));
+    heldKernel.state.foreignFfff = "no-filter";
+    heldKernel.state.log.length = 0;
+    const held = applyRatePolicy({
+      config: CONFIG, policy: policy(),
+      runner: heldKernel.runner, statePath: heldPath,
+      nowMs: 2_000_000,
+    });
+    assert.equal(held.watchdogReleased, true);
+    assert.equal(heldKernel.state.foreignFfff, "no-filter");
+    assert.equal(ingressDeletes(heldKernel), 0);
+    assert.equal(heldKernel.state.root.eth0, "fq_codel");
   });
