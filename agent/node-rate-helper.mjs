@@ -276,8 +276,13 @@ export function planApply({ config, policy, current }) {
     fail("foreign_ingress_qdisc");
   }
   if (outActive || inActive) {
+    // Cold start: `flush table` on a table that does not exist
+    // yet fails the whole batch (#1212 review). Only flush
+    // when the table is present; the ruleset's own table
+    // definition creates it otherwise.
     steps.push({ argv: ["nft", "-f", "-"],
-      stdin: `flush table inet flylink_rate\n`
+      stdin: (current.nftTable
+        ? "flush table inet flylink_rate\n" : "")
         + planNftRuleset(config) });
   }
   if (outActive) {
@@ -432,6 +437,14 @@ function collectReadback(config, policy, runner) {
   });
 }
 
+function nullReadback(policy) {
+  return [...policy.rows.values()].map((row) => ({
+    protocol: row.protocol, direction: row.direction,
+    revision: row.revision, enabled: row.enabled,
+    readbackMbps: null,
+  }));
+}
+
 // Apply one policy. On failure, restore the previous known-good
 // policy from state (or remove our rules) and rethrow with a
 // stable error code -- never leave a half-applied tree.
@@ -440,6 +453,66 @@ export function applyRatePolicy({
   statePath = DEFAULT_RATE_STATE, nowMs = Date.now(),
 }) {
   const previous = readState(statePath);
+  // Local watchdog release must propagate (#1212 review): if
+  // the watchdog stripped shaping, an agent that recovers and
+  // pulls the old enabled revision must not silently re-apply
+  // it and clear the marker. Only a human re-save -- a policy
+  // version newer than the released state's version -- clears
+  // the release. A missing/zero state version cannot prove a
+  // re-save, so it fails closed and holds the release.
+  const stateVersion = Number.isInteger(previous?.version)
+    ? previous.version : 0;
+  const watchdogHold = Boolean(previous?.watchdogReleased)
+    && !(stateVersion > 0 && policy.version > stateVersion);
+  if (watchdogHold) {
+    const anyEnabled = [...policy.rows.values()]
+      .some((row) => row.enabled);
+    if (!anyEnabled) {
+      // All-disabled (revocation / locked rows shaped off) may
+      // still run the removal plan, but the release marker
+      // stays until a human re-save. No rollback to the
+      // released policy on failure -- that would undo the
+      // watchdog release.
+      try {
+        for (const step of planApply({
+          config, policy,
+          current: inspectCurrent(config, runner),
+        })) {
+          try {
+            runner(step.argv, { stdin: step.stdin });
+          } catch (error) {
+            if (!step.ignoreError) throw error;
+          }
+        }
+      } catch (error) {
+        fail(error instanceof RateHelperError
+          ? error.code : "apply_failed");
+      }
+      writeState(statePath, {
+        ...previous, watchdogReleased: true,
+        helper: RATE_HELPER_VERSION,
+      });
+    }
+    return {
+      ok: true, helper: RATE_HELPER_VERSION,
+      watchdogReleased: true, readback: nullReadback(policy),
+    };
+  }
+  // Interim fail-closed (#1212 review): per-protocol INBOUND
+  // classification does not work yet -- the nft ingress chain
+  // sets the mark, but tc ingress has already redirected the
+  // packet to the IFB, so an enabled protocol inbound row
+  // would shape nothing while receipting applied. Proper
+  // classification (e.g. tc flower port classes) needs a
+  // config/node design decision in the D batch; until then
+  // reject the whole apply with a stable code so the receipt
+  // is failed, never applied. Whole-machine all:in and
+  // outbound protocol rows are unaffected.
+  for (const protocol of PROTOCOLS) {
+    if (policy.rows.get(`${protocol}:in`)?.enabled) {
+      fail("inbound_protocol_classification_unsupported");
+    }
+  }
   const steps = planApply({
     config, policy, current: inspectCurrent(config, runner),
   });
@@ -500,7 +573,10 @@ export function applyRatePolicy({
     watchdogReleased: false,
     helper: RATE_HELPER_VERSION,
   });
-  return { ok: true, helper: RATE_HELPER_VERSION, readback };
+  return {
+    ok: true, helper: RATE_HELPER_VERSION,
+    watchdogReleased: false, readback,
+  };
 }
 
 // Watchdog (root timer, every 10 min): if shaping is on but the

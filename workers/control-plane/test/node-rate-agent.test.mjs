@@ -9,11 +9,11 @@
 // behaviour is D-batch grayscale evidence, not claimed here.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  applyRatePolicy, parseTcClassCeils, planNftRuleset,
+  applyRatePolicy, parseTcClassCeils, planApply, planNftRuleset,
   resolveRatePaths, runWatchdog, validateRateConfig,
   validateRatePolicy,
 } from "../../../agent/node-rate-helper.mjs";
@@ -377,4 +377,207 @@ test("agent step: heartbeat receipts every round, locked rows", async () => {
   assert.ok(rows.filter((r) => r.result !== "watchdog_released")
     .every((r) => r.result === "failed"));
   assert.equal(helperPolicyFromDesired(desired).rows.length, 8);
+});
+
+function customPolicy(enabled, version = 7) {
+  return validateRatePolicy({
+    version,
+    rows: ["all", "vless", "hysteria2", "tuic"].flatMap((protocol) =>
+      ["in", "out"].map((direction) => {
+        const mbps = enabled[`${protocol}:${direction}`] ?? null;
+        return {
+          protocol, direction, enabled: mbps !== null,
+          desiredMbps: mbps, revision: 3,
+        };
+      })),
+  });
+}
+
+test("sweep P1 (#1212): local watchdog release is not re-applied",
+  () => {
+    const { state, runner } = fakeKernel();
+    const path = statePath();
+    applyRatePolicy({
+      config: CONFIG, policy: policy(), runner, statePath: path,
+      nowMs: 1_000_000,
+    });
+    const released = runWatchdog({
+      config: CONFIG, runner, statePath: path,
+      nowMs: 1_000_000 + 25 * 3600_000,
+    });
+    assert.equal(released.released, true);
+    assert.equal(state.root.eth0, "fq_codel");
+
+    // Agent recovers and pulls the same enabled version (7):
+    // helper holds the release, shapes nothing, marker stays.
+    state.log.length = 0;
+    const held = applyRatePolicy({
+      config: CONFIG, policy: policy(), runner, statePath: path,
+      nowMs: 2_000_000,
+    });
+    assert.equal(held.ok, true);
+    assert.equal(held.watchdogReleased, true);
+    assert.ok(held.readback.every((r) => r.readbackMbps === null));
+    assert.equal(state.root.eth0, "fq_codel");
+    assert.ok(!state.log.some((l) => l.includes("class replace")));
+    assert.equal(
+      JSON.parse(readFileSync(path, "utf8")).watchdogReleased, true);
+
+    // All-disabled at the same version runs the removal plan
+    // but still keeps the marker.
+    const offHeld = applyRatePolicy({
+      config: CONFIG, policy: customPolicy({}, 7), runner,
+      statePath: path, nowMs: 3_000_000,
+    });
+    assert.equal(offHeld.watchdogReleased, true);
+    assert.equal(
+      JSON.parse(readFileSync(path, "utf8")).watchdogReleased, true);
+    assert.equal(JSON.parse(readFileSync(path, "utf8")).version, 7);
+
+    // A human re-save (newer version) applies and clears it.
+    const reapplied = applyRatePolicy({
+      config: CONFIG, policy: customPolicy({ "all:out": 100 }, 8),
+      runner, statePath: path, nowMs: 4_000_000,
+    });
+    assert.equal(reapplied.watchdogReleased, false);
+    assert.equal(state.root.eth0, "htb");
+    assert.equal(new Map(reapplied.readback.map(
+      (r) => [`${r.protocol}:${r.direction}`, r.readbackMbps]))
+      .get("all:out"), 100);
+    assert.equal(
+      JSON.parse(readFileSync(path, "utf8")).watchdogReleased, false);
+  });
+
+test("sweep P1 (#1212): watchdog hold fails closed, removal runs",
+  () => {
+    // Missing/zero state version cannot prove a human re-save.
+    for (const version of [undefined, 0]) {
+      const { state, runner } = fakeKernel();
+      const path = statePath();
+      writeFileSync(path, JSON.stringify({
+        ...(version === undefined ? {} : { version }),
+        watchdogReleased: true,
+      }));
+      const held = applyRatePolicy({
+        config: CONFIG, policy: policy(), runner, statePath: path,
+      });
+      assert.equal(held.watchdogReleased, true, String(version));
+      assert.equal(state.root.eth0, "fq_codel", String(version));
+    }
+    // All-disabled removal actually strips shaping while the
+    // marker (and released version) is retained.
+    const { state, runner } = fakeKernel();
+    const path = statePath();
+    applyRatePolicy({
+      config: CONFIG, policy: policy(), runner, statePath: path,
+      nowMs: 1_000_000,
+    });
+    const seeded = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, JSON.stringify(
+      { ...seeded, watchdogReleased: true }));
+    const removed = applyRatePolicy({
+      config: CONFIG, policy: customPolicy({}, 7), runner,
+      statePath: path, nowMs: 2_000_000,
+    });
+    assert.equal(removed.watchdogReleased, true);
+    assert.equal(state.root.eth0, "fq_codel");
+    assert.equal(state.nftTable, false);
+    const after = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(after.watchdogReleased, true);
+    assert.equal(after.version, 7);
+  });
+
+test("sweep P1 (#1212): agent receipts held rows as released", () => {
+  const desired = {
+    version: 7,
+    rows: [
+      { protocol: "all", direction: "out", enabled: true,
+        desiredMbps: 100, revision: 3, locked: false },
+      { protocol: "hysteria2", direction: "out", enabled: true,
+        desiredMbps: 50, revision: 3, locked: true },
+      { protocol: "vless", direction: "out", enabled: false,
+        desiredMbps: null, revision: 3, locked: false },
+    ],
+  };
+  const held = receiptRowsFromDesired(desired, {
+    ok: true, watchdogReleased: true,
+    readback: desired.rows.map((r) => ({
+      protocol: r.protocol, direction: r.direction,
+      readbackMbps: null,
+    })),
+  });
+  const byKey = new Map(held.map(
+    (r) => [`${r.protocol}:${r.direction}`, r]));
+  // Enabled + unlocked held row receipts the release; the
+  // locked row is unchanged; the disabled row stays applied.
+  assert.equal(byKey.get("all:out").result, "watchdog_released");
+  assert.equal(byKey.get("all:out").readbackMbps, null);
+  assert.equal(byKey.get("hysteria2:out").result,
+    "watchdog_released");
+  assert.equal(byKey.get("vless:out").result, "applied");
+  assert.equal(byKey.get("vless:out").readbackMbps, null);
+  // No hold: enabled row receipts applied with its readback.
+  const normal = receiptRowsFromDesired(desired, {
+    ok: true, watchdogReleased: false,
+    readback: [{ protocol: "all", direction: "out",
+      readbackMbps: 100 }],
+  });
+  assert.equal(normal.find((r) => r.protocol === "all").result,
+    "applied");
+  assert.equal(normal.find((r) => r.protocol === "all").readbackMbps,
+    100);
+});
+
+test("sweep P1 (#1212): nft flush only when table exists", () => {
+  for (const nftTable of [false, true]) {
+    const steps = planApply({
+      config: CONFIG, policy: policy(),
+      current: {
+        outTree: false, inTree: false, foreignRootOut: false,
+        foreignRootIn: false, foreignIngress: false, nftTable,
+      },
+    });
+    const nft = steps.find((s) => s.argv[0] === "nft");
+    assert.ok(nft, String(nftTable));
+    assert.match(nft.stdin, /table inet flylink_rate \{/);
+    assert.equal(
+      nft.stdin.includes("flush table inet flylink_rate"),
+      nftTable, String(nftTable));
+  }
+});
+
+test("sweep P1 (#1212): inbound protocol caps fail closed", () => {
+  for (const protocol of ["vless", "hysteria2", "tuic"]) {
+    const { state, runner } = fakeKernel();
+    assert.throws(() => applyRatePolicy({
+      config: CONFIG,
+      policy: customPolicy({ [`${protocol}:in`]: 50 }),
+      runner, statePath: statePath(),
+    }), /inbound_protocol_classification_unsupported/, protocol);
+    // Nothing was shaped: no tree, no classes.
+    assert.equal(state.root.eth0, "fq_codel", protocol);
+    assert.equal(state.classes.eth0.size, 0, protocol);
+    assert.ok(!state.log.some((l) => l.includes("class replace")),
+      protocol);
+  }
+  // Whole-machine inbound alone still applies.
+  const machine = fakeKernel();
+  const appliedIn = applyRatePolicy({
+    config: CONFIG, policy: policy({ machineIn: 80 }),
+    runner: machine.runner, statePath: statePath(),
+  });
+  assert.equal(appliedIn.ok, true);
+  assert.equal(new Map(appliedIn.readback.map(
+    (r) => [`${r.protocol}:${r.direction}`, r.readbackMbps]))
+    .get("all:in"), 80);
+  // Outbound protocol caps still apply.
+  const outbound = fakeKernel();
+  const appliedOut = applyRatePolicy({
+    config: CONFIG, policy: policy(), runner: outbound.runner,
+    statePath: statePath(),
+  });
+  assert.equal(appliedOut.ok, true);
+  assert.equal(new Map(appliedOut.readback.map(
+    (r) => [`${r.protocol}:${r.direction}`, r.readbackMbps]))
+    .get("hysteria2:out"), 50);
 });

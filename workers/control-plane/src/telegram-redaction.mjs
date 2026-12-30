@@ -327,10 +327,15 @@ export function redactTelegramText(value) {
     + "|密码|口令|密钥|凭据|兑换码|卡密)";
   const jsonPlaceholder = (label) => (/^(?:code|otp)$/i.test(label)
     ? PLACEHOLDER_CODE : PLACEHOLDER_CREDENTIAL);
+  // The escape and plain branches must be mutually exclusive:
+  // if the plain branch could also consume a backslash, an
+  // unclosed quote followed by many backslashes backtracks
+  // exponentially (#1211 review). Plain chars therefore exclude
+  // backslash as well as the closing quote sequence.
   out = out.replace(
     new RegExp(
       `(\\\\?["'])(${JSON_CREDENTIAL_LABEL})\\1(\\s*:\\s*)`
-      + `(\\\\?["'])(?:\\\\.|(?!\\4)[\\s\\S])*?\\4`,
+      + `(\\\\?["'])(?:\\\\.|(?!\\4|\\\\)[\\s\\S])*?\\4`,
       "gi"),
     (match, quote, label, colon, valueQuote) =>
       `${quote}${label}${quote}${colon}`
