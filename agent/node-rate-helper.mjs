@@ -269,11 +269,16 @@ export function planApply({ config, policy, current }) {
   const steps = [];
   const outActive = directionActive(policy.rows, "out");
   const inActive = directionActive(policy.rows, "in");
-  // A foreign ingress qdisc on the iface blocks only plans that
-  // would touch ingress (inbound shaping on, or removing ours);
-  // outbound-only plans leave it alone.
+  // A foreign ingress qdisc on the iface blocks only plans
+  // that would replace it (inbound shaping on). Removal plans
+  // may still strip our own IFB tree beside it (below) without
+  // touching the foreign qdisc, and outbound-only plans leave
+  // it alone. ingressTree + foreignIngress together is a
+  // contradictory current (inspectCurrent never produces it:
+  // a verified own redirect is not foreign), so it fails
+  // closed rather than deleting a possibly-foreign qdisc.
   if (current.foreignIngress
-      && (inActive || current.inTree || current.ingressTree)) {
+      && (inActive || current.ingressTree)) {
     fail("foreign_ingress_qdisc");
   }
   if (outActive || inActive) {
@@ -313,14 +318,17 @@ export function planApply({ config, policy, current }) {
     })) steps.push({ argv });
   } else if (current.inTree || current.ingressTree) {
     // ingressTree without inTree is a half-removed inbound
-    // setup (IFB root gone, redirect qdisc left): still ours
-    // to remove (#1213 review).
-    steps.push(
-      { argv: ["tc", "qdisc", "del", "dev", config.iface,
-        "ingress"], ignoreError: true },
-      { argv: ["tc", "qdisc", "del", "dev", config.ifb, "root"],
-        ignoreError: true },
-    );
+    // setup (IFB root gone, verified redirect qdisc left):
+    // still ours to remove (#1213 review). inTree without
+    // ingressTree means the ingress qdisc is absent or
+    // foreign: remove only our IFB tree, never generate an
+    // ingress delete that could stomp a foreign qdisc.
+    if (current.ingressTree) {
+      steps.push({ argv: ["tc", "qdisc", "del", "dev", config.iface,
+        "ingress"], ignoreError: true });
+    }
+    steps.push({ argv: ["tc", "qdisc", "del", "dev", config.ifb,
+      "root"], ignoreError: true });
   }
   if (!outActive && !inActive && current.nftTable) {
     steps.push({ argv: ["nft", "delete", "table", "inet",
@@ -388,11 +396,35 @@ export function inspectCurrent(config, runner = defaultRunner) {
   const outRoot = rootLine(ifaceQdisc);
   const inRoot = rootLine(qdisc(config.ifb));
   const ours = (line) => line.includes("htb") && line.includes("1:");
-  // Our ingress redirect qdisc carries handle ffff:; any other
-  // ingress qdisc on the iface is foreign and must not be
-  // replaced or deleted by inbound plans.
+  // Handle ffff: alone does not prove the ingress qdisc is
+  // ours: any tool's ingress qdisc carries it (#1214 review).
+  // Ownership is verified by the redirect itself -- a filter
+  // under parent ffff: whose mirred action redirects to the
+  // configured IFB. A ffff: qdisc whose filter redirects
+  // elsewhere, is absent, or cannot be read is foreign: it
+  // must not be replaced or deleted, and removal/hold plans
+  // must not treat it as our residual. The device token is
+  // matched exactly (word-boundaried, case-sensitive) on the
+  // same action line as mirred+redirect, so a filter merely
+  // mentioning the IFB, or redirecting to a similarly-named
+  // device, does not count.
   const ingressLine = ifaceQdisc.split("\n")
     .find((line) => line.includes("ingress")) ?? "";
+  let ingressTree = false;
+  if (/\bingress\s+ffff:/.test(ingressLine)) {
+    try {
+      const ifbPattern = new RegExp(
+        `\\b(?:dev|device)\\s+`
+        + config.ifb.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        + `(?![A-Za-z0-9_.-])`);
+      ingressTree = String(runner(
+        ["tc", "filter", "show", "dev", config.iface,
+          "parent", "ffff:"]) ?? "")
+        .split("\n")
+        .some((line) => /mirred/i.test(line)
+          && /redirect/i.test(line) && ifbPattern.test(line));
+    } catch { /* unreadable filter: not provably ours */ }
+  }
   let nftTable = false;
   try {
     runner(["nft", "list", "table", "inet", "flylink_rate"]);
@@ -407,13 +439,14 @@ export function inspectCurrent(config, runner = defaultRunner) {
       && !/fq_codel|noqueue|pfifo_fast/.test(outRoot),
     foreignRootIn: Boolean(inRoot) && !ours(inRoot)
       && !/fq_codel|noqueue|pfifo_fast/.test(inRoot),
-    foreignIngress: Boolean(ingressLine)
-      && !ingressLine.includes("ffff:"),
-    // Our own ingress redirect still present (handle ffff:),
+    // Any ingress qdisc that is not a verified own redirect
+    // (non-ffff: handle, or ffff: without a redirect to the
+    // configured IFB) is foreign.
+    foreignIngress: Boolean(ingressLine) && !ingressTree,
+    // Our own verified ingress redirect still present,
     // tracked separately so a half-removed inbound setup is
     // visible to removal plans and release verification.
-    ingressTree: Boolean(ingressLine)
-      && ingressLine.includes("ffff:"),
+    ingressTree,
     nftTable,
   };
 }

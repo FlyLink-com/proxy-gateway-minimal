@@ -13,9 +13,9 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  applyRatePolicy, parseTcClassCeils, planApply, planNftRuleset,
-  resolveRatePaths, runWatchdog, validateRateConfig,
-  validateRatePolicy,
+  applyRatePolicy, inspectCurrent, parseTcClassCeils, planApply,
+  planNftRuleset, resolveRatePaths, runWatchdog,
+  validateRateConfig, validateRatePolicy,
 } from "../../../agent/node-rate-helper.mjs";
 import {
   helperPolicyFromDesired, receiptRowsFromDesired, runRateStep,
@@ -59,11 +59,15 @@ const OFF = () => validateRatePolicy({
 // one pre-existing foreign rule that must survive untouched.
 function fakeKernel({
   foreignRoot = false, foreignIngress = false, failOn = null,
+  // A foreign tool's ffff: ingress qdisc (#1214 review):
+  // "other-device" | "no-filter" | "unreadable".
+  foreignFfff = null,
 } = {}) {
   const state = {
     root: { eth0: foreignRoot ? "cake" : "fq_codel", ifb0: null },
     ingress: false,
     foreignIngress,
+    foreignFfff,
     classes: { eth0: new Map(), ifb0: new Map() },
     nftTable: false,
     foreignFilter: "filter parent 1: protocol ip pref 99 u32",
@@ -101,18 +105,49 @@ function fakeKernel({
       if (dev === "eth0" && state.foreignIngress) {
         out += "qdisc ingress 1234: parent 1234:fff1\n";
       }
+      if (dev === "eth0" && state.foreignFfff) {
+        out += "qdisc ingress ffff: parent ffff:fff1\n";
+      }
       return out;
+    }
+    if (cmd === "tc" && args[0] === "filter" && args[1] === "show") {
+      if (state.ingress) {
+        return "filter parent ffff: protocol all pref 1 u32"
+          + " chain 0\n"
+          + "        action order 1: mirred (Egress Redirect"
+          + " to device ifb0) stolen\n";
+      }
+      if (state.foreignFfff === "other-device") {
+        return "filter parent ffff: protocol all pref 1 u32"
+          + " chain 0\n"
+          + "        action order 1: mirred (Egress Redirect"
+          + " to device ifb9) stolen\n";
+      }
+      if (state.foreignFfff === "unreadable") {
+        throw new Error("simulated filter show failure");
+      }
+      return "";
     }
     if (cmd === "tc" && args[0] === "qdisc" && args[1] === "replace") {
       const dev = args[args.indexOf("dev") + 1];
-      if (args.includes("ingress")) { state.ingress = true; return ""; }
+      if (args.includes("ingress")) {
+        // Replacing ingress stomps any foreign ffff: qdisc.
+        state.ingress = true;
+        state.foreignFfff = null;
+        return "";
+      }
       if (args.includes("root")) state.root[dev] = "htb";
       return "";
     }
     if (cmd === "tc" && args[0] === "qdisc" && args[1] === "del") {
       const dev = args[args.indexOf("dev") + 1];
-      if (args.includes("ingress")) state.ingress = false;
-      else { state.root[dev] = "fq_codel"; state.classes[dev].clear(); }
+      if (args.includes("ingress")) {
+        // Deleting ingress removes whoever's qdisc it is.
+        state.ingress = false;
+        state.foreignFfff = null;
+      } else {
+        state.root[dev] = "fq_codel"; state.classes[dev].clear();
+      }
       return "";
     }
     if (cmd === "tc" && args[0] === "class" && args[1] === "replace") {
@@ -691,3 +726,213 @@ test("sweep P2 (#1213): watchdog hold removes and verifies"
     (r) => r.readbackMbps === null));
   assertHeldState(cleanPath);
 });
+
+test("sweep P2 (#1214): ffff: ownership needs redirect to IFB",
+  () => {
+    // inspectCurrent classification over filter-show output
+    // shapes: only a mirred redirect to the configured IFB on
+    // the same action line proves ownership.
+    const stub = (filterText) => (argv) => {
+      const joined = argv.join(" ");
+      if (joined === "tc qdisc show dev eth0") {
+        return "qdisc fq_codel 8001: root refcnt 2\n"
+          + "qdisc ingress ffff: parent ffff:fff1\n";
+      }
+      if (joined === "tc qdisc show dev ifb0") return "";
+      if (joined === "tc filter show dev eth0 parent ffff:") {
+        if (filterText === null) throw new Error("unreadable");
+        return filterText;
+      }
+      throw new Error(`unexpected argv ${joined}`);
+    };
+    for (const [name, filterText, ours] of [
+      ["tc action format",
+        "action order 1: mirred (Egress Redirect to device"
+        + " ifb0) stolen", true],
+      ["dev format",
+        "action mirred egress redirect dev ifb0", true],
+      ["other device",
+        "action order 1: mirred (Egress Redirect to device"
+        + " ifb9) stolen", false],
+      ["similar device name",
+        "action mirred egress redirect dev ifb01", false],
+      ["IFB mentioned, no redirect",
+        "filter parent ffff: protocol all pref 1 u32 dev ifb0",
+        false],
+      ["redirect on another line than the IFB mention",
+        "action mirred egress redirect dev ifb9\n"
+        + "filter parent ffff: dev ifb0", false],
+      ["no filter", "", false],
+      ["unreadable filter", null, false],
+    ]) {
+      const current = inspectCurrent(CONFIG, stub(filterText));
+      assert.equal(current.ingressTree, ours, name);
+      assert.equal(current.foreignIngress, !ours, name);
+    }
+    // No ingress line: both false, filter never consulted.
+    const noIngress = inspectCurrent(CONFIG, (argv) => {
+      if (argv[1] === "filter") throw new Error("must not read");
+      if (argv.join(" ") === "tc qdisc show dev eth0") {
+        return "qdisc fq_codel 8001: root refcnt 2\n";
+      }
+      return "";
+    });
+    assert.equal(noIngress.ingressTree, false);
+    assert.equal(noIngress.foreignIngress, false);
+  });
+
+test("sweep P2 (#1214): foreign ffff: never deleted or replaced",
+  () => {
+    for (const mode of ["other-device", "no-filter",
+      "unreadable"]) {
+      // Outbound-only plan applies and generates no ingress /
+      // IFB delete steps; the foreign qdisc survives.
+      const outbound = fakeKernel({ foreignFfff: mode });
+      const classified = inspectCurrent(CONFIG, outbound.runner);
+      assert.equal(classified.ingressTree, false, mode);
+      assert.equal(classified.foreignIngress, true, mode);
+      outbound.state.log.length = 0;
+      const applied = applyRatePolicy({
+        config: CONFIG, policy: policy(),
+        runner: outbound.runner, statePath: statePath(),
+      });
+      assert.equal(applied.ok, true, mode);
+      assert.equal(outbound.state.root.eth0, "htb", mode);
+      assert.equal(outbound.state.foreignFfff, mode, mode);
+      assert.ok(!outbound.state.log.some(
+        (l) => l.includes("qdisc del dev eth0 ingress")
+          || l.includes("qdisc del dev ifb0 root")
+          || l.includes("qdisc replace dev eth0 handle ffff:")),
+        mode);
+      // All-off likewise leaves it alone.
+      const off = fakeKernel({ foreignFfff: mode });
+      applyRatePolicy({
+        config: CONFIG, policy: OFF(), runner: off.runner,
+        statePath: statePath(),
+      });
+      assert.equal(off.state.foreignFfff, mode, mode);
+      assert.ok(!off.state.log.some(
+        (l) => l.includes("qdisc del")), mode);
+      // Inbound plan refuses instead of replacing it.
+      const inbound = fakeKernel({ foreignFfff: mode });
+      assert.throws(() => applyRatePolicy({
+        config: CONFIG, policy: policy({ machineIn: 80 }),
+        runner: inbound.runner, statePath: statePath(),
+      }), /foreign_ingress_qdisc/, mode);
+      assert.equal(inbound.state.foreignFfff, mode, mode);
+      assert.equal(inbound.state.ingress, false, mode);
+      assert.ok(!inbound.state.log.some(
+        (l) => l.includes("qdisc replace dev eth0 handle ffff:")
+          || l.includes("qdisc del")), mode);
+    }
+  });
+
+test("sweep P2 (#1214): own ingress-only residual removable",
+  () => {
+    const kernel = fakeKernel();
+    const path = statePath();
+    applyRatePolicy({
+      config: CONFIG, policy: policy({ machineIn: 80 }),
+      runner: kernel.runner, statePath: path, nowMs: 1_000_000,
+    });
+    // Half-removed: IFB root gone, verified redirect remains.
+    kernel.state.root.ifb0 = null;
+    const classified = inspectCurrent(CONFIG, kernel.runner);
+    assert.equal(classified.ingressTree, true);
+    assert.equal(classified.foreignIngress, false);
+    assert.equal(classified.inTree, false);
+    kernel.state.log.length = 0;
+    applyRatePolicy({
+      config: CONFIG, policy: OFF(), runner: kernel.runner,
+      statePath: path, nowMs: 2_000_000,
+    });
+    assert.equal(kernel.state.ingress, false);
+    assert.ok(kernel.state.log.some(
+      (l) => l === "tc qdisc del dev eth0 ingress"));
+  });
+
+test("sweep P2 (#1214): hold not stuck on foreign ingress",
+  () => {
+    const seedHeld = (kernel, appliedPolicy) => {
+      const path = statePath();
+      applyRatePolicy({
+        config: CONFIG, policy: appliedPolicy,
+        runner: kernel.runner, statePath: path,
+        nowMs: 1_000_000,
+      });
+      const seeded = JSON.parse(readFileSync(path, "utf8"));
+      writeFileSync(path, JSON.stringify(
+        { ...seeded, watchdogReleased: true }));
+      kernel.state.log.length = 0;
+      return path;
+    };
+    // Foreign ffff: beside our outbound tree: the hold strips
+    // our tree/table, leaves the foreign qdisc, and verifies
+    // released instead of failing forever on it.
+    const outbound = fakeKernel();
+    const outboundPath = seedHeld(outbound, policy());
+    outbound.state.foreignFfff = "other-device";
+    const heldOut = applyRatePolicy({
+      config: CONFIG, policy: policy(), runner: outbound.runner,
+      statePath: outboundPath, nowMs: 2_000_000,
+    });
+    assert.equal(heldOut.ok, true);
+    assert.equal(heldOut.watchdogReleased, true);
+    assert.equal(outbound.state.root.eth0, "fq_codel");
+    assert.equal(outbound.state.nftTable, false);
+    assert.equal(outbound.state.foreignFfff, "other-device");
+    assert.ok(!outbound.state.log.some(
+      (l) => l.includes("qdisc del dev eth0 ingress")));
+
+    // Our IFB tree beside a foreign ingress: the removal plan
+    // still strips the IFB tree (no ingress delete), so the
+    // hold verifies instead of being gated by the foreign
+    // qdisc.
+    const inbound = fakeKernel();
+    const inboundPath = seedHeld(
+      inbound, policy({ machineIn: 80 }));
+    inbound.state.ingress = false;
+    inbound.state.foreignFfff = "other-device";
+    const heldIn = applyRatePolicy({
+      config: CONFIG, policy: policy({ machineIn: 80 }),
+      runner: inbound.runner, statePath: inboundPath,
+      nowMs: 2_000_000,
+    });
+    assert.equal(heldIn.ok, true);
+    assert.equal(heldIn.watchdogReleased, true);
+    assert.ok(heldIn.readback.every(
+      (r) => r.readbackMbps === null));
+    assert.equal(inbound.state.root.ifb0, "fq_codel");
+    assert.equal(inbound.state.nftTable, false);
+    assert.equal(inbound.state.foreignFfff, "other-device");
+    assert.ok(inbound.state.log.some(
+      (l) => l === "tc qdisc del dev ifb0 root"));
+    assert.ok(!inbound.state.log.some(
+      (l) => l.includes("qdisc del dev eth0 ingress")));
+  });
+
+test("sweep P2 (#1214): plan gate for foreign + own IFB tree",
+  () => {
+    const current = {
+      outTree: false, inTree: true, ingressTree: false,
+      foreignRootOut: false, foreignRootIn: false,
+      foreignIngress: true, nftTable: true,
+    };
+    // Removal: IFB delete only, no ingress delete.
+    const removal = planApply(
+      { config: CONFIG, policy: OFF(), current });
+    assert.ok(removal.some((s) => s.argv.join(" ")
+      === "tc qdisc del dev ifb0 root"));
+    assert.ok(!removal.some((s) => s.argv.join(" ")
+      .includes("qdisc del dev eth0 ingress")));
+    // Inbound on: refuses to replace the foreign qdisc.
+    assert.throws(() => planApply({
+      config: CONFIG, policy: policy({ machineIn: 80 }), current,
+    }), /foreign_ingress_qdisc/);
+    // Contradictory current (verified own + foreign) fails
+    // closed rather than deleting a possibly-foreign qdisc.
+    assert.throws(() => planApply({
+      config: CONFIG, policy: OFF(),
+      current: { ...current, ingressTree: true },
+    }), /foreign_ingress_qdisc/);
+  });
