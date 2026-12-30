@@ -257,7 +257,12 @@ test("user monitor growth, accounts, coins, traffic, ledger summary", async (t) 
   assert.equal(growth.status, 200);
   assert.equal(growth.body.registeredCount, 1);
   assert.equal(growth.body.otherCreatedCount, 1);
-  assert.equal(growth.body.points.length, 2);
+  // Asia/Shanghai days intersecting the UTC range: 12-08/09/10.
+  assert.equal(growth.body.timezone, "Asia/Shanghai");
+  assert.deepEqual(growth.body.points.map((point) => point.day),
+    ["2026-12-08", "2026-12-09", "2026-12-10"]);
+  assert.equal(growth.body.points[1].registeredCount, 1);
+  assert.equal(growth.body.points[0].otherCreatedCount, 1);
   const accounts = await call("/api/admin/platform/user-monitor/accounts?limit=1");
   assert.equal(accounts.body.items.length, 1);
   assert.equal(accounts.body.items[0].id, "acct-1");
@@ -336,7 +341,7 @@ test("user monitor accounts q search, source filter, masked email", async (t) =>
   assert.deepEqual(ids(byEmail.body), ["acct-cognito"]);
   assert.equal(byEmail.body.items[0].email, "co***@example.com");
   assert.equal(byEmail.body.items[0].source, "self_service");
-  assert.equal(byEmail.body.items[0].registrationSource, "other");
+  assert.equal(byEmail.body.items[0].registrationSource, "self_service_cognito");
   assert.doesNotMatch(JSON.stringify(byEmail.body), /cognito\.user/i);
 
   // q matches a partial account id.
@@ -575,7 +580,8 @@ test("user monitor registrations share/organic detail", async (t) => {
     account("acct-share-2", "2026-12-08T01:00:00.000Z", portal({})),
     account("acct-organic-1", "2026-12-09T02:00:00.000Z",
       portal({ loginRef: "organic@example.com" })),
-    // Cognito-source registrations are growth "other", not this split.
+    // Cognito-source registrations are part of the registered
+    // population (phase-1 unified source set).
     account("acct-cognito-1", "2026-12-09T03:00:00.000Z",
       { registrationSource: "self_service_cognito", loginRef: "cog@example.com" }),
     binding("acct-share-1", "acct-ref"),
@@ -591,10 +597,10 @@ test("user monitor registrations share/organic detail", async (t) => {
   assert.equal(share.body.schemaVersion, "admin-user-monitor/v1");
   assert.equal(share.body.kind, "share");
   assert.equal(share.body.attribution, "ready");
-  assert.equal(share.body.total, 2);
+  assert.equal(share.body.total, 3);
   assert.equal(share.body.truncated, false);
   assert.deepEqual(share.body.links, [
-    { label: "ad***@example.com", count: 1 },
+    { label: "ad***@example.com", count: 2 },
     { label: "未记录邮箱", count: 1 },
   ]);
   assert.equal(
@@ -602,6 +608,11 @@ test("user monitor registrations share/organic detail", async (t) => {
     share.body.total,
   );
   assert.deepEqual(share.body.accounts, [
+    {
+      email: "co***@example.com",
+      createdAt: "2026-12-09T03:00:00.000Z",
+      linkLabel: "ad***@example.com",
+    },
     {
       email: "sh***@example.com",
       createdAt: "2026-12-09T01:00:00.000Z",
@@ -626,13 +637,14 @@ test("user monitor registrations share/organic detail", async (t) => {
   assert.deepEqual(organic.body.accounts.map((a) => a.email),
     ["us***@example.com", "or***@example.com"]);
 
-  // Day drill-down clips the effective window to that UTC day.
+  // Day drill-down clips to that Asia/Shanghai day (start instant
+  // 16:00Z of the previous UTC day).
   const day = await call(
-    `${base}?${range}&kind=share&day=2026-12-09T00:00:00.000Z`);
+    `${base}?${range}&kind=share&day=2026-12-08T16:00:00.000Z`);
   assert.equal(day.status, 200);
-  assert.equal(day.body.from, "2026-12-09T00:00:00.000Z");
-  assert.equal(day.body.to, "2026-12-10T00:00:00.000Z");
-  assert.equal(day.body.total, 1);
+  assert.equal(day.body.from, "2026-12-08T16:00:00.000Z");
+  assert.equal(day.body.to, "2026-12-09T16:00:00.000Z");
+  assert.equal(day.body.total, 2);
 
   for (const bad of [
     `${base}?${range}`,
@@ -697,4 +709,194 @@ test("user monitor registrations share/organic detail", async (t) => {
   assert.equal(unavailable.body.truncated, false);
   assert.deepEqual(unavailable.body.links, []);
   assert.deepEqual(unavailable.body.accounts, []);
+});
+
+test("user management phase1 views, stats, detail, commerce pagination", async (t) => {
+  const { mf, db, call } = await setup();
+  t.after(() => mf.dispose());
+  const account = (id, createdAt, metadata, status = "active") => db.prepare(
+    "INSERT INTO platform_accounts VALUES (?, ?, ?, ?, ?, ?)",
+  ).bind(id, id, status, createdAt, createdAt, JSON.stringify(metadata));
+  const entitlement = (id, accountId, validFrom, validUntil) => db.prepare(
+    "INSERT INTO platform_entitlements VALUES (?, ?, 'monthly_basic', 'active', ?, ?, 3, 1073741824, ?, ?)",
+  ).bind(id, accountId, validFrom, validUntil, validFrom, validFrom);
+  await db.batch([
+    // Two other-source accounts sharing one stored masked email and
+    // no source marker: the pending-verification cohort (Yi 2026-12-29).
+    account("acct-pending-1", "2026-12-09T14:00:00.000Z",
+      { displayEmailMasked: "sa***@example.com" }),
+    account("acct-pending-2", "2026-12-09T15:00:00.000Z",
+      { displayEmailMasked: "sa***@example.com" }),
+    // Registered, usable entitlement ending within 7 days, no successor.
+    account("acct-expiring", "2026-12-10T00:30:00.000Z",
+      { registrationSource: "self_service_cognito", loginRef: "exp@example.com" }),
+    entitlement("ent-expiring", "acct-expiring",
+      "2026-12-01T00:00:00.000Z", "2026-12-15T00:00:00.000Z"),
+    // Registered, expiring entitlement but a confirmed successor.
+    account("acct-successor", "2026-12-05T00:00:00.000Z",
+      { registrationSource: "self_service_portal", loginRef: "suc@example.com" }),
+    entitlement("ent-suc-1", "acct-successor",
+      "2026-12-01T00:00:00.000Z", "2026-12-15T00:00:00.000Z"),
+    entitlement("ent-suc-2", "acct-successor",
+      "2026-12-15T00:00:00.000Z", "2027-01-15T00:00:00.000Z"),
+    // Shanghai boundary: 2026-12-09T16:30Z is 2026-12-10 in Shanghai.
+    account("acct-boundary", "2026-12-09T16:30:00.000Z",
+      { registrationSource: "self_service_cognito", loginRef: "bnd@example.com" }),
+  ]);
+  const base = "/api/admin/platform/user-monitor/accounts";
+  const ids = (body) => body.items.map((item) => item.id);
+
+  const statsBefore = await call("/api/admin/platform/user-monitor/stats");
+  assert.equal(statsBefore.status, 200, JSON.stringify(statsBefore.body));
+  assert.equal(statsBefore.body.timezone, "Asia/Shanghai");
+  assert.equal(statsBefore.body.registeredCount, 4);
+  assert.equal(statsBefore.body.pendingVerificationCount, 2);
+  assert.equal(statsBefore.body.todayNewRegisteredCount, 2);
+  assert.equal(statsBefore.body.usableSubscriptionRegisteredCount, 3);
+  assert.equal(statsBefore.body.expiringWithin7DaysRegisteredCount, 1);
+
+  // Ten newer issued accounts must not change the registered count
+  // nor make the registered first page false-empty.
+  const issued = [];
+  for (let i = 1; i <= 10; i++) {
+    issued.push(account(`acct-issued-${String(i).padStart(2, "0")}`,
+      `2026-12-10T${String(i).padStart(2, "0")}:00:00.000Z`,
+      { source: "admin_generated_link" }));
+  }
+  await db.batch(issued);
+  const statsAfter = await call("/api/admin/platform/user-monitor/stats");
+  assert.equal(statsAfter.body.registeredCount, 4);
+  assert.equal(statsAfter.body.issuedCount, 10);
+  assert.equal(statsAfter.body.otherCount, 3);
+  assert.equal(statsAfter.body.totalCount, 17);
+
+  const registered = await call(`${base}?view=registered&limit=2`);
+  assert.equal(registered.status, 200, JSON.stringify(registered.body));
+  assert.equal(registered.body.totalCount, 4);
+  assert.equal(registered.body.items.length, 2);
+  assert.ok(registered.body.items.every((item) => item.view === "registered"));
+  assert.ok(registered.body.items.every(
+    (item) => item.pendingSourceVerification === false));
+  assert.ok(registered.body.items[0].summary);
+
+  const issuedView = await call(`${base}?view=issued&limit=100`);
+  assert.equal(issuedView.body.totalCount, 10);
+  assert.ok(ids(issuedView.body).every((id) => id.startsWith("acct-issued-")));
+
+  const other = await call(`${base}?view=other&limit=100`);
+  assert.deepEqual(ids(other.body).sort(),
+    ["acct-2", "acct-pending-1", "acct-pending-2"]);
+  for (const item of other.body.items) {
+    assert.equal(item.pendingSourceVerification, item.id !== "acct-2", item.id);
+  }
+
+  // Masked-email search finds only-masked records inside their view,
+  // and the same masked label opens two distinct accounts.
+  const masked = await call(
+    `${base}?view=other&q=${encodeURIComponent("sa***@example.com")}`);
+  assert.deepEqual(ids(masked.body).sort(), ["acct-pending-1", "acct-pending-2"]);
+  const maskedRegistered = await call(
+    `${base}?view=registered&q=${encodeURIComponent("sa***@example.com")}`);
+  assert.equal(maskedRegistered.body.totalCount, 0);
+  // Exact ID crosses views.
+  const exact = await call(`${base}?view=registered&accountId=acct-pending-1`);
+  assert.deepEqual(ids(exact.body), ["acct-pending-1"]);
+  assert.equal(exact.body.items[0].pendingSourceVerification, true);
+
+  // Subscription filter applies before pagination, same conditions
+  // as the stats counts above.
+  const usable = await call(`${base}?view=registered&subscription=usable&limit=100`);
+  assert.deepEqual(ids(usable.body).sort(),
+    ["acct-1", "acct-expiring", "acct-successor"]);
+  const expiring = await call(
+    `${base}?view=registered&subscription=expiring_7d&limit=100`);
+  assert.deepEqual(ids(expiring.body), ["acct-expiring"]);
+  const noUsable = await call(
+    `${base}?view=registered&subscription=no_usable&limit=100`);
+  assert.deepEqual(ids(noUsable.body), ["acct-boundary"]);
+  for (const bad of [`${base}?view=paid`, `${base}?subscription=online`]) {
+    assert.equal((await call(bad)).status, 400, bad);
+  }
+
+  // Growth: the Shanghai 2026-12-10 day contains boundary+expiring.
+  const growth = await call("/api/admin/platform/user-monitor/growth"
+    + "?from=2026-12-09T16:00:00.000Z&to=2026-12-10T16:00:00.000Z");
+  assert.equal(growth.body.points.length, 1);
+  assert.equal(growth.body.points[0].day, "2026-12-10");
+  assert.equal(growth.body.registeredCount, 2);
+
+  // Detail drawer: split usability, three paid events, honest
+  // unknown link/quota/online and unlinked Telegram.
+  const detail = await call(`${base}/acct-1/detail`);
+  assert.equal(detail.status, 200, JSON.stringify(detail.body));
+  assert.equal(detail.body.account.view, "registered");
+  assert.equal(detail.body.usability.accountUsable, true);
+  assert.equal(detail.body.usability.entitlementUsable, true);
+  assert.equal(detail.body.usability.linkUsable, null);
+  assert.equal(detail.body.usability.quotaState, "unknown");
+  assert.equal(detail.body.usability.overall, "unknown_link_quota");
+  assert.equal(detail.body.wallet.spendableUnits, 650);
+  assert.equal(detail.body.usage.state, "measured");
+  assert.equal(detail.body.usage.totalUsedBytes, 300);
+  assert.equal(detail.body.usage.onlineState, "unknown");
+  assert.equal(detail.body.paidEvents.rechargeReceived.count, 1);
+  assert.equal(detail.body.paidEvents.planPurchasedWithCoins.count, 1);
+  assert.equal(detail.body.paidEvents.entitlementGranted.count, 1);
+  assert.equal(detail.body.support.telegram.availability, "not_linked");
+  assert.equal(detail.body.subscriptions[0].usable, true);
+  const detailPending = await call(`${base}/acct-pending-2/detail`);
+  assert.equal(detailPending.body.account.id, "acct-pending-2");
+  assert.equal(detailPending.body.account.email, "sa***@example.com");
+  assert.equal(detailPending.body.account.pendingSourceVerification, true);
+  const detailSuspended = await call(`${base}/acct-2/detail`);
+  assert.equal(detailSuspended.body.usability.accountUsable, false);
+  assert.equal(detailSuspended.body.usability.overall, "not_usable");
+  assert.equal(detailSuspended.body.usage.state, "not_collected");
+  assert.equal((await call(`${base}/acct-nope/detail`)).status, 404);
+
+  // Commerce reads paginate instead of failing whole-request >100.
+  const bulkOrders = [];
+  const bulkLedger = [];
+  const bulkShare = [];
+  for (let i = 0; i < 105; i++) {
+    const at = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 60000)
+      .toISOString();
+    bulkOrders.push(db.prepare(
+      "INSERT INTO platform_payment_orders VALUES (?, 'acct-1', 'paid', 100, 'USD', 2, ?)",
+    ).bind(`pay-bulk-${String(i).padStart(3, "0")}`, at));
+    bulkLedger.push(db.prepare(
+      "INSERT INTO platform_coin_ledger_entries VALUES (?, 'wallet-1', 'lot-paid', 'credit', 1, ?, 'verified_payment_capture')",
+    ).bind(`entry-bulk-${String(i).padStart(3, "0")}`, at));
+    bulkShare.push(db.prepare(
+      "INSERT INTO platform_referral_bindings VALUES (?, 'acct-1', ?)",
+    ).bind(`share-bulk-${String(i).padStart(3, "0")}`, at));
+  }
+  await db.batch([...bulkOrders, ...bulkLedger, ...bulkShare]);
+
+  const orders1 = await call("/api/admin/user-commerce/orders?accountId=acct-1");
+  assert.equal(orders1.status, 200, JSON.stringify(orders1.body));
+  assert.equal(orders1.body.orders.length, 100);
+  assert.ok(orders1.body.nextCursor);
+  const orders2 = await call("/api/admin/user-commerce/orders?accountId=acct-1"
+    + `&cursor=${encodeURIComponent(orders1.body.nextCursor)}`);
+  assert.equal(orders2.body.orders.length, 7);
+  assert.equal(orders2.body.nextCursor, null);
+  const orderRefs = [...orders1.body.orders, ...orders2.body.orders]
+    .map((order) => order.orderRef);
+  assert.equal(new Set(orderRefs).size, 107);
+
+  const range = "accountId=acct-1&from=2026-11-01&to=2026-12-10";
+  const ledger1 = await call(`/api/admin/user-commerce/ledger?${range}`);
+  assert.equal(ledger1.body.entries.length, 100);
+  const ledger2 = await call(`/api/admin/user-commerce/ledger?${range}`
+    + `&cursor=${encodeURIComponent(ledger1.body.nextCursor)}`);
+  assert.equal(ledger2.body.entries.length, 7);
+  assert.equal(ledger2.body.nextCursor, null);
+
+  const share1 = await call(`/api/admin/user-commerce/share-users?${range}`);
+  assert.equal(share1.body.users.length, 100);
+  const share2 = await call(`/api/admin/user-commerce/share-users?${range}`
+    + `&cursor=${encodeURIComponent(share1.body.nextCursor)}`);
+  assert.equal(share2.body.users.length, 6);
+  assert.equal(share2.body.nextCursor, null);
 });
