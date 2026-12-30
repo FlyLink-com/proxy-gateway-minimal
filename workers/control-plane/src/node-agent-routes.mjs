@@ -27,6 +27,9 @@ import {
   internalAuthHasScope, nodeProtectorKeyStatus, recordNodeReceipt,
   runBackfillChunk,
 } from "./node-skeleton.mjs";
+import {
+  RatePolicyError, agentRateDesired, agentRateReceipt,
+} from "./node-rate-policy.mjs";
 import { createPortalTotpSecretProtector } from
   "../../../shared/domain/security/portal-totp-verifier.mjs";
 
@@ -229,5 +232,71 @@ export async function handleNodeBackfillRun(request, env) {
       return jsonError(error.status, error.code, error.code);
     }
     return jsonError(503, "node_backfill_unavailable", "backfill failed");
+  }
+}
+
+// Rate policy desired/receipt (phase A). Machine writes run under
+// the admin write gate (already open in production), not the
+// skeleton write flag: design gates rate writes on the write
+// master switch + node.write + fresh MFA for humans, and on the
+// per-node rate scopes for the agent. Own node only, from token.
+async function rateGateOrResponse(env) {
+  try {
+    const gate = await resolveMoneyWriteGate(env, {
+      allowProduction: true,
+      productionFlag: "ADMIN_WRITE_PRODUCTION_ENABLED",
+    });
+    return { gate, db: createEpochFencedD1Global(env.CONTROL_DB, gate.epoch) };
+  } catch (error) {
+    return {
+      response: jsonError(503, error?.code ?? "business_write_not_enabled",
+        "rate policy write is not enabled"),
+    };
+  }
+}
+
+export async function handleNodeRateDesired(request, env) {
+  if (request.method !== "GET") {
+    return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  const scoped = await requireNodeScope(request, env, "rate.read");
+  if (scoped.response) return scoped.response;
+  const gated = await rateGateOrResponse(env);
+  if (gated.response) return gated.response;
+  try {
+    return jsonResponse(200, await agentRateDesired({
+      db: gated.db, env, nodeRef: scoped.auth.nodeRef,
+    }));
+  } catch (error) {
+    if (error instanceof RatePolicyError) {
+      return jsonError(error.status, error.code, error.code);
+    }
+    return jsonError(503, "rate_policy_unavailable", "desired failed");
+  }
+}
+
+export async function handleNodeRateReceipt(request, env) {
+  if (request.method !== "POST") {
+    return jsonError(405, "method_not_allowed", "method not allowed");
+  }
+  const scoped = await requireNodeScope(request, env, "rate.receipt.write");
+  if (scoped.response) return scoped.response;
+  const gated = await rateGateOrResponse(env);
+  if (gated.response) return gated.response;
+  const body = await readBody(request);
+  if (!body) return jsonError(400, "invalid_body", "JSON body required");
+  if (body.nodeRef !== undefined && body.nodeRef !== scoped.auth.nodeRef) {
+    return jsonError(403, "node_scope_forbidden",
+      "node token is not authorized for this node");
+  }
+  try {
+    return jsonResponse(200, await agentRateReceipt({
+      db: gated.db, env, nodeRef: scoped.auth.nodeRef, body,
+    }));
+  } catch (error) {
+    if (error instanceof RatePolicyError) {
+      return jsonError(error.status, error.code, error.code);
+    }
+    return jsonError(503, "rate_policy_unavailable", "receipt failed");
   }
 }

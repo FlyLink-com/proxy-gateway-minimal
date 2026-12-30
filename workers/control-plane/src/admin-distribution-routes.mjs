@@ -1219,6 +1219,13 @@ export async function handleAdminDistribution(request, env, options, actor) {
     if (pathname === `${DIST_ROOT}/supply` && request.method === "PUT") {
       return writeSupply(request, env, options, protector, actor);
     }
+    if (pathname === `${DIST_ROOT}/bandwidth`) {
+      // #798 shared-bandwidth panel retired by node rate policy
+      // (design 2.4): the Worker never implemented this route, so
+      // old bundles get an explicit 410 pointing at the per-node
+      // rate-policy surface instead of a bare 404.
+      return bareError(410, "bandwidth_panel_retired_use_node_rate_policy");
+    }
     return bareError(404, "not_found");
   }
   if (!protector) fail(503, "third_party_unavailable");

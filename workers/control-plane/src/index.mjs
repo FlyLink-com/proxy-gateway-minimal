@@ -93,6 +93,7 @@ import { handleTelegramRequest, isTelegramPath } from "./telegram-routes.mjs";
 import { handleNodeCounters } from "./node-metering-routes.mjs";
 import {
   handleNodeBackfillRun, handleNodeConfig, handleNodeEnroll,
+  handleNodeRateDesired, handleNodeRateReceipt,
   handleNodeReceipt,
 } from "./node-agent-routes.mjs";
 import { handleNotificationRequest, isNotificationPath } from "./notification-routes.mjs";
@@ -512,6 +513,8 @@ async function handleFetch(request, env) {
       if (pathname === "/v1/internal/node/receipts") return await handleNodeReceipt(request, env);
       if (pathname === "/v1/internal/node/config") return await handleNodeConfig(request, env);
       if (pathname === "/v1/internal/node/backfill/run") return await handleNodeBackfillRun(request, env);
+      if (pathname === "/v1/internal/node/rate-policy/desired") return await handleNodeRateDesired(request, env);
+      if (pathname === "/v1/internal/node/rate-policy/receipt") return await handleNodeRateReceipt(request, env);
       // Subscription runtime rendering (takeover batch): hash-auth
       // artifact/token routes mirroring BWH /sub/*; domain switch +
       // proxy-config secret gate inside the handler, fail closed.
