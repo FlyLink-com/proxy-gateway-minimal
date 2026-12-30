@@ -186,7 +186,7 @@ export function redactTelegramText(value) {
   // Proxy protocol links are subscription credentials in one string.
   out = out.replace(
     new RegExp(
-      `\\b(?:vmess|vless|trojan|ssr?|hysteria2?|tuic|wireguard|socks5?)://${LINK_TAIL}`,
+      `\\b(?:vmess|vless|trojan|ssr?|hysteria2?|hy2|tuic|wireguard|socks5?)://${LINK_TAIL}`,
       "gi"),
     PLACEHOLDER_SUBSCRIPTION);
 
@@ -311,6 +311,44 @@ export function redactTelegramText(value) {
   // do not.
   out = out.replace(
     /\bBearer\s+\S+/gi, PLACEHOLDER_CREDENTIAL);
+
+  // JSON-style quoted credential fields: {"password":"…"},
+  // 'api_key': '…', {"密码":"…"}. The quoted field name defeats
+  // the label rules below (they expect the connector right after
+  // the label), and a short value slips under every length rule,
+  // so match the quoted pair directly and keep the field name
+  // visible for客服. Escaped quotes (\"password\":\"…\") count
+  // too. A bare (unquoted) value after a quoted credential field
+  // is the same family; true/false/null are not credentials, and
+  // a bare numeric code/otp needs 4+ digits so an API status
+  // {"code":200} survives.
+  const JSON_CREDENTIAL_LABEL =
+    `(?:${SENSITIVE_PARAM}|client[_-]?secret`
+    + "|密码|口令|密钥|凭据|兑换码|卡密)";
+  const jsonPlaceholder = (label) => (/^(?:code|otp)$/i.test(label)
+    ? PLACEHOLDER_CODE : PLACEHOLDER_CREDENTIAL);
+  out = out.replace(
+    new RegExp(
+      `(\\\\?["'])(${JSON_CREDENTIAL_LABEL})\\1(\\s*:\\s*)`
+      + `(\\\\?["'])(?:\\\\.|(?!\\4)[\\s\\S])*?\\4`,
+      "gi"),
+    (match, quote, label, colon, valueQuote) =>
+      `${quote}${label}${quote}${colon}`
+      + `${valueQuote}${jsonPlaceholder(label)}${valueQuote}`);
+  out = out.replace(
+    new RegExp(
+      `(\\\\?["'])(${JSON_CREDENTIAL_LABEL})\\1(\\s*:\\s*)`
+      + "([^\\s,}\\]]+)",
+      "gi"),
+    (match, quote, label, colon, value) => {
+      if (/^\\?["']/.test(value)
+          || /^(?:true|false|null)$/i.test(value)) return match;
+      if (/^(?:code|otp)$/i.test(label)
+          && !/^[0-9]{4,8}$/.test(value)
+          && !/^(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Za-z])/
+            .test(value)) return match;
+      return `${quote}${label}${quote}${colon}${jsonPlaceholder(label)}`;
+    });
   const CREDENTIAL_LABEL =
     "(?:密码|口令|密钥|凭据|兑换码|卡密|password|passwd|pwd"
     + "|secret[ _-]?key|private[ _-]?key|api[ _-]?key|secret"
