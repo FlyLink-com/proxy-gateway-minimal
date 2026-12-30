@@ -112,6 +112,18 @@ function optString(value, max = 256) {
   return [...value].slice(0, max).join("");
 }
 
+// A genuine Telegram username is a public [A-Za-z0-9_] identifier of
+// at most 32 chars and is kept as-is. Anything else in a username
+// field (a historical row written before redaction, or a crafted
+// payload carrying a link/code/token there) goes through the same
+// redaction as message text, on write and on read.
+const USERNAME_PATTERN = /^[A-Za-z0-9_]{1,32}$/;
+function redactedUsername(value) {
+  if (typeof value !== "string" || value.length === 0) return null;
+  if (USERNAME_PATTERN.test(value)) return value;
+  return redactedCap(value, 64);
+}
+
 function messageKind(message) {
   for (const kind of ["photo", "video", "video_note", "voice", "audio",
     "document", "sticker", "animation", "location", "contact", "poll"]) {
@@ -195,13 +207,11 @@ export function projectTelegramUpdate(update) {
     senderIsHuman: classification.senderIsHuman,
     isPrivateHuman: classification.isPrivateHuman,
     title: redactedCap(chat.title, 256),
-    // Telegram usernames are public [A-Za-z0-9_] identifiers and
-    // cannot carry a link or code; they are kept as-is.
-    username: optString(chat.username, 64),
+    username: redactedUsername(chat.username),
     firstName: redactedCap(chat.first_name, 256),
     lastName: redactedCap(chat.last_name, 256),
     fromId: from && Number.isSafeInteger(from.id) ? from.id : null,
-    fromUsername: from ? optString(from.username, 64) : null,
+    fromUsername: from ? redactedUsername(from.username) : null,
     fromFirstName: from ? redactedCap(from.first_name, 256) : null,
     kind,
     kindLabel: telegramKindLabel(kind),
@@ -328,7 +338,13 @@ export async function handleTelegramWebhook(request, env, options) {
     // last_message_at and chat classification never overwrite the
     // newer summary. message_count is recomputed from the stored
     // rows, so even a concurrent duplicate delivery cannot inflate
-    // it.
+    // it. The summary upsert is additionally gated on changes()=1
+    // (the established batch idiom in this codebase): when two
+    // deliveries of the same update race past the existence check
+    // above, the loser's message insert does nothing and its
+    // summary upsert must not run at all — otherwise it would
+    // overwrite preview/last_message_at/title with the duplicate's
+    // payload even though nothing was stored.
     const isLatest = "(? >= (SELECT COALESCE(MAX(message_id), -1)"
       + " FROM platform_telegram_messages WHERE chat_id = ?))";
     const results = await env.CONTROL_DB.batch([
@@ -346,7 +362,8 @@ export async function handleTelegramWebhook(request, env, options) {
            (chat_id, chat_type, title, username, first_name, last_name,
             message_count, last_message_at, last_message_preview,
             created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+         SELECT ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?
+          WHERE changes() = 1
          ON CONFLICT(chat_id) DO UPDATE SET
            chat_type = CASE
              WHEN excluded.chat_type = 'unknown'
@@ -482,7 +499,7 @@ export async function handleListTelegramConversations(request, env, options) {
         // Historical rows are masked on read; stored data is not
         // modified by this projection.
         title: redactedCap(row.title, 256),
-        username: row.username,
+        username: redactedUsername(row.username),
         firstName: redactedCap(row.first_name, 256),
         lastName: redactedCap(row.last_name, 256),
         messageCount: row.message_count,
@@ -552,7 +569,7 @@ export async function handleListTelegramMessages(request, env, options, chatIdRa
           updateId: row.update_id,
           messageId: row.message_id,
           fromId: row.from_id,
-          fromUsername: row.from_username,
+          fromUsername: redactedUsername(row.from_username),
           fromFirstName: redactedCap(row.from_first_name, 256),
           direction: row.direction,
           kind: row.kind,

@@ -457,14 +457,14 @@ test("phase A: media previews as type label, no attachment entry", async () => {
 
 // Admin read fixture: RSA-signed synthetic Cognito admin token, the
 // same pattern as support-center.test.mjs, over the in-memory DB.
-async function makeAdminEnv(db) {
+async function makeAdminEnv(db, suffix = "") {
   const { createSign, generateKeyPairSync } = await import("node:crypto");
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  const issuer = "https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_TgPhaseA";
-  const jwk = { ...publicKey.export({ format: "jwk" }), kid: "tg-phase-a-key", kty: "RSA", use: "sig", alg: "RS256" };
+  const issuer = `https://cognito-idp.ap-northeast-1.amazonaws.com/ap-northeast-1_TgPhaseA${suffix}`;
+  const jwk = { ...publicKey.export({ format: "jwk" }), kid: `tg-phase-a-key${suffix}`, kty: "RSA", use: "sig", alg: "RS256" };
   const nowS = 1796700000;
   const b64 = (x) => Buffer.from(JSON.stringify(x)).toString("base64url");
-  const header = b64({ alg: "RS256", kid: "tg-phase-a-key", typ: "JWT" });
+  const header = b64({ alg: "RS256", kid: `tg-phase-a-key${suffix}`, typ: "JWT" });
   const payload = b64({
     sub: "tg-phase-a-admin-sub", iss: issuer, client_id: "test-admin-client",
     token_use: "access", scope: "openid profile",
@@ -598,4 +598,132 @@ test("phase A: edit reusing another message's update_id acks, never 500s", async
   assert.equal(db._sqlite.prepare(
     "SELECT text FROM platform_telegram_messages WHERE message_id = 2").get().text,
   "第二条");
+});
+
+test("phase A fix: labelled secrets in common word orders, short links", () => {
+  const cases = [
+    // P1 acceptance samples, verbatim shapes.
+    ["您的验证码为【483920】请勿泄露", "483920", "「验证码已隐藏」"],
+    ["绑定码 AbC123xYz 就这个", "AbC123xYz", "「绑定请求」"],
+    ["483920（验证码）", "483920", "「验证码已隐藏」"],
+    ["验证码是 48 39 20", "48 39 20", "「验证码已隐藏」"],
+    // Same families, neighbouring shapes.
+    ["绑定码【AbC123xYz】", "AbC123xYz", "「绑定请求」"],
+    ["AbC123xYz（绑定码）", "AbC123xYz", "「绑定请求」"],
+    ["【483920】是验证码", "483920", "「验证码已隐藏」"],
+    ["48 39 20（验证码）", "48 39 20", "「验证码已隐藏」"],
+    ["验证码 4 8 3 9 2 0", "4 8 3 9 2 0", "「验证码已隐藏」"],
+    ["密码【AbC123xYz】别告诉别人", "AbC123xYz", "「凭据已隐藏」"],
+    ["兑换码 AbC123xYz", "AbC123xYz", "「凭据已隐藏」"],
+    // P2 short-path subscription links, with and without scheme.
+    ["https://example.com/link/AbC123xYz9QwEr", "AbC123xYz9QwEr", "「订阅链接已隐藏」"],
+    ["example.com/s/abc123def456", "abc123def456", "「订阅链接已隐藏」"],
+    ["https://example.com/share/abc123def456", "abc123def456", "「订阅链接已隐藏」"],
+  ];
+  for (const [text, secret, placeholder] of cases) {
+    const p = projectTelegramUpdate(synthUpdate(970001, 1, text));
+    assert.equal(p.text.includes(secret), false, text);
+    assert.match(p.text, new RegExp(placeholder), text);
+    assert.equal(p.preview.includes(secret), false, `preview ${text}`);
+  }
+  // No false positives: public links, order numbers, label prose.
+  const plain = [
+    "官网 https://flinkvpn.com/install 打不开",
+    "flinkvpn.com/install 打不开",
+    "订单号 AB202612290001 已支付",
+    "https://example.com/orders/AB202612290001 查看订单",
+    "https://example.com/blog/getting-started-2026",
+    "验证码收不到怎么办",
+    "绑定码是什么，在哪里看",
+    "验证码有效期5分钟",
+    "密码忘了，怎么重置",
+  ];
+  for (const text of plain) {
+    assert.equal(projectTelegramUpdate(synthUpdate(970002, 2, text)).text,
+      text, text);
+  }
+});
+
+test("phase A fix: concurrent duplicate cannot overwrite the summary", async () => {
+  const db = await makeDb();
+  const env = { CONTROL_DB: db, TELEGRAM_WEBHOOK_SECRET: SECRET };
+  const convRow = () => db._sqlite.prepare(
+    "SELECT message_count, last_message_preview, last_message_at, updated_at"
+    + " FROM platform_telegram_conversations WHERE chat_id = 555000111").get();
+  await handleTelegramRequest(
+    webhookRequest(synthUpdate(980001, 60, "原始最新一条")), env);
+  const before = convRow();
+  assert.equal(before.message_count, 1);
+
+  // Simulate the race: the duplicate's existence check ran before
+  // the first delivery committed, so it sees no existing row and
+  // goes straight to the batch. Its message insert must do nothing
+  // AND its summary upsert must not run (changes()=1 gate), even
+  // though the duplicate carries a tampered preview and date and
+  // its message_id is still the latest.
+  const blindDb = {
+    ...db,
+    prepare: (text) => (text.includes("WHERE update_id = ? OR")
+      ? { bind: () => ({ all: async () => ({ results: [] }) }) }
+      : db.prepare(text)),
+  };
+  const tampered = synthUpdate(980001, 60, "并发篡改的摘要");
+  tampered.message.date += 3600;
+  const res = await handleTelegramRequest(webhookRequest(tampered),
+    { CONTROL_DB: blindDb, TELEGRAM_WEBHOOK_SECRET: SECRET });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(),
+    { ok: true, stored: false, duplicate: true });
+  assert.deepEqual(convRow(), before);
+});
+
+test("phase A fix: historical username/fromUsername masked on read", async () => {
+  const db = await makeDb();
+  const { env, options, headers } = await makeAdminEnv(db, "B");
+  const at = "2026-12-29T00:00:00.000Z";
+  const rawUsername = `https://example.invalid/sub?token=${SYNTH_SUB}`;
+  db._sqlite.prepare(
+    "INSERT INTO platform_telegram_conversations (chat_id, chat_type, title,"
+    + " username, first_name, last_name, message_count, last_message_at,"
+    + " last_message_preview, created_at, updated_at)"
+    + " VALUES (555000111, 'private', NULL, ?, 'Synth', NULL, 1, ?, '摘要', ?, ?)",
+  ).run(rawUsername, at, at, at);
+  db._sqlite.prepare(
+    "INSERT INTO platform_telegram_conversations (chat_id, chat_type, title,"
+    + " username, first_name, last_name, message_count, last_message_at,"
+    + " last_message_preview, created_at, updated_at)"
+    + " VALUES (555000222, 'private', NULL, 'synth_user', 'Synth', NULL, 1, ?, '摘要', ?, ?)",
+  ).run(at, at, at);
+  db._sqlite.prepare(
+    "INSERT INTO platform_telegram_messages (update_id, message_id, chat_id,"
+    + " from_id, from_username, from_first_name, direction, kind, text,"
+    + " sent_at, received_at) VALUES (990001, 1, 555000111, 555000111,"
+    + " ?, 'Synth', 'inbound', 'text', '你好', ?, ?)",
+  ).run(`验证码为【${SYNTH_CODE}】`, at, at);
+
+  const list = await (await handleTelegramRequest(new Request(
+    "https://worker.example.invalid/v1/admin/telegram/conversations",
+    { headers }), env, options)).json();
+  const masked = list.items.find((i) => i.chatId === 555000111);
+  assert.equal(masked.username.includes(SYNTH_SUB), false);
+  assert.match(masked.username, /「订阅链接已隐藏」/);
+  // A genuine username is a public identifier and survives.
+  assert.equal(
+    list.items.find((i) => i.chatId === 555000222).username, "synth_user");
+  // Stored historical data is not modified by the read projection.
+  assert.equal(db._sqlite.prepare(
+    "SELECT username FROM platform_telegram_conversations"
+    + " WHERE chat_id = 555000111").get().username, rawUsername);
+
+  const messages = await (await handleTelegramRequest(new Request(
+    "https://worker.example.invalid/v1/admin/telegram/conversations/555000111/messages",
+    { headers }), env, options)).json();
+  assert.equal(messages.items[0].fromUsername.includes(SYNTH_CODE), false);
+  assert.match(messages.items[0].fromUsername, /「验证码已隐藏」/);
+
+  // Write path applies the same rule to a crafted username.
+  const crafted = projectTelegramUpdate(synthUpdate(990002, 2, "hi",
+    { username: rawUsername }, { username: "synth_user" }));
+  assert.equal(crafted.username.includes(SYNTH_SUB), false);
+  assert.equal(crafted.fromUsername, "synth_user");
 });

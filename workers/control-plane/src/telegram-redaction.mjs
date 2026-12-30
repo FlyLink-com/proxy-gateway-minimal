@@ -63,6 +63,41 @@ const SENSITIVE_PARAM =
 const SUBSCRIPTION_HINT =
   /(?:sub(?:scribe|scription)?|clash|v2ray|sing-?box|shadowrocket|quantumult|surge|stash|token|uuid)/i;
 
+// Short-link path prefixes: /link/<code> and /s/<code> are how
+// subscription/short links are actually pasted, and their codes are
+// far shorter than a full token, so these prefixes are judged
+// strictly (any mixed alphanumeric code of 8+ chars).
+const SHORT_LINK_PREFIX = new Set(["link", "s"]);
+
+// Public content/order path prefixes whose following segment is an
+// ordinary article/product/order identifier, not a credential; the
+// general opaque-segment rule below does not apply to them.
+const PUBLIC_ID_PREFIX = new Set([
+  "order", "orders", "article", "articles", "post", "posts",
+  "product", "products", "item", "items", "video", "videos",
+  "watch", "news", "blog", "page", "pages",
+]);
+
+// A credential-shaped path segment: letters and digits interleaved
+// (abc123def456, AbC123xYz9QwEr), as opposed to a word slug with a
+// year/order number stuck on one end (gettingstarted2026,
+// AB202612290001), which has at most two letter<->digit transitions.
+function isOpaqueSegment(segment) {
+  if (/^[A-Za-z0-9_-]{24,}$/.test(segment)) return true;
+  if (/^[A-Za-z0-9_-]{20,}$/.test(segment)
+      && /[A-Za-z]/.test(segment) && /[0-9]/.test(segment)
+      && !/^[a-z]+(?:-[a-z]+)+-[0-9]{4}$/.test(segment)) return true;
+  if (!/^[A-Za-z0-9]{12,}$/.test(segment)) return false;
+  if (!/[A-Za-z]/.test(segment) || !/[0-9]/.test(segment)) return false;
+  let transitions = 0;
+  for (let i = 1; i < segment.length; i += 1) {
+    if (/[0-9]/.test(segment[i]) !== /[0-9]/.test(segment[i - 1])) {
+      transitions += 1;
+    }
+  }
+  return transitions >= 3;
+}
+
 function classifyUrl(rawUrl) {
   let parsed;
   try {
@@ -89,12 +124,20 @@ function classifyUrl(rawUrl) {
       return PLACEHOLDER_SUBSCRIPTION;
     }
   }
-  // An opaque path segment is credential-shaped even without a query.
-  const opaqueSegment = parsed.pathname.split("/")
-    .some((segment) => /^[A-Za-z0-9_-]{24,}$/.test(segment)
-      || (/^[A-Za-z0-9_-]{20,}$/.test(segment)
-        && /[A-Za-z]/.test(segment) && /[0-9]/.test(segment)
-        && !/^[a-z]+(?:-[a-z]+)+-[0-9]{4}$/.test(segment)));
+  // An opaque path segment is credential-shaped even without a
+  // query. Short-link prefixes (/link/, /s/) are strict at 8+
+  // mixed chars; elsewhere a 12+ interleaved letter/digit segment
+  // counts, except after a public content/order prefix.
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  const opaqueSegment = segments.some((segment, index) => {
+    const prefix = (segments[index - 1] ?? "").toLowerCase();
+    if (SHORT_LINK_PREFIX.has(prefix)) {
+      return /^[A-Za-z0-9_-]{8,}$/.test(segment)
+        && /[A-Za-z]/.test(segment) && /[0-9]/.test(segment);
+    }
+    if (PUBLIC_ID_PREFIX.has(prefix)) return false;
+    return isOpaqueSegment(segment);
+  });
   if (opaqueSegment) return PLACEHOLDER_SUBSCRIPTION;
   if (parsed.search || parsed.hash) return PLACEHOLDER_LINK;
   // A plain site link with no query/fragment carries no credential
@@ -131,31 +174,73 @@ export function redactTelegramText(value) {
     new RegExp(`\\b(?:https?://|tg://|www\\.)${LINK_TAIL}`, "gi"),
     (match) => classifyUrl(match));
 
-  // Bare host/path subscription links pasted without a scheme.
+  // Bare host/path links pasted without a scheme go through the
+  // same classification as full URLs, so a bare short link
+  // (example.com/s/abc123def456) is caught while a bare public
+  // page (flinkvpn.com/install) or plain domain mention survives.
   out = out.replace(
     new RegExp(
       `\\b(?:[a-z0-9-]+\\.)+[a-z]{2,}(?:/${LINK_TAIL})?`, "gi"),
-    (match) => (SUBSCRIPTION_HINT.test(match)
-      || new RegExp(`[?&]${SENSITIVE_PARAM}=`, "i").test(match)
-      ? PLACEHOLDER_SUBSCRIPTION : match));
+    (match) => {
+      if (SUBSCRIPTION_HINT.test(match)
+          || new RegExp(`[?&]${SENSITIVE_PARAM}=`, "i").test(match)) {
+        return PLACEHOLDER_SUBSCRIPTION;
+      }
+      if (!match.includes("/") && !match.includes("?")) return match;
+      const classified = classifyUrl(`https://${match}`);
+      // classifyUrl echoes its input for a plain public link; keep
+      // the user's bare form instead of inventing a scheme.
+      return classified === `https://${match}` ? match : classified;
+    });
 
   // Binding commands and labelled binding parameters. The parameter
   // itself is a one-time credential: only the fact of the request is
-  // displayable.
+  // displayable. The label may be followed by 是/为/:/：/=, by a
+  // bracket pair around the value (绑定码【AbC123】), or by nothing
+  // but a space (绑定码 AbC123xYz 就这个); the value charset is the
+  // Telegram start-parameter charset, so prose after the label
+  // (绑定码是什么) never matches.
   out = out.replace(
     /\/(?:start|bind)(?:@[A-Za-z0-9_]+)?\s+[A-Za-z0-9_-]{4,}/gi,
     PLACEHOLDER_BIND);
   out = out.replace(
-    /(?:绑定码|绑定代码|绑定参数|绑定凭据|bind(?:ing)?[_-]?(?:code|token|param)?|start[_-]?(?:code|token|param))\s*(?:是|为|:|：|=)\s*\S+/gi,
+    new RegExp(
+      "(?:绑定码|绑定代码|绑定参数|绑定凭据"
+      + "|bind(?:ing)?[_-]?(?:code|token|param)?"
+      + "|start[_-]?(?:code|token|param))"
+      + "\\s*(?:是|为|就是|:|：|=)?\\s*"
+      + "[【（(\\[「『《]?\\s*[A-Za-z0-9_-]{4,}\\s*[】）)\\]」』》]?",
+      "gi"),
+    PLACEHOLDER_BIND);
+  // Reverse order: AbC123xYz（绑定码）.
+  out = out.replace(
+    /\b[A-Za-z0-9_-]{4,}\s*[【（(\[「『《]\s*(?:绑定码|绑定代码|绑定参数)\s*[】）)\]」』》]/g,
     PLACEHOLDER_BIND);
   out = out.replace(/\b(?:start|bind)\s*=\s*[^\s&，。；]+/gi, PLACEHOLDER_BIND);
 
-  // Verification codes, labelled in either order.
+  // Verification codes, labelled in either order. Common shapes:
+  // 验证码为【483920】, 验证码是 48 39 20 (space/dash-grouped),
+  // 4 8 3 9 2 0, and reverse 483920（验证码）. The code must sit
+  // right next to the label (optional 是/为/:/：/= and brackets),
+  // so 验证码收不到 / 验证码有效期5分钟 never match.
+  const CODE_VALUE = "(?:[0-9]{2,4}(?:[- ][0-9]{2,4}){1,3}"
+    + "|[0-9](?: [0-9]){3,7}"
+    + "|[0-9]{4,8}"
+    + "|(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{4,10})";
   out = out.replace(
-    /(?:验证码|校验码|动态码|短信码|verification\s*code|otp|code)\s*(?:是|为|:|：|=)?\s*(?:[0-9]{3,4}[- ][0-9]{3,4}|[0-9]{4,8}|(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{4,10})\b/gi,
+    new RegExp(
+      "[【（(\\[「『《]?\\s*"
+      + "(?:验证码|校验码|动态码|短信码|verification\\s*code|otp|code)"
+      + "\\s*[】）)\\]」』》]?\\s*(?:是|为|就是|:|：|=)?\\s*"
+      + `[【（(\\[「『《]?\\s*${CODE_VALUE}\\s*[】）)\\]」』》]?(?![A-Za-z0-9])`,
+      "gi"),
     PLACEHOLDER_CODE);
   out = out.replace(
-    /\b[0-9]{4,8}\b\s*(?:是|为)?\s*(?:您的|你的)?(?:验证码|校验码|动态码)/g,
+    new RegExp(
+      `[【（(\\[「『《]?\\s*(?:${CODE_VALUE})\\s*[】）)\\]」』》]?`
+      + "\\s*(?:是|为)?\\s*[【（(\\[「『《]?\\s*(?:您的|你的)?"
+      + "(?:验证码|校验码|动态码|短信码)\\s*[】）)\\]」』》]?",
+      "g"),
     PLACEHOLDER_CODE);
 
   // Labelled credentials and bearer tokens.
@@ -163,11 +248,18 @@ export function redactTelegramText(value) {
     /\bBearer\s+\S+/gi, PLACEHOLDER_CREDENTIAL);
   out = out.replace(
     new RegExp(
-      `(?:密码|口令|密钥|凭据|兑换码|卡密|password|passwd|pwd|secret|api[_-]?key|access[_-]?token|authorization)\\s*(?:是|为|:|：|=)\\s*\\S+`,
+      "(?:密码|口令|密钥|凭据|兑换码|卡密|password|passwd|pwd|secret"
+      + "|api[_-]?key|access[_-]?token|authorization)"
+      + "\\s*(?:是|为|就是|:|：|=)\\s*[【（(\\[「『《]?\\s*"
+      + "[^\\s，。；：、）】》」』]+\\s*[】）)\\]」』》]?",
       "gi"),
     PLACEHOLDER_CREDENTIAL);
+  // Bracketed or space-only label: 密码【AbC123】, 兑换码 AbC123.
   out = out.replace(
-    /(?:密码|口令|password|passwd|token)\s+[A-Za-z0-9!@#$%^&*_+.-]{4,}/gi,
+    /(?:密码|口令|密钥|凭据|兑换码|卡密|password|passwd|token)\s*(?:是|为)?\s*[【（(\[「『《]\s*[^\s，。；：、）】》」』]+\s*[】）)\]」』》]/gi,
+    PLACEHOLDER_CREDENTIAL);
+  out = out.replace(
+    /(?:密码|口令|密钥|兑换码|卡密|password|passwd|token)\s+[A-Za-z0-9!@#$%^&*_+.-]{4,}/gi,
     PLACEHOLDER_CREDENTIAL);
   // Bare sensitive assignments (token=…, uuid=…, auth=…) outside a URL.
   out = out.replace(
