@@ -63,10 +63,31 @@ const SENSITIVE_PARAM =
 const SUBSCRIPTION_HINT =
   /(?:sub(?:scribe|scription)?|clash|v2ray|sing-?box|shadowrocket|quantumult|surge|stash|token|uuid)/i;
 
+// Connector sequence between a label and its value: an optional
+// copula (是/为/就是) followed by an optional colon/equals, or just
+// the punctuation — 验证码是：739201, 验证码为: 739201, 绑定码就是：…,
+// bind code: …. The English copula is kept separate because prose
+// like "password is wrong" / "token is growing" must survive: an
+// "is" connector only counts when the value itself is
+// credential-shaped (letters and digits mixed), while a Chinese
+// copula or explicit punctuation labels the value outright.
+const CONNECTOR_COPULA_OR_PUNCT =
+  "(?:\\s*(?:就是|是|为)\\s*(?:[:：=]\\s*)?|\\s*[:：=]\\s*)";
+const CONNECTOR_IS = "\\s+is\\b\\s*(?:[:：=]\\s*)?";
+const BRACKET_OPEN = "[【（(\\[「『《]";
+const BRACKET_CLOSE = "[】）)\\]」』》]";
+// A credential-shaped bare value: 4+ token-charset chars with at
+// least one letter and one digit (XyZ9Ab12Qw), as opposed to an
+// ordinary English word after a label (bind account, token
+// economy, password manager), which is prose, not a secret.
+const MIXED_TOKEN_VALUE =
+  "(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Za-z])"
+  + "[A-Za-z0-9][A-Za-z0-9_-]{3,}";
+
 // Short-link path prefixes: /link/<code> and /s/<code> are how
 // subscription/short links are actually pasted, and their codes are
 // far shorter than a full token, so these prefixes are judged
-// strictly (any mixed alphanumeric code of 8+ chars).
+// strictly (any mixed alphanumeric code of 6+ chars).
 const SHORT_LINK_PREFIX = new Set(["link", "s"]);
 
 // Public content/order path prefixes whose following segment is an
@@ -125,14 +146,14 @@ function classifyUrl(rawUrl) {
     }
   }
   // An opaque path segment is credential-shaped even without a
-  // query. Short-link prefixes (/link/, /s/) are strict at 8+
+  // query. Short-link prefixes (/link/, /s/) are strict at 6+
   // mixed chars; elsewhere a 12+ interleaved letter/digit segment
   // counts, except after a public content/order prefix.
   const segments = parsed.pathname.split("/").filter(Boolean);
   const opaqueSegment = segments.some((segment, index) => {
     const prefix = (segments[index - 1] ?? "").toLowerCase();
     if (SHORT_LINK_PREFIX.has(prefix)) {
-      return /^[A-Za-z0-9_-]{8,}$/.test(segment)
+      return /^[A-Za-z0-9_-]{6,}$/.test(segment)
         && /[A-Za-z]/.test(segment) && /[0-9]/.test(segment);
     }
     if (PUBLIC_ID_PREFIX.has(prefix)) return false;
@@ -195,22 +216,53 @@ export function redactTelegramText(value) {
 
   // Binding commands and labelled binding parameters. The parameter
   // itself is a one-time credential: only the fact of the request is
-  // displayable. The label may be followed by 是/为/:/：/=, by a
+  // displayable. The label may be followed by a connector sequence
+  // (绑定码是：…, 绑定码就是：…, bind code: …, binding code: …), by a
   // bracket pair around the value (绑定码【AbC123】), or by nothing
   // but a space (绑定码 AbC123xYz 就这个); the value charset is the
   // Telegram start-parameter charset, so prose after the label
-  // (绑定码是什么) never matches.
+  // (绑定码是什么) never matches. An English label separated from
+  // its value by a bare space only counts when the value is
+  // credential-shaped, so "please bind account first" and the slug
+  // in /help/how-to-bind-account survive.
   out = out.replace(
     /\/(?:start|bind)(?:@[A-Za-z0-9_]+)?\s+[A-Za-z0-9_-]{4,}/gi,
     PLACEHOLDER_BIND);
+  const BIND_VALUE = "[A-Za-z0-9][A-Za-z0-9_-]{3,}";
+  const BIND_LABEL_EN =
+    "(?:bind(?:ing)?(?:[ _-]?(?:code|token|param))?"
+    + "|start[ _-]?(?:code|token|param))(?![A-Za-z])";
+  // Chinese label: connector sequence, bracket, space, or the value
+  // glued straight on — all label the value.
   out = out.replace(
     new RegExp(
-      "(?:绑定码|绑定代码|绑定参数|绑定凭据"
-      + "|bind(?:ing)?[_-]?(?:code|token|param)?"
-      + "|start[_-]?(?:code|token|param))"
-      + "\\s*(?:是|为|就是|:|：|=)?\\s*"
-      + "[【（(\\[「『《]?\\s*[A-Za-z0-9_-]{4,}\\s*[】）)\\]」』》]?",
+      "(?:绑定码|绑定代码|绑定参数|绑定凭据)"
+      + `(?:${CONNECTOR_COPULA_OR_PUNCT})?\\s*`
+      + `${BRACKET_OPEN}?\\s*${BIND_VALUE}\\s*${BRACKET_CLOSE}?`,
       "gi"),
+    PLACEHOLDER_BIND);
+  // English label with an explicit connector or bracket pair.
+  out = out.replace(
+    new RegExp(
+      `${BIND_LABEL_EN}${CONNECTOR_COPULA_OR_PUNCT}\\s*`
+      + `${BRACKET_OPEN}?\\s*${BIND_VALUE}\\s*${BRACKET_CLOSE}?`,
+      "gi"),
+    PLACEHOLDER_BIND);
+  out = out.replace(
+    new RegExp(
+      `${BIND_LABEL_EN}${CONNECTOR_IS}\\s*`
+      + `${BRACKET_OPEN}?\\s*${MIXED_TOKEN_VALUE}\\s*${BRACKET_CLOSE}?`,
+      "gi"),
+    PLACEHOLDER_BIND);
+  out = out.replace(
+    new RegExp(
+      `${BIND_LABEL_EN}\\s*${BRACKET_OPEN}\\s*${BIND_VALUE}`
+      + `\\s*${BRACKET_CLOSE}`,
+      "gi"),
+    PLACEHOLDER_BIND);
+  // English label, bare space: credential-shaped values only.
+  out = out.replace(
+    new RegExp(`${BIND_LABEL_EN}\\s+${MIXED_TOKEN_VALUE}`, "gi"),
     PLACEHOLDER_BIND);
   // Reverse order: AbC123xYz（绑定码）.
   out = out.replace(
@@ -219,47 +271,76 @@ export function redactTelegramText(value) {
   out = out.replace(/\b(?:start|bind)\s*=\s*[^\s&，。；]+/gi, PLACEHOLDER_BIND);
 
   // Verification codes, labelled in either order. Common shapes:
-  // 验证码为【483920】, 验证码是 48 39 20 (space/dash-grouped),
-  // 4 8 3 9 2 0, and reverse 483920（验证码）. The code must sit
-  // right next to the label (optional 是/为/:/：/= and brackets),
-  // so 验证码收不到 / 验证码有效期5分钟 never match.
+  // 验证码为【483920】, 验证码是：739201, 验证码是 48 39 20
+  // (space/dash-grouped), verification code is 739201, your code is
+  // 739201, 4 8 3 9 2 0, and reverse 483920（验证码）. The code must
+  // sit right next to the label (optional connector sequence and
+  // brackets), so 验证码收不到 / 验证码有效期5分钟 never match.
   const CODE_VALUE = "(?:[0-9]{2,4}(?:[- ][0-9]{2,4}){1,3}"
     + "|[0-9](?: [0-9]){3,7}"
     + "|[0-9]{4,8}"
     + "|(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{4,10})";
   out = out.replace(
     new RegExp(
-      "[【（(\\[「『《]?\\s*"
+      `${BRACKET_OPEN}?\\s*`
       + "(?:验证码|校验码|动态码|短信码|verification\\s*code|otp|code)"
-      + "\\s*[】）)\\]」』》]?\\s*(?:是|为|就是|:|：|=)?\\s*"
-      + `[【（(\\[「『《]?\\s*${CODE_VALUE}\\s*[】）)\\]」』》]?(?![A-Za-z0-9])`,
+      + `\\s*${BRACKET_CLOSE}?`
+      + `(?:${CONNECTOR_COPULA_OR_PUNCT}|${CONNECTOR_IS})?\\s*`
+      + `${BRACKET_OPEN}?\\s*${CODE_VALUE}\\s*${BRACKET_CLOSE}?(?![A-Za-z0-9])`,
       "gi"),
     PLACEHOLDER_CODE);
   out = out.replace(
     new RegExp(
-      `[【（(\\[「『《]?\\s*(?:${CODE_VALUE})\\s*[】）)\\]」』》]?`
-      + "\\s*(?:是|为)?\\s*[【（(\\[「『《]?\\s*(?:您的|你的)?"
-      + "(?:验证码|校验码|动态码|短信码)\\s*[】）)\\]」』》]?",
+      `${BRACKET_OPEN}?\\s*(?:${CODE_VALUE})\\s*${BRACKET_CLOSE}?`
+      + `\\s*(?:就是|是|为)?\\s*${BRACKET_OPEN}?\\s*(?:您的|你的)?`
+      + `(?:验证码|校验码|动态码|短信码)\\s*${BRACKET_CLOSE}?`,
       "g"),
     PLACEHOLDER_CODE);
 
-  // Labelled credentials and bearer tokens.
+  // Labelled credentials and bearer tokens. A Chinese copula or
+  // explicit punctuation labels any value (密码是：…, 兑换码是：…,
+  // password: …); an English "is" or a bare space after an English
+  // label only counts for credential-shaped values, so "password
+  // manager recommendation" and "token economy is growing fast"
+  // survive while "password is P9xQw8Er7" does not.
   out = out.replace(
     /\bBearer\s+\S+/gi, PLACEHOLDER_CREDENTIAL);
+  const CREDENTIAL_LABEL =
+    "(?:密码|口令|密钥|凭据|兑换码|卡密|password|passwd|pwd|secret"
+    + "|api[_-]?key|access[_-]?token|authorization|token)";
+  const CREDENTIAL_VALUE = "[^\\s，。；：、）】》」』]+";
+  const MIXED_CREDENTIAL_VALUE =
+    "(?=[A-Za-z0-9!@#$%^&*_+.-]*[0-9])"
+    + "(?=[A-Za-z0-9!@#$%^&*_+.-]*[A-Za-z])"
+    + "[A-Za-z0-9!@#$%^&*_+.-]{4,}";
   out = out.replace(
     new RegExp(
-      "(?:密码|口令|密钥|凭据|兑换码|卡密|password|passwd|pwd|secret"
-      + "|api[_-]?key|access[_-]?token|authorization)"
-      + "\\s*(?:是|为|就是|:|：|=)\\s*[【（(\\[「『《]?\\s*"
-      + "[^\\s，。；：、）】》」』]+\\s*[】）)\\]」』》]?",
+      `${CREDENTIAL_LABEL}${CONNECTOR_COPULA_OR_PUNCT}\\s*`
+      + `${BRACKET_OPEN}?\\s*${CREDENTIAL_VALUE}\\s*${BRACKET_CLOSE}?`,
+      "gi"),
+    PLACEHOLDER_CREDENTIAL);
+  out = out.replace(
+    new RegExp(
+      `${CREDENTIAL_LABEL}${CONNECTOR_IS}\\s*`
+      + `${BRACKET_OPEN}?\\s*${MIXED_CREDENTIAL_VALUE}\\s*${BRACKET_CLOSE}?`,
       "gi"),
     PLACEHOLDER_CREDENTIAL);
   // Bracketed or space-only label: 密码【AbC123】, 兑换码 AbC123.
+  // Chinese labels keep any value; English labels need a
+  // credential-shaped one (see above).
   out = out.replace(
-    /(?:密码|口令|密钥|凭据|兑换码|卡密|password|passwd|token)\s*(?:是|为)?\s*[【（(\[「『《]\s*[^\s，。；：、）】》」』]+\s*[】）)\]」』》]/gi,
+    new RegExp(
+      "(?:密码|口令|密钥|凭据|兑换码|卡密|password|passwd|token)"
+      + `\\s*(?:就是|是|为)?\\s*${BRACKET_OPEN}\\s*${CREDENTIAL_VALUE}`
+      + `\\s*${BRACKET_CLOSE}`,
+      "gi"),
     PLACEHOLDER_CREDENTIAL);
   out = out.replace(
-    /(?:密码|口令|密钥|兑换码|卡密|password|passwd|token)\s+[A-Za-z0-9!@#$%^&*_+.-]{4,}/gi,
+    /(?:密码|口令|密钥|兑换码|卡密)\s+[A-Za-z0-9!@#$%^&*_+.-]{4,}/gi,
+    PLACEHOLDER_CREDENTIAL);
+  out = out.replace(
+    new RegExp(
+      `(?:password|passwd|token)\\s+${MIXED_CREDENTIAL_VALUE}`, "gi"),
     PLACEHOLDER_CREDENTIAL);
   // Bare sensitive assignments (token=…, uuid=…, auth=…) outside a URL.
   out = out.replace(

@@ -619,6 +619,24 @@ test("phase A fix: labelled secrets in common word orders, short links", () => {
     ["https://example.com/link/AbC123xYz9QwEr", "AbC123xYz9QwEr", "「订阅链接已隐藏」"],
     ["example.com/s/abc123def456", "abc123def456", "「订阅链接已隐藏」"],
     ["https://example.com/share/abc123def456", "abc123def456", "「订阅链接已隐藏」"],
+    // Second re-verification P1 family: copula + colon sequences
+    // (是：/为:/就是：), English "is", and a space inside the
+    // English bind/binding label. Whole sample table, verbatim.
+    ["验证码是：739201", "739201", "「验证码已隐藏」"],
+    ["验证码为: 739201", "739201", "「验证码已隐藏」"],
+    ["验证码就是：739201", "739201", "「验证码已隐藏」"],
+    ["绑定码是：XyZ9Ab12Qw", "XyZ9Ab12Qw", "「绑定请求」"],
+    ["绑定码就是：XyZ9Ab12Qw", "XyZ9Ab12Qw", "「绑定请求」"],
+    ["密码是：P9xQw8Er7", "P9xQw8Er7", "「凭据已隐藏」"],
+    ["密码为：P9xQw8Er7", "P9xQw8Er7", "「凭据已隐藏」"],
+    ["兑换码是：XyZ9Ab12Qw", "XyZ9Ab12Qw", "「凭据已隐藏」"],
+    ["verification code is 739201", "739201", "「验证码已隐藏」"],
+    ["your code is 739201", "739201", "「验证码已隐藏」"],
+    ["bind code: XyZ9Ab12Qw", "XyZ9Ab12Qw", "「绑定请求」"],
+    ["binding code: XyZ9Ab12Qw", "XyZ9Ab12Qw", "「绑定请求」"],
+    // Short-link prefix threshold is 6 mixed chars, not 8.
+    ["https://example.com/s/AbC123", "AbC123", "「订阅链接已隐藏」"],
+    ["example.com/link/xYz789", "xYz789", "「订阅链接已隐藏」"],
   ];
   for (const [text, secret, placeholder] of cases) {
     const p = projectTelegramUpdate(synthUpdate(970001, 1, text));
@@ -633,10 +651,19 @@ test("phase A fix: labelled secrets in common word orders, short links", () => {
     "订单号 AB202612290001 已支付",
     "https://example.com/orders/AB202612290001 查看订单",
     "https://example.com/blog/getting-started-2026",
+    "/blog/getting-started-2026",
     "验证码收不到怎么办",
     "绑定码是什么，在哪里看",
+    "绑定码是什么",
     "验证码有效期5分钟",
     "密码忘了，怎么重置",
+    "密码忘了",
+    // English bind/token/password followed by a bare space and an
+    // ordinary word is prose, not a labelled secret.
+    "https://example.com/help/how-to-bind-account",
+    "please bind account first",
+    "token economy is growing fast",
+    "password manager recommendation",
   ];
   for (const text of plain) {
     assert.equal(projectTelegramUpdate(synthUpdate(970002, 2, text)).text,
