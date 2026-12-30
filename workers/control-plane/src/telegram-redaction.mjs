@@ -331,11 +331,15 @@ export function redactTelegramText(value) {
   // if the plain branch could also consume a backslash, an
   // unclosed quote followed by many backslashes backtracks
   // exponentially (#1211 review). Plain chars therefore exclude
-  // backslash as well as the closing quote sequence.
+  // backslash as well as the closing quote sequence. The escape
+  // branch consumes a backslash plus ANY character ([\s\S], not
+  // "."): a credential continued after a backslash + real
+  // LF/CR/U+2028/U+2029 must still match and redact (#1213
+  // review), and the branches stay disjoint so it stays linear.
   out = out.replace(
     new RegExp(
       `(\\\\?["'])(${JSON_CREDENTIAL_LABEL})\\1(\\s*:\\s*)`
-      + `(\\\\?["'])(?:\\\\.|(?!\\4|\\\\)[\\s\\S])*?\\4`,
+      + `(\\\\?["'])(?:\\\\[\\s\\S]|(?!\\4|\\\\)[\\s\\S])*?\\4`,
       "gi"),
     (match, quote, label, colon, valueQuote) =>
       `${quote}${label}${quote}${colon}`

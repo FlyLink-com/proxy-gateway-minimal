@@ -272,7 +272,8 @@ export function planApply({ config, policy, current }) {
   // A foreign ingress qdisc on the iface blocks only plans that
   // would touch ingress (inbound shaping on, or removing ours);
   // outbound-only plans leave it alone.
-  if (current.foreignIngress && (inActive || current.inTree)) {
+  if (current.foreignIngress
+      && (inActive || current.inTree || current.ingressTree)) {
     fail("foreign_ingress_qdisc");
   }
   if (outActive || inActive) {
@@ -310,7 +311,10 @@ export function planApply({ config, policy, current }) {
       dev: config.ifb, direction: "in",
       rows: policy.rows, lineRateMbps: config.lineRateMbps,
     })) steps.push({ argv });
-  } else if (current.inTree) {
+  } else if (current.inTree || current.ingressTree) {
+    // ingressTree without inTree is a half-removed inbound
+    // setup (IFB root gone, redirect qdisc left): still ours
+    // to remove (#1213 review).
     steps.push(
       { argv: ["tc", "qdisc", "del", "dev", config.iface,
         "ingress"], ignoreError: true },
@@ -405,6 +409,11 @@ export function inspectCurrent(config, runner = defaultRunner) {
       && !/fq_codel|noqueue|pfifo_fast/.test(inRoot),
     foreignIngress: Boolean(ingressLine)
       && !ingressLine.includes("ffff:"),
+    // Our own ingress redirect still present (handle ffff:),
+    // tracked separately so a half-removed inbound setup is
+    // visible to removal plans and release verification.
+    ingressTree: Boolean(ingressLine)
+      && ingressLine.includes("ffff:"),
     nftTable,
   };
 }
@@ -437,6 +446,20 @@ function collectReadback(config, policy, runner) {
   });
 }
 
+// The all-disabled policy: removal-only plans (watchdog
+// release, watchdog-hold retry, rollback with no previous
+// policy) all shape nothing and only strip our own objects.
+function disabledPolicy(version) {
+  return validateRatePolicy({
+    version,
+    rows: ["all", ...PROTOCOLS].flatMap((protocol) =>
+      ["in", "out"].map((direction) => ({
+        protocol, direction, enabled: false,
+        desiredMbps: null, revision: 0,
+      }))),
+  });
+}
+
 function nullReadback(policy) {
   return [...policy.rows.values()].map((row) => ({
     protocol: row.protocol, direction: row.direction,
@@ -465,34 +488,44 @@ export function applyRatePolicy({
   const watchdogHold = Boolean(previous?.watchdogReleased)
     && !(stateVersion > 0 && policy.version > stateVersion);
   if (watchdogHold) {
-    const anyEnabled = [...policy.rows.values()]
-      .some((row) => row.enabled);
-    if (!anyEnabled) {
-      // All-disabled (revocation / locked rows shaped off) may
-      // still run the removal plan, but the release marker
-      // stays until a human re-save. No rollback to the
-      // released policy on failure -- that would undo the
-      // watchdog release.
-      try {
-        for (const step of planApply({
-          config, policy,
-          current: inspectCurrent(config, runner),
-        })) {
-          try {
-            runner(step.argv, { stdin: step.stdin });
-          } catch (error) {
-            if (!step.ignoreError) throw error;
-          }
+    // The watchdog release is best-effort: it records the
+    // marker even if a qdisc delete transiently failed, so
+    // the marker alone never proves the kernel is clear
+    // (#1213 review). Whatever rows the agent pulled back
+    // (enabled same-version included), the hold therefore
+    // runs the removal-only all-disabled plan and verifies
+    // our trees/table are actually gone before receipting
+    // watchdog_released with an all-null readback. It never
+    // applies the incoming policy, never rolls back to the
+    // released policy (that would undo the release), and
+    // never clears the marker or the released state version;
+    // only a human re-save (newer version, above) does. A
+    // removal failure or a residual own tree/table throws a
+    // stable code so the receipt is failed, not released.
+    try {
+      for (const step of planApply({
+        config, policy: disabledPolicy(stateVersion),
+        current: inspectCurrent(config, runner),
+      })) {
+        try {
+          runner(step.argv, { stdin: step.stdin });
+        } catch (error) {
+          if (!step.ignoreError) throw error;
         }
-      } catch (error) {
-        fail(error instanceof RateHelperError
-          ? error.code : "apply_failed");
       }
-      writeState(statePath, {
-        ...previous, watchdogReleased: true,
-        helper: RATE_HELPER_VERSION,
-      });
+      const after = inspectCurrent(config, runner);
+      if (after.outTree || after.inTree || after.ingressTree
+          || after.nftTable) {
+        fail("watchdog_release_incomplete");
+      }
+    } catch (error) {
+      fail(error instanceof RateHelperError
+        ? error.code : "apply_failed");
     }
+    writeState(statePath, {
+      ...previous, watchdogReleased: true,
+      helper: RATE_HELPER_VERSION,
+    });
     return {
       ok: true, helper: RATE_HELPER_VERSION,
       watchdogReleased: true, readback: nullReadback(policy),
@@ -521,14 +554,7 @@ export function applyRatePolicy({
     try {
       const restore = previous?.policy
         ? validateRatePolicy(previous.policy)
-        : validateRatePolicy({
-          version: 0,
-          rows: ["all", ...PROTOCOLS].flatMap((protocol) =>
-            ["in", "out"].map((direction) => ({
-              protocol, direction, enabled: false,
-              desiredMbps: null, revision: 0,
-            }))),
-        });
+        : disabledPolicy(0);
       for (const step of planApply({
         config, policy: restore,
         current: inspectCurrent(config, runner),
@@ -596,14 +622,7 @@ export function runWatchdog({
       && nowMs - confirmedMs <= WATCHDOG_MS) {
     return { released: false, reason: "confirmed_fresh" };
   }
-  const off = validateRatePolicy({
-    version: state.version ?? 0,
-    rows: ["all", ...PROTOCOLS].flatMap((protocol) =>
-      ["in", "out"].map((direction) => ({
-        protocol, direction, enabled: false,
-        desiredMbps: null, revision: 0,
-      }))),
-  });
+  const off = disabledPolicy(state.version ?? 0);
   for (const step of planApply({
     config, policy: off, current: inspectCurrent(config, runner),
   })) {
