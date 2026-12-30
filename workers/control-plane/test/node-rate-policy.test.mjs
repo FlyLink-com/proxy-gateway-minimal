@@ -517,3 +517,62 @@ test("B batch P2: disabled node receipt revoked like desired",
     ).bind(JP).run();
     assert.equal((await receipt(0)).error.code, "unauthorized");
   });
+
+test("sweep P1 (#1210): locked row stays locked on any receipt",
+  async (t) => {
+    const variants = [
+      ["applied readback 0",
+        { readbackMbps: 0, result: "applied" }],
+      ["applied with readback",
+        { readbackMbps: 100, result: "applied" }],
+      ["failed",
+        { readbackMbps: null, result: "failed",
+          errorCode: "apply_failed" }],
+      ["watchdog_released again",
+        { readbackMbps: null, result: "watchdog_released" }],
+    ];
+    for (const [name, variant] of variants) {
+      await t.test(name, async (st) => {
+        const ctx = await setup(st);
+        await put(ctx, JP,
+          { rows: rows(), baseRevisions: baseRevisions() });
+        const token = await ctx.tokenFor(JP,
+          ["rate.read", "rate.receipt.write"]);
+        const auth = { authorization: `Bearer ${token}` };
+        const receipt = async (row) => (await handleNodeRateReceipt(
+          new Request(
+            "https://x/v1/internal/node/rate-policy/receipt", {
+              method: "POST", headers: auth,
+              body: JSON.stringify({ rows: [row] }),
+            }), ctx.env)).json();
+        const machine = {
+          protocol: "all", direction: "out", appliedRevision: 1,
+        };
+        // Lock the row, then send the variant receipt: the
+        // removal confirmation must not clear the lock.
+        await receipt({ ...machine, readbackMbps: null,
+          result: "watchdog_released" });
+        const outcome = await receipt({ ...machine, ...variant });
+        assert.equal(outcome.outcomes[0].outcome, "saved", name);
+        const desired = await (await handleNodeRateDesired(
+          new Request(
+            "https://x/v1/internal/node/rate-policy/desired",
+            { headers: auth }), ctx.env)).json();
+        const row = desired.rows.find(
+          (r) => r.protocol === "all" && r.direction === "out");
+        assert.equal(row.enabled, false, name);
+        assert.equal(row.locked, true, name);
+        assert.equal(row.storedState, "saved", name);
+        assert.equal(row.lastError, "watchdog_released", name);
+        assert.equal(row.appliedMbps, null, name);
+        // One audit row for the lock transition only; the
+        // per-minute locked heartbeat adds none.
+        const audit = await ctx.db.prepare(
+          "SELECT COUNT(*) AS n FROM platform_node_audit_log"
+          + " WHERE node_ref = ? AND action LIKE 'rate_policy.%'"
+          + " AND action != 'rate_policy.save'",
+        ).bind(JP).first();
+        assert.equal(audit.n, 1, name);
+      });
+    }
+  });

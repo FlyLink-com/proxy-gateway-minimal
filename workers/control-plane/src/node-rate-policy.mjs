@@ -447,7 +447,19 @@ export async function agentRateReceipt({
     let state;
     let appliedMbps = prev.applied_mbps;
     let lastError = null;
-    if (result === "watchdog_released") {
+    // A watchdog-locked row stays locked whatever receipt
+    // arrives (#1210 review): the agent confirming removal with
+    // applied/readback 0 (or reporting failed) must not clear
+    // the lock and let the next desired pull re-apply the old
+    // enabled revision. Only a human re-save (revision bump,
+    // last_error cleared in putRatePolicy) unlocks it.
+    const locked = prev.last_error === "watchdog_released"
+      && prev.state === "saved";
+    if (locked) {
+      state = "saved";
+      appliedMbps = null;
+      lastError = "watchdog_released";
+    } else if (result === "watchdog_released") {
       state = "saved";
       appliedMbps = null;
       lastError = "watchdog_released";
@@ -501,7 +513,10 @@ export async function agentRateReceipt({
           AND revision = ?`,
     ).bind(state, appliedMbps, state, at, lastError, state, watchdog,
       nodeRef, protocol, direction, appliedRevision));
-    if (state === "failed" || result === "watchdog_released") {
+    // Locked rows receipt every minute; audit only the
+    // transition into the lock, never the heartbeat repeats.
+    if (!locked && (state === "failed"
+        || result === "watchdog_released")) {
       statements.push(db.prepare(
         `INSERT INTO platform_node_audit_log
            (id, node_ref, actor_ref, action, detail_json, created_at)

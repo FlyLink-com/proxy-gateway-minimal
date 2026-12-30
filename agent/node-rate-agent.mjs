@@ -6,10 +6,12 @@
 // round receipts every saved row (revision > 0) -- heartbeat
 // receipts keep applied rows from ageing into `unknown` after
 // 15 minutes (acceptance P2). Locked (watchdog_released) rows
-// receipt watchdog_released without re-applying; revoked rows
-// apply as all-disabled so tc rules are removed and confirmed
-// with readback null. Pull/helper failures never clear rules:
-// a helper failure receipts `failed`, a pull failure receipts
+// receipt watchdog_released without re-applying, and so do
+// enabled rows the helper held under a local watchdog release.
+// Revoked rows apply as all-disabled so tc rules are removed
+// and confirmed with readback null. Pull/helper failures
+// never clear rules: a helper failure receipts `failed`, a
+// pull failure receipts
 // nothing and the watchdog is the backstop.
 
 import { execFileSync } from "node:child_process";
@@ -47,6 +49,17 @@ export function receiptRowsFromDesired(desired, helperResult) {
   for (const row of desired?.rows ?? []) {
     if (!(row.revision > 0)) continue;
     if (row.locked) {
+      rows.push({
+        protocol: row.protocol, direction: row.direction,
+        appliedRevision: row.revision, readbackMbps: null,
+        result: "watchdog_released",
+      });
+    } else if (helperResult?.ok && helperResult.watchdogReleased
+        && row.enabled) {
+      // The helper held a local watchdog release and did not
+      // re-apply this enabled row (#1212 review): receipt the
+      // release so the backend locks the row until a human
+      // re-save. Disabled rows keep their applied/null receipt.
       rows.push({
         protocol: row.protocol, direction: row.direction,
         appliedRevision: row.revision, readbackMbps: null,

@@ -13,6 +13,7 @@ import {
   resolveRelayMoneyRoute,
 } from "../src/relay-money-entry.mjs";
 import { createRelayMoneyHandler } from "../src/relay-money-handler.mjs";
+import { redactTelegramText } from "../src/telegram-redaction.mjs";
 
 // Telegram Admin chat slice: webhook secret gate, update_id
 // idempotency, projection minimalism, relay contract. Synthetic
@@ -715,6 +716,38 @@ test("phase A fix: labelled secrets in common word orders, short links", () => {
     assert.equal(projectTelegramUpdate(synthUpdate(970002, 2, text)).text,
       text, text);
   }
+});
+
+test("sweep P1 (#1211): unclosed JSON credential + backslashes"
+  + " does not backtrack", () => {
+  // Unclosed quoted value followed by a run of backslashes:
+  // the escape/plain branches used to both consume backslashes
+  // and backtrack exponentially (40 backslashes timed out).
+  for (const count of [40, 200, 2000]) {
+    const text = `{"password":"${"\\".repeat(count)}!`;
+    const started = Date.now();
+    const out = redactTelegramText(text);
+    assert.ok(Date.now() - started < 1000,
+      `${count} backslashes took too long`);
+    assert.equal(out, text, `${count} backslashes mangled`);
+  }
+  // Normal, escaped-quote, single-quoted and escaped-field-name
+  // JSON credentials still redact.
+  const redacted = [
+    ['{"password":"Ab12Cd"}', "Ab12Cd"],
+    ['{"password":"a\\"b9x"}', 'a\\"b9x'],
+    ["{'secret':'s3cr3t99'}", "s3cr3t99"],
+    ['{\\"password\\":\\"Ab12Cd\\"}', "Ab12Cd"],
+    ['{"token":"a\\\\b9x"}', "a\\\\b9x"],
+  ];
+  for (const [text, secret] of redacted) {
+    const out = redactTelegramText(text);
+    assert.equal(out.includes(secret), false, text);
+    assert.match(out, /「凭据已隐藏」/, text);
+  }
+  // Non-credential JSON is untouched.
+  assert.equal(redactTelegramText('{"name":"flink","region":"jp"}'),
+    '{"name":"flink","region":"jp"}');
 });
 
 test("phase A fix: concurrent duplicate cannot overwrite the summary", async () => {
