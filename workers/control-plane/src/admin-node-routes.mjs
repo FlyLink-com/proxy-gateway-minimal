@@ -44,6 +44,9 @@ import {
   rotateApiToken, rotateProtectorKey, runBackfillChunk,
   setVersionTarget, transitionNodeState,
 } from "./node-skeleton.mjs";
+import {
+  RatePolicyError, getRatePolicy, putRatePolicy,
+} from "./node-rate-policy.mjs";
 
 const ROOT = "/api/admin/platform/nodes";
 const TARGETS_ROOT = "/api/admin/platform/node-version-targets";
@@ -95,6 +98,14 @@ export async function handleAdminNodes(request, env, options, actor) {
           db: env.CONTROL_DB, env, now,
         }));
       }
+      const rateMatch = new RegExp(
+        `^${ROOT}/([^/]+)/rate-policy$`).exec(pathname);
+      if (rateMatch) {
+        return jsonResponse(200, await getRatePolicy({
+          db: env.CONTROL_DB, env,
+          nodeRef: decodeURIComponent(rateMatch[1]), now,
+        }));
+      }
       const detailMatch = new RegExp(`^${ROOT}/([^/]+)$`).exec(pathname);
       if (detailMatch) {
         return jsonResponse(200, await nodeDetail({
@@ -135,6 +146,15 @@ export async function handleAdminNodes(request, env, options, actor) {
       if (body === null) return bareError(400, "invalid_body");
       return jsonResponse(201, await registerNode({
         db, env, actorRef: actorId, body, now,
+      }));
+    }
+    const ratePutMatch = new RegExp(
+      `^${ROOT}/([^/]+)/rate-policy$`).exec(pathname);
+    if (ratePutMatch && request.method === "PUT") {
+      if (body === null) return bareError(400, "invalid_body");
+      return jsonResponse(200, await putRatePolicy({
+        db, env, actorRef: actorId,
+        nodeRef: decodeURIComponent(ratePutMatch[1]), body, now,
       }));
     }
     const actionMatch = new RegExp(
@@ -192,6 +212,9 @@ export async function handleAdminNodes(request, env, options, actor) {
         return bareError(404, "not_found");
     }
   } catch (error) {
+    if (error instanceof RatePolicyError) {
+      return bareError(error.status, error.code);
+    }
     if (error instanceof NodeSkeletonError) {
       return bareError(error.status, error.code);
     }
