@@ -485,3 +485,35 @@ test("followup: kill switch + retired node + relay four paths",
     assert.equal(resolveRelayNodeRoute(
       `/api/read/v1/admin/platform/nodes/${JP}/rate-policy/extra`), null);
   });
+
+test("B batch P2: disabled node receipt revoked like desired",
+  async (t) => {
+    const ctx = await setup(t);
+    await put(ctx, JP, { rows: rows(), baseRevisions: baseRevisions() });
+    const token = await ctx.tokenFor(JP,
+      ["rate.read", "rate.receipt.write"]);
+    const auth = { authorization: `Bearer ${token}` };
+    const receipt = async (readbackMbps) => (await handleNodeRateReceipt(
+      new Request("https://x/v1/internal/node/rate-policy/receipt", {
+        method: "POST", headers: auth,
+        body: JSON.stringify({ rows: [{
+          protocol: "all", direction: "out", appliedRevision: 1,
+          readbackMbps, result: "applied" }] }),
+      }), ctx.env)).json();
+    assert.equal((await receipt(100)).outcomes[0].outcome, "applied");
+    await ctx.db.prepare(
+      "UPDATE platform_node_skeleton SET state = 'disabled'"
+      + " WHERE node_ref = ?",
+    ).bind(JP).run();
+    // Still shaping (readback 100) on a disabled node confirms
+    // nothing; only zero readback closes the revocation.
+    assert.equal((await receipt(100)).outcomes[0].outcome, "failed");
+    assert.equal((await receipt(0)).outcomes[0].outcome, "saved");
+    // Retired is stricter still: the per-node token itself
+    // stops resolving, so no receipt can land at all.
+    await ctx.db.prepare(
+      "UPDATE platform_node_skeleton SET state = 'retired'"
+      + " WHERE node_ref = ?",
+    ).bind(JP).run();
+    assert.equal((await receipt(0)).error.code, "unauthorized");
+  });

@@ -1,0 +1,5 @@
+# Hysteria2 server config fragment (design 3.6). Merge into the
+# node hysteria2 config during D-batch grayscale, then restart
+# the service once in a low-peak window (seconds of disconnect).
+# NOT applied by B batch. Rollback: remove the line, restart.
+ignoreClientBandwidth: true

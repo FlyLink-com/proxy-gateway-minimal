@@ -1,0 +1,12 @@
+# Source-only template. Every 10 minutes (design 3.5).
+[Unit]
+Description=Run FlyLink node rate watchdog every 10 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+AccuracySec=30s
+Unit=flylink-rate-watchdog.service
+
+[Install]
+WantedBy=timers.target

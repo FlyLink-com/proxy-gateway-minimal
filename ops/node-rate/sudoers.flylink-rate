@@ -1,0 +1,7 @@
+# Install as /etc/sudoers.d/flylink-rate (0440, root:root).
+# Single fixed command, no argv: the trailing "" is load-bearing
+# -- without it sudo would let the agent pass --watchdog/--status
+# (root-only modes). The agent feeds policy JSON on stdin and the
+# helper validates it. Replace the user with the skeleton agent's
+# service user on the node.
+flylink-agent ALL=(root) NOPASSWD: /usr/local/lib/flylink/rate-apply ""

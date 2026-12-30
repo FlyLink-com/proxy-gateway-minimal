@@ -1,0 +1,16 @@
+# Source-only template (rate B batch). Not installed by this PR;
+# D-batch grayscale installs it on the Japan node after Yi
+# approves. Root oneshot: releases shaping when the agent has
+# not confirmed for >24h. Release only, never tightens.
+[Unit]
+Description=FlyLink node rate watchdog (release unconfirmed shaping)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/local/lib/flylink/rate-apply --watchdog
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true

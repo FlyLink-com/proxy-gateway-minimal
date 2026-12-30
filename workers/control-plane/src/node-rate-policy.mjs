@@ -397,7 +397,7 @@ const ERROR_CODE = /^[a-z0-9_]{1,64}$/;
 export async function agentRateReceipt({
   db, env = {}, nodeRef, body, now,
 }) {
-  await requireSkeletonNode(db, nodeRef);
+  const node = await requireSkeletonNode(db, nodeRef);
   const rows = body?.rows;
   if (!Array.isArray(rows) || rows.length === 0 || rows.length > 8) {
     fail(400, "invalid_rate_receipt");
@@ -408,8 +408,12 @@ export async function agentRateReceipt({
     .toISOString();
   const existing = new Map((await policyRows(db, nodeRef))
     .map((row) => [rowKey(row.protocol, row.direction), row]));
+  // Revoked must mirror agentRateDesired exactly (acceptance
+  // P2): a disabled/retired node's receipt with readback > 0
+  // confirms nothing -- only zero/absent readback closes it.
   const revoked = !ratePolicyEnabled(env)
-    || !rateAllowlist(env).has(nodeRef);
+    || !rateAllowlist(env).has(nodeRef)
+    || node.state === "disabled" || node.state === "retired";
   const statements = [];
   const outcomes = [];
   const seenReceipts = new Set();
