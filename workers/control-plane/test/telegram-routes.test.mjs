@@ -750,6 +750,41 @@ test("sweep P1 (#1211): unclosed JSON credential + backslashes"
     '{"name":"flink","region":"jp"}');
 });
 
+test("sweep P2 (#1213): backslash + line terminator inside a"
+  + " quoted credential still redacts", () => {
+  // The escape branch used "\\."; "." does not match LF, CR,
+  // U+2028 or U+2029, so a value continued after a backslash +
+  // real line terminator failed the whole quoted-field match
+  // and was stored raw. Every terminator must redact, in
+  // double quotes, single quotes and escaped-field-name form.
+  const terminators = ["\n", "\r", "\r\n", "\u2028", "\u2029"];
+  for (const term of terminators) {
+    const label = JSON.stringify(term);
+    const cases = [
+      `{"password":"Ab12\\${term}Cd34"}`,
+      `{'secret':'Ab12\\${term}Cd34'}`,
+      `{\\"token\\":\\"Ab12\\${term}Cd34\\"}`,
+    ];
+    for (const text of cases) {
+      const out = redactTelegramText(text);
+      assert.equal(out.includes("Ab12"), false, `${label} ${text}`);
+      assert.equal(out.includes("Cd34"), false, `${label} ${text}`);
+      assert.match(out, /「凭据已隐藏」/, `${label} ${text}`);
+    }
+  }
+  // Normal JSON credentials still redact.
+  assert.match(redactTelegramText('{"password":"Ab12Cd"}'),
+    /「凭据已隐藏」/);
+  // Unclosed value of 2000 backslash+LF pairs stays linear and
+  // untouched (no closing quote, nothing to redact into).
+  const unclosed = `{"password":"${"\\\n".repeat(2000)}!`;
+  const started = Date.now();
+  const out = redactTelegramText(unclosed);
+  assert.ok(Date.now() - started < 1000,
+    "2000 backslash+LF pairs took too long");
+  assert.equal(out, unclosed);
+});
+
 test("phase A fix: concurrent duplicate cannot overwrite the summary", async () => {
   const db = await makeDb();
   const env = { CONTROL_DB: db, TELEGRAM_WEBHOOK_SECRET: SECRET };

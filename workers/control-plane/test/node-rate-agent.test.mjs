@@ -581,3 +581,113 @@ test("sweep P1 (#1212): inbound protocol caps fail closed", () => {
     (r) => [`${r.protocol}:${r.direction}`, r.readbackMbps]))
     .get("hysteria2:out"), 50);
 });
+
+test("sweep P2 (#1213): watchdog hold removes and verifies"
+  + " residual shaping before receipting released", () => {
+  // Seed: shaping applied at version 7, then the watchdog
+  // marker recorded while its qdisc delete transiently failed
+  // -- marker set, our tree still in the kernel. The agent
+  // recovering with the same enabled version must not receipt
+  // watchdog_released until the residual is actually gone.
+  const seedReleasedWithResidual = (kernel, appliedPolicy) => {
+    const path = statePath();
+    applyRatePolicy({
+      config: CONFIG, policy: appliedPolicy, runner: kernel.runner,
+      statePath: path, nowMs: 1_000_000,
+    });
+    const seeded = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, JSON.stringify(
+      { ...seeded, watchdogReleased: true }));
+    kernel.state.log.length = 0;
+    return path;
+  };
+  const assertHeldState = (path) => {
+    const after = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(after.watchdogReleased, true);
+    assert.equal(after.version, 7);
+  };
+
+  // Residual outbound + inbound trees and nft table are
+  // removed by the hold; readback is all null, marker and
+  // released version retained, incoming policy never shaped.
+  for (const [name, applied, incoming, mutate] of [
+    ["outbound residual", policy(), policy(), () => {}],
+    ["inbound residual", policy({ machineIn: 80 }),
+      policy({ machineIn: 80 }), () => {}],
+    // Half-removed inbound: IFB root already gone, only the
+    // ingress redirect qdisc remains.
+    ["ingress-only residual", policy({ machineIn: 80 }),
+      policy({ machineIn: 80 }),
+      (state) => { state.root.ifb0 = null; }],
+  ]) {
+    const kernel = fakeKernel();
+    const path = seedReleasedWithResidual(kernel, applied);
+    mutate(kernel.state);
+    const held = applyRatePolicy({
+      config: CONFIG, policy: incoming, runner: kernel.runner,
+      statePath: path, nowMs: 2_000_000,
+    });
+    assert.equal(held.ok, true, name);
+    assert.equal(held.watchdogReleased, true, name);
+    assert.ok(held.readback.every((r) => r.readbackMbps === null),
+      name);
+    assert.equal(kernel.state.root.eth0, "fq_codel", name);
+    assert.equal(kernel.state.ingress, false, name);
+    assert.equal(kernel.state.nftTable, false, name);
+    assert.ok(!kernel.state.log.some(
+      (l) => l.includes("class replace")
+        || l.includes("qdisc replace")), name);
+    assertHeldState(path);
+  }
+
+  // Removal failure throws a stable code instead of returning
+  // ok: a hard delete failure, and an ignoreError delete that
+  // silently leaves the nft table (caught by verification).
+  for (const [name, failMatch, code] of [
+    ["root delete fails", "qdisc del dev eth0 root",
+      /apply_failed/],
+    ["nft delete silently fails", "nft delete table",
+      /watchdog_release_incomplete/],
+    ["ingress delete silently fails", "qdisc del dev eth0 ingress",
+      /watchdog_release_incomplete/],
+  ]) {
+    const kernel = fakeKernel();
+    const path = seedReleasedWithResidual(
+      kernel, policy({ machineIn: 80 }));
+    const failingRunner = (argv, opts) => {
+      if (argv.join(" ").includes(failMatch)) {
+        throw new Error("simulated transient failure");
+      }
+      return kernel.runner(argv, opts);
+    };
+    assert.throws(() => applyRatePolicy({
+      config: CONFIG, policy: policy({ machineIn: 80 }),
+      runner: failingRunner, statePath: path, nowMs: 2_000_000,
+    }), code, name);
+    // No rollback to the released policy, marker/version kept.
+    assert.ok(!kernel.state.log.some(
+      (l) => l.includes("class replace")), name);
+    assertHeldState(path);
+  }
+
+  // No residual (watchdog delete really landed): hold is ok.
+  const clean = fakeKernel();
+  const cleanPath = statePath();
+  applyRatePolicy({
+    config: CONFIG, policy: policy(), runner: clean.runner,
+    statePath: cleanPath, nowMs: 1_000_000,
+  });
+  runWatchdog({
+    config: CONFIG, runner: clean.runner, statePath: cleanPath,
+    nowMs: 1_000_000 + 25 * 3600_000,
+  });
+  const heldClean = applyRatePolicy({
+    config: CONFIG, policy: policy(), runner: clean.runner,
+    statePath: cleanPath, nowMs: 2_000_000,
+  });
+  assert.equal(heldClean.ok, true);
+  assert.equal(heldClean.watchdogReleased, true);
+  assert.ok(heldClean.readback.every(
+    (r) => r.readbackMbps === null));
+  assertHeldState(cleanPath);
+});
