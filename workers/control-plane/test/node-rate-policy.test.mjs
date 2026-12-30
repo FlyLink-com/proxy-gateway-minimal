@@ -13,6 +13,7 @@ import {
 import {
   syncRatePolicyAlerts, validateRateRows,
 } from "../src/node-rate-policy.mjs";
+import { resolveRelayNodeRoute } from "../src/relay-money-entry.mjs";
 
 globalThis.crypto ??= webcrypto;
 const NOW = Date.now();
@@ -38,7 +39,8 @@ async function setup(t, { allowlist = JP } = {}) {
     "0036_node_traffic_metering_slice.sql",
     "0039_node_skeleton_phase1.sql",
     "0040_ops_alerts_phase1.sql",
-    "0041_node_rate_policy.sql"]) {
+    "0041_node_rate_policy.sql",
+    "0042_node_rate_policy_followup.sql"]) {
     const sql = await readFile(
       new URL("../migrations/" + name, import.meta.url), "utf8");
     await f.db.batch(
@@ -64,6 +66,7 @@ async function setup(t, { allowlist = JP } = {}) {
     CONTROL_DB: f.db,
     BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
     RATE_POLICY_NODE_ALLOWLIST: allowlist,
+    RATE_POLICY_ENABLED: "true",
   };
   const actor = {
     subject: "admin-1", accountRef: "acct", scopes: [],
@@ -117,9 +120,18 @@ function baseRevisions(revision = 0) {
   }
   return base;
 }
-const put = (ctx, nodeRef, body, optionsOverride) => ctx.admin(
-  `/api/admin/platform/nodes/${nodeRef}/rate-policy`,
-  { method: "PUT", body: JSON.stringify(body) }, optionsOverride);
+const put = async (ctx, nodeRef, body, optionsOverride) => {
+  const withVersion = { ...body };
+  if (withVersion.baseVersion === undefined) {
+    const got = await ctx.admin(
+      `/api/admin/platform/nodes/${nodeRef}/rate-policy`);
+    withVersion.baseVersion = got.body.version ?? 0;
+  }
+  return ctx.admin(
+    `/api/admin/platform/nodes/${nodeRef}/rate-policy`,
+    { method: "PUT", body: JSON.stringify(withVersion) },
+    optionsOverride);
+};
 
 test("validateRateRows matrix", () => {
   assert.equal(validateRateRows(rows()).length, 8);
@@ -311,3 +323,165 @@ test("old bandwidth route returns explicit 410", async (t) => {
     { method: "PUT", body: JSON.stringify({}) });
   assert.equal(res.status, 410);
 });
+
+test("followup: concurrent whole-order save is atomic", async (t) => {
+  const ctx = await setup(t);
+  await put(ctx, JP, { rows: rows(), baseRevisions: baseRevisions() });
+  const base = baseRevisions();
+  base["all:out"] = 1; base["hysteria2:out"] = 1;
+  const [a, b] = await Promise.all([
+    put(ctx, JP, { rows: rows({ machineOut: 70, hy2Out: 60 }),
+      baseRevisions: base, baseVersion: 1 }),
+    put(ctx, JP, { rows: rows({ machineOut: 80, hy2Out: 80 }),
+      baseRevisions: base, baseVersion: 1 }),
+  ]);
+  assert.deepEqual([a.status, b.status].sort(), [200, 409]);
+  const got = await ctx.admin(
+    `/api/admin/platform/nodes/${JP}/rate-policy`);
+  const machine = got.body.rows.find(
+    (r) => r.protocol === "all" && r.direction === "out");
+  const hy2 = got.body.rows.find(
+    (r) => r.protocol === "hysteria2" && r.direction === "out");
+  // Winner's pair only, never the 70/80 mix.
+  assert.ok(
+    (machine.desiredMbps === 70 && hy2.desiredMbps === 60)
+    || (machine.desiredMbps === 80 && hy2.desiredMbps === 80),
+    `${machine.desiredMbps}/${hy2.desiredMbps}`);
+  assert.equal(got.body.version, 2);
+  const audit = await ctx.db.prepare(
+    `SELECT COUNT(*) AS n FROM platform_node_audit_log
+      WHERE action = 'rate_policy.save'`).first();
+  assert.equal(audit.n, 2);
+});
+
+test("followup: concurrent first-create, one 409", async (t) => {
+  const ctx = await setup(t);
+  const [a, b] = await Promise.all([
+    put(ctx, JP, { rows: rows(), baseRevisions: baseRevisions(),
+      baseVersion: 0 }),
+    put(ctx, JP, { rows: rows({ machineOut: 90 }),
+      baseRevisions: baseRevisions(), baseVersion: 0 }),
+  ]);
+  assert.deepEqual([a.status, b.status].sort(), [200, 409]);
+  const audit = await ctx.db.prepare(
+    `SELECT COUNT(*) AS n FROM platform_node_audit_log
+      WHERE action = 'rate_policy.save'`).first();
+  assert.equal(audit.n, 1);
+});
+
+test("followup: revoke on allowlist removal + confirm + alert", async (t) => {
+  const ctx = await setup(t);
+  await put(ctx, JP, { rows: rows(), baseRevisions: baseRevisions() });
+  const token = await ctx.tokenFor(JP, ["rate.read", "rate.receipt.write"]);
+  const auth = { authorization: `Bearer ${token}` };
+  const applied = await handleNodeRateReceipt(new Request(
+    "https://x/v1/internal/node/rate-policy/receipt", {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ rows: [{
+        protocol: "all", direction: "out", appliedRevision: 1,
+        readbackMbps: 100, result: "applied" }] }),
+    }), ctx.env);
+  assert.equal((await applied.json()).outcomes[0].outcome, "applied");
+  // Removed from allowlist: desired reads disabled, alert fires
+  // until removal is confirmed.
+  ctx.env.RATE_POLICY_NODE_ALLOWLIST = "";
+  const desired = await (await handleNodeRateDesired(new Request(
+    "https://x/v1/internal/node/rate-policy/desired",
+    { headers: auth }), ctx.env)).json();
+  assert.equal(desired.revoked, true);
+  assert.ok(desired.rows.every((r) => r.enabled === false));
+  const fired = await syncRatePolicyAlerts({
+    db: ctx.db, env: ctx.env, now: new Date(NOW) });
+  assert.equal(fired.desiredCount, 1);
+  const confirm = await handleNodeRateReceipt(new Request(
+    "https://x/v1/internal/node/rate-policy/receipt", {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ rows: [{
+        protocol: "all", direction: "out", appliedRevision: 1,
+        readbackMbps: 0, result: "applied" }] }),
+    }), ctx.env);
+  assert.equal((await confirm.json()).outcomes[0].outcome, "saved");
+  const resolved = await syncRatePolicyAlerts({
+    db: ctx.db, env: ctx.env, now: new Date(NOW + 60_000) });
+  assert.equal(resolved.desiredCount, 0);
+});
+
+test("followup: 1Mbps readback 0 is not applied; dup receipt 400",
+  async (t) => {
+    const ctx = await setup(t);
+    const one = rows({ machineOut: 5, hy2Out: 1 });
+    await put(ctx, JP, { rows: one, baseRevisions: baseRevisions() });
+    const token = await ctx.tokenFor(JP, ["rate.receipt.write"]);
+    const auth = { authorization: `Bearer ${token}` };
+    const receipt = (rowsBody) => handleNodeRateReceipt(new Request(
+      "https://x/v1/internal/node/rate-policy/receipt", {
+        method: "POST", headers: auth,
+        body: JSON.stringify({ rows: rowsBody }),
+      }), ctx.env);
+    const zero = await (await receipt([{
+      protocol: "hysteria2", direction: "out", appliedRevision: 1,
+      readbackMbps: 0, result: "applied" }])).json();
+    assert.equal(zero.outcomes[0].outcome, "failed");
+    const dup = await receipt([
+      { protocol: "hysteria2", direction: "out", appliedRevision: 1,
+        readbackMbps: 1, result: "applied" },
+      { protocol: "hysteria2", direction: "out", appliedRevision: 1,
+        readbackMbps: 1, result: "applied" }]);
+    assert.equal(dup.status, 400);
+  });
+
+test("followup: watchdog row locked in desired until re-save",
+  async (t) => {
+    const ctx = await setup(t);
+    await put(ctx, JP, { rows: rows(), baseRevisions: baseRevisions() });
+    const token = await ctx.tokenFor(JP, ["rate.read", "rate.receipt.write"]);
+    const auth = { authorization: `Bearer ${token}` };
+    await handleNodeRateReceipt(new Request(
+      "https://x/v1/internal/node/rate-policy/receipt", {
+        method: "POST", headers: auth,
+        body: JSON.stringify({ rows: [{
+          protocol: "all", direction: "out", appliedRevision: 1,
+          readbackMbps: null, result: "watchdog_released" }] }),
+      }), ctx.env);
+    const desired = await (await handleNodeRateDesired(new Request(
+      "https://x/v1/internal/node/rate-policy/desired",
+      { headers: auth }), ctx.env)).json();
+    const machine = desired.rows.find(
+      (r) => r.protocol === "all" && r.direction === "out");
+    assert.equal(machine.enabled, false);
+    assert.equal(machine.locked, true);
+    assert.equal(machine.storedState, "saved");
+  });
+
+test("followup: kill switch + retired node + relay four paths",
+  async (t) => {
+    const ctx = await setup(t);
+    ctx.env.RATE_POLICY_ENABLED = "false";
+    const off = await put(ctx, JP,
+      { rows: rows(), baseRevisions: baseRevisions(), baseVersion: 0 });
+    assert.equal(off.status, 403);
+    assert.equal(off.body.error, "rate_policy_disabled");
+    ctx.env.RATE_POLICY_ENABLED = "true";
+    await ctx.db.prepare(
+      "UPDATE platform_node_skeleton SET state = 'retired' WHERE node_ref = ?",
+    ).bind(JP).run();
+    const retired = await put(ctx, JP,
+      { rows: rows(), baseRevisions: baseRevisions(), baseVersion: 0 });
+    assert.equal(retired.status, 400);
+    assert.equal(retired.body.error, "node_not_active");
+
+    assert.equal(resolveRelayNodeRoute(
+      `/api/read/v1/admin/platform/nodes/${JP}/rate-policy`).method, "GET");
+    assert.equal(resolveRelayNodeRoute(
+      `/api/write/v1/admin/platform/nodes/${JP}/rate-policy`).method, "PUT");
+    assert.equal(resolveRelayNodeRoute(
+      "/api/read/v1/internal/node/rate-policy/desired").workerPath,
+      "/v1/internal/node/rate-policy/desired");
+    assert.equal(resolveRelayNodeRoute(
+      "/api/write/v1/internal/node/rate-policy/receipt").workerPath,
+      "/v1/internal/node/rate-policy/receipt");
+    assert.equal(resolveRelayNodeRoute(
+      "/api/write/v1/internal/node/rate-policy/evil"), null);
+    assert.equal(resolveRelayNodeRoute(
+      `/api/read/v1/admin/platform/nodes/${JP}/rate-policy/extra`), null);
+  });

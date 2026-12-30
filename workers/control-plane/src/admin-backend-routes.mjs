@@ -945,9 +945,15 @@ async function accountBatchSummary(db, ids, now) {
     lastUsageObservedAt: null,
   }]));
   if (ids.length === 0) return summary;
-  const placeholders = ids.map(() => "?").join(", ");
-  const entitlementRows = await withActivationFallback((includeActivation) =>
-    all(db, `
+  // D1 caps bound parameters at 100 per statement; the entitlement
+  // summary binds 6 timestamps plus the page ids, so chunk ids at
+  // 90 to stay inside the budget on a full 100-account page (R1).
+  const entitlementRows = [];
+  for (let i = 0; i < ids.length; i += 90) {
+    const chunk = ids.slice(i, i + 90);
+    const placeholders = chunk.map(() => "?").join(", ");
+    entitlementRows.push(...await withActivationFallback((includeActivation) =>
+      all(db, `
     SELECT e.account_id, COUNT(*) AS entitlement_count,
            SUM(CASE WHEN ${usableEntitlementCondition("e", "act", includeActivation)}
                     THEN 1 ELSE 0 END) AS usable_count,
@@ -959,7 +965,8 @@ async function accountBatchSummary(db, ids, now) {
       ${activationJoin("e", "act", includeActivation)}
      WHERE e.account_id IN (${placeholders})
      GROUP BY e.account_id`,
-    now, now, now, now, now, now, ...ids));
+      now, now, now, now, now, now, ...chunk)));
+  }
   for (const row of entitlementRows) {
     const entry = summary.get(row.account_id);
     if (!entry) continue;
@@ -972,13 +979,17 @@ async function accountBatchSummary(db, ids, now) {
   }
   let usageRows = [];
   try {
-    usageRows = await all(db, `
+    for (let i = 0; i < ids.length; i += 90) {
+      const chunk = ids.slice(i, i + 90);
+      const placeholders = chunk.map(() => "?").join(", ");
+      usageRows.push(...await all(db, `
     SELECT account_id, COUNT(*) AS rollup_count,
            COALESCE(SUM(total_bytes), 0) AS used_bytes,
            MAX(last_observed_at) AS last_observed_at
       FROM platform_usage_rollups
      WHERE account_id IN (${placeholders})
-     GROUP BY account_id`, ...ids);
+     GROUP BY account_id`, ...chunk));
+    }
   } catch (error) {
     if (!/no such table/i.test(String(error?.message ?? error))) throw error;
   }
@@ -1271,19 +1282,33 @@ async function userMonitorAccountDetail(db, url, options, accountId) {
       createdAt: row.created_at,
     };
   });
-  const usableSubs = subscriptions.filter((sub) => sub.usable);
-  const expiryTimes = usableSubs
-    .map((sub) => Date.parse(sub.validUntil ?? ""))
-    .filter((time) => !Number.isNaN(time));
-  const nearestExpiryAt = expiryTimes.length
-    ? new Date(Math.min(...expiryTimes)).toISOString() : null;
-  const lastUsableExpiryAt = expiryTimes.length
-    ? new Date(Math.max(...expiryTimes)).toISOString() : null;
-  const hasSuccessor = subscriptions.some((sub) => sub.status === "active"
-    && ((Date.parse(sub.validFrom ?? "") > nowMs
-         && Date.parse(sub.validUntil ?? "") > nowMs)
-        || sub.activationState === "pending"));
-  const expiringWithin7Days = usableSubs.length > 0
+  // Whole-account entitlement projection over ALL rows, not the
+  // 100-row detail page: a usable entitlement past row 100 must
+  // still count, matching the directory list (R1).
+  const projection = await withActivationFallback((includeActivation) =>
+    first(db, `
+    SELECT COUNT(*) AS entitlement_count,
+           SUM(CASE WHEN ${usableEntitlementCondition("e", "act", includeActivation)}
+                    THEN 1 ELSE 0 END) AS usable_count,
+           MIN(CASE WHEN ${usableEntitlementCondition("e", "act", includeActivation)}
+                    THEN e.valid_until END) AS nearest_expiry,
+           MAX(CASE WHEN ${usableEntitlementCondition("e", "act", includeActivation)}
+                    THEN e.valid_until END) AS last_expiry,
+           MAX(e.created_at) AS latest_created_at,
+           SUM(CASE WHEN e.status = 'active'
+                     AND ((e.valid_from > ? AND e.valid_until > ?)
+                          ${includeActivation ? "OR act.state = 'pending'" : ""})
+                    THEN 1 ELSE 0 END) AS successor_count
+      FROM platform_entitlements e
+      ${activationJoin("e", "act", includeActivation)}
+     WHERE e.account_id = ?`,
+    now, now, now, now, now, now, now, now, id));
+  const totalEntitlements = safeCount(projection?.entitlement_count ?? 0);
+  const usableCount = safeCount(projection?.usable_count ?? 0);
+  const nearestExpiryAt = projection?.nearest_expiry ?? null;
+  const lastUsableExpiryAt = projection?.last_expiry ?? null;
+  const hasSuccessor = safeCount(projection?.successor_count ?? 0) > 0;
+  const expiringWithin7Days = usableCount > 0
     && lastUsableExpiryAt !== null
     && Date.parse(lastUsableExpiryAt) <= nowMs + 7 * DAY_MS
     && !hasSuccessor;
@@ -1360,24 +1385,24 @@ async function userMonitorAccountDetail(db, url, options, accountId) {
     rechargeReceived: await eventCount(`
       SELECT COUNT(*) AS count, MAX(created_at) AS latest_at
         FROM platform_payment_orders
-       WHERE account_id = ? AND status = 'paid'`),
+       WHERE account_id = ? AND status = 'credited'`),
     planPurchasedWithCoins: await eventCount(`
       SELECT COUNT(*) AS count, MAX(o.created_at) AS latest_at
         FROM platform_coin_commerce_orders o
         JOIN platform_coin_commerce_offer_versions v
           ON v.offer_version_ref = o.offer_version_ref
        WHERE o.account_id = ? AND v.delivery_kind = 'subscription_plan'
-         AND o.payment_status = 'paid'`),
+         AND o.payment_status = 'captured'`),
     entitlementGranted: {
       availability: "ready",
-      count: entitlementRows.length > 100 ? null : entitlementRows.length,
-      latestAt: entitlementPage[0]?.created_at ?? null,
+      count: totalEntitlements,
+      latestAt: projection?.latest_created_at ?? null,
       truncated: entitlementsTruncated,
     },
   };
 
   const accountUsable = account.status === "active";
-  const entitlementUsableNow = usableSubs.length > 0;
+  const entitlementUsableNow = usableCount > 0;
   return jsonResponse(200, envelope(options, {
     account: {
       id: sourceRef(account.id),
@@ -1395,8 +1420,8 @@ async function userMonitorAccountDetail(db, url, options, accountId) {
     usability: {
       accountUsable,
       entitlementUsable: entitlementUsableNow,
-      usableEntitlementCount: usableSubs.length,
-      entitlementCount: subscriptions.length,
+      usableEntitlementCount: usableCount,
+      entitlementCount: totalEntitlements,
       entitlementsTruncated,
       nearestExpiryAt,
       lastUsableExpiryAt,
