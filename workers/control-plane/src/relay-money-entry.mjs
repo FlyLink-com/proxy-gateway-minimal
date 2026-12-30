@@ -380,6 +380,17 @@ const NODE_ADMIN_READ_PATH =
 const NODE_AGENT_WRITE_PATH =
   /^\/api\/write\/v1\/internal\/node\/(enroll|receipts|backfill\/run)$/;
 const NODE_AGENT_READ_PATH = /^\/api\/read\/v1\/internal\/node\/config$/;
+// Node rate policy (phase A + follow-up): exact four entries, no
+// prefix widening. Admin GET/PUT detail rate-policy, agent
+// desired GET + receipt POST.
+const NODE_ADMIN_RATE_READ_PATH =
+  /^\/api\/read\/v1\/admin\/platform\/nodes\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/rate-policy$/;
+const NODE_ADMIN_RATE_WRITE_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/nodes\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/rate-policy$/;
+const NODE_AGENT_RATE_READ_PATH =
+  /^\/api\/read\/v1\/internal\/node\/rate-policy\/desired$/;
+const NODE_AGENT_RATE_WRITE_PATH =
+  /^\/api\/write\/v1\/internal\/node\/rate-policy\/receipt$/;
 
 export function resolveRelayNodeRoute(pathname, search = "") {
   if (search === "" && pathname.includes("?")) {
@@ -432,6 +443,32 @@ export function resolveRelayNodeRoute(pathname, search = "") {
     return Object.freeze({
       workerPath: "/v1/internal/node/config",
       kind: "node_read", method: "GET",
+    });
+  }
+  const rateRead = NODE_ADMIN_RATE_READ_PATH.exec(pathname);
+  if (rateRead) {
+    return Object.freeze({
+      workerPath: `/api/admin/platform/nodes/${rateRead[1]}/rate-policy`,
+      kind: "node_admin_read", method: "GET",
+    });
+  }
+  const rateWrite = NODE_ADMIN_RATE_WRITE_PATH.exec(pathname);
+  if (rateWrite) {
+    return Object.freeze({
+      workerPath: `/api/admin/platform/nodes/${rateWrite[1]}/rate-policy`,
+      kind: "node_admin_write", method: "PUT",
+    });
+  }
+  if (NODE_AGENT_RATE_READ_PATH.test(pathname)) {
+    return Object.freeze({
+      workerPath: "/v1/internal/node/rate-policy/desired",
+      kind: "node_read", method: "GET",
+    });
+  }
+  if (NODE_AGENT_RATE_WRITE_PATH.test(pathname)) {
+    return Object.freeze({
+      workerPath: "/v1/internal/node/rate-policy/receipt",
+      kind: "node_write", method: "POST",
     });
   }
   return null;
