@@ -8,11 +8,22 @@
 //   GET /api/admin/platform/traffic-collector-status
 //   GET /api/admin/platform/node-traffic (node-traffic data layer)
 //   GET /api/admin/platform/user-monitor/growth | accounts | registrations
-//     accounts accepts q (server-side email/id substring), source
-//     (self_service|authority_portal|admin_generated|system_issuance|
-//     other), status, accountId, cursor, limit; items carry the
-//     masked email label and derived source, never the raw email
+//   GET /api/admin/platform/user-monitor/stats
+//     accounts accepts q (server-side email/id substring, including
+//     the stored masked email label), view (registered|issued|other|
+//     all; the registered view is the user-management default),
+//     source (self_service|authority_portal|admin_generated|
+//     system_issuance|other), status, subscription
+//     (usable|no_usable|expiring_7d), accountId (exact lookup, crosses
+//     views), cursor, limit. View/source/status/subscription filter
+//     in SQL before pagination; items carry the masked email label,
+//     derived source/view, pending-source-verification flag and a
+//     server-side batch summary, never the raw email.
 //   GET /api/admin/platform/user-monitor/accounts/:id/coins | traffic
+//   GET /api/admin/platform/user-monitor/accounts/:id/detail
+//     read-only drawer data (overview/subscriptions/wallet summary/
+//     support linkage state); wallet+orders detail stays on the
+//     coins and user-commerce endpoints
 //   GET /api/admin/platform/user-monitor/usage-ledger-summary
 //   GET /api/admin/user-commerce/orders | ledger | share-users | settlement
 //   GET /api/admin/recharge-ledger/orders | orders/export.csv
@@ -52,10 +63,29 @@ const LEDGER_CATEGORIES = new Set([
   "held_to_consumed", "held_to_expired", "available_to_expired",
   "giftcard_purchase_debit",
 ]);
+// Registered population (user management phase 1): every registration
+// source account creation writes -- portal password, Cognito
+// self-registration and authority portal. This is the same set the
+// account directory classifies as self_service + authority_portal,
+// so growth/stats numbers and the registered view list always agree.
+// (Previously growth counted only self_service_portal, which made
+// the production registered count permanently zero.)
+const REGISTERED_REGISTRATION_SOURCES = [
+  "self_service_portal", "self_service_cognito", "authority_portal",
+];
+function registeredSourceSql(column = "metadata_json") {
+  return `(json_valid(${column})
+        AND json_extract(${column}, '$.registrationSource')
+            IN ('self_service_portal', 'self_service_cognito',
+                'authority_portal'))`;
+}
 const REGISTRATION_SOURCE_SQL = `
   CASE WHEN json_valid(metadata_json)
-        AND json_extract(metadata_json, '$.registrationSource') = 'self_service_portal'
-       THEN 'self_service_portal' ELSE 'other' END`;
+        AND json_extract(metadata_json, '$.registrationSource')
+             IN ('self_service_portal', 'self_service_cognito',
+                 'authority_portal')
+       THEN json_extract(metadata_json, '$.registrationSource')
+       ELSE 'other' END`;
 
 // Account origin, derived only from fields account creation actually
 // writes (metadata.registrationSource / metadata.source):
@@ -91,6 +121,40 @@ const ACCOUNT_SOURCE_SQL = `
     ELSE 'other'
   END`;
 
+// User-management directory views (phase 1): registered is the
+// default view; issued accounts are the system accounts created for
+// admin/system subscription issuance; other keeps historical or
+// unclassified records searchable. Switching views never deletes,
+// migrates or merges accounts.
+const ACCOUNT_VIEWS = {
+  registered: ["self_service", "authority_portal"],
+  issued: ["admin_generated", "system_issuance"],
+  other: ["other"],
+  all: ["self_service", "authority_portal", "admin_generated",
+    "system_issuance", "other"],
+};
+function accountViewOf(source) {
+  if (source === "self_service" || source === "authority_portal") {
+    return "registered";
+  }
+  if (source === "admin_generated" || source === "system_issuance") {
+    return "issued";
+  }
+  return "other";
+}
+// Yi 2026-12-29: accounts with a stored masked email but no source
+// marker stay in the other view carrying a pending-verification
+// flag; they are not counted as registered until verified.
+function pendingSourceVerification(source, metadata) {
+  return source === "other"
+    && typeof metadata.displayEmailMasked === "string"
+    && metadata.displayEmailMasked.includes("***@");
+}
+const PENDING_VERIFICATION_SQL = `(${ACCOUNT_SOURCE_SQL} = 'other'
+    AND json_valid(metadata_json)
+    AND json_extract(metadata_json, '$.displayEmailMasked')
+        LIKE '%***@%')`;
+
 // Free-text account search: matched server-side against the account id
 // and the stored login/display email refs; the raw email never leaves
 // the server (list items carry only the masked label). LIKE wildcards
@@ -113,6 +177,9 @@ const ACCOUNT_SEARCH_SQL = `(
           lower(coalesce(json_extract(metadata_json, '$.loginRef'), ''))
             LIKE ? ESCAPE '\\'
        OR lower(coalesce(json_extract(metadata_json, '$.displayRef'), ''))
+            LIKE ? ESCAPE '\\'
+       OR lower(coalesce(
+            json_extract(metadata_json, '$.displayEmailMasked'), ''))
             LIKE ? ESCAPE '\\'
     ))
   )`;
@@ -147,12 +214,27 @@ function parseRange(query) {
   return { from, to };
 }
 
-function utcDayList(fromIso, toIso) {
-  const start = Date.parse(`${fromIso.slice(0, 10)}T00:00:00.000Z`);
+// Asia/Shanghai day boundaries (fixed UTC+8, no DST): growth and
+// today-new statistics split days at Shanghai midnight, matching
+// the registered view list conditions.
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+function shanghaiDayStartMs(ms) {
+  const shifted = new Date(ms + SHANGHAI_OFFSET_MS);
+  return Date.UTC(
+    shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate(),
+  ) - SHANGHAI_OFFSET_MS;
+}
+function shanghaiDayLabel(dayStartMs) {
+  return new Date(dayStartMs + SHANGHAI_OFFSET_MS).toISOString().slice(0, 10);
+}
+// Shanghai days intersecting [from, to): each entry is the day's
+// start instant (ISO) plus its Shanghai calendar label.
+function shanghaiDayList(fromIso, toIso) {
   const end = Date.parse(toIso);
   const days = [];
-  for (let time = start; time < end; time += DAY_MS) {
-    days.push(new Date(time).toISOString());
+  for (let time = shanghaiDayStartMs(Date.parse(fromIso));
+       time < end; time += DAY_MS) {
+    days.push({ at: new Date(time).toISOString(), day: shanghaiDayLabel(time) });
     if (days.length > 32) fail(503, "source_unavailable");
   }
   return days;
@@ -160,33 +242,43 @@ function utcDayList(fromIso, toIso) {
 
 async function growthBody(db, from, to) {
   const rows = await all(db, `
-    SELECT substr(created_at, 1, 10) || 'T00:00:00.000Z' AS day_at,
-           SUM(CASE WHEN ${REGISTRATION_SOURCE_SQL} = 'self_service_portal' THEN 1 ELSE 0 END) AS registered_count,
-           SUM(CASE WHEN ${REGISTRATION_SOURCE_SQL} = 'self_service_portal' THEN 0 ELSE 1 END) AS other_created_count
+    SELECT substr(datetime(created_at, '+8 hours'), 1, 10) AS day_label,
+           SUM(CASE WHEN ${registeredSourceSql()} THEN 1 ELSE 0 END)
+             AS registered_count,
+           SUM(CASE WHEN ${registeredSourceSql()} THEN 0 ELSE 1 END)
+             AS other_created_count
       FROM platform_accounts
      WHERE created_at >= ? AND created_at < ?
-     GROUP BY day_at ORDER BY day_at`, from, to);
-  const allowed = new Set(utcDayList(from, to));
+     GROUP BY day_label ORDER BY day_label`, from, to);
+  const days = shanghaiDayList(from, to);
+  const allowed = new Set(days.map((entry) => entry.day));
   const byDay = new Map();
   for (const row of rows) {
-    const at = canonicalIsoOrFail(row.day_at);
-    if (!allowed.has(at) || byDay.has(at)) fail(503, "source_unavailable");
-    byDay.set(at, {
-      at,
+    if (!allowed.has(row.day_label) || byDay.has(row.day_label)) {
+      fail(503, "source_unavailable");
+    }
+    byDay.set(row.day_label, {
       registeredCount: safeCount(row.registered_count),
       otherCreatedCount: safeCount(row.other_created_count),
     });
   }
-  const points = utcDayList(from, to).map((at) => byDay.get(at) ?? {
-    at, registeredCount: 0, otherCreatedCount: 0,
-  });
+  const points = days.map(({ at, day }) => ({
+    at,
+    day,
+    registeredCount: byDay.get(day)?.registeredCount ?? 0,
+    otherCreatedCount: byDay.get(day)?.otherCreatedCount ?? 0,
+  }));
   let registeredCount = 0;
   let otherCreatedCount = 0;
   for (const point of points) {
     registeredCount = safeAdd(registeredCount, point.registeredCount);
     otherCreatedCount = safeAdd(otherCreatedCount, point.otherCreatedCount);
   }
-  return { from, to, timezone: "UTC", registeredCount, otherCreatedCount, points };
+  return {
+    from, to, timezone: "Asia/Shanghai",
+    registeredSources: [...REGISTERED_REGISTRATION_SOURCES],
+    registeredCount, otherCreatedCount, points,
+  };
 }
 
 async function tenantCounts(db, options) {
@@ -295,8 +387,7 @@ async function dashboardSummary(db, url, options) {
   if (hasFrom) {
     ({ from, to } = parseRange(query));
   } else {
-    const now = new Date(nowIso(options));
-    const todayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const todayStart = shanghaiDayStartMs(Date.parse(nowIso(options)));
     from = new Date(todayStart - 29 * DAY_MS).toISOString();
     to = new Date(todayStart + DAY_MS).toISOString();
   }
@@ -306,7 +397,7 @@ async function dashboardSummary(db, url, options) {
     const body = await growthBody(db, from, to);
     registrationGrowth = {
       availability: "ready",
-      timezone: "UTC",
+      timezone: body.timezone,
       definition: "account_created_at",
       from: body.from,
       to: body.to,
@@ -640,11 +731,11 @@ async function userMonitorGrowth(db, url, options) {
   return jsonResponse(200, envelope(options, body));
 }
 
-// Registration detail drill-down (Group R): share = self-service
-// registrations with a referral attribution binding
+// Registration detail drill-down (Group R): share = registrations
+// with a referral attribution binding
 // (platform_referral_bindings.referrer_id NOT NULL), organic = the
 // rest of the same population growth counts as registeredCount
-// (metadata registrationSource = 'self_service_portal'), so
+// (all registered sources, Asia/Shanghai days), so
 // share + organic = registeredCount for any window. Emails leave
 // only masked (server email-masking口径: first two local chars +
 // ***@domain); a missing/invalid account email is null (the client
@@ -677,7 +768,9 @@ async function userMonitorRegistrations(db, url, options) {
   let effTo = to;
   if (query.day !== undefined) {
     const day = parseIsoQuery(query.day);
-    if (!day.endsWith("T00:00:00.000Z") || !utcDayList(from, to).includes(day)) {
+    // day is a Shanghai day-start instant (16:00:00.000Z of the
+    // previous UTC day), as returned in growth points[].at.
+    if (!shanghaiDayList(from, to).some((entry) => entry.at === day)) {
       fail(400, "invalid_query");
     }
     const dayEnd = new Date(Date.parse(day) + DAY_MS).toISOString();
@@ -694,9 +787,7 @@ async function userMonitorRegistrations(db, url, options) {
       LEFT JOIN platform_referral_bindings b ON b.account_id = a.id
       LEFT JOIN platform_accounts r ON r.id = b.referrer_id
      WHERE a.created_at >= ? AND a.created_at < ?
-       AND json_valid(a.metadata_json)
-       AND json_extract(a.metadata_json, '$.registrationSource')
-             = 'self_service_portal'
+       AND ${registeredSourceSql("a.metadata_json")}
        AND ${attributionSql}`;
   let totalRow;
   let accountRows;
@@ -768,15 +859,158 @@ async function userMonitorRegistrations(db, url, options) {
   }));
 }
 
+// Usable-entitlement condition shared by the subscription filter,
+// stats and batch summary so a metric and its click-through list
+// always use identical conditions. Two binds: now, now. A pending
+// first-pull activation is not usable (countdown not started) and
+// a voided one never is; pre-0037 databases without the activations
+// table retry with includeActivation=false.
+function usableEntitlementCondition(ent, act, includeActivation) {
+  const activation = includeActivation
+    ? `AND COALESCE(${act}.state, 'activated') = 'activated'`
+    : "";
+  return `${ent}.status = 'active' AND ${ent}.valid_until > ?
+       AND (${ent}.valid_from IS NULL OR ${ent}.valid_from <= ?)
+       ${activation}`;
+}
+function activationJoin(ent, act, includeActivation) {
+  return includeActivation
+    ? `LEFT JOIN platform_subscription_activations ${act}
+         ON ${act}.entitlement_id = ${ent}.id`
+    : "";
+}
+const SUBSCRIPTION_FILTERS = new Set(["usable", "no_usable", "expiring_7d"]);
+// Account-level subscription condition. expiring_7d follows the
+// phase-1 rule: still has a usable entitlement, the last usable
+// service ends within 7 days, and no confirmed successor (future
+// entitlement or pending activation inside its window) exists.
+// Long-term and not-yet-activated records are excluded by the
+// usable condition itself.
+function subscriptionCondition(kind, accountRef, now, expiringUntil, includeActivation) {
+  const usableExists = `EXISTS (SELECT 1 FROM platform_entitlements e
+      ${activationJoin("e", "act", includeActivation)}
+     WHERE e.account_id = ${accountRef}
+       AND ${usableEntitlementCondition("e", "act", includeActivation)})`;
+  if (kind === "usable") return { sql: usableExists, binds: [now, now] };
+  if (kind === "no_usable") {
+    return { sql: `NOT ${usableExists}`, binds: [now, now] };
+  }
+  const pendingSuccessor = includeActivation
+    ? `OR (act3.state = 'pending' AND act3.activation_deadline_at > ?)`
+    : "";
+  const sql = `${usableExists}
+    AND COALESCE((SELECT MAX(e2.valid_until) FROM platform_entitlements e2
+      ${activationJoin("e2", "act2", includeActivation)}
+     WHERE e2.account_id = ${accountRef}
+       AND ${usableEntitlementCondition("e2", "act2", includeActivation)}), '')
+        <= ?
+    AND NOT EXISTS (SELECT 1 FROM platform_entitlements e3
+      ${activationJoin("e3", "act3", includeActivation)}
+     WHERE e3.account_id = ${accountRef} AND e3.status = 'active'
+       AND ((e3.valid_from IS NOT NULL AND e3.valid_from > ?
+             AND e3.valid_until > ?)
+            ${pendingSuccessor}))`;
+  const binds = [now, now, now, now, expiringUntil, now, now];
+  if (includeActivation) binds.push(now);
+  return { sql, binds };
+}
+function isMissingActivationsTable(error) {
+  return /no such table: platform_subscription_activations/
+    .test(String(error?.message ?? error));
+}
+// Run a query builder that may reference the activations table,
+// retrying once without it on pre-0037 databases.
+async function withActivationFallback(run) {
+  try {
+    return await run(true);
+  } catch (error) {
+    if (!isMissingActivationsTable(error)) throw error;
+    return run(false);
+  }
+}
+
+// Server-side batch summary for one directory page: two grouped
+// queries for the whole page, never one request per row. Usage
+// state distinguishes not collected / measured zero / measured;
+// it is never an online/login signal.
+async function accountBatchSummary(db, ids, now) {
+  const summary = new Map(ids.map((id) => [id, {
+    entitlementCount: 0,
+    usableEntitlementCount: 0,
+    subscriptionState: "none",
+    nearestExpiryAt: null,
+    lastUsableExpiryAt: null,
+    usageState: "not_collected",
+    usedBytesTotal: null,
+    lastUsageObservedAt: null,
+  }]));
+  if (ids.length === 0) return summary;
+  const placeholders = ids.map(() => "?").join(", ");
+  const entitlementRows = await withActivationFallback((includeActivation) =>
+    all(db, `
+    SELECT e.account_id, COUNT(*) AS entitlement_count,
+           SUM(CASE WHEN ${usableEntitlementCondition("e", "act", includeActivation)}
+                    THEN 1 ELSE 0 END) AS usable_count,
+           MIN(CASE WHEN ${usableEntitlementCondition("e", "act", includeActivation)}
+                    THEN e.valid_until END) AS nearest_expiry,
+           MAX(CASE WHEN ${usableEntitlementCondition("e", "act", includeActivation)}
+                    THEN e.valid_until END) AS last_expiry
+      FROM platform_entitlements e
+      ${activationJoin("e", "act", includeActivation)}
+     WHERE e.account_id IN (${placeholders})
+     GROUP BY e.account_id`,
+    now, now, now, now, now, now, ...ids));
+  for (const row of entitlementRows) {
+    const entry = summary.get(row.account_id);
+    if (!entry) continue;
+    entry.entitlementCount = safeCount(row.entitlement_count ?? 0);
+    entry.usableEntitlementCount = safeCount(row.usable_count ?? 0);
+    entry.subscriptionState = entry.usableEntitlementCount > 0
+      ? "usable" : entry.entitlementCount > 0 ? "not_usable" : "none";
+    entry.nearestExpiryAt = row.nearest_expiry ?? null;
+    entry.lastUsableExpiryAt = row.last_expiry ?? null;
+  }
+  let usageRows = [];
+  try {
+    usageRows = await all(db, `
+    SELECT account_id, COUNT(*) AS rollup_count,
+           COALESCE(SUM(total_bytes), 0) AS used_bytes,
+           MAX(last_observed_at) AS last_observed_at
+      FROM platform_usage_rollups
+     WHERE account_id IN (${placeholders})
+     GROUP BY account_id`, ...ids);
+  } catch (error) {
+    if (!/no such table/i.test(String(error?.message ?? error))) throw error;
+  }
+  for (const row of usageRows) {
+    const entry = summary.get(row.account_id);
+    if (!entry || safeCount(row.rollup_count ?? 0) === 0) continue;
+    const used = safeCount(row.used_bytes ?? 0);
+    entry.usedBytesTotal = used;
+    entry.usageState = used > 0 ? "measured" : "measured_zero";
+    entry.lastUsageObservedAt = row.last_observed_at ?? null;
+  }
+  return summary;
+}
+
 async function userMonitorAccounts(db, url, options) {
   const query = queryObject(url, new Set([
-    "accountId", "status", "source", "q", "cursor", "limit",
+    "accountId", "status", "source", "view", "subscription",
+    "q", "cursor", "limit",
   ]));
   const accountId = query.accountId === undefined ? null : requireRef(query.accountId);
   const status = query.status === undefined ? null : query.status;
   if (status !== null && !ACCOUNT_STATUSES.has(status)) fail(400, "invalid_query");
   const source = query.source === undefined ? null : query.source;
   if (source !== null && !ACCOUNT_SOURCES.has(source)) fail(400, "invalid_query");
+  const view = query.view === undefined ? null : query.view;
+  if (view !== null && !Object.hasOwn(ACCOUNT_VIEWS, view)) {
+    fail(400, "invalid_query");
+  }
+  const subscription = query.subscription === undefined ? null : query.subscription;
+  if (subscription !== null && !SUBSCRIPTION_FILTERS.has(subscription)) {
+    fail(400, "invalid_query");
+  }
   const search = parseAccountSearch(query.q);
   const limit = parseLimit(query.limit);
   let afterCreatedAt = null;
@@ -790,48 +1024,404 @@ async function userMonitorAccounts(db, url, options) {
     }
     afterId = requireRef(cursor.id);
   }
-  const rows = await all(db, `
-    SELECT id, owner_ref, status, created_at, metadata_json,
-           ${REGISTRATION_SOURCE_SQL} AS registration_source,
-           ${ACCOUNT_SOURCE_SQL} AS account_source
-      FROM platform_accounts
-     WHERE (? IS NULL OR id = ?)
-       AND (? IS NULL OR status = ?)
-       AND (? IS NULL OR ${ACCOUNT_SOURCE_SQL} = ?)
-       AND (? IS NULL OR ${ACCOUNT_SEARCH_SQL})
-       AND (? IS NULL OR created_at < ? OR (created_at = ? AND id < ?))
-     ORDER BY created_at DESC, id DESC
-     LIMIT ?`,
-  accountId, accountId, status, status, source, source,
-  search, search, search, search, search,
-  afterCreatedAt, afterCreatedAt, afterCreatedAt, afterId, limit + 1);
+  const now = nowIso(options);
+  const expiringUntil = new Date(Date.parse(now) + 7 * DAY_MS).toISOString();
+  // Exact-ID lookup crosses views: a precise accountId is returned
+  // regardless of the current view/source/subscription filter, so
+  // support can open an account found outside the default view.
+  // Free-text q stays inside the selected view (no silent widening).
+  const exact = accountId !== null;
+  const buildWhere = (includeActivation) => {
+    const conditions = [];
+    const binds = [];
+    if (exact) {
+      conditions.push("id = ?");
+      binds.push(accountId);
+    } else {
+      if (view !== null && view !== "all") {
+        const sources = ACCOUNT_VIEWS[view]
+          .map((value) => `'${value}'`).join(", ");
+        conditions.push(`${ACCOUNT_SOURCE_SQL} IN (${sources})`);
+      }
+      if (source !== null) {
+        conditions.push(`${ACCOUNT_SOURCE_SQL} = ?`);
+        binds.push(source);
+      }
+      if (subscription !== null) {
+        const condition = subscriptionCondition(
+          subscription, "platform_accounts.id", now, expiringUntil,
+          includeActivation,
+        );
+        conditions.push(condition.sql);
+        binds.push(...condition.binds);
+      }
+    }
+    if (status !== null) {
+      conditions.push("status = ?");
+      binds.push(status);
+    }
+    if (search !== null) {
+      conditions.push(ACCOUNT_SEARCH_SQL);
+      binds.push(search, search, search, search, search);
+    }
+    return {
+      sql: conditions.length ? `WHERE ${conditions.join(" AND ")}` : "",
+      binds,
+    };
+  };
+  const { totalCount, rows } = await withActivationFallback(
+    async (includeActivation) => {
+      const where = buildWhere(includeActivation);
+      const totalRow = await first(db, `
+        SELECT COUNT(*) AS total FROM platform_accounts ${where.sql}`,
+      ...where.binds);
+      const cursorSql = afterCreatedAt === null ? ""
+        : `${where.sql ? "AND" : "WHERE"}
+           (created_at < ? OR (created_at = ? AND id < ?))`;
+      const pageRows = await all(db, `
+        SELECT id, owner_ref, status, created_at, metadata_json,
+               ${REGISTRATION_SOURCE_SQL} AS registration_source,
+               ${ACCOUNT_SOURCE_SQL} AS account_source
+          FROM platform_accounts
+          ${where.sql} ${cursorSql}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`,
+      ...where.binds,
+      ...(afterCreatedAt === null
+        ? [] : [afterCreatedAt, afterCreatedAt, afterId]),
+      limit + 1);
+      return { totalCount: safeCount(totalRow?.total ?? 0), rows: pageRows };
+    },
+  );
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
+  const summaries = await accountBatchSummary(
+    db, page.map((row) => row.id), now,
+  );
   const items = page.map((row) => {
     if (!ACCOUNT_STATUSES.has(row.status)) fail(503, "source_unavailable");
-    if (row.registration_source !== "self_service_portal"
-        && row.registration_source !== "other") fail(503, "source_unavailable");
+    if (row.registration_source !== "other"
+        && !REGISTERED_REGISTRATION_SOURCES.includes(row.registration_source)) {
+      fail(503, "source_unavailable");
+    }
     if (!ACCOUNT_SOURCES.has(row.account_source)) fail(503, "source_unavailable");
     const metadata = metadataOf(row);
     const storedMasked = typeof metadata.displayEmailMasked === "string"
       && metadata.displayEmailMasked.includes("***@")
       ? metadata.displayEmailMasked : null;
+    const id = sourceRef(row.id);
     return {
-      id: sourceRef(row.id),
+      id,
+      shortId: id.slice(0, 8),
       status: row.status,
       createdAt: canonicalIsoOrFail(row.created_at),
       registrationSource: row.registration_source,
       source: row.account_source,
+      view: accountViewOf(row.account_source),
+      pendingSourceVerification:
+        pendingSourceVerification(row.account_source, metadata),
       email: storedMasked ?? registrationEmail(metadata)
         ?? maskedEmailOrNull(row.owner_ref),
+      summary: summaries.get(row.id),
     };
   });
   const last = items[items.length - 1];
   return jsonResponse(200, envelope(options, {
+    view: view ?? "all",
+    totalCount,
     items,
     nextCursor: hasMore && last
       ? encodeCursor({ createdAt: last.createdAt, id: last.id })
       : null,
+  }));
+}
+
+// User-management stats bar (phase 1): real counts only, per
+// account, with the same source/subscription conditions as the
+// directory views so clicking a metric lands on the same list.
+async function userMonitorStats(db, url, options) {
+  if ([...url.searchParams.keys()].length !== 0) fail(400, "invalid_query");
+  const now = nowIso(options);
+  const nowMs = Date.parse(now);
+  const todayStart = shanghaiDayStartMs(nowMs);
+  const todayFrom = new Date(todayStart).toISOString();
+  const todayTo = new Date(todayStart + DAY_MS).toISOString();
+  const expiringUntil = new Date(nowMs + 7 * DAY_MS).toISOString();
+  const counts = await first(db, `
+    SELECT COUNT(*) AS total,
+           SUM(CASE WHEN ${ACCOUNT_SOURCE_SQL} IN ('self_service', 'authority_portal')
+                    THEN 1 ELSE 0 END) AS registered,
+           SUM(CASE WHEN ${ACCOUNT_SOURCE_SQL} IN ('admin_generated', 'system_issuance')
+                    THEN 1 ELSE 0 END) AS issued,
+           SUM(CASE WHEN ${ACCOUNT_SOURCE_SQL} = 'other' THEN 1 ELSE 0 END)
+             AS other_count,
+           SUM(CASE WHEN ${PENDING_VERIFICATION_SQL} THEN 1 ELSE 0 END)
+             AS pending_verification,
+           SUM(CASE WHEN ${registeredSourceSql()}
+                     AND created_at >= ? AND created_at < ?
+                    THEN 1 ELSE 0 END) AS today_new_registered
+      FROM platform_accounts`, todayFrom, todayTo);
+  const subscriptionCounts = await withActivationFallback(
+    async (includeActivation) => {
+      const usable = subscriptionCondition(
+        "usable", "platform_accounts.id", now, expiringUntil, includeActivation,
+      );
+      const expiring = subscriptionCondition(
+        "expiring_7d", "platform_accounts.id", now, expiringUntil,
+        includeActivation,
+      );
+      return first(db, `
+        SELECT SUM(CASE WHEN ${usable.sql} THEN 1 ELSE 0 END) AS usable_count,
+               SUM(CASE WHEN ${expiring.sql} THEN 1 ELSE 0 END)
+                 AS expiring_count
+          FROM platform_accounts
+         WHERE ${ACCOUNT_SOURCE_SQL} IN ('self_service', 'authority_portal')`,
+      ...usable.binds, ...expiring.binds);
+    },
+  );
+  return jsonResponse(200, envelope(options, {
+    timezone: "Asia/Shanghai",
+    totalCount: safeCount(counts?.total ?? 0),
+    registeredCount: safeCount(counts?.registered ?? 0),
+    issuedCount: safeCount(counts?.issued ?? 0),
+    otherCount: safeCount(counts?.other_count ?? 0),
+    pendingVerificationCount: safeCount(counts?.pending_verification ?? 0),
+    todayNewRegisteredCount: safeCount(counts?.today_new_registered ?? 0),
+    usableSubscriptionRegisteredCount:
+      safeCount(subscriptionCounts?.usable_count ?? 0),
+    expiringWithin7DaysRegisteredCount:
+      safeCount(subscriptionCounts?.expiring_count ?? 0),
+    definitions: {
+      registeredSources: [...REGISTERED_REGISTRATION_SOURCES],
+      todayNew: "registered accounts created since Asia/Shanghai midnight",
+      expiringWithin7Days: "registered accounts whose last usable "
+        + "entitlement ends within 7 days with no confirmed successor; "
+        + "long-term and unactivated records excluded",
+      pendingVerification: "other-source accounts with a stored masked "
+        + "email and no source marker; not counted as registered",
+    },
+  }));
+}
+
+// Read-only detail drawer data for one account: identity, split
+// usability judgement (account / entitlement / link / quota are
+// separate facts; unknown stays unknown), subscriptions with
+// usage, wallet summary, the three paid events kept apart
+// (recharge received / Coins plan purchase / entitlement granted),
+// and support linkage state. Telegram conversations carry no
+// verified account binding yet, so support reports not_linked
+// instead of guessing by nickname or masked email.
+async function userMonitorAccountDetail(db, url, options, accountId) {
+  const id = requireRef(accountId);
+  if ([...url.searchParams.keys()].length !== 0) fail(400, "invalid_query");
+  const now = nowIso(options);
+  const nowMs = Date.parse(now);
+  const account = await first(db, `
+    SELECT id, owner_ref, status, created_at, metadata_json,
+           ${REGISTRATION_SOURCE_SQL} AS registration_source,
+           ${ACCOUNT_SOURCE_SQL} AS account_source
+      FROM platform_accounts WHERE id = ?`, id);
+  if (!account) fail(404, "account_not_found");
+  if (!ACCOUNT_STATUSES.has(account.status)) fail(503, "source_unavailable");
+  const metadata = metadataOf(account);
+  const storedMasked = typeof metadata.displayEmailMasked === "string"
+    && metadata.displayEmailMasked.includes("***@")
+    ? metadata.displayEmailMasked : null;
+
+  const entitlementRows = await withActivationFallback((includeActivation) =>
+    all(db, `
+    SELECT e.id, e.plan, e.status, e.valid_from, e.valid_until,
+           e.traffic_limit_bytes, e.created_at
+           ${includeActivation ? ", act.state AS activation_state" : ", NULL AS activation_state"}
+      FROM platform_entitlements e
+      ${activationJoin("e", "act", includeActivation)}
+     WHERE e.account_id = ?
+     ORDER BY e.created_at DESC, e.id DESC
+     LIMIT 101`, id));
+  const entitlementsTruncated = entitlementRows.length > 100;
+  const entitlementPage = entitlementRows.slice(0, 100);
+  let usageByEntitlement = new Map();
+  try {
+    const usageRows = await all(db, `
+      SELECT entitlement_id, COALESCE(SUM(total_bytes), 0) AS used_bytes,
+             MAX(last_observed_at) AS last_observed_at, COUNT(*) AS rollup_count
+        FROM platform_usage_rollups
+       WHERE account_id = ?
+       GROUP BY entitlement_id`, id);
+    usageByEntitlement = new Map(usageRows.map((row) => [row.entitlement_id, row]));
+  } catch (error) {
+    if (!/no such table/i.test(String(error?.message ?? error))) throw error;
+  }
+  const subscriptions = entitlementPage.map((row) => {
+    const usage = usageByEntitlement.get(row.id);
+    const usedBytes = usage ? safeCount(usage.used_bytes ?? 0) : null;
+    return {
+      id: sourceRef(row.id),
+      plan: row.plan ?? null,
+      status: row.status,
+      activationState: row.activation_state ?? null,
+      usable: entitlementUsable(row, nowMs),
+      validFrom: row.valid_from ?? null,
+      validUntil: row.valid_until ?? null,
+      trafficLimitBytes: row.traffic_limit_bytes ?? null,
+      usedBytes,
+      usageState: !usage ? "not_collected"
+        : usedBytes > 0 ? "measured" : "measured_zero",
+      lastUsageObservedAt: usage?.last_observed_at ?? null,
+      createdAt: row.created_at,
+    };
+  });
+  const usableSubs = subscriptions.filter((sub) => sub.usable);
+  const expiryTimes = usableSubs
+    .map((sub) => Date.parse(sub.validUntil ?? ""))
+    .filter((time) => !Number.isNaN(time));
+  const nearestExpiryAt = expiryTimes.length
+    ? new Date(Math.min(...expiryTimes)).toISOString() : null;
+  const lastUsableExpiryAt = expiryTimes.length
+    ? new Date(Math.max(...expiryTimes)).toISOString() : null;
+  const hasSuccessor = subscriptions.some((sub) => sub.status === "active"
+    && ((Date.parse(sub.validFrom ?? "") > nowMs
+         && Date.parse(sub.validUntil ?? "") > nowMs)
+        || sub.activationState === "pending"));
+  const expiringWithin7Days = usableSubs.length > 0
+    && lastUsableExpiryAt !== null
+    && Date.parse(lastUsableExpiryAt) <= nowMs + 7 * DAY_MS
+    && !hasSuccessor;
+  const usageTotals = [...usageByEntitlement.values()];
+  const totalUsedBytes = usageTotals.length
+    ? usageTotals.reduce((sum, row) => sum + safeCount(row.used_bytes ?? 0), 0)
+    : null;
+  const lastUsageObservedAt = usageTotals.length
+    ? usageTotals.map((row) => row.last_observed_at).filter(Boolean).sort().at(-1) ?? null
+    : null;
+
+  const wallet = await first(db, `
+    SELECT wallet_ref, status, version
+      FROM platform_coin_wallets WHERE account_id = ?`, id).catch((error) => {
+    if (/no such table/i.test(String(error?.message ?? error))) return null;
+    throw error;
+  });
+  let walletSummary = {
+    status: "not_created", spendableUnits: 0, heldUnits: 0, pendingUnits: 0,
+    balances: { paidCoins: 0, bonusCoins: 0, rewardCoins: 0 },
+  };
+  if (wallet) {
+    const aggregates = await all(db, `
+      SELECT coin_type,
+             COALESCE(SUM(CASE WHEN coin_type = 'bonus_coins'
+                                AND expires_at IS NOT NULL AND expires_at <= ?
+                               THEN 0 ELSE available_units END), 0) AS available_units,
+             COALESCE(SUM(pending_units), 0) AS pending_units,
+             COALESCE(SUM(held_units), 0) AS held_units
+        FROM platform_coin_lots
+       WHERE wallet_ref = ?
+       GROUP BY coin_type ORDER BY coin_type`, now, wallet.wallet_ref);
+    const balances = { paidCoins: 0, bonusCoins: 0, rewardCoins: 0 };
+    let heldUnits = 0;
+    let pendingUnits = 0;
+    for (const row of aggregates) {
+      if (!COIN_TYPES.has(row.coin_type)) fail(503, "source_unavailable");
+      const key = row.coin_type === "paid_coins" ? "paidCoins"
+        : row.coin_type === "bonus_coins" ? "bonusCoins" : "rewardCoins";
+      balances[key] = safeCount(row.available_units ?? 0);
+      heldUnits = safeAdd(heldUnits, safeCount(row.held_units ?? 0));
+      pendingUnits = safeAdd(pendingUnits, safeCount(row.pending_units ?? 0));
+    }
+    walletSummary = {
+      status: wallet.status,
+      spendableUnits: safeAdd(
+        safeAdd(balances.paidCoins, balances.bonusCoins), balances.rewardCoins,
+      ),
+      heldUnits,
+      pendingUnits,
+      balances,
+    };
+  }
+
+  // Three paid events, kept apart: a recharge landing is not proof
+  // a plan was bought, and a purchase is not proof an entitlement
+  // was granted. Missing tables report unavailable, never zero.
+  const eventCount = async (sql) => {
+    try {
+      const row = await first(db, sql, id);
+      return {
+        availability: "ready",
+        count: safeCount(row?.count ?? 0),
+        latestAt: row?.latest_at ?? null,
+      };
+    } catch (error) {
+      if (/no such table/i.test(String(error?.message ?? error))) {
+        return { availability: "unavailable", count: null, latestAt: null };
+      }
+      throw error;
+    }
+  };
+  const paidEvents = {
+    rechargeReceived: await eventCount(`
+      SELECT COUNT(*) AS count, MAX(created_at) AS latest_at
+        FROM platform_payment_orders
+       WHERE account_id = ? AND status = 'paid'`),
+    planPurchasedWithCoins: await eventCount(`
+      SELECT COUNT(*) AS count, MAX(o.created_at) AS latest_at
+        FROM platform_coin_commerce_orders o
+        JOIN platform_coin_commerce_offer_versions v
+          ON v.offer_version_ref = o.offer_version_ref
+       WHERE o.account_id = ? AND v.delivery_kind = 'subscription_plan'
+         AND o.payment_status = 'paid'`),
+    entitlementGranted: {
+      availability: "ready",
+      count: entitlementRows.length > 100 ? null : entitlementRows.length,
+      latestAt: entitlementPage[0]?.created_at ?? null,
+      truncated: entitlementsTruncated,
+    },
+  };
+
+  const accountUsable = account.status === "active";
+  const entitlementUsableNow = usableSubs.length > 0;
+  return jsonResponse(200, envelope(options, {
+    account: {
+      id: sourceRef(account.id),
+      shortId: account.id.slice(0, 8),
+      status: account.status,
+      createdAt: canonicalIsoOrFail(account.created_at),
+      registrationSource: account.registration_source,
+      source: account.account_source,
+      view: accountViewOf(account.account_source),
+      pendingSourceVerification:
+        pendingSourceVerification(account.account_source, metadata),
+      email: storedMasked ?? registrationEmail(metadata)
+        ?? maskedEmailOrNull(account.owner_ref),
+    },
+    usability: {
+      accountUsable,
+      entitlementUsable: entitlementUsableNow,
+      usableEntitlementCount: usableSubs.length,
+      entitlementCount: subscriptions.length,
+      entitlementsTruncated,
+      nearestExpiryAt,
+      lastUsableExpiryAt,
+      expiringWithin7Days,
+      // Link and quota state need subscription-link data this
+      // read does not join; unknown, never guessed.
+      linkUsable: null,
+      quotaState: "unknown",
+      overall: !accountUsable || !entitlementUsableNow
+        ? "not_usable" : "unknown_link_quota",
+    },
+    usage: {
+      state: totalUsedBytes === null ? "not_collected"
+        : totalUsedBytes > 0 ? "measured" : "measured_zero",
+      totalUsedBytes,
+      lastUsageObservedAt,
+      // Usage collection is not an online/login signal.
+      onlineState: "unknown",
+    },
+    subscriptions,
+    wallet: walletSummary,
+    paidEvents,
+    support: {
+      telegram: { bound: false, availability: "not_linked" },
+    },
   }));
 }
 
@@ -1197,8 +1787,10 @@ function daysInMonth(year, month) {
   return leap ? 29 : 28;
 }
 
-function commerceQuery(url, options) {
-  const query = queryObject(url, new Set(["accountId", "from", "to"]));
+function commerceQuery(url, options, extraKeys = []) {
+  const query = queryObject(
+    url, new Set(["accountId", "from", "to", ...extraKeys]),
+  );
   if (!Object.hasOwn(query, "accountId")) fail(400, "invalid_query");
   // from/to are a pair. Callers that pass options (the orders list,
   // used by the account detail drawer) may omit both and get the
@@ -1212,6 +1804,8 @@ function commerceQuery(url, options) {
       accountId: query.accountId,
       start: start.toISOString(),
       end: new Date(end.getTime() + DAY_MS).toISOString(),
+      cursor: query.cursor,
+      limit: query.limit,
     };
   }
   if (!Object.hasOwn(query, "from") || !Object.hasOwn(query, "to")) {
@@ -1236,7 +1830,36 @@ function commerceQuery(url, options) {
     accountId: query.accountId,
     start: `${from}T00:00:00.000Z`,
     end: new Date(Date.UTC(year, month - 1, day + 1)).toISOString(),
+    cursor: query.cursor,
+    limit: query.limit,
   };
+}
+
+// Cursor pagination for per-account commerce reads: more than one
+// page of orders/ledger/share rows returns a page plus nextCursor,
+// never a whole-request 409. Default page size stays 100 so the
+// existing drawer keeps its shape for ordinary accounts.
+function commercePage(query) {
+  const limit = parseLimit(query.limit, 100, 100);
+  let cursor = null;
+  if (query.cursor !== undefined) {
+    const decoded = decodeCursor(query.cursor, ["createdAt", "ref"]);
+    if (typeof decoded.createdAt !== "string"
+        || Number.isNaN(Date.parse(decoded.createdAt))
+        || typeof decoded.ref !== "string"
+        || !COMMERCE_REF.test(decoded.ref)) {
+      fail(400, "invalid_query");
+    }
+    cursor = decoded;
+  }
+  return { limit, cursor };
+}
+function commerceCursorSql(column, refColumn, cursor) {
+  return cursor === null ? ""
+    : `AND (${column} < ? OR (${column} = ? AND ${refColumn} < ?))`;
+}
+function commerceCursorBinds(cursor) {
+  return cursor === null ? [] : [cursor.createdAt, cursor.createdAt, cursor.ref];
 }
 
 function publicTime(value) {
@@ -1285,15 +1908,18 @@ function coinLabel(units) {
 }
 
 async function commerceOrders(db, url, options) {
-  const query = commerceQuery(url, options ?? {});
+  const query = commerceQuery(url, options ?? {}, ["cursor", "limit"]);
+  const { limit, cursor } = commercePage(query);
   const rows = [];
   const paymentRows = await all(db, `
     SELECT payment_order_ref AS order_ref, account_id, status,
            amount_minor, currency, currency_exponent, created_at
       FROM platform_payment_orders
      WHERE account_id = ? AND created_at >= ? AND created_at < ?
-     ORDER BY created_at DESC, payment_order_ref DESC LIMIT 101`,
-  query.accountId, query.start, query.end);
+       ${commerceCursorSql("created_at", "payment_order_ref", cursor)}
+     ORDER BY created_at DESC, payment_order_ref DESC LIMIT ?`,
+  query.accountId, query.start, query.end,
+  ...commerceCursorBinds(cursor), limit + 1);
   for (const row of paymentRows) {
     rows.push({
       orderRef: publicRef(row.order_ref),
@@ -1312,8 +1938,10 @@ async function commerceOrders(db, url, options) {
         ON v.offer_version_ref = o.offer_version_ref
      WHERE o.account_id = ? AND v.delivery_kind = 'subscription_plan'
        AND o.created_at >= ? AND o.created_at < ?
-     ORDER BY o.created_at DESC, o.order_ref DESC LIMIT 101`,
-  query.accountId, query.start, query.end);
+       ${commerceCursorSql("o.created_at", "o.order_ref", cursor)}
+     ORDER BY o.created_at DESC, o.order_ref DESC LIMIT ?`,
+  query.accountId, query.start, query.end,
+  ...commerceCursorBinds(cursor), limit + 1);
   for (const row of commerceRows) {
     rows.push({
       orderRef: publicRef(row.order_ref),
@@ -1325,12 +1953,19 @@ async function commerceOrders(db, url, options) {
       sortAt: row.created_at,
     });
   }
-  if (rows.length > 100) fail(409, "conflict");
   rows.sort((left, right) => {
     if (left.sortAt === right.sortAt) return left.orderRef < right.orderRef ? 1 : -1;
     return left.sortAt < right.sortAt ? 1 : -1;
   });
-  return jsonResponse(200, { orders: rows.map(({ sortAt, ...row }) => row) });
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const last = page[page.length - 1];
+  return jsonResponse(200, {
+    orders: page.map(({ sortAt, ...row }) => row),
+    nextCursor: hasMore && last
+      ? encodeCursor({ createdAt: last.sortAt, ref: last.orderRef })
+      : null,
+  });
 }
 
 function ledgerTitle(operation, sourceType) {
@@ -1347,7 +1982,8 @@ function ledgerTitle(operation, sourceType) {
 }
 
 async function commerceLedger(db, url) {
-  const query = commerceQuery(url);
+  const query = commerceQuery(url, undefined, ["cursor", "limit"]);
+  const { limit, cursor } = commercePage(query);
   const placeholders = COMMERCE_LEDGER_OPERATIONS.map(() => "?").join(", ");
   const rows = await all(db, `
     SELECT e.entry_ref, w.account_id, e.occurred_at, e.operation,
@@ -1356,11 +1992,15 @@ async function commerceLedger(db, url) {
       JOIN platform_coin_wallets w ON w.wallet_ref = e.wallet_ref
      WHERE w.account_id = ? AND e.occurred_at >= ? AND e.occurred_at < ?
        AND e.operation IN (${placeholders})
-     ORDER BY e.occurred_at DESC, e.entry_ref DESC LIMIT 101`,
-  query.accountId, query.start, query.end, ...COMMERCE_LEDGER_OPERATIONS);
-  if (rows.length > 100) fail(409, "conflict");
+       ${commerceCursorSql("e.occurred_at", "e.entry_ref", cursor)}
+     ORDER BY e.occurred_at DESC, e.entry_ref DESC LIMIT ?`,
+  query.accountId, query.start, query.end, ...COMMERCE_LEDGER_OPERATIONS,
+  ...commerceCursorBinds(cursor), limit + 1);
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const last = page[page.length - 1];
   return jsonResponse(200, {
-    entries: rows.map((row) => {
+    entries: page.map((row) => {
       if (!Number.isSafeInteger(row.amount_units) || row.amount_units < 1
           || String(row.amount_units).length > 12) fail(503, "source_unavailable");
       return {
@@ -1372,27 +2012,38 @@ async function commerceLedger(db, url) {
         coins: String(row.amount_units),
       };
     }),
+    nextCursor: hasMore && last
+      ? encodeCursor({ createdAt: last.occurred_at, ref: last.entry_ref })
+      : null,
   });
 }
 
 async function commerceShareUsers(db, url) {
-  const query = commerceQuery(url);
+  const query = commerceQuery(url, undefined, ["cursor", "limit"]);
+  const { limit, cursor } = commercePage(query);
   const rows = await all(db, `
     SELECT b.account_id, b.registered_at,
            EXISTS(SELECT 1 FROM platform_referral_origins o
                    WHERE o.account_id = b.account_id) AS first_recharge
       FROM platform_referral_bindings b
      WHERE b.referrer_id = ? AND b.registered_at >= ? AND b.registered_at < ?
-     ORDER BY b.registered_at DESC, b.account_id DESC LIMIT 101`,
-  query.accountId, query.start, query.end);
-  if (rows.length > 100) fail(409, "conflict");
+       ${commerceCursorSql("b.registered_at", "b.account_id", cursor)}
+     ORDER BY b.registered_at DESC, b.account_id DESC LIMIT ?`,
+  query.accountId, query.start, query.end,
+  ...commerceCursorBinds(cursor), limit + 1);
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const last = page[page.length - 1];
   return jsonResponse(200, {
-    users: rows.map((row) => ({
+    users: page.map((row) => ({
       accountId: publicAccount(row.account_id),
       registeredAt: publicTime(row.registered_at),
       linkLabel: "当前链接",
       firstRecharge: row.first_recharge === 1,
     })),
+    nextCursor: hasMore && last
+      ? encodeCursor({ createdAt: last.registered_at, ref: last.account_id })
+      : null,
   });
 }
 
@@ -1439,6 +2090,7 @@ const READ_ROUTES = new Map([
   ["/api/admin/platform/traffic-collector-status", () => collectorStatus()],
   ["/api/admin/platform/user-monitor/growth", userMonitorGrowth],
   ["/api/admin/platform/user-monitor/accounts", userMonitorAccounts],
+  ["/api/admin/platform/user-monitor/stats", userMonitorStats],
   ["/api/admin/platform/user-monitor/registrations", userMonitorRegistrations],
   ["/api/admin/platform/user-monitor/usage-ledger-summary", usageLedgerSummary],
   ["/api/admin/platform/node-traffic", nodeTrafficSummary],
@@ -1521,19 +2173,23 @@ export async function handleAdminBackend(request, env, options) {
       request, env, options, session.actor,
     );
     if (opsAlerts) return opsAlerts;
-    const coinsMatch = /^\/api\/admin\/platform\/user-monitor\/accounts\/([^/]+)\/coins$/.exec(pathname);
-    const trafficMatch = /^\/api\/admin\/platform\/user-monitor\/accounts\/([^/]+)\/traffic$/.exec(pathname);
-    if (coinsMatch || trafficMatch) {
+    const accountMatch = /^\/api\/admin\/platform\/user-monitor\/accounts\/([^/]+)\/(coins|traffic|detail)$/
+      .exec(pathname);
+    if (accountMatch) {
       if (request.method !== "GET") return bareError(405, "method_not_allowed");
       let accountId;
       try {
-        accountId = decodeURIComponent((coinsMatch ?? trafficMatch)[1]);
+        accountId = decodeURIComponent(accountMatch[1]);
       } catch {
         return bareError(400, "invalid_query");
       }
-      return coinsMatch
-        ? await userMonitorCoins(db, url, options, accountId)
-        : await userMonitorTraffic(db, url, options, accountId);
+      if (accountMatch[2] === "coins") {
+        return await userMonitorCoins(db, url, options, accountId);
+      }
+      if (accountMatch[2] === "traffic") {
+        return await userMonitorTraffic(db, url, options, accountId);
+      }
+      return await userMonitorAccountDetail(db, url, options, accountId);
     }
     const handler = READ_ROUTES.get(pathname);
     if (!handler) return bareError(404, "not_found");
