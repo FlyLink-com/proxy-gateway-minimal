@@ -8,6 +8,7 @@ import {
   handleSubscriptionArtifact, handleSubscriptionStatus, handleSubscriptionToken,
 } from "../src/subscription-runtime-routes.mjs";
 import { distributeSubscriptionIsolated } from "../src/commerce/subscription-metering-isolated.mjs";
+import { resetSlopeLedgerTableCache } from "../src/slope-billing.mjs";
 
 globalThis.crypto ??= webcrypto;
 
@@ -513,6 +514,46 @@ test("quota gate: legacy rollup without baseline and under-quota usage do not st
   assert.equal(under.status, 200, await under.clone().text());
   assert.match(await under.text(), /node-a\.example\.com/);
   assert.equal(under.headers.get("x-subscription-status"), null);
+});
+
+test("quota gate: slope enforce extra stops rendering, shadow does not", async (t) => {
+  const { db, env } = await setup(t);
+  const limit = 50 * 1024 ** 3;
+  // Raw 45 GiB < limit; enforce extra 10 GiB pushes billed over.
+  const { past, now } = await seedQuotaBinding(db, {
+    limitBytes: limit,
+    rollups: [{ upload: 20 * 1024 ** 3, download: 25 * 1024 ** 3,
+      baselined: true }],
+  });
+  const sql = await readFile(new URL(
+    "../migrations/0047_slope_billing_shadow.sql", import.meta.url), "utf8");
+  await db.batch(splitMigrationStatements(sql).map((x) => db.prepare(x)));
+  const insertLedger = (kind) => db.prepare(
+    `INSERT INTO platform_slope_billing_ledger
+       (id,sample_id,account_id,entitlement_id,kind,multiplier,
+        multiplier_source,extra_bytes,cycle_started_at,observed_at,
+        created_at)
+     VALUES (?,?,?,?,?,1.233,'control',?,?,?,?)`)
+    .bind(`slope-${kind}`, `usage-${kind}`, "acct", "ent-q", kind,
+      10 * 1024 ** 3, past, now, now).run();
+  await insertLedger("shadow");
+  resetSlopeLedgerTableCache();
+  const shadowOnly = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env,
+    "synthetic-artifact-secret", "full");
+  assert.equal(shadowOnly.status, 200);
+  assert.match(await shadowOnly.text(), /node-a\.example\.com/);
+  await insertLedger("enforce");
+  const stopped = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env,
+    "synthetic-artifact-secret", "full");
+  assert.equal(stopped.status, 200);
+  assert.equal(stopped.headers.get("x-subscription-status"),
+    "quota_exhausted");
+  // userinfo carries billed caliber: download 25+10 GiB extra.
+  assert.match(stopped.headers.get("subscription-userinfo") || "",
+    new RegExp(`^upload=${20 * 1024 ** 3}; download=${35 * 1024 ** 3}; total=${limit}; expire=\\d+$`));
+  assert.doesNotMatch(await stopped.text(), /node-a\.example\.com/);
 });
 
 // Entitlement-window expiry: tenant vehicle still in date (queued

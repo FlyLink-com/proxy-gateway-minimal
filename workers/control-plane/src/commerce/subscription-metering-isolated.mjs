@@ -45,7 +45,12 @@ import { WriterAuthorityGlobalRepository, WriterAuthorityGlobalError } from "../
 import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import {
   displayCycleUsageFromRollup, rollupCycleBaselineForWrite,
+  usageCycleForBinding,
 } from "../../../../shared/domain/billing/usage-billing-cycle.mjs";
+import {
+  SLOPE_LEDGER_INSERT_SQL, enforcedExtraBytes, planSlopeLedgerRow,
+  slopeLedgerInsertArgs, slopeLedgerTableExists,
+} from "../slope-billing.mjs";
 import { log } from "../structured-log.mjs";
 
 // Gap trace (0043): baseline/reset/init waive the outage window;
@@ -446,10 +451,22 @@ async function quotaView(db, accountId, entitlementId, edgeCredentialRef) {
       cycleUsage = cycle;
     }
   }
+  // Slope billing (0047): enforced extra bytes for the current
+  // cycle count on top of raw usage; shadow rows never count.
+  // Read fault / pre-0047 -> 0, quota stays raw (never suspend
+  // on a slope fault).
+  const slopeExtraBytes = await enforcedExtraBytes(db, {
+    entitlementId,
+    cycleStartedAt: usageCycleForBinding(binding, nowIso)?.startedAt ?? null,
+  });
+  const rawUsedBytes = usedBytes;
+  usedBytes += slopeExtraBytes;
   const exhausted = quotaBytes > 0 ? usedBytes >= quotaBytes : null;
   return {
     quotaBytes,
     usedBytes,
+    rawUsedBytes,
+    slopeExtraBytes,
     remainingBytes: quotaBytes > 0 ? Math.max(0, quotaBytes - usedBytes) : null,
     exhausted,
     // Quota enforcement decision, mirroring BWH quotaDecision: the
@@ -653,12 +670,30 @@ async function authorizeMeteringScope(db, {
   return resolved;
 }
 
+// Slope ledger statement for one sample, or null when slope
+// billing is off / pre-0047 / unplannable. Lands in the same
+// fenced batch as sample+rollup so billed bytes can never exist
+// without the raw sample (or vice versa). Shadow rows deduct
+// nothing; enforce rows are counted by quotaView.
+async function slopeLedgerStatement(db, slopeBilling, sample, s, at) {
+  if (!slopeBilling || slopeBilling.mode === "off") return null;
+  if (!await slopeLedgerTableExists(db)) return null;
+  const row = await planSlopeLedgerRow(db, slopeBilling, sample);
+  if (!row) return null;
+  return {
+    statement: s(SLOPE_LEDGER_INSERT_SQL, ...slopeLedgerInsertArgs(row, at)),
+    kind: row.kind, multiplier: row.multiplier,
+    extraBytes: row.extraBytes,
+  };
+}
+
 // Cumulative counter observation -> delta sample + rollup + cursor,
 // mirroring BWH recordCumulativeUsageSample statuses.
 export async function recordCumulativeUsageIsolated({
   db, epoch, sourceRef, channelRef, edgeCredentialRef, accountId,
   entitlementId, requestId, observedAt, cumulativeUploadBytes,
   cumulativeDownloadBytes, gateMode = "synthetic", baseline = false,
+  slopeBilling = null,
 }) {
   await assertIsolated(db, epoch, gateMode);
   for (const value of [sourceRef, channelRef, edgeCredentialRef]) assertRef(value);
@@ -768,6 +803,11 @@ export async function recordCumulativeUsageIsolated({
       return finish("already_recorded", false, cursor.epoch, prior.id);
     }
     const baseline = await cycleBaselineFor(db, entitlementId, edgeCredentialRef, observedAt);
+    const slope = await slopeLedgerStatement(db, slopeBilling, {
+      sampleId, accountId, entitlementId, channelRef,
+      rawUploadBytes: uploadBytes, rawDownloadBytes: downloadBytes,
+      cycleStartedAt: baseline?.cycleStartedAt ?? null, observedAt,
+    }, s, at);
     await f.batch([
       s(`INSERT INTO platform_usage_samples(id,source_ref,channel_ref,
         edge_credential_ref,account_id,entitlement_id,request_id,observed_at,
@@ -790,8 +830,14 @@ export async function recordCumulativeUsageIsolated({
         baseline?.cycleStartedAt ?? null, baseline?.baselineUploadBytes ?? 0,
         baseline?.baselineDownloadBytes ?? 0, baseline?.baselineTotalBytes ?? 0),
       cursorUpsert(cursor.epoch),
+      ...(slope ? [slope.statement] : []),
     ]);
-    return finish("calculated", true, cursor.epoch, sampleId);
+    const done = await finish("calculated", true, cursor.epoch, sampleId);
+    if (slope) done.slopeBilling = {
+      kind: slope.kind, multiplier: slope.multiplier,
+      extraBytes: slope.extraBytes,
+    };
+    return done;
   } catch (error) {
     if (error instanceof WriterAuthorityGlobalError) throw error;
     if (error?.code) throw error;
@@ -807,7 +853,7 @@ export async function recordDeltaUsageIsolated({
   db, epoch, sourceRef, channelRef, edgeCredentialRef, accountId,
   entitlementId, requestId, observedAt, intervalStartedAt,
   intervalEndedAt, uploadBytes, downloadBytes, gateMode = "synthetic",
-  baseline = false,
+  baseline = false, slopeBilling = null,
 }) {
   await assertIsolated(db, epoch, gateMode);
   for (const value of [sourceRef, channelRef, edgeCredentialRef]) assertRef(value);
@@ -859,6 +905,11 @@ export async function recordDeltaUsageIsolated({
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   try {
     const baseline = await cycleBaselineFor(db, entitlementId, edgeCredentialRef, observedAt);
+    const slope = await slopeLedgerStatement(db, slopeBilling, {
+      sampleId, accountId, entitlementId, channelRef,
+      rawUploadBytes: uploadBytes, rawDownloadBytes: downloadBytes,
+      cycleStartedAt: baseline?.cycleStartedAt ?? null, observedAt,
+    }, s, at);
     await f.batch([
       s(`INSERT INTO platform_usage_samples(id,source_ref,channel_ref,
         edge_credential_ref,account_id,entitlement_id,request_id,observed_at,
@@ -875,8 +926,14 @@ export async function recordDeltaUsageIsolated({
         uploadBytes, downloadBytes, uploadBytes + downloadBytes, observedAt, at,
         baseline?.cycleStartedAt ?? null, baseline?.baselineUploadBytes ?? 0,
         baseline?.baselineDownloadBytes ?? 0, baseline?.baselineTotalBytes ?? 0),
+      ...(slope ? [slope.statement] : []),
     ]);
-    return finish("calculated", true, sampleId);
+    const done = await finish("calculated", true, sampleId);
+    if (slope) done.slopeBilling = {
+      kind: slope.kind, multiplier: slope.multiplier,
+      extraBytes: slope.extraBytes,
+    };
+    return done;
   } catch (error) {
     if (error instanceof WriterAuthorityGlobalError) throw error;
     if (error?.code) throw error;
@@ -915,9 +972,20 @@ export async function pruneUsageSamplesIsolated({
   if (!Number.isFinite(at.getTime())) reject("invalid_observed_at");
   const cutoff = new Date(at.getTime() - days * 86_400_000).toISOString();
   const f = createEpochFencedD1Global(db, epoch);
-  const results = await f.batch([f.prepare(
+  const statements = [f.prepare(
     `DELETE FROM platform_usage_samples
-     WHERE observed_at < ? AND ${markerGuard(gateMode)}`).bind(cutoff)]);
+     WHERE observed_at < ? AND ${markerGuard(gateMode)}`).bind(cutoff)];
+  // Shadow ledger rows age out with the samples they mirror;
+  // enforce/reversal rows are billing facts, never pruned.
+  if (await slopeLedgerTableExists(db)) {
+    statements.push(f.prepare(
+      `DELETE FROM platform_slope_billing_ledger
+       WHERE kind='shadow' AND observed_at < ?
+         AND ${markerGuard(gateMode)}`).bind(cutoff));
+  }
+  const results = await f.batch(statements);
   const deleted = results?.[0]?.meta?.changes ?? results?.[0]?.changes ?? 0;
-  return { retentionDays: days, cutoff, deleted };
+  const shadowDeleted = results?.[1]?.meta?.changes
+    ?? results?.[1]?.changes ?? 0;
+  return { retentionDays: days, cutoff, deleted, shadowDeleted };
 }

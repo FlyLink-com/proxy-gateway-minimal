@@ -62,6 +62,7 @@ import { projectOfferRow, projectOrderRow, projectQuoteResponse } from "./write-
 import { moneyReceiptCodecFromEnv } from "./money-digest-construction.mjs";
 import { notificationWritesEnabled } from "./notification-write-gate.mjs";
 import { log, requestIdFrom } from "./structured-log.mjs";
+import { resolveSlopeBillingConfig } from "./slope-billing.mjs";
 import {
   isWechatAmountSupported,
   WECHAT_AMOUNT_NOT_SUPPORTED_CODE,
@@ -844,6 +845,7 @@ export async function handleMeteringCumulative(request, env) {
       cumulativeUploadBytes: gate.parsed.cumulativeUploadBytes,
       cumulativeDownloadBytes: gate.parsed.cumulativeDownloadBytes,
       baseline: gate.parsed.baseline === true,
+      slopeBilling: resolveSlopeBillingConfig(env),
     });
     return jsonResponse(200, { metering: result });
   } catch (error) {
@@ -872,6 +874,7 @@ export async function handleMeteringDelta(request, env) {
       uploadBytes: gate.parsed.uploadBytes,
       downloadBytes: gate.parsed.downloadBytes,
       baseline: gate.parsed.baseline === true,
+      slopeBilling: resolveSlopeBillingConfig(env),
     });
     return jsonResponse(200, { metering: result });
   } catch (error) {
