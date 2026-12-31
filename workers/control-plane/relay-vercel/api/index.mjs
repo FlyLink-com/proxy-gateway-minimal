@@ -1,5 +1,9 @@
 // The relay's only Vercel function (2026-12-31 slimming: 173
-// wrapper files -> 1, under the Hobby 12-function cap). All route
+// wrapper files -> 1, under the Hobby 12-function cap). Reached
+// via the vercel.json rewrites (/api/:path* and the agent/sub/pay
+// front doors -> /api/index?__relay_path=...); the earlier
+// api/[...all].mjs catch-all only matched one path segment in
+// production and was rolled back. All route
 // selection lives in lib/relay-dispatch.mjs; the four handlers and
 // their whitelists are unchanged from the multi-function tree.
 import { createRelayDispatcher } from "../lib/relay-dispatch.mjs";

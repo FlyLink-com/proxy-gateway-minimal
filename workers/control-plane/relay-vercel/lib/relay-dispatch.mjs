@@ -9,8 +9,9 @@
 // Every wrapper only picked one of four handlers by path, applied a
 // host check, and (for dynamic segments) rebuilt the pathname from
 // the query params Vercel injects. This dispatcher reproduces that
-// selection exactly behind one catch-all function
-// (api/[...all].mjs): same handlers, same host checks, same
+// selection exactly behind one function (api/index.mjs, reached
+// via the /api/:path* rewrite in vercel.json): same handlers,
+// same host checks, same
 // whitelist/auth behaviour inside lib/*, same 404 for paths that
 // had no function file. Adding a route from now on is a whitelist
 // entry in lib/* plus, for non-admin/sub domains, one row in
@@ -27,11 +28,18 @@
 //   rows carry those param names and the dispatcher deletes them
 //   the same way. admin-auth/[action] did NOT delete ?action=, so
 //   its row deletes nothing.
-// - Vercel injects the catch-all segments as ?all=... on this
-//   function; stripCatchAllParam removes exactly that injection
-//   (only when the value matches the request's own segments, so a
-//   caller-supplied ?all= that does not match still reaches the
-//   handler whitelists and fails closed as before).
+// - The first single-function deploy used api/[...all].mjs and
+//   production probes proved Vercel's zero-config catch-all route
+//   only matched ONE segment (^/api/([^/]+)$): every nested
+//   /api/* path returned the platform 404 and the deploy was
+//   rolled back (2026-12-31). The function is now api/index.mjs
+//   and vercel.json rewrites /api/:path* (plus the agent/sub/pay
+//   front doors) to /api/index?__relay_path=<original segments>;
+//   restoreRelayPath rebuilds the original pathname from that
+//   single injected param and deletes it, so handlers see exactly
+//   the URL the old wrappers saw. A duplicate __relay_path (a
+//   caller trying to spoof the rewrite) or a malformed value
+//   (empty/dot segments, backslash, overlong) fails closed 404.
 // - support-assistant respond wrappers carried maxDuration: 60;
 //   the single function carries it for all routes (a ceiling, not
 //   a behaviour change for the other routes).
@@ -184,24 +192,34 @@ const notFound = () => Response.json(
   { status: 404, headers: { "cache-control": "no-store" } },
 );
 
-function stripCatchAllParam(url) {
-  const values = url.searchParams.getAll("all");
-  if (values.length === 0) return;
-  const segments = url.pathname.replace(/^\/api\//, "").split("/");
-  const joined = segments.join("/");
-  const injected = values.length === segments.length
-    ? values.every((v, i) => v === segments[i])
-    : values.length === 1 && (values[0] === joined || values[0] === segments.join(","));
-  if (injected) url.searchParams.delete("all");
+// Returns false when the request must fail closed (spoofed or
+// malformed __relay_path). Only the rewrite destination
+// /api/index consumes the param; on any other pathname a
+// caller-supplied __relay_path is left in place so the handler
+// whitelists reject it as an unknown query param, as before.
+function restoreRelayPath(url) {
+  if (url.pathname !== "/api/index") return true;
+  const values = url.searchParams.getAll("__relay_path");
+  if (values.length !== 1) return false;
+  const raw = values[0];
+  if (!raw || raw.length > 512 || raw.includes("\\")) return false;
+  const segments = raw.split("/");
+  for (const segment of segments) {
+    if (!segment || segment === "." || segment === "..") return false;
+    if (!/^[A-Za-z0-9._~!$&'()*+,;=:@%-]+$/.test(segment)) return false;
+  }
+  url.pathname = "/api/" + segments.join("/");
+  url.searchParams.delete("__relay_path");
+  return true;
 }
 
 // handlers: { money(req), admin(req), read(req), agent(route) -> req handler }
 export function createRelayDispatcher(handlers) {
   return async function relayDispatch(request) {
     const url = new URL(request.url);
+    if (!restoreRelayPath(url)) return notFound();
     const { pathname } = url;
     if (!pathname.startsWith("/api/")) return notFound();
-    stripCatchAllParam(url);
     const rebuild = () => new Request(url, request);
 
     // Agent front door: /api/desired-state|writer-readback|receipts
