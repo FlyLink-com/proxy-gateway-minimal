@@ -334,6 +334,29 @@ test("user monitor accounts q search, source filter, masked email", async (t) =>
   const base = "/api/admin/platform/user-monitor/accounts";
   const ids = (body) => body.items.map((item) => item.id);
 
+  // excludeDisabled=1 filters in SQL before totalCount/pagination:
+  // the newest account is disabled, yet limit=2 still returns a
+  // full page and totalCount excludes it (contract with Admin
+  // directory default-hide, 2026-12-31).
+  await db.prepare(
+    "INSERT INTO platform_accounts VALUES (?, ?, 'disabled', ?, ?, ?)",
+  ).bind("acct-disabled", "acct-disabled",
+    "2026-12-09T14:00:00.000Z", "2026-12-09T14:00:00.000Z",
+    JSON.stringify({ loginRef: "disabled@example.com" })).run();
+  const hidden = await call(`${base}?excludeDisabled=1&limit=2`);
+  assert.equal(hidden.status, 200, JSON.stringify(hidden.body));
+  assert.deepEqual(ids(hidden.body), ["acct-percent", "acct-issued"]);
+  assert.equal(hidden.body.totalCount, 7);
+  assert.ok(hidden.body.items.every((item) => item.status !== "disabled"));
+  const shown = await call(`${base}?limit=2`);
+  assert.deepEqual(ids(shown.body), ["acct-disabled", "acct-percent"]);
+  assert.equal(shown.body.totalCount, 8);
+  const onlyDisabled = await call(`${base}?status=disabled`);
+  assert.deepEqual(ids(onlyDisabled.body), ["acct-disabled"]);
+  const badExclude = await call(`${base}?excludeDisabled=yes`);
+  assert.equal(badExclude.status, 400);
+  assert.equal(badExclude.body.error, "invalid_query");
+
   // q matches the raw email server-side (case-insensitive substring);
   // only the masked label comes back.
   const byEmail = await call(`${base}?q=${encodeURIComponent("cognito.user@")}`);
@@ -363,7 +386,7 @@ test("user monitor accounts q search, source filter, masked email", async (t) =>
     ["authority_portal", ["acct-authority"]],
     ["admin_generated", ["admin_generated_links"]],
     ["system_issuance", ["acct-issued"]],
-    ["other", ["acct-2", "acct-percent"]],
+    ["other", ["acct-2", "acct-disabled", "acct-percent"]],
   ]) {
     const filtered = await call(`${base}?source=${source}&limit=100`);
     assert.equal(filtered.status, 200, source);

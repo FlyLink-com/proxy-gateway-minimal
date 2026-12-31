@@ -25,6 +25,10 @@
 //     support linkage state); wallet+orders detail stays on the
 //     coins and user-commerce endpoints
 //   GET /api/admin/platform/user-monitor/usage-ledger-summary
+//   POST /api/admin/platform/user-monitor/accounts/:id/disable|enable
+//   POST /api/admin/platform/user-monitor/accounts/batch-disable|batch-enable
+//     soft disable only (admin-user-account-routes.mjs); protected
+//     accounts are refused/skipped, never hard-deleted
 //   GET /api/admin/user-commerce/orders | ledger | share-users | settlement
 //   GET /api/admin/recharge-ledger/orders | orders/export.csv
 //     (site-wide recharge流水; admin-recharge-ledger-routes.mjs)
@@ -48,6 +52,7 @@ import { handleAdminRechargeLedger } from "./admin-recharge-ledger-routes.mjs";
 import { nodeTrafficSummary } from "./admin-node-traffic-routes.mjs";
 import { handleAdminNodes } from "./admin-node-routes.mjs";
 import { handleAdminOpsAlerts } from "./admin-ops-alert-routes.mjs";
+import { handleAdminUserAccounts } from "./admin-user-account-routes.mjs";
 import {
   EMAIL_DISPLAY_FALLBACK, maskEmail,
 } from "../../../server/services/platform/email-masking.mjs";
@@ -1007,11 +1012,20 @@ async function accountBatchSummary(db, ids, now) {
 async function userMonitorAccounts(db, url, options) {
   const query = queryObject(url, new Set([
     "accountId", "status", "source", "view", "subscription",
-    "q", "cursor", "limit",
+    "q", "cursor", "limit", "excludeDisabled",
   ]));
   const accountId = query.accountId === undefined ? null : requireRef(query.accountId);
   const status = query.status === undefined ? null : query.status;
   if (status !== null && !ACCOUNT_STATUSES.has(status)) fail(400, "invalid_query");
+  // Directory default-hide (2026-12-31): excludeDisabled=1 filters
+  // soft-disabled accounts in SQL, before totalCount and cursor
+  // pagination, so page sizes stay full. Only 1/true enable it;
+  // 0/false are explicit no-ops, anything else is invalid_query.
+  if (query.excludeDisabled !== undefined
+      && !["1", "true", "0", "false"].includes(query.excludeDisabled)) {
+    fail(400, "invalid_query");
+  }
+  const excludeDisabled = ["1", "true"].includes(query.excludeDisabled);
   const source = query.source === undefined ? null : query.source;
   if (source !== null && !ACCOUNT_SOURCES.has(source)) fail(400, "invalid_query");
   const view = query.view === undefined ? null : query.view;
@@ -1070,6 +1084,9 @@ async function userMonitorAccounts(db, url, options) {
     if (status !== null) {
       conditions.push("status = ?");
       binds.push(status);
+    }
+    if (excludeDisabled) {
+      conditions.push("status <> 'disabled'");
     }
     if (search !== null) {
       conditions.push(ACCOUNT_SEARCH_SQL);
@@ -2198,6 +2215,13 @@ export async function handleAdminBackend(request, env, options) {
       request, env, options, session.actor,
     );
     if (opsAlerts) return opsAlerts;
+    // User soft-disable/enable (single + batch). Fresh MFA, write
+    // gate, protected-account rules and audit live inside the
+    // handler; mounting enables nothing by itself.
+    const userAccounts = await handleAdminUserAccounts(
+      request, env, options, session.actor,
+    );
+    if (userAccounts) return userAccounts;
     const accountMatch = /^\/api\/admin\/platform\/user-monitor\/accounts\/([^/]+)\/(coins|traffic|detail)$/
       .exec(pathname);
     if (accountMatch) {
