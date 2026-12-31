@@ -55,6 +55,10 @@ const NO_INGRESS_KEY_KINDS = new Set([
   // BFF and keeps the ingress key, like giftcard_write.
   "notification_read", "notification_write",
   "notification_internal_write",
+  // Certificate probe: the external probe carries only its
+  // dedicated secret header; the Worker verifies it (and fails
+  // closed 503 until OPS_CERT_PROBE_SECRET is configured).
+  "cert_probe_write",
 ]);
 
 const notFound = () => Response.json(

@@ -81,6 +81,18 @@
 // directly and the Worker authenticates the Cognito/fldt_ Bearer
 // (or the internal secret) itself, like desktop_grant.
 //
+// Certificate probe write-back (2026-12-31): independent kind
+// "cert_probe_write" for POST
+// /api/write/v1/internal/ops/certificate-expiry -> Worker
+// /v1/internal/ops/certificate-expiry. The external probe cannot
+// carry the BFF ingress key; authenticity is the dedicated
+// x-flylink-cert-probe-secret header the Worker verifies against
+// OPS_CERT_PROBE_SECRET (unconfigured = 503 fail-closed, domain
+// allowlist + checkedAt window enforced in the Worker). Relay
+// forwards only content-type + that header, no query string,
+// never logs its value. The relay whitelist alone enables
+// nothing until the secret is configured (separate deploy step).
+//
 // Support Center (FL-SUPPORT-CENTER-002, B-05): independent kind
 // "support_write" (never "admin_write") for the three Admin write
 // entries, and kind "support_read" for the Admin read entries
@@ -796,6 +808,10 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
     workerPath: "/v1/internal/subscription/credential-materials",
     kind: "metering_write", method: "POST",
   }),
+  "/api/write/v1/internal/ops/certificate-expiry": Object.freeze({
+    workerPath: "/v1/internal/ops/certificate-expiry",
+    kind: "cert_probe_write", method: "POST",
+  }),
   "/api/callback/v1/recharge/xsd": Object.freeze({
     workerPath: "/v1/internal/recharge/callback/xsd",
     kind: "provider_callback", method: "POST",
@@ -1021,6 +1037,17 @@ export function relayForwardHeaders(kind, headers = {}, route = null) {
     // itself.
     const authorization = get("authorization");
     if (typeof authorization === "string" && authorization) out.authorization = authorization;
+    return out;
+  }
+  if (kind === "cert_probe_write") {
+    // Certificate probe: only the dedicated secret header. No
+    // Authorization, cookie, Origin or ingress key forwards; the
+    // Worker verifies the secret, domain allowlist and freshness
+    // window itself. The value is never logged here.
+    const secret = get("x-flylink-cert-probe-secret");
+    if (typeof secret === "string" && secret) {
+      out["x-flylink-cert-probe-secret"] = secret;
+    }
     return out;
   }
   if (kind === "notification_internal_write") {
