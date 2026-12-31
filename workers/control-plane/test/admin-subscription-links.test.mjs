@@ -1373,3 +1373,98 @@ test("supply/activation read errors fail render 503; missing table still tolerat
     assert.match(await rendered.text(), /node-a\.example\.com/);
   }
 });
+
+test("on-demand list paging/filter/search, metrics, detail", async (t) => {
+  const { call } = await setup(t);
+  const mint = async (label, extra = {}) => {
+    const res = await call("/api/admin/subscription-links", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        label, durationDays: 30, trafficGb: 50, nodeId: "physical-a",
+        ...extra,
+      }),
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    return res.body.item;
+  };
+  const a = await mint("渠道甲");
+  const b = await mint("渠道乙");
+  const c = await mint("待激活丙", { activateOnFirstPull: true });
+
+  // Page 1 of 2 + cursor to page 2; total is the filtered total.
+  const page1 = await call("/api/admin/subscription-links?limit=2");
+  assert.equal(page1.status, 200, JSON.stringify(page1.body));
+  assert.equal(page1.body.total, 3);
+  assert.equal(page1.body.items.length, 2);
+  assert.ok(page1.body.nextCursor);
+  assert.ok(page1.body.supplyCatalog.own.length > 0);
+  const page2 = await call(
+    `/api/admin/subscription-links?limit=2&cursor=${
+      encodeURIComponent(page1.body.nextCursor)}`);
+  assert.equal(page2.body.items.length, 1);
+  assert.equal(page2.body.nextCursor, null);
+  assert.deepEqual(page2.body.supplyCatalog, { own: [], thirdParty: [] });
+  const pagedIds = [...page1.body.items, ...page2.body.items]
+    .map((item) => item.id).sort();
+  assert.deepEqual(pagedIds, [a.id, b.id, c.id].sort());
+
+  // Server filters/search mirror the workspace semantics.
+  const unactivated = await call(
+    "/api/admin/subscription-links?status=unactivated");
+  assert.deepEqual(unactivated.body.items.map((i) => i.id), [c.id]);
+  assert.equal(unactivated.body.total, 1);
+  const searched = await call(
+    `/api/admin/subscription-links?q=${encodeURIComponent("渠道")}`);
+  assert.equal(searched.body.total, 2);
+  const firstPull = await call(
+    "/api/admin/subscription-links?startMode=first_pull"
+    + "&activationStage=unactivated&source=admin_generated_link");
+  assert.deepEqual(firstPull.body.items.map((i) => i.id), [c.id]);
+  const mintTime = await call(
+    "/api/admin/subscription-links?startMode=mint_time");
+  assert.equal(mintTime.body.total, 2);
+  const attention = await call(
+    "/api/admin/subscription-links?attention=1");
+  assert.equal(attention.body.total, 0);
+
+  // Metrics: platform true totals, six status buckets reconcile.
+  const metrics = await call("/api/admin/subscription-links/metrics");
+  assert.equal(metrics.status, 200, JSON.stringify(metrics.body));
+  assert.equal(metrics.body.metrics.total, 3);
+  assert.equal(metrics.body.metrics.active, 2);
+  assert.equal(metrics.body.metrics.unactivated, 1);
+  assert.equal(metrics.body.metrics.attention, 0);
+  assert.equal(metrics.body.metrics.cycleUsedBytes, 0);
+  assert.deepEqual(metrics.body.metrics.sources, ["admin_generated_link"]);
+  const bucketSum = Object.values(metrics.body.metrics.statusCounts)
+    .reduce((sum, n) => sum + n, 0);
+  assert.equal(bucketSum, 3);
+
+  // Detail single-pull; unknown id 404s; metrics is not an id.
+  const detail = await call(`/api/admin/subscription-links/${a.id}`);
+  assert.equal(detail.status, 200);
+  assert.equal(detail.body.item.id, a.id);
+  assert.equal(detail.body.item.label, "渠道甲");
+  const missing = await call(
+    "/api/admin/subscription-links/admlink_00000000000000000000000000000000");
+  assert.equal(missing.status, 404);
+
+  // Bad query shapes are 400, never a silent full list.
+  for (const bad of [
+    "/api/admin/subscription-links?limit=0",
+    "/api/admin/subscription-links?limit=201",
+    "/api/admin/subscription-links?limit=abc",
+    "/api/admin/subscription-links?cursor=not-a-cursor",
+    "/api/admin/subscription-links?status=nope",
+    "/api/admin/subscription-links?attention=0",
+    "/api/admin/subscription-links?startMode=nope",
+    "/api/admin/subscription-links?activationStage=nope",
+    "/api/admin/subscription-links?limit=2&limit=3",
+    "/api/admin/subscription-links/metrics?limit=2",
+    `/api/admin/subscription-links/${a.id}?limit=2`,
+  ]) {
+    const rejected = await call(bad);
+    assert.equal(rejected.status, 400, bad);
+  }
+});

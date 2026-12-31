@@ -41,6 +41,7 @@ import {
 } from "./subscription-activation.mjs";
 import { parseSupplySelection, supplyFromRow } from
   "./subscription-supply.mjs";
+import { decodeCursor, encodeCursor } from "./cursor.mjs";
 
 const ROOT = "/api/admin/subscription-links";
 const DAY_MS = 86_400_000;
@@ -500,25 +501,239 @@ function supplyAdmitsNode(supply, catalog) {
     + admitted(supply.thirdParty, catalog.thirdParty.length) > 0;
 }
 
-async function listLinks(request, env, options, accountId = null) {
-  const db = env.CONTROL_DB;
-  const nodes = await activeNodes(db);
-  // Optional per-account filter for the user-management detail
-  // drawer; nodes/summary stay platform-wide either way.
-  const rows = await all(db,
-    `${LINK_SELECT}
-      WHERE (? IS NULL OR q.account_id = ?)
-      ORDER BY l.created_at DESC, l.id DESC LIMIT 1000`,
-    accountId, accountId);
-  const nowMs = Date.parse(nowIso(options));
-  const usage = await usageByEntitlement(db, rows, nowMs);
-  const summary = await systemUsageSummary(db, nowMs);
-  return jsonResponse(200, {
-    nodes: nodes.map((row) => ({ id: row.node_ref, region: row.region_ref })),
-    supplyCatalog: await supplyCatalog(db, nodes),
-    items: rows.map((row) => projectLink(row, nowMs, usage.get(row.entitlement_id))),
-    summary,
+// On-demand loading (Yi 2026-12-30): the list endpoint pages,
+// searches and filters server-side and returns one page plus the
+// filtered total; platform aggregates live on /metrics; the detail
+// drawer pulls one link by id. No 1000-row cap, no page-header
+//口径 annotation. Status/attention/search semantics mirror the
+// Admin workspace exactly (projectLink status, needsAttention,
+// activationStage, label/id/creatorEmail/nodeId search) so server
+// mode and the legacy local mode can never disagree on a row.
+// accountId/source/startMode/activationStage prefilter in SQL;
+// status/attention/q evaluate on the projection because status
+// depends on current-cycle usage (quota_exhausted) and search
+// covers the masked creator email, neither of which is a stored
+// column. The scan is bounded by the link count (hundreds today);
+// response size is one page regardless.
+const LINK_STATUSES = ["active", "pending", "unactivated", "expired",
+  "disabled", "quota_exhausted"];
+const LIST_PARAMS = new Set(["accountId", "cursor", "limit", "q",
+  "status", "attention", "startMode", "activationStage", "source"]);
+
+function needsAttention(item, nowMs) {
+  if (item.status !== "active") return false;
+  const remainMs = Date.parse(item.expiresAt) - nowMs;
+  const expiringSoon = !item.longTerm && Number.isFinite(remainMs)
+    && remainMs > 0 && remainMs <= 7 * DAY_MS;
+  const quotaNear = item.usageCollected && item.trafficLimitBytes > 0
+    && item.trafficUsedBytes / item.trafficLimitBytes >= 0.9;
+  return expiringSoon || quotaNear;
+}
+
+
+// Page cursor reuses the shared keyset codec (cursor.mjs):
+// (createdAt, id) of the last returned row, matching the ORDER BY.
+// createdAt is normalized to canonical ISO on encode so decode's
+// strict validation always accepts our own cursors.
+function encodePageCursor(item) {
+  const ms = Date.parse(item.createdAt);
+  return encodeCursor({
+    createdAt: Number.isFinite(ms)
+      ? new Date(ms).toISOString() : item.createdAt,
+    id: item.id,
   });
+}
+function decodePageCursor(value) {
+  try { return decodeCursor(value); } catch { return null; }
+}
+
+function parseListQuery(url) {
+  const keys = [...url.searchParams.keys()];
+  if (keys.some((key) => !LIST_PARAMS.has(key))
+      || new Set(keys).size !== keys.length) {
+    fail(400, "invalid_input");
+  }
+  const get = (key) => url.searchParams.get(key);
+  const accountId = get("accountId");
+  if (accountId !== null
+      && !/^[A-Za-z0-9._:-]{1,128}$/.test(accountId)) {
+    fail(400, "invalid_input");
+  }
+  let limit = 100;
+  if (get("limit") !== null) {
+    if (!/^\d{1,3}$/.test(get("limit"))) fail(400, "invalid_input");
+    limit = Number(get("limit"));
+    if (limit < 1 || limit > 200) fail(400, "invalid_input");
+  }
+  let cursor = null;
+  if (get("cursor") !== null) {
+    cursor = decodePageCursor(get("cursor"));
+    if (!cursor) fail(400, "invalid_input");
+  }
+  const q = get("q")?.trim() || null;
+  if (q !== null && q.length > 128) fail(400, "invalid_input");
+  const status = get("status");
+  if (status !== null && !LINK_STATUSES.includes(status)) {
+    fail(400, "invalid_input");
+  }
+  const attentionRaw = get("attention");
+  if (attentionRaw !== null && !["1", "true"].includes(attentionRaw)) {
+    fail(400, "invalid_input");
+  }
+  const startMode = get("startMode");
+  if (startMode !== null
+      && !["first_pull", "mint_time"].includes(startMode)) {
+    fail(400, "invalid_input");
+  }
+  const activationStage = get("activationStage");
+  if (activationStage !== null
+      && !["unactivated", "activated", "voided"].includes(activationStage)) {
+    fail(400, "invalid_input");
+  }
+  const source = get("source");
+  if (source !== null && !/^[A-Za-z0-9._:-]{1,128}$/.test(source)) {
+    fail(400, "invalid_input");
+  }
+  return {
+    accountId, limit, cursor, q, status,
+    attention: attentionRaw !== null, startMode, activationStage, source,
+  };
+}
+
+// SQL prefilter for the stored-column filters; the rest evaluate
+// on projected items in listLinks.
+function listWhere(query, nowIsoText) {
+  const clauses = [];
+  const binds = [];
+  if (query.accountId) {
+    clauses.push("q.account_id = ?");
+    binds.push(query.accountId);
+  }
+  if (query.source) {
+    clauses.push("q.purpose = ?");
+    binds.push(query.source);
+  }
+  if (query.startMode === "first_pull") clauses.push("act.link_id IS NOT NULL");
+  if (query.startMode === "mint_time") clauses.push("act.link_id IS NULL");
+  if (query.activationStage === "activated") {
+    clauses.push("act.state = 'activated'");
+  } else if (query.activationStage === "unactivated") {
+    clauses.push("act.state = 'pending' AND act.activation_deadline_at > ?");
+    binds.push(nowIsoText);
+  } else if (query.activationStage === "voided") {
+    clauses.push(`(act.state = 'voided'
+      OR (act.state = 'pending' AND act.activation_deadline_at <= ?))`);
+    binds.push(nowIsoText);
+  }
+  return {
+    sql: clauses.length ? `WHERE ${clauses.join(" AND ")}` : "",
+    binds,
+  };
+}
+
+async function projectRows(db, rows, nowMs) {
+  const usage = await usageByEntitlement(db, rows, nowMs);
+  return rows.map((row) =>
+    projectLink(row, nowMs, usage.get(row.entitlement_id)));
+}
+
+async function listLinks(request, env, options) {
+  const db = env.CONTROL_DB;
+  const query = parseListQuery(new URL(request.url));
+  const nowMs = Date.parse(nowIso(options));
+  const where = listWhere(query, new Date(nowMs).toISOString());
+  const rows = await all(db,
+    `${LINK_SELECT} ${where.sql}
+      ORDER BY l.created_at DESC, l.id DESC`,
+    ...where.binds);
+  let items = await projectRows(db, rows, nowMs);
+  if (query.status) {
+    items = items.filter((item) => item.status === query.status);
+  }
+  if (query.attention) {
+    items = items.filter((item) => needsAttention(item, nowMs));
+  }
+  if (query.q) {
+    const needle = query.q.toLowerCase();
+    items = items.filter((item) =>
+      [item.label, item.id, item.creatorEmail ?? "", item.nodeId]
+        .some((value) => value.toLowerCase().includes(needle)));
+  }
+  const total = items.length;
+  // Cursor page: rows strictly after (createdAt, id) in DESC order.
+  let start = 0;
+  if (query.cursor) {
+    const cursorMs = Date.parse(query.cursor.createdAt);
+    start = items.findIndex((item) => {
+      const itemMs = Date.parse(item.createdAt);
+      return itemMs < cursorMs
+        || (itemMs === cursorMs && item.id < query.cursor.id);
+    });
+    if (start === -1) start = items.length;
+  }
+  const page = items.slice(start, start + query.limit);
+  const hasMore = start + page.length < items.length;
+  const firstPage = query.cursor === null;
+  const nodes = firstPage ? await activeNodes(db) : [];
+  return jsonResponse(200, {
+    // Catalog/nodes ride the first page only; the workspace keeps
+    // the last non-empty catalog across pages.
+    ...(firstPage ? {
+      nodes: nodes.map((row) => ({ id: row.node_ref, region: row.region_ref })),
+      supplyCatalog: await supplyCatalog(db, nodes),
+      summary: await systemUsageSummary(db, nowMs),
+    } : { nodes: [], supplyCatalog: { own: [], thirdParty: [] } }),
+    items: page,
+    total,
+    nextCursor: hasMore ? encodePageCursor(page[page.length - 1]) : null,
+  });
+}
+
+// Platform-wide aggregates for the stat cards / status tabs: true
+// totals over every link, never derived from a loaded page.
+// cycleUsedBytes mirrors the workspace bucket口径 (collected
+// current-cycle usage summed); sources feeds the source filter.
+async function metricsLinks(env, options) {
+  const db = env.CONTROL_DB;
+  const nowMs = Date.parse(nowIso(options));
+  const rows = await all(db,
+    `${LINK_SELECT} ORDER BY l.created_at DESC, l.id DESC`);
+  const items = await projectRows(db, rows, nowMs);
+  const statusCounts = Object.fromEntries(
+    LINK_STATUSES.map((status) => [status, 0]));
+  let attention = 0;
+  let cycleUsedBytes = 0;
+  const sources = new Set();
+  for (const item of items) {
+    statusCounts[item.status] += 1;
+    if (needsAttention(item, nowMs)) attention += 1;
+    if (item.usageCollected) cycleUsedBytes += item.trafficUsedBytes;
+    sources.add(item.source);
+  }
+  const nodes = await activeNodes(db);
+  return jsonResponse(200, {
+    metrics: {
+      total: items.length,
+      active: statusCounts.active,
+      unactivated: statusCounts.unactivated,
+      attention,
+      cycleUsedBytes,
+      statusCounts,
+      sources: [...sources].sort(),
+      supplyCatalog: await supplyCatalog(db, nodes),
+    },
+  });
+}
+
+// Detail single-pull for the drawer: one link by id, same
+// projection as the list. Any listed source, plain Admin session.
+async function detailLink(env, options, linkId) {
+  const db = env.CONTROL_DB;
+  const row = await first(db, `${LINK_SELECT} WHERE l.id = ?`, linkId);
+  if (!row) return bareError(404, "not_found");
+  const nowMs = Date.parse(nowIso(options));
+  const [item] = await projectRows(db, [row], nowMs);
+  return jsonResponse(200, { item });
 }
 
 async function createLink(request, env, options, actor) {
@@ -1220,15 +1435,19 @@ export async function handleAdminSubscriptionLinks(request, env, options, actor)
   if (pathname !== ROOT && !pathname.startsWith(`${ROOT}/`)) return null;
   try {
     const params = [...url.searchParams.keys()];
-    const accountId = url.searchParams.get("accountId");
+    // Query params exist only on the list read (validated in
+    // parseListQuery); every other route rejects them outright.
     if (params.length !== 0
-        && !(pathname === ROOT && request.method === "GET"
-          && params.length === 1 && params[0] === "accountId"
-          && /^[A-Za-z0-9._:-]{1,128}$/.test(accountId ?? ""))) {
+        && !(pathname === ROOT && request.method === "GET")) {
       fail(400, "invalid_input");
     }
     if (pathname === ROOT && request.method === "GET") {
-      return await listLinks(request, env, options, accountId);
+      return await listLinks(request, env, options);
+    }
+    // Metrics before /:id so "metrics" never reads as a link id.
+    if (pathname === `${ROOT}/metrics`) {
+      if (request.method !== "GET") return bareError(405, "method_not_allowed");
+      return await metricsLinks(env, options);
     }
     if (pathname === ROOT && request.method === "POST") {
       return await createLink(request, env, options, actor);
@@ -1247,6 +1466,17 @@ export async function handleAdminSubscriptionLinks(request, env, options, actor)
         return bareError(404, "not_found");
       }
       return await collectionSelfTest(env, options, linkId);
+    }
+    // Detail single-pull (drawer): GET /:id, any listed source.
+    const detailMatch = new RegExp(`^${ROOT}/([^/]+)$`).exec(pathname);
+    if (detailMatch && request.method === "GET") {
+      let linkId;
+      try { linkId = decodeURIComponent(detailMatch[1]); }
+      catch { return bareError(404, "not_found"); }
+      if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(linkId)) {
+        return bareError(404, "not_found");
+      }
+      return await detailLink(env, options, linkId);
     }
     const actionMatch = new RegExp(
       `^${ROOT}/([^/]+)/(disable|enable|terms)$`).exec(pathname);
