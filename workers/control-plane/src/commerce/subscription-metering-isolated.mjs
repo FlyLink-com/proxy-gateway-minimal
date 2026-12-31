@@ -57,11 +57,146 @@ import { log } from "../structured-log.mjs";
 // record when/where/how long so the waiver is auditable instead of
 // estimated after the fact. Best-effort by design: pre-0043 (table
 // absent) or any write failure must never break metering itself.
-// Credential ref is stored only as a digest; waived bytes stay
-// NULL (unknown), never estimated into the ledger.
+// Credential ref is stored only as a digest.
+//
+// Waived bytes (0048): the estimate is recorded WITH its
+// derivation, never into the user ledger (waived traffic stays
+// waived, not back-charged). Per direction, from data the write
+// path already has:
+//   - counter did not decrease (baseline over an outage): the
+//     counter difference is the exact waived amount;
+//   - counter decreased (reset): traffic since the last cursor
+//     observation is partly unknowable (the old counter's final
+//     increments died with the restart). Estimate =
+//     max(pre-reset rate x gap window, fresh counter value),
+//     where the rate comes from this credential's own samples in
+//     the hour before the cursor and the fresh counter value is
+//     a hard floor (post-restart traffic the rebaseline waives).
+//     Rate extrapolation is capped at a 1h gap; beyond that, or
+//     with no usable sample history, only the floor is recorded
+//     and labelled counter_lower_bound -- a true "at least",
+//     never dressed up as a total.
+//   - nothing measurable (baseline with no cursor): status
+//     'unknown', bytes NULL. No fabricated numbers.
+// cursor_initialized is 'not_applicable': a new credential has
+// no waived window, the row is a trace only.
+export const WAIVED_RATE_MAX_GAP_SECONDS = 3600;
+export const WAIVED_RATE_WINDOW_SECONDS = 3600;
+export const WAIVED_RATE_MIN_SAMPLED_SECONDS = 30;
+
+export function estimateWaivedBytes({
+  cursorUploadBytes, cursorDownloadBytes,
+  cumulativeUploadBytes, cumulativeDownloadBytes,
+  gapSeconds, rateUploadBytesPerSecond = null,
+  rateDownloadBytesPerSecond = null,
+}) {
+  const direction = (cursorBytes, cumulativeBytes, rate) => {
+    if (cumulativeBytes >= cursorBytes) {
+      return { bytes: cumulativeBytes - cursorBytes, kind: "exact" };
+    }
+    const floor = cumulativeBytes;
+    if (Number.isFinite(rate) && rate >= 0
+        && Number.isFinite(gapSeconds) && gapSeconds > 0
+        && gapSeconds <= WAIVED_RATE_MAX_GAP_SECONDS) {
+      return {
+        bytes: Math.max(floor, Math.round(rate * gapSeconds)),
+        kind: "rate_x_window", floorBytes: floor,
+      };
+    }
+    return { bytes: floor, kind: "counter_lower_bound", floorBytes: floor };
+  };
+  const upload = direction(
+    cursorUploadBytes, cumulativeUploadBytes, rateUploadBytesPerSecond);
+  const download = direction(
+    cursorDownloadBytes, cumulativeDownloadBytes,
+    rateDownloadBytesPerSecond);
+  const kinds = [upload.kind, download.kind];
+  const status = kinds.every((k) => k === "exact")
+    ? "exact" : "estimated";
+  const method = status === "exact"
+    ? "counter_difference"
+    : kinds.includes("rate_x_window")
+      ? "pre_reset_rate_x_window" : "counter_lower_bound";
+  return {
+    uploadBytes: upload.bytes, downloadBytes: download.bytes,
+    status, method,
+    detail: { gapSeconds: gapSeconds ?? null, upload, download },
+  };
+}
+
+// This credential's own pre-gap sample rate (best-effort: any
+// failure reads as "no rate", the estimate falls back to the
+// counter floor). Zero-delta observations insert no sample, so
+// no rows in the window also means the credential was idle --
+// the floor is then the honest estimate on its own.
+async function preGapSampleRate(db, {
+  sourceRef, channelRef, edgeCredentialRef, beforeIso,
+}) {
+  try {
+    const sinceIso = new Date(
+      Date.parse(beforeIso) - WAIVED_RATE_WINDOW_SECONDS * 1000)
+      .toISOString();
+    const row = await db.prepare(
+      `SELECT COUNT(*) AS rows,
+              COALESCE(SUM(upload_bytes), 0) AS up,
+              COALESCE(SUM(download_bytes), 0) AS down,
+              COALESCE(SUM(CASE
+                WHEN interval_ended_at > interval_started_at
+                THEN (julianday(interval_ended_at)
+                      - julianday(interval_started_at)) * 86400
+                ELSE 0 END), 0) AS sampled_seconds
+         FROM platform_usage_samples
+        WHERE source_ref = ? AND channel_ref = ?
+          AND edge_credential_ref = ?
+          AND interval_ended_at > ? AND interval_ended_at <= ?`,
+    ).bind(sourceRef, channelRef, edgeCredentialRef, sinceIso, beforeIso)
+      .first();
+    const sampledSeconds = Number(row?.sampled_seconds ?? 0);
+    if (!row || Number(row.rows) < 1
+        || sampledSeconds < WAIVED_RATE_MIN_SAMPLED_SECONDS) {
+      return null;
+    }
+    return {
+      uploadBytesPerSecond: Number(row.up) / sampledSeconds,
+      downloadBytesPerSecond: Number(row.down) / sampledSeconds,
+      sampleRows: Number(row.rows), sampledSeconds,
+    };
+  } catch { return null; }
+}
+
+// Waived estimate for a cumulative-counter gap event with an
+// existing cursor (reset, or baseline over an outage).
+async function waivedForCumulativeGap(db, {
+  sourceRef, channelRef, edgeCredentialRef, cursor, observedAt,
+  cumulativeUploadBytes, cumulativeDownloadBytes,
+}) {
+  const decreased = cumulativeUploadBytes < cursor.upload_bytes
+    || cumulativeDownloadBytes < cursor.download_bytes;
+  const rate = decreased ? await preGapSampleRate(db, {
+    sourceRef, channelRef, edgeCredentialRef,
+    beforeIso: cursor.observed_at,
+  }) : null;
+  const estimate = estimateWaivedBytes({
+    cursorUploadBytes: cursor.upload_bytes,
+    cursorDownloadBytes: cursor.download_bytes,
+    cumulativeUploadBytes, cumulativeDownloadBytes,
+    gapSeconds: Math.round(
+      (Date.parse(observedAt) - Date.parse(cursor.observed_at)) / 1000),
+    rateUploadBytesPerSecond: rate?.uploadBytesPerSecond ?? null,
+    rateDownloadBytesPerSecond: rate?.downloadBytesPerSecond ?? null,
+  });
+  if (rate) {
+    estimate.detail.rateSampleRows = rate.sampleRows;
+    estimate.detail.rateSampledSeconds = Math.round(rate.sampledSeconds);
+  }
+  return estimate;
+}
+
 async function recordMeteringGapEvent(db, {
   sourceRef, channelRef, edgeCredentialRef, eventKind,
   gapStartedAt = null, gapEndedAt,
+  waived = { uploadBytes: null, downloadBytes: null,
+    status: "unknown", method: null, detail: {} },
 }) {
   const gapMinutes = gapStartedAt
     ? Math.max(0, Math.round(
@@ -70,23 +205,51 @@ async function recordMeteringGapEvent(db, {
   log("warn", "metering_gap_recorded", {
     subjectRef: channelRef, eventKind, gapMinutes,
     gapStartedAt, gapEndedAt,
+    waivedUploadBytes: waived.uploadBytes,
+    waivedDownloadBytes: waived.downloadBytes,
+    waivedEstimateStatus: waived.status,
+    waivedEstimateMethod: waived.method,
   });
+  const id = "gap_" + sha256([sourceRef, channelRef, edgeCredentialRef,
+    eventKind, gapEndedAt].join("\0")).slice(0, 24);
+  const credentialDigest = sha256(String(edgeCredentialRef)).slice(0, 24);
+  const detailJson = JSON.stringify(waived.detail ?? {});
+  const createdAt = new Date().toISOString();
   try {
     await db.prepare(
       `INSERT INTO platform_metering_gap_events
          (id, source_ref, channel_ref, credential_digest, event_kind,
-          gap_started_at, gap_ended_at, gap_minutes, detail_json,
-          created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)`,
+          gap_started_at, gap_ended_at, gap_minutes,
+          waived_upload_bytes, waived_download_bytes,
+          waived_estimate_status, waived_estimate_method,
+          detail_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
-      "gap_" + sha256([sourceRef, channelRef, edgeCredentialRef,
-        eventKind, gapEndedAt].join("\0")).slice(0, 24),
-      sourceRef, channelRef,
-      sha256(String(edgeCredentialRef)).slice(0, 24),
-      eventKind, gapStartedAt, gapEndedAt, gapMinutes,
-      new Date().toISOString(),
+      id, sourceRef, channelRef, credentialDigest, eventKind,
+      gapStartedAt, gapEndedAt, gapMinutes,
+      waived.uploadBytes, waived.downloadBytes,
+      waived.status, waived.method, detailJson, createdAt,
     ).run();
-  } catch { /* pre-0043 or write failure: log line above is the trace */ }
+  } catch {
+    // Pre-0048 shape (status/method columns absent): waived bytes
+    // and detail still land. Pre-0043 both shapes fail and the
+    // log line above is the trace; metering never breaks on this.
+    try {
+      await db.prepare(
+        `INSERT INTO platform_metering_gap_events
+           (id, source_ref, channel_ref, credential_digest, event_kind,
+            gap_started_at, gap_ended_at, gap_minutes,
+            waived_upload_bytes, waived_download_bytes,
+            detail_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        id, sourceRef, channelRef, credentialDigest, eventKind,
+        gapStartedAt, gapEndedAt, gapMinutes,
+        waived.uploadBytes, waived.downloadBytes,
+        detailJson, createdAt,
+      ).run();
+    } catch { /* pre-0043 or write failure: log line is the trace */ }
+  }
 }
 
 const REF = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -751,6 +914,14 @@ export async function recordCumulativeUsageIsolated({
       sourceRef, channelRef, edgeCredentialRef,
       eventKind: "baseline_recorded",
       gapStartedAt: cursor?.observed_at ?? null, gapEndedAt: observedAt,
+      // No cursor: the waived window cannot be measured at all.
+      waived: cursor ? await waivedForCumulativeGap(db, {
+        sourceRef, channelRef, edgeCredentialRef, cursor, observedAt,
+        cumulativeUploadBytes, cumulativeDownloadBytes,
+      }) : {
+        uploadBytes: null, downloadBytes: null, status: "unknown",
+        method: null, detail: { reason: "baseline_without_cursor" },
+      },
     });
     return finish("baseline_recorded", false, baselineEpoch);
   }
@@ -769,6 +940,13 @@ export async function recordCumulativeUsageIsolated({
       await recordMeteringGapEvent(db, {
         sourceRef, channelRef, edgeCredentialRef,
         eventKind: "cursor_initialized", gapEndedAt: observedAt,
+        // Trace only: a new credential has no waived window and
+        // must not surface as a gap alert (metering-health).
+        waived: {
+          uploadBytes: null, downloadBytes: null,
+          status: "not_applicable", method: null,
+          detail: { reason: "new_credential_initialization" },
+        },
       });
       return finish("cursor_initialized", false, 0);
     }
@@ -782,6 +960,10 @@ export async function recordCumulativeUsageIsolated({
         sourceRef, channelRef, edgeCredentialRef,
         eventKind: "counter_reset_detected",
         gapStartedAt: cursor.observed_at, gapEndedAt: observedAt,
+        waived: await waivedForCumulativeGap(db, {
+          sourceRef, channelRef, edgeCredentialRef, cursor, observedAt,
+          cumulativeUploadBytes, cumulativeDownloadBytes,
+        }),
       });
       return finish("counter_reset_detected", false, cursor.epoch + 1);
     }
@@ -890,6 +1072,11 @@ export async function recordDeltaUsageIsolated({
       sourceRef, channelRef, edgeCredentialRef,
       eventKind: "baseline_discarded",
       gapStartedAt: intervalStartedAt, gapEndedAt: intervalEndedAt,
+      // The discarded read-and-clear delta IS the waived amount.
+      waived: {
+        uploadBytes, downloadBytes, status: "exact",
+        method: "discarded_delta", detail: {},
+      },
     });
     return finish("baseline_discarded", false);
   }
