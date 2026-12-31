@@ -31,6 +31,14 @@ test("relay-money-entry copy is byte-identical to the Worker source", () => {
 test("vercel.json rewrites every surface into the single index function", () => {
   const { rewrites } = JSON.parse(readFileSync(new URL("vercel.json", RELAY_DIR), "utf8"));
   assert.deepEqual(rewrites, [
+    // Multi-segment /api/* must reach the function: the previous
+    // api/[...all].mjs catch-all only matched one segment in
+    // production (platform 404, rolled back 2026-12-31). This
+    // rewrite must stay FIRST: if it came after the agent/sub/pay
+    // rules, their /api/index destinations would match it a second
+    // time and arrive with a duplicate __relay_path (fail-closed
+    // 404, also rolled back 2026-12-31).
+    { source: "/api/:path*", destination: "/api/index?__relay_path=:path*" },
     { source: "/v1/agent/writer-readback", destination: "/api/index?__relay_path=writer-readback" },
     { source: "/v1/agent/desired-state", destination: "/api/index?__relay_path=desired-state" },
     { source: "/v1/agent/receipts", destination: "/api/index?__relay_path=receipts" },
@@ -39,10 +47,6 @@ test("vercel.json rewrites every surface into the single index function", () => 
     { source: "/sub/a/:artifact/provider.yaml", destination: "/api/index?__relay_path=sub/a/:artifact/provider.yaml" },
     { source: "/sub/a/:artifact", destination: "/api/index?__relay_path=sub/a/:artifact" },
     { source: "/pay/recharge/:ref", destination: "/api/index?__relay_path=pay/recharge/:ref" },
-    // Multi-segment /api/* must reach the function: the previous
-    // api/[...all].mjs catch-all only matched one segment in
-    // production (platform 404, rolled back 2026-12-31).
-    { source: "/api/:path*", destination: "/api/index?__relay_path=:path*" },
   ]);
 });
 
@@ -223,6 +227,15 @@ test("spoofed or malformed __relay_path fails closed", async () => {
   // query and is preserved for the whitelist to reject.
   await dispatch(req("/api/index?__relay_path=read/v1/me/wallet&all=evil"));
   assert.deepEqual(seen.at(-1), ["read", "/api/read/v1/me/wallet?all=evil"]);
+  // The :path* rewrite injects ?path=<segments>; stripped only
+  // when it matches the restored path (production probe lesson:
+  // unstripped, whitelists turned 401 into 404/400).
+  await dispatch(req("/api/index?__relay_path=read/v1/me/wallet&path=read&path=v1&path=me&path=wallet"));
+  assert.deepEqual(seen.at(-1), ["read", "/api/read/v1/me/wallet"]);
+  await dispatch(req("/api/index?__relay_path=read/v1/me/wallet&path=read%2Fv1%2Fme%2Fwallet"));
+  assert.deepEqual(seen.at(-1), ["read", "/api/read/v1/me/wallet"]);
+  await dispatch(req("/api/index?__relay_path=read/v1/me/wallet&path=evil"));
+  assert.deepEqual(seen.at(-1), ["read", "/api/read/v1/me/wallet?path=evil"]);
 });
 
 // End-to-end through the real money handler + whitelist with a

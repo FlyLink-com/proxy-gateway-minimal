@@ -40,6 +40,15 @@
 //   the URL the old wrappers saw. A duplicate __relay_path (a
 //   caller trying to spoof the rewrite) or a malformed value
 //   (empty/dot segments, backslash, overlong) fails closed 404.
+//   Two production-probe lessons from the first index deploy
+//   (rolled back, 2026-12-31): Vercel also injects the named
+//   rewrite param as ?path=<segments>, which the handler
+//   whitelists reject as unknown query (401 became 404/400), so
+//   restoreRelayPath strips exactly that injection when it
+//   matches the restored segments; and the /api/:path* rewrite
+//   must come FIRST in vercel.json, otherwise the agent/sub/pay
+//   rewrite destinations (/api/index?...) match it a second time
+//   and arrive with a duplicate __relay_path.
 // - support-assistant respond wrappers carried maxDuration: 60;
 //   the single function carries it for all routes (a ceiling, not
 //   a behaviour change for the other routes).
@@ -210,6 +219,16 @@ function restoreRelayPath(url) {
   }
   url.pathname = "/api/" + segments.join("/");
   url.searchParams.delete("__relay_path");
+  // Strip the ?path= injection of the :path* rewrite param, only
+  // when it exactly matches the restored segments (a caller
+  // ?path= that does not match reaches the whitelists and fails
+  // closed there, as before).
+  const pathValues = url.searchParams.getAll("path");
+  const pathInjected = pathValues.length === segments.length
+    ? pathValues.every((v, i) => v === segments[i])
+    : pathValues.length === 1 &&
+      (pathValues[0] === raw || pathValues[0] === segments.join(","));
+  if (pathInjected) url.searchParams.delete("path");
   return true;
 }
 
