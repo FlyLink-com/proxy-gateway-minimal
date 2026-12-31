@@ -58,12 +58,16 @@ export const THIRD_PARTY_REGION_NAMES = Object.freeze({
   TW: ["台湾", "Taiwan"], DE: ["德国", "Germany"],
 });
 
+export function countryFlagEmoji(countryCode) {
+  if (!THIRD_PARTY_REGION_NAMES[countryCode]) return "";
+  return [...countryCode].map(letter =>
+    String.fromCodePoint(0x1f1e6 + letter.charCodeAt(0) - 65)).join("");
+}
+
 export function bilingualThirdPartyName(countryCode, index) {
   const names = THIRD_PARTY_REGION_NAMES[countryCode];
   if (!names) return "";
-  const flag = [...countryCode].map(letter =>
-    String.fromCodePoint(0x1f1e6 + letter.charCodeAt(0) - 65)).join("");
-  return `${flag} ${names[0]} ${names[1]} ${String(index).padStart(2, "0")}`;
+  return `${countryFlagEmoji(countryCode)} ${names[0]} ${names[1]} ${String(index).padStart(2, "0")}`;
 }
 
 // Yi 2026-12-28 ad/info slots: short copy with domain wayfinding, no flag.
@@ -267,18 +271,58 @@ export function applyThirdPartyProxyConfig(state, result) {
 // Own-node display naming unified with third-party (Yi 2026-12-28).
 // Shared by subscription rendering and desktop node projection so a
 // label the client sends resolves to the same node in both paths.
-// Display only; server.name/id keys are untouched.
+// Display only; server.name/id keys are untouched (metering and
+// credential material key off those, never the label).
+// Yi 2026-12-31: own nodes carried preset labels without a flag
+// ("日本东京 · VLESS Reality") while third-party nodes show one, so
+// Clash lists looked flagless for owned nodes. Prefix the country
+// flag onto preset labels too; idempotent when already flagged.
+const LEADING_FLAG = /^[\u{1f1e6}-\u{1f1ff}]{2}\s*/u;
 export function nameOwnServers(servers) {
   const counters = new Map();
-  return (servers || []).map((server) => {
+  const named = (servers || []).map((server) => {
     const country = text(server.countryCode || server.region).toUpperCase();
     if (!THIRD_PARTY_REGION_NAMES[country]) return server;
     const next = (counters.get(country) || 0) + 1;
     counters.set(country, next);
-    if (server.subscriptionDisplayName) return server;
+    const preset = text(server.subscriptionDisplayName);
+    if (preset) {
+      if (LEADING_FLAG.test(preset)) return server;
+      const flagged = `${countryFlagEmoji(country)} ${preset}`;
+      // proxyDisplayName caps labels at 128 chars and throws past it,
+      // taking the whole subscription down; skip the flag rather
+      // than break rendering for a near-limit custom label.
+      if (flagged.length > 128) return server;
+      return { ...server, subscriptionDisplayName: flagged };
+    }
     return {
       ...server,
       subscriptionDisplayName: bilingualThirdPartyName(country, next),
     };
   });
+  // Flagging can collide two presets that differed only by the flag;
+  // suffix later duplicates instead of failing validateProxyDisplayNames.
+  const seen = new Set();
+  return named.map((server) => {
+    const label = text(server.subscriptionDisplayName);
+    if (!label) return server;
+    if (!seen.has(label.toUpperCase())) { seen.add(label.toUpperCase()); return server; }
+    let suffix = 2;
+    let candidate = `${label}~${suffix}`;
+    while (seen.has(candidate.toUpperCase()) || candidate.length > 128) {
+      suffix += 1;
+      candidate = `${label.slice(0, 128 - String(suffix).length - 1)}~${suffix}`;
+    }
+    seen.add(candidate.toUpperCase());
+    return { ...server, subscriptionDisplayName: candidate };
+  });
+}
+
+// Mixed own+third-party list: name only the own subset (numbering
+// across that subset), leave decorated third-party/ad labels as-is.
+export function nameOwnServersInList(servers) {
+  const list = servers || [];
+  const own = nameOwnServers(list.filter((server) => !server.thirdParty));
+  let index = 0;
+  return list.map((server) => (server.thirdParty ? server : own[index++]));
 }
