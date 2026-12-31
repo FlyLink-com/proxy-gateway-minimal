@@ -1012,11 +1012,20 @@ async function accountBatchSummary(db, ids, now) {
 async function userMonitorAccounts(db, url, options) {
   const query = queryObject(url, new Set([
     "accountId", "status", "source", "view", "subscription",
-    "q", "cursor", "limit",
+    "q", "cursor", "limit", "excludeDisabled",
   ]));
   const accountId = query.accountId === undefined ? null : requireRef(query.accountId);
   const status = query.status === undefined ? null : query.status;
   if (status !== null && !ACCOUNT_STATUSES.has(status)) fail(400, "invalid_query");
+  // Directory default-hide (2026-12-31): excludeDisabled=1 filters
+  // soft-disabled accounts in SQL, before totalCount and cursor
+  // pagination, so page sizes stay full. Only 1/true enable it;
+  // 0/false are explicit no-ops, anything else is invalid_query.
+  if (query.excludeDisabled !== undefined
+      && !["1", "true", "0", "false"].includes(query.excludeDisabled)) {
+    fail(400, "invalid_query");
+  }
+  const excludeDisabled = ["1", "true"].includes(query.excludeDisabled);
   const source = query.source === undefined ? null : query.source;
   if (source !== null && !ACCOUNT_SOURCES.has(source)) fail(400, "invalid_query");
   const view = query.view === undefined ? null : query.view;
@@ -1075,6 +1084,9 @@ async function userMonitorAccounts(db, url, options) {
     if (status !== null) {
       conditions.push("status = ?");
       binds.push(status);
+    }
+    if (excludeDisabled) {
+      conditions.push("status <> 'disabled'");
     }
     if (search !== null) {
       conditions.push(ACCOUNT_SEARCH_SQL);
