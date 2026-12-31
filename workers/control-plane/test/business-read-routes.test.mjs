@@ -521,6 +521,34 @@ test("captured order without a delivery command reads pending, never not_request
   assert.deepEqual(held.order.fulfillment, { status: "not_requested", safeCode: null });
 });
 
+test("commerce orders list skips unparseable legacy rows, counts skipped", async () => {
+  resetCognitoJwksCacheForTests();
+  const good = syncRows.platform_coin_commerce_orders[0];
+  const rows = {
+    ...syncRows,
+    platform_coin_commerce_orders: [
+      { ...good, order_ref: "ord-bad-json", offer_snapshot_json: "{not json" },
+      good,
+      { ...good, order_ref: "ord-bad-shape",
+        allocation_snapshot_json: JSON.stringify({ not: "an array" }) },
+      { ...good, order_ref: "ord-bad-snapshot",
+        offer_snapshot_json: JSON.stringify(["array", "snapshot"]) },
+    ],
+  };
+  const res = await handleMyCommerceOrders(
+    request(jwt()), envWith(syncDb(rows)), options);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.orders.length, 1);
+  assert.equal(body.orders[0].orderRef, "ord-1");
+  assert.equal(body.skipped, 3);
+  // All-good page reports skipped 0, shape unchanged otherwise.
+  const clean = await (await handleMyCommerceOrders(
+    request(jwt()), envWith(syncDb(syncRows)), options)).json();
+  assert.equal(clean.skipped, 0);
+  assert.equal(clean.orders.length, 1);
+});
+
 test("plan-switch state: current renew at catalog price, others ordinary", async () => {
   resetCognitoJwksCacheForTests();
   const rows = {
