@@ -385,10 +385,16 @@ export async function handleCatalogOffer(request, env, options, offerRef) {
 const ORDER_COLUMNS = `o.order_ref, o.amount_units, o.offer_snapshot_json,
   o.allocation_snapshot_json, o.payment_status, o.cancel_until,
   o.created_at, o.updated_at,
-  c.status AS fulfillment_status, c.safe_failure_code AS fulfillment_safe_code`;
+  c.status AS fulfillment_status, c.safe_failure_code AS fulfillment_safe_code,
+  ps.kind AS plan_switch_kind, ps.credit_units AS plan_switch_credit_units,
+  ps.charge_units AS plan_switch_charge_units,
+  ps.effective_at AS plan_switch_effective_at,
+  ps.cancels_switch_ref AS plan_switch_cancels_switch_ref`;
 const ORDER_FROM = `FROM platform_coin_commerce_orders o
   LEFT JOIN platform_coin_commerce_fulfillment_commands c
-    ON c.order_ref = o.order_ref AND c.account_id = o.account_id`;
+    ON c.order_ref = o.order_ref AND c.account_id = o.account_id
+  LEFT JOIN platform_coin_commerce_plan_switch_quotes ps
+    ON ps.quote_ref = o.quote_ref AND ps.account_id = o.account_id`;
 function projectOrderRow(r) {
   const snapshot = JSON.parse(r.offer_snapshot_json);
   const allocation = JSON.parse(r.allocation_snapshot_json);
@@ -411,6 +417,19 @@ function projectOrderRow(r) {
         ? { status: "pending", safeCode: null }
         : { status: "not_requested", safeCode: null },
     createdAt: r.created_at, updatedAt: r.updated_at,
+    // Plan-switch orders legitimately charge more than the target
+    // offer's base price (prorated upgrade); the strict client only
+    // accepts amountUnits > baseCoinUnits when planSwitch is present.
+    // Omitting it made one real upgrade order unparseable client-side.
+    ...(r.plan_switch_kind ? {
+      planSwitch: {
+        kind: r.plan_switch_kind,
+        creditUnits: num(r.plan_switch_credit_units),
+        chargeUnits: num(r.plan_switch_charge_units),
+        effectiveAt: r.plan_switch_effective_at ?? null,
+        cancelsPendingDowngrade: r.plan_switch_cancels_switch_ref != null,
+      },
+    } : {}),
   };
 }
 
@@ -447,8 +466,27 @@ export async function handleMyCommerceOrders(request, env, options) {
       ).bind(...binds).all();
     const page = results.slice(0, limit);
     const last = page[page.length - 1];
+    // Per-row tolerance: one legacy order whose snapshot shape no
+    // longer parses must not 503 the whole list (it froze both the
+    // owned-data-packs list and the order history). Bad rows are
+    // skipped and counted; the log carries only the failure class,
+    // never snapshot contents or account identifiers.
+    const orders = [];
+    let skipped = 0;
+    for (const row of page) {
+      try {
+        orders.push(projectOrderRow(row));
+      } catch (error) {
+        skipped += 1;
+        console.warn("commerce_order_projection_skipped", JSON.stringify({
+          reason: error instanceof SyntaxError ? "snapshot_parse_failed"
+            : "snapshot_shape_invalid",
+        }));
+      }
+    }
     return jsonResponse(200, {
-      orders: page.map(projectOrderRow),
+      orders,
+      skipped,
       nextCursor: results.length > limit && last
         ? { afterCreatedAt: last.created_at, afterOrderRef: last.order_ref }
         : null,

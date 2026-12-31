@@ -521,6 +521,34 @@ test("captured order without a delivery command reads pending, never not_request
   assert.deepEqual(held.order.fulfillment, { status: "not_requested", safeCode: null });
 });
 
+test("commerce orders list skips unparseable legacy rows, counts skipped", async () => {
+  resetCognitoJwksCacheForTests();
+  const good = syncRows.platform_coin_commerce_orders[0];
+  const rows = {
+    ...syncRows,
+    platform_coin_commerce_orders: [
+      { ...good, order_ref: "ord-bad-json", offer_snapshot_json: "{not json" },
+      good,
+      { ...good, order_ref: "ord-bad-shape",
+        allocation_snapshot_json: JSON.stringify({ not: "an array" }) },
+      { ...good, order_ref: "ord-bad-snapshot",
+        offer_snapshot_json: JSON.stringify(["array", "snapshot"]) },
+    ],
+  };
+  const res = await handleMyCommerceOrders(
+    request(jwt()), envWith(syncDb(rows)), options);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.orders.length, 1);
+  assert.equal(body.orders[0].orderRef, "ord-1");
+  assert.equal(body.skipped, 3);
+  // All-good page reports skipped 0, shape unchanged otherwise.
+  const clean = await (await handleMyCommerceOrders(
+    request(jwt()), envWith(syncDb(syncRows)), options)).json();
+  assert.equal(clean.skipped, 0);
+  assert.equal(clean.orders.length, 1);
+});
+
 test("plan-switch state: current renew at catalog price, others ordinary", async () => {
   resetCognitoJwksCacheForTests();
   const rows = {
@@ -589,4 +617,27 @@ test("referral profile: no/invalid current policy projects null/null, fields nev
   assert.equal(freshBody.profile.linkPath, null);
   assert.equal(freshBody.profile.attributionDays, 60);
   assert.equal(freshBody.profile.policy.policyRef, "policy1");
+});
+
+test("plan-switch order carries planSwitch so amount above base parses", async () => {
+  resetCognitoJwksCacheForTests();
+  const base = syncRows.platform_coin_commerce_orders[0];
+  const rows = {
+    ...syncRows,
+    platform_coin_commerce_orders: [{
+      ...base, amount_units: 35,
+      plan_switch_kind: "upgrade_inplace",
+      plan_switch_credit_units: 0,
+      plan_switch_charge_units: 35,
+      plan_switch_effective_at: null,
+      plan_switch_cancels_switch_ref: null,
+    }],
+  };
+  const body = await (await handleMyCommerceOrders(
+    request(jwt()), envWith(syncDb(rows)), options)).json();
+  assert.equal(body.skipped, 0);
+  assert.deepEqual(body.orders[0].planSwitch, {
+    kind: "upgrade_inplace", creditUnits: 0, chargeUnits: 35,
+    effectiveAt: null, cancelsPendingDowngrade: false,
+  });
 });

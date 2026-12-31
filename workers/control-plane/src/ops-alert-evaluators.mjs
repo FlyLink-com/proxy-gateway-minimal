@@ -24,9 +24,11 @@
 //     after the skeleton resolves the row on promote/retire.
 //   * collector_stall / node_quota: evaluated by the metering tick
 //     through the same reconcile engine (owned kinds there).
-//   * certificate_expiry: NO expiry data source exists in this repo
-//     (no cert table/column), so the rule is registered but not
-//     evaluated in phase 1; it lands when a source exists.
+//   * certificate_expiry: reads platform_certificate_expiry
+//     (0046, written by the external probe -- see
+//     ops-health-signals.mjs). 14/7 days out fires P2, 3 days or
+//     expired escalates the same alert to P1; no rows keeps the
+//     phase-1 skipped/unknown + no_certificate_expiry_source.
 //   * evaluator self-monitoring: every unified tick writes a
 //     heartbeat row. A dead evaluator cannot alert about itself, so
 //     staleness is derived live by the Admin banner/health API from
@@ -46,6 +48,10 @@ import {
 } from "./ops-alerts.mjs";
 import { errorShapeOf } from "./structured-log.mjs";
 import { log } from "./structured-log.mjs";
+import {
+  certificateExpiryRows, certificateHealth, certificateVerdict,
+  subscriptionLightState, subscriptionRenderHeartbeatAt,
+} from "./ops-health-signals.mjs";
 
 export const PAYMENT_CHANNELS = Object.freeze(["wechat_pay", "alipay"]);
 export const PAYMENT_WINDOW_MS = 15 * 60_000;
@@ -316,6 +322,49 @@ export async function syncNodeDegradedAlerts({
   return { open: open.length, notified, severity };
 }
 
+// Certificate expiry (0046): one alert per domain, desired
+// while inside 14 days; severity escalates P2 -> P1 at 3 days /
+// expired on the same alert_key, so threshold crossings never
+// resolve-and-refire as a fake recovery. Renewal (probe writes
+// a later not_after) drops it from desired and the engine sends
+// the recovery notice. No table / no rows: skipped with the
+// phase-1 reason, and -- critically -- no reconcile call, so a
+// missing source can never resolve a firing certificate alert
+// on an empty guess.
+export async function evaluateCertificateExpiryAlerts({
+  db, env = {}, now = new Date(), fetchFn,
+}) {
+  const at = now instanceof Date ? now : new Date(now);
+  const rows = await certificateExpiryRows(db);
+  if (!rows || rows.length === 0) {
+    return { skipped: "no_certificate_expiry_source" };
+  }
+  const desired = [];
+  for (const row of rows) {
+    const verdict = certificateVerdict(row, at);
+    if (!verdict.firing) continue;
+    desired.push({
+      alertKey: `certificate_expiry:${row.domain}`,
+      kind: "certificate_expiry",
+      subjectRef: row.domain,
+      severity: verdict.severity,
+      payload: {
+        domain: row.domain,
+        notAfter: row.not_after,
+        checkedAt: row.checked_at,
+        daysLeft: verdict.daysLeft,
+        thresholdDays: verdict.thresholdDays,
+        expired: verdict.expired,
+      },
+    });
+  }
+  const result = await reconcileOpsAlerts({
+    db, env, desired, ownedKinds: ["certificate_expiry"],
+    now: at, fetchFn,
+  });
+  return { ...result, domains: rows.length };
+}
+
 // P2 daily digest (Beijing day, from 09:00, once per day).
 export async function sendP2DigestIfDue({
   db, env = {}, now = new Date(), fetchFn,
@@ -457,12 +506,17 @@ export async function evaluateOpsAlertsTick({
   await run("node_degraded", () => syncNodeDegradedAlerts({
     db, env, now: at, fetchFn,
   }));
+  await run("metering_health", async () => {
+    const { evaluateMeteringHealth } = await import("./metering-health.mjs");
+    return evaluateMeteringHealth({ db, env, now: at, fetchFn });
+  });
   await run("node_rate_policy", async () => {
     const { syncRatePolicyAlerts } = await import("./node-rate-policy.mjs");
     return syncRatePolicyAlerts({ db, env, now: at, fetchFn });
   });
-  // Certificate expiry: registered kind, no data source in repo.
-  results.certificate = { skipped: "no_certificate_expiry_source" };
+  await run("certificate", () => evaluateCertificateExpiryAlerts({
+    db, env, now: at, fetchFn,
+  }));
   await run("p2_digest", () => sendP2DigestIfDue({
     db, env, now: at, fetchFn,
   }));
@@ -562,9 +616,48 @@ async function maxIso(db, sql, binds = []) {
   } catch { return null; }
 }
 
-// Five lights, same source as alerts. Subscription/login have no
-// phase-1 rule: they report a basic success signal or explicit
-// unknown -- never a fabricated green.
+export const NODE_HEARTBEAT_FRESH_MS = 15 * 60_000;
+
+// Pure node-light verdict (unit-tested). Priority: degraded red
+// beats any green proof; skeleton ready + fresh heartbeat_at
+// greens on the strong signal; a fresh collector heartbeat
+// greens on the labelled fallback; anything else is unknown.
+export function nodeLightVerdict({
+  counts = {}, readyHeartbeatAt = null,
+  collectorHeartbeatAt = null, degradedOpen = 0,
+  now = new Date(),
+} = {}) {
+  const atMs = now instanceof Date ? now.getTime() : Date.parse(now);
+  const fresh = (iso) => {
+    const ms = iso ? Date.parse(iso) : NaN;
+    // Small future skew tolerated; a far-future stamp is bad
+    // data, not proof of life.
+    return Number.isFinite(ms)
+      && atMs - ms <= NODE_HEARTBEAT_FRESH_MS
+      && ms - atMs <= NODE_HEARTBEAT_FRESH_MS;
+  };
+  const detail = {
+    counts,
+    readyHeartbeatAt: readyHeartbeatAt ?? null,
+    collectorHeartbeatAt: collectorHeartbeatAt ?? null,
+    staleThresholdMinutes: NODE_HEARTBEAT_FRESH_MS / 60_000,
+  };
+  if (degradedOpen > 0 || (counts.degraded ?? 0) > 0) {
+    return { state: "red", signal: "node_degraded", ...detail };
+  }
+  if ((counts.ready ?? 0) > 0 && fresh(readyHeartbeatAt)) {
+    return { state: "green", signal: "skeleton_heartbeat", ...detail };
+  }
+  if (fresh(collectorHeartbeatAt)) {
+    return { state: "green", signal: "collector_heartbeat", ...detail };
+  }
+  return { state: "unknown", signal: null, ...detail };
+}
+
+// Five lights, same source as alerts. Subscription reads the
+// render heartbeat (0046), login a basic success signal; both
+// report explicit unknown without proof -- never fabricated
+// green.
 export async function opsHealthProjection(db, { now = new Date(), env = {} } = {}) {
   const at = now instanceof Date ? now : new Date(now);
   const atIso = at.toISOString();
@@ -581,37 +674,76 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
       : Object.values(payment).every((c) => c.state === "unknown")
         ? "unknown" : "green";
 
-  let nodeState = "unknown";
-  let nodeDetail = {};
+  // Node light: degraded (skeleton state or open alert) is red.
+  // Green needs a fresh heartbeat, never the ready label alone
+  // (a ready row whose heartbeat stopped is exactly the false
+  // green this fixes): skeleton ready + heartbeat_at within
+  // 15 min first, then the collector-heartbeat fallback for
+  // nodes the skeleton does not heartbeat for yet (adopted JP),
+  // labelled signal=collector_heartbeat so the weaker proof is
+  // visible. Neither fresh: unknown, not green and not red.
+  let nodeCounts = {};
+  let readyHeartbeatAt = null;
   try {
     const { results } = await db.prepare(
-      `SELECT state, COUNT(*) AS n FROM platform_node_skeleton
-        GROUP BY state`).all();
-    const counts = Object.fromEntries(
+      `SELECT state, COUNT(*) AS n, MAX(heartbeat_at) AS heartbeat_at
+         FROM platform_node_skeleton GROUP BY state`).all();
+    nodeCounts = Object.fromEntries(
       (results ?? []).map((row) => [row.state, row.n]));
-    nodeDetail = { counts };
-    nodeState = byKind("node_degraded").length > 0 ? "red"
-      : (counts.ready ?? 0) > 0 ? "green" : "unknown";
-  } catch { /* table absent pre-0039: unknown, not green */ }
-
-  const meteringState = byKind("collector_stall").length > 0 ? "red"
-    : byKind("node_quota").length > 0 ? "yellow" : null;
-  const lastHeartbeat = await maxIso(db,
+    readyHeartbeatAt = (results ?? [])
+      .find((row) => row.state === "ready")?.heartbeat_at ?? null;
+  } catch {
+    // Pre-0039 table, or a skeleton shape without heartbeat_at:
+    // counts may still exist; heartbeat proof falls through to
+    // the collector fallback below.
+    try {
+      const { results } = await db.prepare(
+        `SELECT state, COUNT(*) AS n FROM platform_node_skeleton
+          GROUP BY state`).all();
+      nodeCounts = Object.fromEntries(
+        (results ?? []).map((row) => [row.state, row.n]));
+    } catch { /* table absent: counts stay empty */ }
+  }
+  const collectorHeartbeatAt = await maxIso(db,
     `SELECT MAX(last_success_at) AS v
        FROM platform_node_collector_heartbeats`);
-  const metering = light(
-    meteringState ?? (lastHeartbeat
-      && at.getTime() - Date.parse(lastHeartbeat) <= EVALUATOR_STALE_MS
-      ? "green" : "unknown"),
-    { lastSuccessAt: lastHeartbeat });
+  const node = nodeLightVerdict({
+    counts: nodeCounts,
+    readyHeartbeatAt,
+    collectorHeartbeatAt,
+    degradedOpen: byKind("node_degraded").length,
+    now: at,
+  });
 
-  const lastPull = await maxIso(db,
+  const meteringState = byKind("collector_stall").length > 0
+      || byKind("metering_sample_stale").length > 0 ? "red"
+    : byKind("node_quota").length > 0
+      || byKind("metering_gap").length > 0
+      || byKind("metering_reconciliation").length > 0 ? "yellow" : null;
+  const metering = light(
+    meteringState ?? (collectorHeartbeatAt
+      && at.getTime() - Date.parse(collectorHeartbeatAt)
+        <= EVALUATOR_STALE_MS
+      ? "green" : "unknown"),
+    { lastSuccessAt: collectorHeartbeatAt });
+
+  // Subscription light reads the render heartbeat (0046): a real
+  // subscription yaml rendered <= 6h ago is green, 6-24h yellow,
+  // older/absent unknown. First-pull activation is auxiliary
+  // annotation only -- it used to green this light for 24h after
+  // one link activation even if rendering was broken for
+  // everyone else.
+  const lastRenderAt = await subscriptionRenderHeartbeatAt(db);
+  const lastFirstPullActivationAt = await maxIso(db,
     `SELECT MAX(activated_at) AS v FROM platform_subscription_activations
       WHERE state = 'activated'`);
   const subscription = light(
-    lastPull && at.getTime() - Date.parse(lastPull) <= 24 * 3600_000
-      ? "green" : "unknown",
-    { lastSuccessAt: lastPull, signal: "first_pull_activation" });
+    subscriptionLightState(lastRenderAt, at),
+    {
+      lastSuccessAt: lastRenderAt,
+      signal: "subscription_render_heartbeat",
+      lastFirstPullActivationAt,
+    });
 
   let lastLogin = null;
   try {
@@ -651,7 +783,7 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
     generatedAt: atIso,
     lights: {
       payment: light(paymentState, { channels: payment }),
-      node: light(nodeState, nodeDetail),
+      node,
       metering,
       subscription,
       login,
@@ -663,8 +795,7 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
       errors: heartbeatDetail.errors ?? {},
       staleThresholdMinutes: EVALUATOR_STALE_MS / 60_000,
     },
-    certificate: {
-      state: "unknown", reason: "no_certificate_expiry_source",
-    },
+    certificate: certificateHealth(
+      await certificateExpiryRows(db), at),
   };
 }

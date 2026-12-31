@@ -724,3 +724,51 @@ test("D1 owned empty: third-party routes render, owned/no-third-party 403, activ
     });
   }
 });
+
+test("render heartbeat: real yaml stamps, expired notice does not",
+  async (t) => {
+    const { db, env } = await setup(t);
+    const sql = await readFile(new URL(
+      "../migrations/0046_ops_health_signals.sql", import.meta.url),
+    "utf8");
+    await db.batch(splitMigrationStatements(sql)
+      .map((s) => db.prepare(s)));
+    // Expired tenant: HTTP 200 reject notice, no heartbeat.
+    const expired = await handleSubscriptionArtifact(
+      get("/sub/a/expired-artifact-secret"), env,
+      "expired-artifact-secret", "full");
+    assert.equal(expired.status, 200);
+    assert.equal(expired.headers.get("x-subscription-status"),
+      "expired");
+    assert.equal(await db.prepare(
+      `SELECT COUNT(*) AS n
+         FROM platform_subscription_render_heartbeats`,
+    ).first().then((r) => r.n), 0);
+    // Real render stamps the single row; a second render inside
+    // the throttle minute leaves it unchanged.
+    const ok = await handleSubscriptionArtifact(
+      get("/sub/a/synthetic-artifact-secret"), env,
+      "synthetic-artifact-secret", "full");
+    assert.equal(ok.status, 200);
+    const row = await db.prepare(
+      `SELECT * FROM platform_subscription_render_heartbeats`).first();
+    assert.equal(row.signal_key, "subscription_render");
+    assert.ok(Math.abs(Date.now()
+      - Date.parse(row.last_success_at)) < 60_000);
+    const again = await handleSubscriptionToken(
+      get("/sub/clash.yaml?token=pgsub_synthetic-token"), env);
+    assert.equal(again.status, 200);
+    const rows = await db.prepare(
+      `SELECT * FROM platform_subscription_render_heartbeats`).all();
+    assert.equal(rows.results.length, 1);
+    assert.equal(rows.results[0].last_success_at, row.last_success_at);
+  });
+
+test("render heartbeat: pre-0046 render still succeeds", async (t) => {
+  const { env } = await setup(t);
+  const ok = await handleSubscriptionArtifact(
+    get("/sub/a/synthetic-artifact-secret"), env,
+    "synthetic-artifact-secret", "full");
+  assert.equal(ok.status, 200);
+  assert.match(await ok.text(), /proxies:/);
+});

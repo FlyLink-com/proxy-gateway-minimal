@@ -61,6 +61,8 @@ import { filterServersBySupply, supplyForTenant } from
 import {
   nodeRenderFromD1Enabled, resolveOwnedServers,
 } from "./node-skeleton.mjs";
+import { recordSubscriptionRenderHeartbeat }
+  from "./ops-health-signals.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(String(value), "utf8").digest("hex");
 
@@ -768,24 +770,32 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
     }
   }
   const lifecycle = { status: effectiveStatus, expiresAt: tenant.expires_at, validUntil: tenant.expires_at, usage };
+  let yaml;
   try {
     if (kind === "provider") {
-      return yamlResponse(generateClashProxyProvider(scoped, { lifecycle }), tenant, usage);
-    }
-    if (kind === "profile") {
+      yaml = generateClashProxyProvider(scoped, { lifecycle });
+    } else if (kind === "profile") {
       // Configured public origin wins (https anywhere; http
       // loopback only in desktop isolated mode); otherwise the
       // request origin, as before.
       const origin = configuredPublicOrigin(env)
         ?? new URL(request.url).origin;
       const providerUrl = `${origin}/sub/a/${encodeURIComponent(rawArtifact)}/provider.yaml`;
-      return yamlResponse(
-        generateClashProviderSubscription(scoped, { providerUrl, lifecycle }), tenant, usage);
+      yaml = generateClashProviderSubscription(
+        scoped, { providerUrl, lifecycle });
+    } else {
+      yaml = generateClashSubscription(scoped, { lifecycle });
     }
-    return yamlResponse(generateClashSubscription(scoped, { lifecycle }), tenant, usage);
   } catch {
     return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
   }
+  // Render-success heartbeat for the Admin subscription light
+  // (0046): only a real node yaml reaches here -- expired/quota
+  // reject notices return earlier and must not count as proof
+  // rendering works. Single-row, SQL-throttled to one update a
+  // minute, fail-open, and records no token/user/tenant.
+  await recordSubscriptionRenderHeartbeat(env.CONTROL_DB);
+  return yamlResponse(yaml, tenant, usage);
 }
 
 async function touchTenant(db, tenantId) {

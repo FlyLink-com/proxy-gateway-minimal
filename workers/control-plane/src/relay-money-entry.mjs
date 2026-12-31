@@ -490,6 +490,8 @@ const OPS_ALERT_WRITE_PATH =
 const OPS_ALERT_KINDS = new Set([
   "collector_stall", "node_quota", "node_degraded",
   "payment_gateway", "certificate_expiry", "evaluator_stall",
+  "node_rate_policy", "metering_sample_stale", "metering_gap",
+  "metering_reconciliation",
 ]);
 
 export function resolveRelayOpsAlertRoute(pathname, search = "") {
@@ -550,6 +552,61 @@ export function resolveRelayOpsAlertRoute(pathname, search = "") {
   return Object.freeze({
     workerPath: `/api/admin/platform/ops-alerts${query}`,
     kind: "ops_alert_read", method: "GET",
+  });
+}
+
+// Dynamic cost multiplier read (2026-12-31): one exact entry,
+// no query, same kind as the ops-alert reads so only the
+// Authorization header forwards and the BFF ops_read switch
+// covers it. The Worker re-checks ops.read/node.read itself;
+// the whitelist alone enables nothing. Internal cost accounting
+// only -- this surface never touches user deduction.
+const COST_MULTIPLIER_READ_PATH =
+  /^\/api\/read\/v1\/admin\/platform\/metering\/cost-multiplier$/;
+
+export function resolveRelayCostMultiplierRoute(pathname, search = "") {
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  if (search !== "" || !COST_MULTIPLIER_READ_PATH.test(pathname)) {
+    return null;
+  }
+  return Object.freeze({
+    workerPath: "/api/admin/platform/metering/cost-multiplier",
+    kind: "ops_alert_read", method: "GET",
+  });
+}
+
+// Admin user soft-disable/enable (2026-12-30): independent kind
+// "user_admin_write". Admin entries rewrite
+// /api/write/v1/admin/platform/user-monitor/accounts/... onto the
+// Worker /api/admin/platform/user-monitor/accounts/... surface.
+// Only Authorization forwards, no query string. The Worker
+// re-checks role (never support_agent), fresh MFA, the ADMIN write
+// gate and the protected-account rules itself; the whitelist alone
+// enables nothing.
+const USER_ADMIN_WRITE_SINGLE_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/user-monitor\/accounts\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/(disable|enable)$/;
+const USER_ADMIN_WRITE_BATCH_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/user-monitor\/accounts\/(batch-disable|batch-enable)$/;
+
+export function resolveRelayUserAdminRoute(pathname, search = "") {
+  if (search !== "") return null;
+  const batch = USER_ADMIN_WRITE_BATCH_PATH.exec(pathname);
+  if (batch) {
+    return Object.freeze({
+      workerPath: `/api/admin/platform/user-monitor/accounts/${batch[1]}`,
+      kind: "user_admin_write", method: "POST",
+    });
+  }
+  const single = USER_ADMIN_WRITE_SINGLE_PATH.exec(pathname);
+  if (!single) return null;
+  return Object.freeze({
+    workerPath:
+      `/api/admin/platform/user-monitor/accounts/${single[1]}/${single[2]}`,
+    kind: "user_admin_write", method: "POST",
   });
 }
 
@@ -860,6 +917,10 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
   if (node) return node;
   const opsAlert = resolveRelayOpsAlertRoute(pathname, search);
   if (opsAlert) return opsAlert;
+  const costMultiplier = resolveRelayCostMultiplierRoute(pathname, search);
+  if (costMultiplier) return costMultiplier;
+  const userAdmin = resolveRelayUserAdminRoute(pathname, search);
+  if (userAdmin) return userAdmin;
   const notification = resolveRelayNotificationRoute(pathname, search);
   if (notification) return notification;
   if (search !== "") return null;
@@ -944,7 +1005,8 @@ export function relayForwardHeaders(kind, headers = {}, route = null) {
   }
   if (kind === "node_admin_write" || kind === "node_admin_read"
       || kind === "node_write" || kind === "node_read"
-      || kind === "ops_alert_read" || kind === "ops_alert_write") {
+      || kind === "ops_alert_read" || kind === "ops_alert_write"
+      || kind === "user_admin_write") {
     // Node skeleton: only the Bearer (Cognito Admin or per-node API
     // token). Enroll normally carries no Authorization (one-time
     // token in body); a stray cookie/Origin must not reach Worker.

@@ -22,5 +22,40 @@ export async function nodeTrafficSummary(db, url, options) {
   const projection = await nodeTrafficAdminProjection(db, {
     now, env: options?.env ?? {},
   });
+  // Dynamic cost multiplier (internal cost accounting only,
+  // never user deduction): latest reconciled day per node.
+  // Pre-0045 columns absent -> not_collected, never fabricated.
+  for (const node of projection.nodes ?? []) {
+    node.costMultiplier = { state: "not_collected" };
+    try {
+      const row = await db.prepare(
+        `SELECT beijing_day, cost_multiplier_observed,
+                cost_multiplier_target, cost_multiplier_control,
+                cumulative_gap_bytes, gap_delta_bytes,
+                multiplier_status, user_upload_bytes,
+                user_download_bytes, nic_tx_bytes
+           FROM platform_metering_daily_reconciliation
+          WHERE node_ref = ?
+            AND cost_multiplier_control IS NOT NULL
+          ORDER BY beijing_day DESC LIMIT 1`,
+      ).bind(node.nodeRef).first();
+      if (row) {
+        node.costMultiplier = {
+          state: "measured",
+          internalOnly: true,
+          beijingDay: row.beijing_day,
+          costMultiplierObserved: row.cost_multiplier_observed,
+          costMultiplierTarget: row.cost_multiplier_target,
+          costMultiplierControl: row.cost_multiplier_control,
+          cumulativeGapBytes: String(row.cumulative_gap_bytes ?? 0),
+          gapDeltaBytes: String(row.gap_delta_bytes ?? 0),
+          multiplierStatus: row.multiplier_status,
+          userBytes: String(Number(row.user_upload_bytes ?? 0)
+            + Number(row.user_download_bytes ?? 0)),
+          exitBytes: String(row.nic_tx_bytes ?? 0),
+        };
+      }
+    } catch { /* pre-0045: stay not_collected */ }
+  }
   return jsonResponse(200, projection);
 }

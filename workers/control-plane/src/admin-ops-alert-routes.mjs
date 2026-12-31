@@ -11,7 +11,18 @@
 //        flag, evaluator staleness (self-monitoring surface)
 //   GET  /api/admin/platform/ops-alerts/health
 //        five lights (payment channels/node/metering/subscription/
-//        login), same source as the alerts
+//        login), same source as the alerts; also carries
+//        `costMultiplier` (the admin-cost-multiplier/v1 snake-case
+//        projection) because the relay cannot gain the standalone
+//        cost-multiplier route file on the Vercel Hobby function
+//        cap (#1227 precedent). Same ops.read/node.read gate as
+//        that route, so the ride-along widens no access; a
+//        multiplier source failure degrades to not_collected
+//        nodes and never blanks the lights. Also carries
+//        `meteringReconciliation` (daily user-ledger vs NIC
+//        detail, admin-metering-reconciliation/v1) for the same
+//        relay-cap reason and under the same gate; it likewise
+//        degrades to not_collected and never blanks the lights.
 //   GET  /api/admin/platform/ops-alerts/payment-health
 //        dual-channel 1h/24h success rate, last success, state
 //   POST /api/admin/platform/ops-alerts/:id/ack
@@ -32,6 +43,10 @@
 import {
   bareError, jsonResponse, nowIso,
 } from "./admin-backend-shared.mjs";
+import { costMultiplierProjection }
+  from "./admin-cost-multiplier-routes.mjs";
+import { meteringReconciliationProjection }
+  from "./admin-metering-reconciliation.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import {
@@ -183,8 +198,18 @@ export async function handleAdminOpsAlerts(request, env, options, actor) {
         return await banner(env.CONTROL_DB, now, env);
       }
       if (pathname === `${ROOT}/health`) {
-        return jsonResponse(200, await opsHealthProjection(
-          env.CONTROL_DB, { now, env }));
+        const health = await opsHealthProjection(
+          env.CONTROL_DB, { now, env });
+        // costMultiplierProjection never throws (not_collected
+        // degrade), so the lights above survive a multiplier
+        // source failure; generatedAt matches the health stamp.
+        health.costMultiplier = await costMultiplierProjection(
+          env.CONTROL_DB, health.generatedAt);
+        // Same never-throws degrade contract as the multiplier.
+        health.meteringReconciliation =
+          await meteringReconciliationProjection(
+            env.CONTROL_DB, health.generatedAt);
+        return jsonResponse(200, health);
       }
       if (pathname === `${ROOT}/payment-health`) {
         return jsonResponse(200, {
