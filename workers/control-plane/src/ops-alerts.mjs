@@ -336,6 +336,13 @@ export function formatOpsAlertText(alert, env = {}) {
       + `出现计量空窗 ${payload.events ?? "?"} 次`
       + `${payload.maxGapMinutes ? `，最长约 ${payload.maxGapMinutes} 分钟` : ""}`
       + "，空窗流量已豁免不补扣，记录在计量空窗事件表。");
+  } else if (alert.kind === "metering_reconciliation"
+      && payload.multiplier) {
+    lines.push(`【${severity} 成本倍率】${node} ${payload.beijingDay ?? ""} `
+      + `观测倍率 ${payload.costMultiplierObserved?.toFixed?.(3) ?? "?"}`
+      + `偏离恒定锚 ${payload.costMultiplierTarget ?? 1.2} 进入红档，`
+      + `控制倍率 ${payload.costMultiplierControl?.toFixed?.(3) ?? "?"}，`
+      + "请核对计量、非代理流量或协议结构（仅内部成本统计，不影响用户扣额）。");
   } else if (alert.kind === "metering_reconciliation") {
     const ratioPct = payload.ratio != null
       ? `${Math.round(payload.ratio * 100)}%` : "?";

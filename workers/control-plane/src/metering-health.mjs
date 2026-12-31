@@ -28,6 +28,9 @@ import { reconcileOpsAlerts } from "./ops-alerts.mjs";
 import { log } from "./structured-log.mjs";
 import { NODE_TRAFFIC_NODE_CHANNELS }
   from "./commerce/node-traffic-metering-isolated.mjs";
+import {
+  COST_MULTIPLIER_TARGET, costMultiplierStep,
+} from "./cost-multiplier.mjs";
 
 export const SAMPLE_STALE_MS = 30 * 60_000;
 export const HEARTBEAT_FRESH_MS = 15 * 60_000;
@@ -116,11 +119,20 @@ async function meteringHealthTables(db) {
         AND name IN ('platform_metering_gap_events',
                      'platform_metering_daily_reconciliation')`).all();
     const names = new Set((results ?? []).map((r) => r.name));
+    let multiplier = false;
+    if (names.has("platform_metering_daily_reconciliation")) {
+      const cols = await db.prepare(
+        `PRAGMA table_info(platform_metering_daily_reconciliation)`)
+        .all().then((r) => r.results).catch(() => []);
+      multiplier = (cols ?? []).some(
+        (c) => c.name === "cost_multiplier_control");
+    }
     return {
       gap: names.has("platform_metering_gap_events"),
       reconciliation: names.has("platform_metering_daily_reconciliation"),
+      multiplier,
     };
-  } catch { return { gap: false, reconciliation: false }; }
+  } catch { return { gap: false, reconciliation: false, multiplier: false }; }
 }
 
 export async function evaluateMeteringHealth({
@@ -323,8 +335,30 @@ export async function evaluateMeteringHealth({
       ).bind(nodeRef, windows[0].beijingDay,
         windows.at(-1).beijingDay).all()
         .then((r) => r.results)) ?? []).map((r) => r.beijing_day));
+      // Cost-multiplier state seeds from the last row before the
+      // window; the whole window then recomputes sequentially
+      // every tick, so late samples and re-runs are idempotent
+      // (cumulative gap D is derived, never double-accumulated).
+      let multiplierState = {
+        control: COST_MULTIPLIER_TARGET, gapBytes: 0,
+        windowUserBytes: 0, windowExitBytes: 0,
+      };
+      if (tables.multiplier) {
+        const seed = await db.prepare(
+          `SELECT cost_multiplier_control, cumulative_gap_bytes
+             FROM platform_metering_daily_reconciliation
+            WHERE node_ref = ? AND beijing_day < ?
+              AND cost_multiplier_control IS NOT NULL
+            ORDER BY beijing_day DESC LIMIT 1`,
+        ).bind(nodeRef, windows[0].beijingDay).first().catch(() => null);
+        if (seed) {
+          multiplierState.control = Number(seed.cost_multiplier_control);
+          multiplierState.gapBytes = Number(seed.cumulative_gap_bytes ?? 0);
+        }
+      }
       for (const win of windows) {
-        if (win.offset < -2 && existing.has(win.beijingDay)) continue;
+        if (!tables.multiplier
+            && win.offset < -2 && existing.has(win.beijingDay)) continue;
         const placeholders = channels.map(() => "?").join(",");
         const user = await db.prepare(
           `SELECT COALESCE(SUM(upload_bytes), 0) AS up,
@@ -355,31 +389,114 @@ export async function evaluateMeteringHealth({
         const userBytes = Number(user?.up ?? 0) + Number(user?.down ?? 0);
         const nicBytes = Number(nic?.rx ?? 0) + Number(nic?.tx ?? 0);
         const { verdict, ratio } = reconciliationVerdict({ userBytes, nicBytes });
-        await db.batch([db.prepare(
-          `INSERT INTO platform_metering_daily_reconciliation
-             (beijing_day, node_ref, user_upload_bytes, user_download_bytes,
-              user_sample_rows, nic_rx_bytes, nic_tx_bytes, protocol_json,
-              user_to_nic_ratio, verdict, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(beijing_day, node_ref) DO UPDATE SET
-             user_upload_bytes = excluded.user_upload_bytes,
-             user_download_bytes = excluded.user_download_bytes,
-             user_sample_rows = excluded.user_sample_rows,
-             nic_rx_bytes = excluded.nic_rx_bytes,
-             nic_tx_bytes = excluded.nic_tx_bytes,
-             protocol_json = excluded.protocol_json,
-             user_to_nic_ratio = excluded.user_to_nic_ratio,
-             verdict = excluded.verdict,
-             updated_at = excluded.updated_at`,
-        ).bind(win.beijingDay, nodeRef, Number(user?.up ?? 0),
-          Number(user?.down ?? 0), Number(user?.rows ?? 0),
-          Number(nic?.rx ?? 0), Number(nic?.tx ?? 0),
-          JSON.stringify(perProtocol), ratio, verdict,
-          at.toISOString(), at.toISOString())]);
+        // Dynamic cost multiplier: exit = NIC tx (provider bills
+        // outbound only). Gap-event days and anomaly/insufficient
+        // verdicts freeze control and pause the integral.
+        let multiplier = null;
+        if (tables.multiplier) {
+          multiplierState.windowUserBytes += userBytes;
+          multiplierState.windowExitBytes += Number(nic?.tx ?? 0);
+          let gapDay = false;
+          if (tables.gap) {
+            const placeholders2 = channels.map(() => "?").join(",");
+            const gapRow = await db.prepare(
+              `SELECT COUNT(*) AS n FROM platform_metering_gap_events
+                WHERE channel_ref IN (${placeholders2})
+                  AND date(created_at, '+8 hours') = ?`,
+            ).bind(...channels, win.beijingDay).first().catch(() => null);
+            gapDay = Number(gapRow?.n ?? 0) > 0;
+          }
+          multiplier = costMultiplierStep({
+            userBytes, exitBytes: Number(nic?.tx ?? 0),
+            windowUserBytes: multiplierState.windowUserBytes,
+            windowExitBytes: multiplierState.windowExitBytes,
+            previousControl: multiplierState.control,
+            previousGapBytes: multiplierState.gapBytes,
+            frozen: gapDay || verdict !== "ok",
+          });
+          multiplierState.control = multiplier.costMultiplierControl;
+          multiplierState.gapBytes = multiplier.cumulativeGapBytes;
+        }
+        const baseValues = [win.beijingDay, nodeRef,
+          Number(user?.up ?? 0), Number(user?.down ?? 0),
+          Number(user?.rows ?? 0), Number(nic?.rx ?? 0),
+          Number(nic?.tx ?? 0), JSON.stringify(perProtocol),
+          ratio, verdict, at.toISOString(), at.toISOString()];
+        if (multiplier) {
+          await db.batch([db.prepare(
+            `INSERT INTO platform_metering_daily_reconciliation
+               (beijing_day, node_ref, user_upload_bytes,
+                user_download_bytes, user_sample_rows, nic_rx_bytes,
+                nic_tx_bytes, protocol_json, user_to_nic_ratio,
+                verdict, created_at, updated_at,
+                cost_multiplier_observed, cost_multiplier_target,
+                cost_multiplier_control, cumulative_gap_bytes,
+                gap_delta_bytes, multiplier_status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(beijing_day, node_ref) DO UPDATE SET
+               user_upload_bytes = excluded.user_upload_bytes,
+               user_download_bytes = excluded.user_download_bytes,
+               user_sample_rows = excluded.user_sample_rows,
+               nic_rx_bytes = excluded.nic_rx_bytes,
+               nic_tx_bytes = excluded.nic_tx_bytes,
+               protocol_json = excluded.protocol_json,
+               user_to_nic_ratio = excluded.user_to_nic_ratio,
+               verdict = excluded.verdict,
+               updated_at = excluded.updated_at,
+               cost_multiplier_observed =
+                 excluded.cost_multiplier_observed,
+               cost_multiplier_target = excluded.cost_multiplier_target,
+               cost_multiplier_control =
+                 excluded.cost_multiplier_control,
+               cumulative_gap_bytes = excluded.cumulative_gap_bytes,
+               gap_delta_bytes = excluded.gap_delta_bytes,
+               multiplier_status = excluded.multiplier_status`,
+          ).bind(...baseValues, multiplier.costMultiplierObserved,
+            multiplier.costMultiplierTarget,
+            multiplier.costMultiplierControl,
+            multiplier.cumulativeGapBytes, multiplier.gapDeltaBytes,
+            multiplier.multiplierStatus)]);
+        } else {
+          await db.batch([db.prepare(
+            `INSERT INTO platform_metering_daily_reconciliation
+               (beijing_day, node_ref, user_upload_bytes,
+                user_download_bytes, user_sample_rows, nic_rx_bytes,
+                nic_tx_bytes, protocol_json, user_to_nic_ratio,
+                verdict, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(beijing_day, node_ref) DO UPDATE SET
+               user_upload_bytes = excluded.user_upload_bytes,
+               user_download_bytes = excluded.user_download_bytes,
+               user_sample_rows = excluded.user_sample_rows,
+               nic_rx_bytes = excluded.nic_rx_bytes,
+               nic_tx_bytes = excluded.nic_tx_bytes,
+               protocol_json = excluded.protocol_json,
+               user_to_nic_ratio = excluded.user_to_nic_ratio,
+               verdict = excluded.verdict,
+               updated_at = excluded.updated_at`,
+          ).bind(...baseValues)]);
+        }
         reconciliations.push({
           nodeRef, beijingDay: win.beijingDay, verdict, ratio,
-          userBytes, nicBytes,
+          userBytes, nicBytes, ...(multiplier ?? {}),
         });
+        if (multiplier?.multiplierStatus === "red") {
+          desired.push({
+            alertKey:
+              `metering_multiplier:${nodeRef}:${win.beijingDay}`,
+            kind: "metering_reconciliation",
+            subjectRef: nodeRef, nodeRef, severity: "P2",
+            payload: {
+              beijingDay: win.beijingDay, multiplier: true,
+              costMultiplierObserved:
+                multiplier.costMultiplierObserved,
+              costMultiplierTarget: multiplier.costMultiplierTarget,
+              costMultiplierControl:
+                multiplier.costMultiplierControl,
+              cumulativeGapBytes: multiplier.cumulativeGapBytes,
+            },
+          });
+        }
       }
       const anomalies = (await db.prepare(
         `SELECT * FROM platform_metering_daily_reconciliation
