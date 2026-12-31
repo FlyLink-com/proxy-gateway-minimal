@@ -36,6 +36,11 @@ globalThis.crypto ??= webcrypto;
 
 const T0 = Date.parse("2026-12-29T01:00:00.000Z"); // 09:00 Beijing
 const iso = (ms) => new Date(ms).toISOString();
+// A batch: certificate coverage is judged against the
+// expected-domain list; this suite probes one domain.
+const CERT_TEST_ENV = {
+  OPS_CERT_EXPECTED_DOMAINS: "portal.example.test",
+};
 const TG_ENV = {
   OPS_ALERT_CHANNEL: "telegram",
   OPS_ALERT_TELEGRAM_BOT_TOKEN: "test-bot-token",
@@ -1277,25 +1282,27 @@ test("certificate evaluator: fire, escalate, renew, health",
       `SELECT * FROM platform_certificate_expiry`).first();
     assert.equal(stored.not_after, iso(T0 + 10 * 86_400_000));
     await evaluateCertificateExpiryAlerts(
-      { db, env: {}, now: new Date(T0) });
+      { db, env: CERT_TEST_ENV, now: new Date(T0) });
     let open = (await alerts(db, "certificate_expiry"))
       .filter((row) => row.state !== "resolved");
     assert.equal(open.length, 1);
     assert.equal(open[0].severity, "P2");
     assert.equal(open[0].subject_ref, "portal.example.test");
     assert.equal(JSON.parse(open[0].payload_json).daysLeft, 10);
-    health = await opsHealthProjection(db, { now: new Date(T0) });
+    health = await opsHealthProjection(db,
+      { now: new Date(T0), env: CERT_TEST_ENV });
     assert.equal(health.certificate.state, "yellow");
     assert.equal(health.certificate.nearestDaysLeft, 10);
     // Eight days pass: same alert escalates to P1, no duplicate.
     const later = new Date(T0 + 8 * 86_400_000);
     await evaluateCertificateExpiryAlerts(
-      { db, env: {}, now: later });
+      { db, env: CERT_TEST_ENV, now: later });
     open = (await alerts(db, "certificate_expiry"))
       .filter((row) => row.state !== "resolved");
     assert.equal(open.length, 1);
     assert.equal(open[0].severity, "P1");
-    health = await opsHealthProjection(db, { now: later });
+    health = await opsHealthProjection(db,
+      { now: later, env: CERT_TEST_ENV });
     assert.equal(health.certificate.state, "red");
     // Renewal: probe writes a later expiry, alert resolves.
     await recordCertificateExpiry(db, {
@@ -1304,11 +1311,12 @@ test("certificate evaluator: fire, escalate, renew, health",
       checkedAt: later,
     });
     await evaluateCertificateExpiryAlerts(
-      { db, env: {}, now: later });
+      { db, env: CERT_TEST_ENV, now: later });
     open = (await alerts(db, "certificate_expiry"))
       .filter((row) => row.state !== "resolved");
     assert.equal(open.length, 0);
-    health = await opsHealthProjection(db, { now: later });
+    health = await opsHealthProjection(db,
+      { now: later, env: CERT_TEST_ENV });
     assert.equal(health.certificate.state, "green");
     await assert.rejects(recordCertificateExpiry(db, {
       domain: "not a domain", notAfter: iso(T0),

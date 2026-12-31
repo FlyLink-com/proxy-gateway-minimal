@@ -56,6 +56,7 @@ export const OPS_ALERT_KINDS = Object.freeze([
   "payment_gateway",
   "payment_probe",
   "certificate_expiry",
+  "certificate_collection",
   "evaluator_stall",
   "node_rate_policy",
   "metering_sample_stale",
@@ -70,6 +71,56 @@ export const RENOTIFY_MS = Object.freeze({
 });
 export const COOLDOWN_MS = 30 * 60_000;
 export const DELIVERY_MAX_ATTEMPTS = 3;
+
+// ---- silent observe mode (A batch, 2026-12-31) -------------------
+// New rules / new collectors start in observe mode: alerts are
+// recorded and visible in Admin (payload.observe=true,
+// delivery_state 'disabled') but nothing is sent -- no first
+// notification, no re-notify, no escalation notice, no recovery
+// notice, no P2 digest line, and no fake delivery-failure
+// record. Observe is per kind, resolved from
+// OPS_ALERT_OBSERVE_KINDS (comma separated; "none" or "" =
+// observe nothing, i.e. fully live). Unset defaults to the
+// certificate kinds, whose data source is new in this batch.
+// Observation period: at least 7 days, and going live is a
+// deliberate config change after review (coverage complete,
+// fault-injection fire/recover as expected, zero outbound
+// during observation) -- never automatic on a timer.
+//
+// Lifecycle definitions (distinct on purpose):
+//   * ack (确认): a human confirms a KNOWN severity+scope;
+//     re-notify stops, the alert stays open, and any severity
+//     rise or scope expansion breaks the ack and re-notifies
+//     once (ackCoversDesired / ack escalation below).
+//   * observe (静默观察): system-level, per kind, before a rule
+//     is trusted; records everything, sends nothing. An ack on
+//     an observed alert is recorded but changes no delivery
+//     (there is none to stop).
+//   * recovery (恢复): only fresh valid evidence that the fault
+//     cleared resolves an alert. Missing/stale data, a disabled
+//     collector, or leaving observe mode never fabricates a
+//     recovery; evaluators must not reconcile on empty guesses.
+//   * re-notify (重发): P0 every 15 min, P1 every 60 min while
+//     firing and unacked; P2 via the Beijing 09:00 daily digest;
+//     P3 record-only. Observed alerts are excluded from all of
+//     these until they go live, then the first formal
+//     notification fires on the next tick (last_notified_at is
+//     still null).
+export const DEFAULT_OBSERVE_KINDS = Object.freeze([
+  "certificate_expiry", "certificate_collection",
+]);
+export function resolveObserveKinds(env = {}) {
+  const raw = env?.OPS_ALERT_OBSERVE_KINDS;
+  if (raw == null) return new Set(DEFAULT_OBSERVE_KINDS);
+  const text = String(raw).trim().toLowerCase();
+  if (text === "" || text === "none") return new Set();
+  return new Set(text.split(",").map((part) => part.trim())
+    .filter((part) => KIND_SET.has(part)));
+}
+export function isObservedAlert(alert) {
+  return safeJson(alert?.payload_json ?? alert?.payload ?? {})
+    .observe === true;
+}
 
 export function isOpsAlertKind(kind) { return KIND_SET.has(kind); }
 export function isSeverity(value) { return value in SEVERITY_RANK; }
@@ -258,6 +309,7 @@ const KIND_LABELS = Object.freeze({
   payment_gateway: "支付",
   payment_probe: "支付探针",
   certificate_expiry: "证书",
+  certificate_collection: "证书采集",
   evaluator_stall: "告警系统",
   node_rate_policy: "节点配速",
   metering_sample_stale: "计量",
@@ -448,6 +500,22 @@ export function formatOpsAlertText(alert, env = {}) {
           + "请立即续期。"
         : `【${severity} 证书】${alert.subject_ref ?? node}证书还有 `
           + `${payload.daysLeft ?? "?"} 天到期，请安排续期。`);
+  } else if (alert.kind === "certificate_collection") {
+    const parts = [];
+    if (payload.missing?.length) {
+      parts.push(`缺失 ${payload.missing.join("、")}`);
+    }
+    if (payload.stale?.length) {
+      parts.push(`数据过期 ${payload.stale.join("、")}`);
+    }
+    if (payload.failing?.length) {
+      parts.push(`连续采集失败 ${payload.failing.join("、")}`);
+    }
+    lines.push(resolved
+      ? "【" + severity + " 证书采集】证书采集已恢复全量覆盖。"
+      : `【${severity} 证书采集】证书到期采集不完整`
+        + `${parts.length ? `（${parts.join("；")}）` : ""}，`
+        + "证书灯显示未知，请检查外部证书探针。");
   } else if (alert.kind === "evaluator_stall") {
     lines.push(resolved
       ? `【${severity} 告警系统】告警评估器曾停摆，现已恢复评估。`
@@ -484,6 +552,7 @@ function newAlertId() {
 // payload.renotify === false pins one-shot alerts (quota tiers).
 export function shouldNotifyOpsAlert(alert, now) {
   if (!alert || alert.state !== "firing") return false;
+  if (isObservedAlert(alert)) return false;
   const interval = RENOTIFY_MS[alert.severity ?? "P1"];
   if (!interval) return false;
   // Failed delivery backs off 15 min between rounds (each round
@@ -658,8 +727,9 @@ export async function notifyOpsAlert({
 // Returns {fired, resolved, notified, open}.
 export async function reconcileOpsAlerts({
   db, env = {}, desired = [], ownedKinds, now = new Date(), fetchFn,
-  silentResolveKeys = new Set(),
+  silentResolveKeys = new Set(), observeKinds,
 }) {
+  const observed = observeKinds ?? resolveObserveKinds(env);
   const at = now instanceof Date ? now : new Date(now);
   const atIso = at.toISOString();
   const owned = new Set(ownedKinds);
@@ -699,6 +769,12 @@ export async function reconcileOpsAlerts({
         ...existingPayload, ...want.payload,
         ...(want.renotify === false ? { renotify: false } : {}),
       };
+      // Observe stamping follows current config: entering
+      // observe silences future sends; leaving observe clears
+      // the flag and (last_notified_at still null) the next
+      // shouldNotify check sends the first formal notification.
+      if (observed.has(want.kind)) payload.observe = true;
+      else delete payload.observe;
       // Cooldown anti-flap (P1-1): a suppressed P3 row must NOT be
       // upgraded by later ticks while still desired inside the
       // cooldown window; only the 3rd-recurrence count (at creation
@@ -827,6 +903,7 @@ export async function reconcileOpsAlerts({
     const severity = suppressed ? "P3" : want.severity;
     const payload = {
       ...want.payload,
+      ...(observed.has(want.kind) ? { observe: true } : {}),
       ...(want.renotify === false ? { renotify: false } : {}),
       ...(suppressed
         ? {
@@ -874,7 +951,8 @@ export async function reconcileOpsAlerts({
       last_evaluated_at: atIso, notify_count: 0, delivery_attempts: 0,
       acked_by: ackInherit?.ackedBy ?? null,
       acked_at: ackInherit?.ackedAt ?? null, resolved_at: null,
-      delivery_state: resolveOpsAlertDelivery(env).mode === "none"
+      delivery_state: observed.has(want.kind)
+        || resolveOpsAlertDelivery(env).mode === "none"
         ? "disabled" : "pending",
       payload_json: JSON.stringify(payload),
     };
@@ -932,6 +1010,7 @@ export async function reconcileOpsAlerts({
     const payload = safeJson(row.payload_json);
     const wantsRecovery = (row.severity === "P0" || row.severity === "P1")
       && !payload.cooldownSuppressed
+      && !payload.observe
       && !silentResolveKeys.has(row.alert_key);
     if (!wantsRecovery) continue;
     const result = await notifyOpsAlert({

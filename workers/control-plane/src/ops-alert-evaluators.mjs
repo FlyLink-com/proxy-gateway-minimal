@@ -49,8 +49,10 @@ import {
 import { errorShapeOf } from "./structured-log.mjs";
 import { log } from "./structured-log.mjs";
 import {
-  certificateExpiryRows, certificateHealth, certificateVerdict,
-  subscriptionLightState, subscriptionRenderHeartbeatAt,
+  certificateCoverage, certificateExpiryRows, certificateHealth,
+  certificateVerdict, expectedCertificateDomains,
+  subscriptionHeartbeatEvidence, subscriptionLightState,
+  subscriptionRenderWindow,
 } from "./ops-health-signals.mjs";
 
 export const PAYMENT_CHANNELS = Object.freeze(["wechat_pay", "alipay"]);
@@ -338,15 +340,18 @@ export async function syncNodeDegradedAlerts({
   return { open: open.length, notified, severity };
 }
 
-// Certificate expiry (0046): one alert per domain, desired
-// while inside 14 days; severity escalates P2 -> P1 at 3 days /
-// expired on the same alert_key, so threshold crossings never
+// Certificate expiry (0046) + collection coverage (0050, A
+// batch): one expiry alert per domain, desired while inside 14
+// days; severity escalates P2 -> P1 at 3 days / expired on the
+// same alert_key, so threshold crossings never
 // resolve-and-refire as a fake recovery. Renewal (probe writes
 // a later not_after) drops it from desired and the engine sends
 // the recovery notice. No table / no rows: skipped with the
 // phase-1 reason, and -- critically -- no reconcile call, so a
 // missing source can never resolve a firing certificate alert
-// on an empty guess.
+// on an empty guess. Both kinds are in silent observe mode by
+// default (OPS_ALERT_OBSERVE_KINDS) until the >= 7-day
+// observation period is reviewed and switched off.
 export async function evaluateCertificateExpiryAlerts({
   db, env = {}, now = new Date(), fetchFn,
 }) {
@@ -374,11 +379,38 @@ export async function evaluateCertificateExpiryAlerts({
       },
     });
   }
+  // Collection health is a separate desired alert: once any
+  // probe data exists, missing expected domains, stale checks
+  // (>13h, i.e. two missed 6h cycles + grace) or >= 3
+  // consecutive probe failures mean coverage is incomplete.
+  // It resolves only on fresh complete coverage -- deleting
+  // rows or the probe going silent keeps it firing (rows empty
+  // returns skipped above and never reconciles), so recovery
+  // cannot be fabricated by data disappearing.
+  const coverage = certificateCoverage(rows, {
+    now: at, expectedDomains: expectedCertificateDomains(env),
+  });
+  if (!coverage.complete || coverage.failing.length > 0) {
+    desired.push({
+      alertKey: "certificate_collection:coverage",
+      kind: "certificate_collection",
+      subjectRef: "certificate_collection",
+      severity: "P2",
+      payload: {
+        missing: coverage.missing,
+        stale: coverage.stale,
+        failing: coverage.failing,
+        expected: coverage.expected,
+        staleThresholdHours: coverage.staleThresholdHours,
+      },
+    });
+  }
   const result = await reconcileOpsAlerts({
-    db, env, desired, ownedKinds: ["certificate_expiry"],
+    db, env, desired,
+    ownedKinds: ["certificate_expiry", "certificate_collection"],
     now: at, fetchFn,
   });
-  return { ...result, domains: rows.length };
+  return { ...result, domains: rows.length, coverage };
 }
 
 // P2 daily digest (Beijing day, from 09:00, once per day).
@@ -402,16 +434,18 @@ export async function sendP2DigestIfDue({
         < 60 * 60_000) {
     return { sent: false, reason: "digest_backoff" };
   }
-  const firing = (await db.prepare(
+  const firing = ((await db.prepare(
     `SELECT * FROM platform_ops_alerts
       WHERE severity = 'P2' AND state IN ('firing', 'acked')
-      ORDER BY first_fired_at`).all().then((r) => r.results)) ?? [];
-  const resolved = (await db.prepare(
+      ORDER BY first_fired_at`).all().then((r) => r.results)) ?? [])
+    .filter((row) => !parseAlertPayload(row.payload_json).observe);
+  const resolved = ((await db.prepare(
     `SELECT * FROM platform_ops_alerts
       WHERE severity = 'P2' AND state = 'resolved' AND resolved_at > ?
       ORDER BY resolved_at`,
   ).bind(new Date(at.getTime() - 24 * 3600_000).toISOString()).all()
-    .then((r) => r.results)) ?? [];
+    .then((r) => r.results)) ?? [])
+    .filter((row) => !parseAlertPayload(row.payload_json).observe);
   if (firing.length === 0 && resolved.length === 0) {
     return { sent: false, reason: "nothing_to_report" };
   }
@@ -754,7 +788,11 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
   // annotation only -- it used to green this light for 24h after
   // one link activation even if rendering was broken for
   // everyone else.
-  const lastRenderAt = await subscriptionRenderHeartbeatAt(db);
+  const heartbeatEvidence = await subscriptionHeartbeatEvidence(db);
+  const lastRenderAt = heartbeatEvidence?.lastSuccessAt ?? null;
+  const renderWindow15m = await subscriptionRenderWindow(db, {
+    now: at, windowMs: 15 * 60_000,
+  });
   const lastFirstPullActivationAt = await maxIso(db,
     `SELECT MAX(activated_at) AS v FROM platform_subscription_activations
       WHERE state = 'activated'`);
@@ -764,6 +802,21 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
       lastSuccessAt: lastRenderAt,
       signal: "subscription_render_heartbeat",
       lastFirstPullActivationAt,
+      // A-batch evidence: freshness + why the heartbeat is or
+      // is not landing. window15m.successRate is the reserved
+      // 15-minute rate input; the light is still freshness-based
+      // until that batch wires the rate into verdicts/alerts.
+      heartbeat: {
+        lastAttemptAt: heartbeatEvidence?.lastAttemptAt ?? null,
+        lastFailureAt: heartbeatEvidence?.lastFailureAt ?? null,
+        lastFailureClass:
+          heartbeatEvidence?.lastFailureClass ?? null,
+        ageMinutes: lastRenderAt
+          ? Math.max(0, Math.round(
+            (at.getTime() - Date.parse(lastRenderAt)) / 60_000))
+          : null,
+      },
+      window15m: renderWindow15m,
     });
 
   let lastLogin = null;
@@ -817,6 +870,7 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
       staleThresholdMinutes: EVALUATOR_STALE_MS / 60_000,
     },
     certificate: certificateHealth(
-      await certificateExpiryRows(db), at),
+      await certificateExpiryRows(db), at,
+      { expectedDomains: expectedCertificateDomains(env) }),
   };
 }
