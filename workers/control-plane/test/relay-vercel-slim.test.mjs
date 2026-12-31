@@ -111,6 +111,7 @@ test("pending whitelist routes dispatch to the money handler", async () => {
     "/api/write/v1/admin/platform/user-monitor/accounts/acct_1/disable",
     "/api/write/v1/admin/platform/user-monitor/accounts/acct_1/enable",
     "/api/read/v1/admin/platform/metering/cost-multiplier",
+    "/api/read/v1/admin/platform/node-traffic",
     "/api/read/v1/admin/platform/nodes/node-1/rate-policy",
     "/api/write/v1/admin/platform/nodes/node-1/rate-policy",
     "/api/read/v1/internal/node/rate-policy/desired",

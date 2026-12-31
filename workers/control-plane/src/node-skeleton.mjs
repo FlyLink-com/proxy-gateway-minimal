@@ -44,6 +44,9 @@ import { edgeCredentialRefForOrderChannel } from
   "../../../server/services/edge/order-credential-issuer.mjs";
 import { syncNodeDegradedAlerts } from "./ops-alert-evaluators.mjs";
 import { hasOpsAlertPhase1Columns } from "./ops-alerts.mjs";
+import {
+  EXPECTED_COLLECTOR_KEYS, channelsForNodeRef,
+} from "./commerce/node-traffic-metering-isolated.mjs";
 
 export const NODE_STATES = Object.freeze([
   "pending", "syncing", "ready", "degraded", "disabled", "retired",
@@ -2061,13 +2064,19 @@ export async function setVersionTarget({
 }
 
 // Node-traffic tables (0036) may be absent in older deployments;
-// usage then reads unknown (null), never zero.
+// usage then reads unknown (null), never zero. Counting mode is
+// explicit in the projection: the default is "tx" (NIC egress
+// only, the Vultr cost caliber); a quota row may override it.
+// No NIC sample in the cycle reads not_collected (usedBytes
+// null), never a fabricated measured zero.
 async function nodeUsage(db, nodeRef, skeleton, nowMs) {
   const unknown = {
+    state: "unknown",
     quotaBytes: skeleton.monthly_quota_bytes > 0
       ? String(skeleton.monthly_quota_bytes) : null,
     usedBytes: null, percentUsed: null, projectedExhaustionAt: null,
     cycleStartAt: null, cycleEndAt: null,
+    countingMode: null, sampleCount: null,
   };
   let quotaRow = null;
   try {
@@ -2100,35 +2109,61 @@ async function nodeUsage(db, nodeRef, skeleton, nowMs) {
     cycleStartMs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1);
     cycleEndMs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth() + 1, 1);
   }
+  const countingMode = quotaRow?.counting_mode ?? "tx";
   let usedBytes = null;
+  let sampleCount = 0;
   try {
+    const ifaceFilter = quotaRow?.interface_name
+      ? " AND counter_key = ?" : "";
+    const binds = quotaRow?.interface_name
+      ? [nodeRef, quotaRow.interface_name,
+        new Date(cycleStartMs).toISOString(),
+        new Date(cycleEndMs).toISOString()]
+      : [nodeRef, new Date(cycleStartMs).toISOString(),
+        new Date(cycleEndMs).toISOString()];
     const row = await db.prepare(
-      `SELECT COALESCE(SUM(rx_delta_bytes), 0) AS rx,
+      `SELECT COUNT(*) AS sample_count,
+              COALESCE(SUM(rx_delta_bytes), 0) AS rx,
               COALESCE(SUM(tx_delta_bytes), 0) AS tx
          FROM platform_node_traffic_samples
-        WHERE node_ref = ? AND counter_kind = 'nic'
+        WHERE node_ref = ? AND counter_kind = 'nic'${ifaceFilter}
           AND observed_at >= ? AND observed_at < ?`,
-    ).bind(nodeRef, new Date(cycleStartMs).toISOString(),
-      new Date(cycleEndMs).toISOString()).first();
+    ).bind(...binds).first();
+    sampleCount = Number(row?.sample_count ?? 0);
     const rx = Number(row?.rx ?? 0);
     const tx = Number(row?.tx ?? 0);
-    const mode = quotaRow?.counting_mode ?? "tx";
-    usedBytes = mode === "rx" ? rx
-      : mode === "rx_tx" ? rx + tx
-        : mode === "max_rx_tx" ? Math.max(rx, tx) : tx;
+    usedBytes = countingMode === "rx" ? rx
+      : countingMode === "rx_tx" ? rx + tx
+        : countingMode === "max_rx_tx" ? Math.max(rx, tx) : tx;
   } catch {
-    return { ...unknown, quotaBytes: quotaBytes ? String(quotaBytes) : null };
+    return {
+      ...unknown,
+      quotaBytes: quotaBytes ? String(quotaBytes) : null,
+      countingMode,
+    };
+  }
+  if (sampleCount === 0) {
+    return {
+      state: "not_collected",
+      quotaBytes: quotaBytes ? String(quotaBytes) : null,
+      usedBytes: null, percentUsed: null, projectedExhaustionAt: null,
+      cycleStartAt: new Date(cycleStartMs).toISOString(),
+      cycleEndAt: new Date(cycleEndMs).toISOString(),
+      countingMode, sampleCount,
+    };
   }
   const burn = estimateQuotaBurn({
     usedBytes, quotaBytes, cycleStartMs, cycleEndMs, nowMs,
   });
   return {
+    state: "measured",
     quotaBytes: quotaBytes ? String(quotaBytes) : null,
     usedBytes: String(usedBytes),
     percentUsed: burn.percentUsed,
     projectedExhaustionAt: burn.projectedExhaustionAt,
     cycleStartAt: new Date(cycleStartMs).toISOString(),
     cycleEndAt: new Date(cycleEndMs).toISOString(),
+    countingMode, sampleCount,
   };
 }
 
@@ -2154,6 +2189,12 @@ async function projectNode(db, row, targets, nowMs) {
   }
   return {
     nodeRef: row.node_ref,
+    // "skeleton" = registered/adopted into platform_node_skeleton;
+    // "stock_metering" = read-only projection of a legacy metering
+    // node that was never adopted (see stockMeteringNodes below).
+    // Admin must not offer skeleton write actions for the latter.
+    source: "skeleton",
+    skeletonRegistered: true,
     displayName: row.display_name,
     providerRef: row.provider_ref,
     regionRef: row.region_ref,
@@ -2190,6 +2231,184 @@ async function projectNode(db, row, targets, nowMs) {
   };
 }
 
+// ---- stock metering node projection (read-only) ---------------------
+//
+// Legacy owned nodes (JP today) report collector heartbeats + NIC
+// samples through the metering agent but were never registered or
+// adopted into platform_node_skeleton, so the skeleton list alone
+// shows nothing for them and the Admin node page heartbeat /
+// traffic / version columns stay blank. This projection merges
+// such nodes into the same list shape the Admin client already
+// parses, sourced only from real metering evidence:
+//
+// - a node appears ONLY when platform_node_collector_heartbeats
+//   has rows for it (heartbeat evidence). Quota/cursor rows alone
+//   never create a row, so a retired node with stale quota config
+//   (BWH) and third-party nodes (no collector) never appear as
+//   ghost rows; third-party rows keep showing no collection.
+// - heartbeatAt / receipts.syncAt / receipts.meteringAt are the
+//   newest collector last_success_at (vless/hy2/tuic/nic); the
+//   per-collector detail rides along as heartbeatCollectors.
+// - usage is nodeUsage: NIC samples summed over the billing
+//   cycle, countingMode explicit (default "tx" egress).
+// - versions.agent.current is the newest heartbeat agent_version.
+// - channels come from the canonical NODE_TRAFFIC_NODE_CHANNELS
+//   mapping only; an unknown stock node gets channels=[] rather
+//   than a fabricated channelRef (the Admin owned-row merge keys
+//   on channelRef, so inventing one would mis-merge rows).
+// - state is "syncing" while the heartbeat is fresh and
+//   "degraded" once it is stale (>15 min): the node is serving
+//   via the legacy path but is NOT skeleton-ready and never
+//   render-authoritative. source/skeletonRegistered mark it so
+//   Admin can withhold skeleton write actions; every skeleton
+//   write for such a ref still fails node_not_found.
+// Missing metering tables (pre-0036) degrade to no stock rows,
+// never an error blanking the skeleton list.
+function protocolForChannelRef(channelRef) {
+  if (channelRef.includes("vless")) return "vless";
+  if (channelRef.endsWith("-hy2") || channelRef.includes("hysteria")) {
+    return "hysteria2";
+  }
+  if (channelRef.endsWith("-tuic") || channelRef.includes("tuic")) {
+    return "tuic";
+  }
+  return channelRef.split("-").at(-1) || "unknown";
+}
+
+async function projectStockMeteringNode(db, nodeRef, heartbeats, targets, nowMs) {
+  const byKey = new Map(heartbeats.map((row) => [row.collector_key, row]));
+  const collectors = EXPECTED_COLLECTOR_KEYS.map((collectorKey) => {
+    const row = byKey.get(collectorKey) ?? null;
+    const successMs = msOf(row?.last_success_at);
+    return {
+      collectorKey,
+      state: !row ? "never_reported"
+        : successMs === null || nowMs - successMs > HEARTBEAT_STALE_MS
+          ? "stalled" : "ok",
+      lastSeenAt: row?.last_seen_at ?? null,
+      lastSuccessAt: row?.last_success_at ?? null,
+      lastErrorCode: row?.last_error_code ?? null,
+      agentVersion: row?.agent_version ?? null,
+    };
+  });
+  // Any non-expected collector keys still count as evidence and
+  // surface after the expected four, never silently dropped.
+  for (const row of heartbeats) {
+    if (EXPECTED_COLLECTOR_KEYS.includes(row.collector_key)) continue;
+    const successMs = msOf(row.last_success_at);
+    collectors.push({
+      collectorKey: row.collector_key,
+      state: successMs === null || nowMs - successMs > HEARTBEAT_STALE_MS
+        ? "stalled" : "ok",
+      lastSeenAt: row.last_seen_at ?? null,
+      lastSuccessAt: row.last_success_at ?? null,
+      lastErrorCode: row.last_error_code ?? null,
+      agentVersion: row.agent_version ?? null,
+    });
+  }
+  const successTimes = heartbeats
+    .map((row) => row.last_success_at).filter((at) => msOf(at) !== null)
+    .sort();
+  const heartbeatAt = successTimes.at(-1) ?? null;
+  const heartbeatMs = msOf(heartbeatAt);
+  const stale = heartbeatMs === null
+    || nowMs - heartbeatMs > HEARTBEAT_STALE_MS;
+  const versionRows = heartbeats.filter((row) => row.agent_version);
+  const agentVersion = versionRows.length > 0
+    ? versionRows.reduce((latest, row) =>
+      row.last_seen_at > latest.last_seen_at ? row : latest).agent_version
+    : null;
+  const versions = {};
+  let anyBehind = false;
+  for (const component of VERSION_COMPONENTS) {
+    const current = component === "agent" ? agentVersion : null;
+    const target = targets[component] ?? null;
+    const behind = versionBehind(current, target);
+    anyBehind = anyBehind || behind;
+    versions[component] = { current, latest: target, behind };
+  }
+  let providerRef = "unknown";
+  try {
+    const quota = await db.prepare(
+      "SELECT provider_ref FROM platform_node_traffic_quotas WHERE node_ref = ?",
+    ).bind(nodeRef).first();
+    if (quota?.provider_ref) providerRef = quota.provider_ref;
+  } catch { /* quota table absent: provider stays unknown */ }
+  const seenTimes = heartbeats
+    .map((row) => row.last_seen_at).filter((at) => msOf(at) !== null)
+    .sort();
+  const channels = (channelsForNodeRef(nodeRef) ?? []).map(
+    (channelRef, index) => ({
+      channelRef,
+      protocol: protocolForChannelRef(channelRef),
+      priority: 100 + index,
+    }));
+  return {
+    nodeRef,
+    source: "stock_metering",
+    skeletonRegistered: false,
+    displayName: nodeRef,
+    providerRef,
+    regionRef: "unknown",
+    countryCode: "",
+    state: stale ? "degraded" : "syncing",
+    storedState: null,
+    adopted: false,
+    renderAuthoritative: false,
+    autoIssuance: false,
+    aliasUntil: null,
+    channels,
+    heartbeatAt,
+    heartbeatAgeSeconds: ageSeconds(heartbeatAt, nowMs),
+    heartbeatCollectors: collectors,
+    receipts: {
+      listenerAt: null,
+      syncAt: heartbeatAt,
+      meteringAt: heartbeatAt,
+      complete: false,
+    },
+    backfill: null,
+    usage: await nodeUsage(
+      db, nodeRef, { monthly_quota_bytes: 0 }, nowMs),
+    versions,
+    versionBehind: anyBehind,
+    enrolledAt: null,
+    // No skeleton registration time exists; the earliest heartbeat
+    // evidence is the honest lower bound the client can render.
+    createdAt: seenTimes[0] ?? heartbeatAt
+      ?? new Date(nowMs).toISOString(),
+    updatedAt: seenTimes.at(-1) ?? heartbeatAt
+      ?? new Date(nowMs).toISOString(),
+  };
+}
+
+async function stockMeteringNodes(db, skeletonRefs, targets, nowMs) {
+  let rows;
+  try {
+    const { results } = await db.prepare(
+      `SELECT node_ref, collector_key, last_seen_at, last_success_at,
+              last_error_code, agent_version
+         FROM platform_node_collector_heartbeats
+        ORDER BY node_ref ASC, collector_key ASC`,
+    ).all();
+    rows = results ?? [];
+  } catch {
+    return [];
+  }
+  const byNode = new Map();
+  for (const row of rows) {
+    if (!row?.node_ref || skeletonRefs.has(row.node_ref)) continue;
+    if (!byNode.has(row.node_ref)) byNode.set(row.node_ref, []);
+    byNode.get(row.node_ref).push(row);
+  }
+  const nodes = [];
+  for (const nodeRef of [...byNode.keys()].sort()) {
+    nodes.push(await projectStockMeteringNode(
+      db, nodeRef, byNode.get(nodeRef), targets, nowMs));
+  }
+  return nodes;
+}
+
 export async function listNodesHealth({ db, env, now }) {
   const at = iso(now);
   const nowMs = Date.parse(at);
@@ -2202,6 +2421,10 @@ export async function listNodesHealth({ db, env, now }) {
   for (const row of results ?? []) {
     nodes.push(await projectNode(db, row, targets, nowMs));
   }
+  // Stock metering nodes (heartbeat evidence, never adopted)
+  // ride the same list shape; skeleton rows win on nodeRef.
+  nodes.push(...await stockMeteringNodes(
+    db, new Set(nodes.map((node) => node.nodeRef)), targets, nowMs));
   return {
     schemaVersion: "admin-nodes/v1",
     generatedAt: at,
@@ -2216,8 +2439,34 @@ export async function nodeDetail({ db, env, nodeRef, now }) {
   const at = iso(now);
   const nowMs = Date.parse(at);
   const row = await skeletonRow(db, nodeRef);
-  if (!row) fail(404, "node_not_found");
   const targets = await versionTargets(db);
+  if (!row) {
+    // Stock metering node: read-only detail from heartbeat
+    // evidence (no skeleton tokens/receipts/audit exist). A ref
+    // with no heartbeat rows stays node_not_found.
+    const stock = await stockMeteringNodes(db, new Set(), targets, nowMs);
+    const node = stock.find((entry) => entry.nodeRef === nodeRef);
+    if (!node) fail(404, "node_not_found");
+    return {
+      schemaVersion: "admin-node-detail/v1",
+      generatedAt: at,
+      node,
+      tokens: [],
+      receipts: (node.heartbeatCollectors ?? [])
+        .filter((collector) => collector.lastSeenAt)
+        .map((collector) => ({
+          kind: collector.collectorKey,
+          ok: collector.state === "ok",
+          detail: {
+            lastSuccessAt: collector.lastSuccessAt,
+            lastErrorCode: collector.lastErrorCode,
+            agentVersion: collector.agentVersion,
+          },
+          reportedAt: collector.lastSeenAt,
+        })),
+      audit: [],
+    };
+  }
   const node = await projectNode(db, row, targets, nowMs);
   const { results: tokens } = await db.prepare(
     `SELECT id, scopes_json, created_by, created_at, expires_at,

@@ -6,7 +6,9 @@
 //   GET /api/admin/platform/accounts | entitlements
 //   GET /api/admin/platform/subscription-usage-monitor
 //   GET /api/admin/platform/traffic-collector-status
-//   GET /api/admin/platform/node-traffic (node-traffic data layer)
+//   GET /api/admin/platform/node-traffic (node-traffic data layer;
+//     handled in admin-node-routes.mjs under the node.read/ops.read
+//     gate, not the plain-admin READ_ROUTES below)
 //   GET /api/admin/platform/metering/cost-multiplier
 //     (dynamic cost multiplier, internal cost only;
 //     admin-cost-multiplier-routes.mjs, ops.read/node.read gate)
@@ -52,7 +54,6 @@ import {
 import { handleAdminDistribution } from "./admin-distribution-routes.mjs";
 import { handleAdminSubscriptionLinks } from "./admin-subscription-link-routes.mjs";
 import { handleAdminRechargeLedger } from "./admin-recharge-ledger-routes.mjs";
-import { nodeTrafficSummary } from "./admin-node-traffic-routes.mjs";
 import { handleAdminNodes } from "./admin-node-routes.mjs";
 import { handleAdminOpsAlerts } from "./admin-ops-alert-routes.mjs";
 import { handleAdminCostMultiplier }
@@ -2142,7 +2143,6 @@ const READ_ROUTES = new Map([
   ["/api/admin/platform/user-monitor/stats", userMonitorStats],
   ["/api/admin/platform/user-monitor/registrations", userMonitorRegistrations],
   ["/api/admin/platform/user-monitor/usage-ledger-summary", usageLedgerSummary],
-  ["/api/admin/platform/node-traffic", nodeTrafficSummary],
   ["/api/admin/user-commerce/orders", commerceOrders],
   ["/api/admin/user-commerce/ledger", (db, url) => commerceLedger(db, url)],
   ["/api/admin/user-commerce/share-users", (db, url) => commerceShareUsers(db, url)],

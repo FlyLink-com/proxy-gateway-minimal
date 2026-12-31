@@ -748,6 +748,168 @@ test("admin gating: capability + fresh MFA; health projection", async (t) => {
     "node.version_target_set"), 1);
 });
 
+
+test("stock metering projection: heartbeat evidence only, ops read-only", async (t) => {
+  const ctx = await setup(t, { carriers: 0 });
+  await registerSim(ctx);
+  const fresh = iso(NOW - 60_000);
+  const fresher = iso(NOW - 30_000);
+  const heartbeat = (nodeRef, key, seen, success, version) => ctx.db.prepare(
+    `INSERT INTO platform_node_collector_heartbeats
+       (node_ref, collector_key, last_seen_at, last_success_at,
+        last_error_code, agent_version, boot_id, updated_at)
+     VALUES (?, ?, ?, ?, NULL, ?, 'boot-1', ?)`,
+  ).bind(nodeRef, key, seen, success, version, seen);
+  const cycleStart = new Date(Date.UTC(
+    new Date(NOW).getUTCFullYear(), new Date(NOW).getUTCMonth(), 1));
+  await ctx.db.batch([
+    // JP stock node: never adopted, three of four collectors fresh
+    // (tuic never reported), agent version from the newest row.
+    heartbeat(JP, "user:vless", fresher, fresher, "agent-2.1.0"),
+    heartbeat(JP, "user:hy2", fresh, fresh, "agent-2.0.0"),
+    heartbeat(JP, "nic", fresh, fresh, "agent-2.0.0"),
+    // Skeleton node also heartbeats: must not duplicate as stock.
+    heartbeat(SIM, "nic", fresh, fresh, "agent-9.9.9"),
+    // Stock node with heartbeat but no NIC samples: not_collected.
+    heartbeat("node-stock-nicless", "nic", fresh, fresh, "agent-1.0.0"),
+    // Stale stock heartbeat: degraded, still evidence-based.
+    heartbeat("node-stock-stale", "nic",
+      iso(NOW - 20 * 60_000), iso(NOW - 20 * 60_000), "agent-0.9.0"),
+    // BWH ghost guard: quota + cursor rows but NO heartbeat row.
+    ctx.db.prepare(
+      `INSERT INTO platform_node_traffic_quotas
+         (node_ref, provider_ref, quota_bytes, counting_mode,
+          cycle_anchor_at, cycle_months, interface_name, warn_pct_1,
+          warn_pct_2, enabled, stall_enabled, updated_at, updated_by)
+       VALUES ('node-bwh-us-a', 'provider-bwh', 10000, 'tx', ?, 1,
+               'eth0', 80, 90, 0, 0, ?, 'test')`,
+    ).bind(cycleStart.toISOString(), fresh),
+    ctx.db.prepare(
+      `INSERT INTO platform_node_traffic_cursors
+         (node_ref, counter_kind, counter_key, rx_bytes, tx_bytes,
+          boot_id, epoch, observed_at, updated_at)
+       VALUES ('node-bwh-us-a', 'nic', 'eth0', 100, 100,
+               'boot-bwh', 0, ?, ?)`,
+    ).bind(fresh, fresh),
+    // JP quota: tx counting (egress caliber), eth0 only.
+    ctx.db.prepare(
+      `INSERT INTO platform_node_traffic_quotas
+         (node_ref, provider_ref, quota_bytes, counting_mode,
+          cycle_anchor_at, cycle_months, interface_name, warn_pct_1,
+          warn_pct_2, enabled, stall_enabled, updated_at, updated_by)
+       VALUES (?, 'provider-vultr', 10000, 'tx', ?, 1,
+               'eth0', 80, 90, 1, 1, ?, 'test')`,
+    ).bind(JP, cycleStart.toISOString(), fresh),
+    ctx.db.prepare(
+      `INSERT INTO platform_node_traffic_samples
+         (id, sample_digest, node_ref, counter_kind, counter_key,
+          channel_ref, peer_node_ref, traffic_class,
+          interval_started_at, interval_ended_at, observed_at,
+          rx_delta_bytes, tx_delta_bytes, source_ref, created_at)
+       VALUES ('sample-jp-1', 'digest-jp-1', ?, 'nic', 'eth0',
+               NULL, NULL, 'nic', ?, ?, ?, 900, 400, 'test', ?)`,
+    ).bind(JP, fresh, fresher, fresher, fresher),
+    // A different interface must not pollute the eth0 sum.
+    ctx.db.prepare(
+      `INSERT INTO platform_node_traffic_samples
+         (id, sample_digest, node_ref, counter_kind, counter_key,
+          channel_ref, peer_node_ref, traffic_class,
+          interval_started_at, interval_ended_at, observed_at,
+          rx_delta_bytes, tx_delta_bytes, source_ref, created_at)
+       VALUES ('sample-jp-2', 'digest-jp-2', ?, 'nic', 'lo',
+               NULL, NULL, 'nic', ?, ?, ?, 7000, 7000, 'test', ?)`,
+    ).bind(JP, fresh, fresher, fresher, fresher),
+  ]);
+
+  // ops_role=super_admin (alert-center grant) reads, never writes.
+  await ctx.db.prepare(
+    "UPDATE platform_accounts SET metadata_json = ? WHERE id = 'acct'",
+  ).bind(JSON.stringify({ ops_role: "super_admin" })).run();
+  const list = await ctx.admin("/api/admin/platform/nodes");
+  assert.equal(list.status, 200, JSON.stringify(list.body));
+  const refs = list.body.nodes.map((node) => node.nodeRef);
+  assert.ok(refs.includes(JP), refs.join(","));
+  assert.ok(!refs.includes("node-bwh-us-a"), "BWH ghost row");
+  assert.equal(refs.filter((ref) => ref === SIM).length, 1);
+  // Third-party nodes have no collector heartbeat: no fabricated
+  // row appears for them (exact ref set pins this).
+  assert.deepEqual([...refs].sort(), [
+    JP, SIM, "node-stock-nicless", "node-stock-stale",
+  ].sort());
+  const jp = list.body.nodes.find((node) => node.nodeRef === JP);
+  assert.equal(jp.source, "stock_metering");
+  assert.equal(jp.skeletonRegistered, false);
+  assert.equal(jp.state, "syncing");
+  assert.equal(jp.renderAuthoritative, false);
+  assert.equal(jp.heartbeatAt, fresher);
+  assert.equal(jp.receipts.syncAt, fresher);
+  assert.equal(jp.receipts.meteringAt, fresher);
+  assert.equal(jp.versions.agent.current, "agent-2.1.0");
+  assert.deepEqual(jp.channels.map((c) => c.channelRef), [
+    "channel-vultr-jp-01-hy2",
+    "channel-vultr-jp-01-tuic",
+    "channel-vultr-jp-01-vless-reality-tcp",
+  ]);
+  assert.deepEqual(jp.channels.map((c) => c.protocol),
+    ["hysteria2", "tuic", "vless"]);
+  const tuic = jp.heartbeatCollectors
+    .find((c) => c.collectorKey === "user:tuic");
+  assert.equal(tuic.state, "never_reported");
+  assert.equal(tuic.lastSuccessAt, null);
+  // tx egress caliber is explicit; rx 900 never enters usedBytes.
+  assert.equal(jp.usage.state, "measured");
+  assert.equal(jp.usage.countingMode, "tx");
+  assert.equal(jp.usage.usedBytes, "400");
+  assert.equal(jp.usage.quotaBytes, "10000");
+  assert.equal(jp.usage.percentUsed, 4);
+  const nicless = list.body.nodes
+    .find((node) => node.nodeRef === "node-stock-nicless");
+  assert.equal(nicless.usage.state, "not_collected");
+  assert.equal(nicless.usage.usedBytes, null);
+  assert.equal(nicless.usage.countingMode, "tx");
+  assert.deepEqual(nicless.channels, []);
+  const stale = list.body.nodes
+    .find((node) => node.nodeRef === "node-stock-stale");
+  assert.equal(stale.state, "degraded");
+  const sim = list.body.nodes.find((node) => node.nodeRef === SIM);
+  assert.equal(sim.source, "skeleton");
+  assert.equal(sim.skeletonRegistered, true);
+
+  // Stock detail: read-only, no tokens/audit fabricated.
+  const detail = await ctx.admin(`/api/admin/platform/nodes/${JP}`);
+  assert.equal(detail.status, 200, JSON.stringify(detail.body));
+  assert.equal(detail.body.node.source, "stock_metering");
+  assert.deepEqual(detail.body.tokens, []);
+  assert.deepEqual(detail.body.audit, []);
+  assert.ok(detail.body.receipts.some(
+    (r) => r.kind === "user:vless" && r.ok === true));
+  // A ref with no heartbeat evidence stays not found.
+  assert.equal((await ctx.admin(
+    "/api/admin/platform/nodes/node-bwh-us-a")).status, 404);
+  // node-traffic read rides the same ops.read gate.
+  const traffic = await ctx.admin("/api/admin/platform/node-traffic");
+  assert.equal(traffic.status, 200, JSON.stringify(traffic.body));
+  assert.equal(traffic.body.schemaVersion, "admin-node-traffic/v1");
+  // ops grants never write, even with fresh MFA.
+  assert.equal((await ctx.post(
+    `/api/admin/platform/nodes/${JP}/disable`, {})).status, 403);
+  assert.equal((await ctx.post("/api/admin/platform/nodes", {})).status, 403);
+
+  // Explicit ops.read grant also reads; plain admin gets nothing.
+  await ctx.db.prepare(
+    "UPDATE platform_accounts SET metadata_json = ? WHERE id = 'acct'",
+  ).bind(JSON.stringify({ ops_capabilities: ["ops.read"] })).run();
+  assert.equal((await ctx.admin("/api/admin/platform/nodes")).status, 200);
+  await ctx.db.prepare(
+    "UPDATE platform_accounts SET metadata_json = '{}' WHERE id = 'acct'",
+  ).run();
+  assert.equal((await ctx.admin("/api/admin/platform/nodes")).status, 403);
+  assert.equal((await ctx.admin(
+    "/api/admin/platform/node-traffic")).status, 403);
+  assert.equal((await ctx.admin(
+    `/api/admin/platform/nodes/${JP}`)).status, 403);
+});
+
 test("relay whitelist: node admin + agent kinds, headers stripped", () => {
   const cases = [
     ["/api/write/v1/admin/platform/nodes", "node_admin_write", "POST",
@@ -768,6 +930,8 @@ test("relay whitelist: node admin + agent kinds, headers stripped", () => {
     ["/api/read/v1/admin/platform/nodes/render-equivalence",
       "node_admin_read", "GET",
       "/api/admin/platform/nodes/render-equivalence"],
+    ["/api/read/v1/admin/platform/node-traffic",
+      "node_admin_read", "GET", "/api/admin/platform/node-traffic"],
     ["/api/write/v1/internal/node/enroll", "node_write", "POST",
       "/v1/internal/node/enroll"],
     ["/api/write/v1/internal/node/receipts", "node_write", "POST",
@@ -786,6 +950,17 @@ test("relay whitelist: node admin + agent kinds, headers stripped", () => {
     "/api/write/v1/internal/node/enroll", "?x=1"), null);
   assert.equal(resolveRelayMoneyRoute(
     "/api/write/v1/admin/platform/nodes/node-sim-01/explode", ""), null);
+  // Node-traffic is GET-only at the relay: no write counterpart,
+  // no query, and the frontend /api/admin/* path never resolves
+  // here (the Admin BFF translates onto /api/read/v1/*).
+  assert.equal(resolveRelayMoneyRoute(
+    "/api/write/v1/admin/platform/node-traffic", ""), null);
+  assert.equal(resolveRelayMoneyRoute(
+    "/api/read/v1/admin/platform/node-traffic", "?x=1"), null);
+  assert.equal(resolveRelayMoneyRoute(
+    "/api/admin/platform/node-traffic", ""), null);
+  assert.equal(resolveRelayMoneyRoute(
+    "/api/admin/platform/nodes", ""), null);
   const headers = relayForwardHeaders("node_write", {
     authorization: "Bearer napi_x", cookie: "secret",
     "x-flylink-ingress-key": "ingress",
