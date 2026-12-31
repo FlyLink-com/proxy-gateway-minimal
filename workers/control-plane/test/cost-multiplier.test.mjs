@@ -8,8 +8,11 @@ import { Miniflare } from "miniflare";
 import { splitMigrationStatements } from "./helpers.mjs";
 import { costMultiplierStep } from "../src/cost-multiplier.mjs";
 import { evaluateMeteringHealth } from "../src/metering-health.mjs";
-import { handleAdminCostMultiplier }
-  from "../src/admin-cost-multiplier-routes.mjs";
+import {
+  costMultiplierProjection, handleAdminCostMultiplier,
+} from "../src/admin-cost-multiplier-routes.mjs";
+import { handleAdminOpsAlerts }
+  from "../src/admin-ops-alert-routes.mjs";
 import {
   resolveRelayCostMultiplierRoute, resolveRelayMoneyRoute,
 } from "../src/relay-money-entry.mjs";
@@ -339,3 +342,112 @@ test("route: snake-case measured node from reconciliation", async (t) => {
   // No camelCase multiplier fields leak into the snake contract.
   assert.equal("costMultiplierControl" in jp, false);
 });
+
+// Relay bypass: the standalone relay read 404s on the Vercel
+// Hobby function cap, so the same projection rides the already
+// relay-reachable ops-alerts/health response (#1227 precedent).
+async function healthTables(db) {
+  await db.batch([
+    db.prepare(`CREATE TABLE platform_ops_alerts (
+      id TEXT PRIMARY KEY, alert_key TEXT, kind TEXT,
+      severity TEXT, state TEXT, first_fired_at TEXT)`),
+    db.prepare(`CREATE TABLE platform_payment_orders (
+      payment_order_ref TEXT PRIMARY KEY, payment_method TEXT,
+      status TEXT, provider_order_ref TEXT, created_at TEXT,
+      updated_at TEXT)`),
+  ]);
+}
+
+function healthGet(db, accountRef) {
+  return handleAdminOpsAlerts(
+    new Request(
+      "https://worker.test/api/admin/platform/ops-alerts/health"),
+    { CONTROL_DB: db },
+    { now: Date.parse("2026-12-31T00:00:00.000Z") },
+    { subject: "admin-1", accountRef });
+}
+
+test("health ride-along: identical contract, same gate", async (t) => {
+  const db = await routeDb(t, {
+    migrations: ["0043_metering_health.sql",
+      "0045_cost_multiplier.sql"],
+  });
+  await healthTables(db);
+  await db.prepare(
+    `INSERT INTO platform_metering_daily_reconciliation
+       (beijing_day, node_ref, user_upload_bytes,
+        user_download_bytes, user_sample_rows, nic_rx_bytes,
+        nic_tx_bytes, protocol_json, user_to_nic_ratio, verdict,
+        created_at, updated_at, cost_multiplier_observed,
+        cost_multiplier_target, cost_multiplier_control,
+        cumulative_gap_bytes, gap_delta_bytes, multiplier_status)
+     VALUES ('2026-12-30', 'node-vultr-jp-01', 20100000000,
+             40000000000, 1, 78000000000, 71890000000, '{}',
+             0.836, 'ok', '2026-12-30T16:00:00.000Z',
+             '2026-12-30T16:00:00.000Z', 1.196, 1.20, 1.194,
+             -230000000, -230000000, 'green')`,
+  ).run();
+  const res = await healthGet(db, "ops");
+  assert.equal(res.status, 200);
+  const health = await res.json();
+  // Lights are untouched by the ride-along.
+  assert.equal(health.schemaVersion, "admin-ops-health/v1");
+  assert.ok(health.lights.payment);
+  assert.ok(health.lights.metering);
+  assert.equal(health.costMultiplier.schemaVersion,
+    "admin-cost-multiplier/v1");
+  assert.equal(health.costMultiplier.generatedAt, health.generatedAt);
+  const jp = health.costMultiplier.nodes
+    .find((n) => n.nodeRef === "node-vultr-jp-01");
+  assert.equal(jp.multiplier_status, "green");
+  assert.equal(jp.cost_multiplier_observed, 1.196);
+  assert.equal(jp.cost_multiplier_control, 1.194);
+  // Byte-identical to the standalone route at the same instant:
+  // the frontend parser sees one contract, whichever path served.
+  const standalone = await (await routeGet(db, "ops")).json();
+  assert.deepEqual(health.costMultiplier, standalone);
+  // Same gate: a plain admin gets neither lights nor multiplier.
+  const denied = await healthGet(db, "plain");
+  assert.equal(denied.status, 403);
+  assert.equal("costMultiplier" in await denied.json(), false);
+});
+
+test("health ride-along: multiplier failure degrades, lights stay",
+  async (t) => {
+    const db = await routeDb(t); // no reconciliation table at all
+    await healthTables(db);
+    const res = await healthGet(db, "node");
+    assert.equal(res.status, 200);
+    const health = await res.json();
+    assert.ok(health.lights.payment);
+    assert.ok(health.costMultiplier.nodes.length >= 1);
+    for (const node of health.costMultiplier.nodes) {
+      assert.equal(node.multiplier_status, "not_collected");
+      assert.equal(node.cost_multiplier_observed, null);
+      assert.equal(node.cost_multiplier_target, 1.20);
+    }
+    // A db handle that throws on every multiplier query (but
+    // serves the health sources) still cannot blank the lights.
+    const flaky = {
+      prepare(sql) {
+        if (sql.includes("platform_metering_daily_reconciliation")) {
+          throw new Error("multiplier source down");
+        }
+        return db.prepare(sql);
+      },
+    };
+    const degraded = await (await healthGet(flaky, "ops")).json();
+    assert.ok(degraded.lights.payment);
+    assert.ok(degraded.costMultiplier.nodes
+      .every((n) => n.multiplier_status === "not_collected"));
+    // The exported projection itself never throws, even with a
+    // wholly broken handle.
+    const projection = await costMultiplierProjection(
+      { prepare() { throw new Error("down"); } },
+      "2026-12-31T00:00:00.000Z");
+    assert.equal(projection.schemaVersion, "admin-cost-multiplier/v1");
+    assert.equal(projection.generatedAt, "2026-12-31T00:00:00.000Z");
+    assert.ok(projection.nodes.length >= 1);
+    assert.ok(projection.nodes
+      .every((n) => n.multiplier_status === "not_collected"));
+  });
