@@ -189,4 +189,3 @@ test("revoke validation: bad id, missing row, and a revoked-at before creation a
     assert.equal(repository.revoke({ id: created.id, revokedAtMs: NOW }), false);
   });
 });
-

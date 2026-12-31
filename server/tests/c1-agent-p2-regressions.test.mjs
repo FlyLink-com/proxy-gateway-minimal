@@ -71,4 +71,3 @@ test("read-only snapshot keeps successive projections on one SQLite read view", 
     rmSync(tempDir, {recursive: true, force: true, maxRetries: 3, retryDelay: 50});
   }
 });
-

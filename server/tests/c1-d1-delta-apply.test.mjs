@@ -322,4 +322,3 @@ test('Q12 apply: MAX_OPS cap stops mid-run, resume finishes', async () => {
   assert.equal(done.completed, true);
   assert.equal(done.gate.verdict, 'PASS');
 });
-
