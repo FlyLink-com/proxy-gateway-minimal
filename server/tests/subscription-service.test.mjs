@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import Database from "better-sqlite3";
-import { createSubscriptionService } from "../services/subscriptions/service.mjs";
+import { createSubscriptionCore as createSubscriptionService } from "../services/subscriptions/core.mjs";
 import { createSubscriptionRepository } from "../services/subscriptions/repository.mjs";
 import {
   TEMP_SUBSCRIPTION_TOKEN_PREFIX,

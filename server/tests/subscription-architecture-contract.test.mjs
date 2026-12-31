@@ -12,7 +12,6 @@ import {
   createSqliteSubscriptionStore,
   createSubscriptionRepository
 } from "../services/subscriptions/repository.mjs";
-import { createSubscriptionService } from "../services/subscriptions/service.mjs";
 import { hashSubscriptionToken } from "../services/subscriptions/tokens.mjs";
 import { listen } from "./helpers/listen.mjs";
 
@@ -65,10 +64,6 @@ function fakeState(service) {
     runCommand: async () => ({ ok: true, stdout: "", stderr: "", code: 0, timedOut: false })
   };
 }
-
-test("subscription service compatibility export points to the core contract", () => {
-  assert.equal(createSubscriptionService, createSubscriptionCore);
-});
 
 test("store contract lists and validates the persistence methods required by the core", () => {
   assert.deepEqual(SUBSCRIPTION_STORE_METHODS, [
