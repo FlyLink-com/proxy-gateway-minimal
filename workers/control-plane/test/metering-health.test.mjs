@@ -10,7 +10,7 @@ import { Miniflare } from "miniflare";
 import { splitMigrationStatements } from "./helpers.mjs";
 import {
   beijingDayWindow, evaluateMeteringHealth, evaluateSampleFreshness,
-  reconciliationVerdict,
+  reconciliationCoverage, reconciliationVerdict,
 } from "../src/metering-health.mjs";
 import { formatOpsAlertText } from "../src/ops-alerts.mjs";
 
@@ -66,6 +66,26 @@ async function nicSample(db, atIso, rx, tx) {
         rx_delta_bytes, tx_delta_bytes, source_ref, created_at)
      VALUES (?, ?, ?, 'nic', 'eth0', ?, ?, ?, ?, ?, 'test', ?)`,
   ).bind(`nic${seq}`, `d${seq}`, NODE, atIso, atIso, atIso, rx, tx, atIso).run();
+}
+// Full-day NIC coverage: 400 zero-byte minute-ish samples
+// spanning ~24h from the Beijing day start (UTC), so the day
+// clears the reconciliation coverage thresholds (a single
+// noon sample is a half-covered day and freezes judgement).
+async function nicFullDayCoverage(db, dayStartIso, tag) {
+  const at = "strftime('%Y-%m-%dT%H:%M:%S.000Z', ?,"
+    + " printf('+%d seconds', n * 216))";
+  await db.prepare(
+    `WITH RECURSIVE seq(n) AS (
+       SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 399)
+     INSERT INTO platform_node_traffic_samples
+       (id, sample_digest, node_ref, counter_kind, counter_key,
+        interval_started_at, interval_ended_at, observed_at,
+        rx_delta_bytes, tx_delta_bytes, source_ref, created_at)
+     SELECT ? || n, ? || n, ?, 'nic', 'eth0',
+       ${at}, ${at}, ${at}, 0, 0, 'coverage', ${at}
+     FROM seq`,
+  ).bind(`cov-${tag}-`, `covd-${tag}-`, NODE,
+    dayStartIso, dayStartIso, dayStartIso, dayStartIso).run();
 }
 async function protocolSample(db, channel, atIso, rx, tx) {
   seq += 1;
@@ -196,6 +216,7 @@ test("daily reconciliation persists and ratio anomaly fires P2", async (t) => {
   const { db } = await setup(t);
   const yesterdayNoon = "2026-12-30T04:00:00.000Z"; // Beijing 12:00
   await nicSample(db, yesterdayNoon, 250_000_000, 250_000_000);
+  await nicFullDayCoverage(db, "2026-12-29T16:00:00.000Z", "d30");
   await userSample(db, HY2, yesterdayNoon, 1_000_000, 4_000_000);
   const result = await evaluateMeteringHealth({ db, now: NOW });
   const row = await db.prepare(
@@ -287,6 +308,7 @@ test("reconciliation backfills missing days after a stall", async (t) => {
   // Beijing 2026-12-28 noon anomaly; evaluator was down since.
   const dec28Noon = "2026-12-28T04:00:00.000Z";
   await nicSample(db, dec28Noon, 250_000_000, 250_000_000);
+  await nicFullDayCoverage(db, "2026-12-27T16:00:00.000Z", "d28");
   await userSample(db, HY2, dec28Noon, 1_000_000, 4_000_000);
   const result = await evaluateMeteringHealth({ db, now: NOW });
   const row = await db.prepare(
@@ -345,6 +367,7 @@ test("fenced db: multiplier probe survives epoch fence, lands",
     const at = "2026-12-30T04:00:00.000Z";
     await userSample(db, HY2, at, 20_100_000_000, 40_000_000_000);
     await nicSample(db, at, 78_000_000_000, 71_890_000_000);
+    await nicFullDayCoverage(db, "2026-12-29T16:00:00.000Z", "fenced");
     const { createEpochFencedD1Global } = await import(
       "../src/epoch-fenced-d1.mjs");
     const result = await evaluateMeteringHealth({
@@ -368,6 +391,7 @@ test("multiplier probe failure skips only multiplier", async (t) => {
   const at = "2026-12-30T04:00:00.000Z";
   await userSample(db, HY2, at, 20_100_000_000, 40_000_000_000);
   await nicSample(db, at, 78_000_000_000, 71_890_000_000);
+  await nicFullDayCoverage(db, "2026-12-29T16:00:00.000Z", "probe");
   seq += 1;
   await db.prepare(
     `INSERT INTO platform_metering_gap_events
@@ -397,4 +421,144 @@ test("multiplier probe failure skips only multiplier", async (t) => {
   ).bind(NODE).first();
   assert.equal(row.verdict, "ok");
   assert.equal(row.cost_multiplier_control, null);
+});
+
+test("batch counter reset aggregates to one alert; init never alerts",
+  async (t) => {
+    const { db } = await setup(t);
+    // One collector restart resets 11 credential counters in the
+    // same batch (Japan VLESS shape); 3 new credentials
+    // initialize on the same channel and 1 on another channel.
+    const atIso = iso(NOW.getTime() - 3600_000);
+    for (let i = 0; i < 11; i += 1) {
+      await db.prepare(
+        `INSERT INTO platform_metering_gap_events
+           (id, source_ref, channel_ref, credential_digest, event_kind,
+            gap_started_at, gap_ended_at, gap_minutes,
+            waived_upload_bytes, waived_download_bytes, created_at)
+         VALUES (?, 'test', ?, ?, 'counter_reset_detected', ?, ?, 2,
+                 1000000, 2000000, ?)`,
+      ).bind(`reset${i}`, HY2, `cred-digest-${i}`,
+        iso(NOW.getTime() - 3720_000), atIso, atIso).run();
+    }
+    for (let i = 0; i < 3; i += 1) {
+      await db.prepare(
+        `INSERT INTO platform_metering_gap_events
+           (id, source_ref, channel_ref, credential_digest, event_kind,
+            gap_ended_at, created_at)
+         VALUES (?, 'test', ?, ?, 'cursor_initialized', ?, ?)`,
+      ).bind(`init${i}`, HY2, `new-cred-${i}`, atIso, atIso).run();
+    }
+    await db.prepare(
+      `INSERT INTO platform_metering_gap_events
+         (id, source_ref, channel_ref, credential_digest, event_kind,
+          gap_ended_at, created_at)
+       VALUES ('init-tuic', 'test', ?, 'new-cred-x',
+               'cursor_initialized', ?, ?)`,
+    ).bind(TUIC, atIso, atIso).run();
+    const result = await evaluateMeteringHealth({ db, now: NOW });
+    // Exactly one aggregated gap alert, for the reset channel
+    // only; initialization rows are trace only.
+    assert.deepEqual(result.desired.filter(
+      (k) => k.startsWith("metering_gap")),
+    [`metering_gap:${HY2}:2026-12-31`]);
+    const gapAlerts = (await openAlerts(db))
+      .filter((a) => a.kind === "metering_gap");
+    assert.equal(gapAlerts.length, 1);
+    const payload = JSON.parse(gapAlerts[0].payload_json);
+    assert.equal(payload.events, 11);
+    assert.equal(payload.affectedCredentials, 11);
+    assert.deepEqual(payload.kinds, { counter_reset_detected: 11 });
+    assert.equal(payload.waivedUploadBytes, 11_000_000);
+    assert.equal(payload.waivedDownloadBytes, 22_000_000);
+    assert.equal(payload.waivedUnknownEvents, 0);
+    const text = formatOpsAlertText(gapAlerts[0], {});
+    assert.match(text, /涉及 11 个用户凭据/);
+    assert.match(text, /豁免流量估算约 33\.0 MB/);
+  });
+
+test("first half day freezes insufficient_sample, full day judges",
+  async (t) => {
+    const { db } = await setup(t);
+    await applyMigration(db, "0045_cost_multiplier.sql");
+    await applyMigration(db, "0048_metering_alert_fix.sql");
+    // Beijing 2026-12-28, node joined at noon: half-day NIC
+    // coverage (200 samples over ~12h), observed multiplier
+    // 1.329 -- the shape that used to judge red on day one.
+    const halfAt = "strftime('%Y-%m-%dT%H:%M:%S.000Z',"
+      + " '2026-12-28T04:00:00.000Z', printf('+%d seconds', n * 216))";
+    await db.prepare(
+      `WITH RECURSIVE seq(n) AS (
+         SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 199)
+       INSERT INTO platform_node_traffic_samples
+         (id, sample_digest, node_ref, counter_kind, counter_key,
+          interval_started_at, interval_ended_at, observed_at,
+          rx_delta_bytes, tx_delta_bytes, source_ref, created_at)
+       SELECT 'half' || n, 'halfd' || n, ?, 'nic', 'eth0',
+         ${halfAt}, ${halfAt}, ${halfAt}, 0, 0, 'coverage', ${halfAt}
+       FROM seq`,
+    ).bind(NODE).run();
+    await nicSample(db, "2026-12-28T04:00:00.000Z",
+      13_000_000_000, 13_290_000_000);
+    await userSample(db, HY2, "2026-12-28T04:00:00.000Z",
+      4_000_000_000, 6_000_000_000);
+    // Beijing 2026-12-29, first full day: observed 1.240.
+    await nicFullDayCoverage(db, "2026-12-28T16:00:00.000Z", "d29");
+    await nicSample(db, "2026-12-29T04:00:00.000Z",
+      55_000_000_000, 49_600_000_000);
+    await userSample(db, HY2, "2026-12-29T04:00:00.000Z",
+      16_000_000_000, 24_000_000_000);
+    const result = await evaluateMeteringHealth({ db, now: NOW });
+    const first = await db.prepare(
+      `SELECT * FROM platform_metering_daily_reconciliation
+        WHERE beijing_day = '2026-12-28' AND node_ref = ?`,
+    ).bind(NODE).first();
+    assert.equal(first.verdict, "insufficient_data");
+    assert.equal(first.multiplier_status, "insufficient_sample");
+    assert.equal(first.coverage_nic_sample_rows, 201);
+    assert.ok(first.coverage_span_minutes < 18 * 60);
+    // Control untouched by the partial day; observed still kept
+    // as a measured fact.
+    assert.equal(first.cost_multiplier_control, 1.2);
+    assert.ok(Math.abs(first.cost_multiplier_observed - 1.329) < 0.001);
+    assert.equal(result.desired.some(
+      (k) => k.includes("2026-12-28")), false);
+    const full = await db.prepare(
+      `SELECT * FROM platform_metering_daily_reconciliation
+        WHERE beijing_day = '2026-12-29' AND node_ref = ?`,
+    ).bind(NODE).first();
+    assert.equal(full.verdict, "ok");
+    // Smoothed window excludes the partial first day, so the
+    // full day judges on its own 1.240 (yellow), not red.
+    assert.equal(full.multiplier_status, "yellow");
+    assert.ok(full.coverage_span_minutes >= 18 * 60);
+  });
+
+test("pure coverage thresholds: half day insufficient, full day ok", () => {
+  const half = reconciliationCoverage({
+    nicSampleRows: 720,
+    firstNicSampleAt: "2026-12-28T04:00:00.000Z",
+    lastNicSampleAt: "2026-12-28T16:00:00.000Z",
+  });
+  assert.equal(half.sufficient, false);
+  assert.equal(half.spanMinutes, 720);
+  const full = reconciliationCoverage({
+    nicSampleRows: 1440,
+    firstNicSampleAt: "2026-12-28T16:00:00.000Z",
+    lastNicSampleAt: "2026-12-29T15:59:00.000Z",
+  });
+  assert.equal(full.sufficient, true);
+  // Two stray samples spanning a day are not coverage.
+  assert.equal(reconciliationCoverage({
+    nicSampleRows: 2,
+    firstNicSampleAt: "2026-12-28T16:00:00.000Z",
+    lastNicSampleAt: "2026-12-29T15:59:00.000Z",
+  }).sufficient, false);
+  // Insufficient coverage keeps the ratio fact, freezes verdict.
+  const frozen = reconciliationVerdict({
+    userBytes: 10_000_000_000, nicBytes: 26_290_000_000,
+    coverageSufficient: false,
+  });
+  assert.equal(frozen.verdict, "insufficient_data");
+  assert.ok(frozen.ratio > 0.38 && frozen.ratio < 0.39);
 });

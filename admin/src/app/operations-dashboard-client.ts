@@ -1,5 +1,7 @@
 const GENERATED_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const UTC_DAY = /^\d{4}-\d{2}-\d{2}T00:00:00\.000Z$/;
+// Shanghai midnight is 16:00 UTC the previous day (backend growthBody).
+const SHANGHAI_DAY = /^\d{4}-\d{2}-\d{2}T16:00:00\.000Z$/;
 const UNAVAILABLE_METRICS = ["platformHealth", "channelCoverage", "freshnessP95", "riskCandidates"] as const;
 const FORBIDDEN_DATA_KEYS = ["nodes", "token", "password", "secret", "subscriptionUrl", "email", "accounts", "channelRef", "sourceRef"];
 
@@ -72,8 +74,9 @@ function requireNotConnected(value: unknown) {
   }
 }
 
-function growthPoint(value: unknown): RegistrationPoint {
-  if (!isRecord(value) || value.coverage !== "queried" || typeof value.at !== "string" || !UTC_DAY.test(value.at)) {
+function growthPoint(value: unknown, timezone: "Asia/Shanghai" | "UTC"): RegistrationPoint {
+  const dayPattern = timezone === "Asia/Shanghai" ? SHANGHAI_DAY : UTC_DAY;
+  if (!isRecord(value) || value.coverage !== "queried" || typeof value.at !== "string" || !dayPattern.test(value.at)) {
     throw new OperationsDashboardReadError("invalid");
   }
   return {
@@ -93,7 +96,7 @@ function registrationGrowth(value: unknown): RegistrationGrowth {
   }
   if (
     value.availability !== "ready"
-    || value.timezone !== "UTC"
+    || (value.timezone !== "Asia/Shanghai" && value.timezone !== "UTC")
     || value.definition !== "account_created_at"
     || typeof value.from !== "string"
     || typeof value.to !== "string"
@@ -101,7 +104,7 @@ function registrationGrowth(value: unknown): RegistrationGrowth {
   ) {
     throw new OperationsDashboardReadError("invalid");
   }
-  const points = value.points.map(growthPoint);
+  const points = value.points.map((point) => growthPoint(point, value.timezone as "Asia/Shanghai" | "UTC"));
   const registeredCount = count(value.registeredCount);
   const otherCreatedCount = count(value.otherCreatedCount);
   return { availability: "ready", from: value.from, to: value.to, registeredCount, otherCreatedCount, points };

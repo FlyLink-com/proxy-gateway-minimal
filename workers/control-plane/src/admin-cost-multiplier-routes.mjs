@@ -16,7 +16,9 @@
 // (chart order), observed/target/control mirroring the node's
 // cost_multiplier_* fields for that day. A not_collected node
 // carries days: [] -- no fabricated series.
-// multiplier_status is green|yellow|red|frozen for a measured
+// multiplier_status is green|yellow|red|frozen|
+// insufficient_sample (first/half-covered day, judgement
+// frozen, neutral) for a measured
 // node and "not_collected" when there is no reconciled
 // multiplier row yet (pre-0045 schema, or no data): observed /
 // control / traffic are then null, the target still reports the
@@ -61,7 +63,9 @@ import { nodeDisplayName } from "./ops-alerts.mjs";
 export const COST_MULTIPLIER_PATH =
   "/api/admin/platform/metering/cost-multiplier";
 
-const MEASURED_STATUSES = new Set(["green", "yellow", "red", "frozen"]);
+const MEASURED_STATUSES = new Set([
+  "green", "yellow", "red", "frozen", "insufficient_sample",
+]);
 export const COST_MULTIPLIER_SERIES_DAYS = 14;
 const gb = (bytes) => Number(bytes ?? 0) / 1e9;
 

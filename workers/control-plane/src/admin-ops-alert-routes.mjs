@@ -23,6 +23,11 @@
 //        detail, admin-metering-reconciliation/v1) for the same
 //        relay-cap reason and under the same gate; it likewise
 //        degrades to not_collected and never blanks the lights.
+//        Also carries `opsTrends` (admin-ops-trends.mjs: last 30
+//        Beijing days of user/NIC traffic, payment QR-issuance
+//        success rate, latency/packet-loss null until a collector
+//        exists) for the same relay-cap reason and under the same
+//        gate; missing days/sources degrade to nulls, never 500.
 //   GET  /api/admin/platform/ops-alerts/payment-health
 //        dual-channel 1h/24h success rate, last success, state
 //   POST /api/admin/platform/ops-alerts/:id/ack
@@ -47,6 +52,7 @@ import { costMultiplierProjection }
   from "./admin-cost-multiplier-routes.mjs";
 import { meteringReconciliationProjection }
   from "./admin-metering-reconciliation.mjs";
+import { opsTrendsProjection } from "./admin-ops-trends.mjs";
 import { slopeBillingProjection }
   from "./admin-slope-billing-routes.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
@@ -214,6 +220,10 @@ export async function handleAdminOpsAlerts(request, env, options, actor) {
         // Same relay bypass for the slope-billing shadow report.
         health.slopeBilling = await slopeBillingProjection(
           env.CONTROL_DB, env, health.generatedAt);
+        // Same never-throws degrade contract: 30-day daily
+        // series for the curve page, nulls where no source row.
+        health.opsTrends = await opsTrendsProjection(
+          env.CONTROL_DB, health.generatedAt);
         return jsonResponse(200, health);
       }
       if (pathname === `${ROOT}/payment-health`) {

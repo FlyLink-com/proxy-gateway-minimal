@@ -66,6 +66,12 @@ export const COST_MULTIPLIER_OBSERVED_MAX = 1.60;
 // Below this daily user volume the observed ratio is noise
 // (system traffic dominates); freeze instead of reacting.
 export const COST_MULTIPLIER_MIN_USER_BYTES = 10_000_000;
+// A first / half-covered day (node joined mid-day, collector
+// coverage far from a full day) is not a measurement: judgement
+// freezes as 'insufficient_sample' -- a neutral state distinct
+// from 'frozen' (dirty/anomalous data) -- until a full day with
+// sufficient coverage exists. Coverage thresholds live in
+// metering-health.mjs; this module only takes the verdict.
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
@@ -92,6 +98,7 @@ export function costMultiplierStep({
   previousGapBytes = 0,
   previousSuggestions = [],
   frozen = false,
+  insufficientSample = false,
   target = COST_MULTIPLIER_TARGET,
 } = {}) {
   const user = Number(userBytes) || 0;
@@ -118,7 +125,7 @@ export function costMultiplierStep({
   // Recorded even when frozen (visibility), but frozen days do
   // not add it to the cumulative integral.
   const gapDeltaBytes = Math.round(exit - prevControl * user);
-  if (freeze) {
+  if (insufficientSample || freeze) {
     return {
       costMultiplierObserved: observed,
       costMultiplierTarget: target,
@@ -129,7 +136,11 @@ export function costMultiplierStep({
       costMultiplierSuggested: null,
       cumulativeGapBytes: prevGap,
       gapDeltaBytes,
-      multiplierStatus: "frozen",
+      // Insufficient coverage is the more specific root cause
+      // and wins the label: a half day is not dirty data, it is
+      // simply not a full measurement yet (never red/yellow).
+      multiplierStatus: insufficientSample
+        ? "insufficient_sample" : "frozen",
     };
   }
 
