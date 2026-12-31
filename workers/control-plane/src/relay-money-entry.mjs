@@ -490,6 +490,8 @@ const OPS_ALERT_WRITE_PATH =
 const OPS_ALERT_KINDS = new Set([
   "collector_stall", "node_quota", "node_degraded",
   "payment_gateway", "certificate_expiry", "evaluator_stall",
+  "node_rate_policy", "metering_sample_stale", "metering_gap",
+  "metering_reconciliation",
 ]);
 
 export function resolveRelayOpsAlertRoute(pathname, search = "") {

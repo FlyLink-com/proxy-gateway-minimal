@@ -45,6 +45,9 @@ export const OPS_ALERT_KINDS = Object.freeze([
   "certificate_expiry",
   "evaluator_stall",
   "node_rate_policy",
+  "metering_sample_stale",
+  "metering_gap",
+  "metering_reconciliation",
 ]);
 const KIND_SET = new Set(OPS_ALERT_KINDS);
 export const OPS_ALERT_SEVERITIES = Object.freeze(["P0", "P1", "P2", "P3"]);
@@ -202,6 +205,9 @@ const KIND_LABELS = Object.freeze({
   certificate_expiry: "证书",
   evaluator_stall: "告警系统",
   node_rate_policy: "节点配速",
+  metering_sample_stale: "计量",
+  metering_gap: "计量",
+  metering_reconciliation: "计量对账",
 });
 const CHANNEL_LABELS = Object.freeze({
   wechat_pay: "微信", alipay: "支付宝",
@@ -306,6 +312,28 @@ export function formatOpsAlertText(alert, env = {}) {
     if (payload.cycleEndedAt) {
       lines.push(`本周期到 ${payload.cycleEndedAt} 结束。`);
     }
+  } else if (alert.kind === "metering_sample_stale") {
+    const collector = collectorDisplayName(payload.collectorKey);
+    lines.push(resolved
+      ? `【${severity} 计量】${node}的${collector}样本已恢复写入。`
+      : `【${severity} 计量】${node}的${collector}采集器还活着、节点有流量，`
+        + `但用户账样本已超过 ${payload.thresholdMinutes ?? 30} 分钟没有写入，`
+        + "这段用量可能没记上，请检查计量写入。");
+    if (!resolved && payload.lastSampleAt) {
+      lines.push(`最后一条样本：${payload.lastSampleAt}`);
+    }
+  } else if (alert.kind === "metering_gap") {
+    lines.push(`【${severity} 计量】${node}的`
+      + `${collectorDisplayName(`user:${payload.protocol ?? ""}`)}`
+      + `出现计量空窗 ${payload.events ?? "?"} 次`
+      + `${payload.maxGapMinutes ? `，最长约 ${payload.maxGapMinutes} 分钟` : ""}`
+      + "，空窗流量已豁免不补扣，记录在计量空窗事件表。");
+  } else if (alert.kind === "metering_reconciliation") {
+    const ratioPct = payload.ratio != null
+      ? `${Math.round(payload.ratio * 100)}%` : "?";
+    lines.push(`【${severity} 计量对账】${node} ${payload.beijingDay ?? ""} `
+      + `用户账与网卡账比例异常（用户账约占网卡进出口 ${ratioPct}，`
+      + "正常约一半），请核对计量是否漏记。");
   } else if (alert.kind === "certificate_expiry") {
     lines.push(resolved
       ? `【${severity} 证书】${alert.subject_ref ?? node}证书已更新。`

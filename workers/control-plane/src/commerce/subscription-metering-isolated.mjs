@@ -46,6 +46,43 @@ import { assertGateMarker, markerGuardSql } from "../business-write-gate.mjs";
 import {
   displayCycleUsageFromRollup, rollupCycleBaselineForWrite,
 } from "../../../../shared/domain/billing/usage-billing-cycle.mjs";
+import { log } from "../structured-log.mjs";
+
+// Gap trace (0043): baseline/reset/init waive the outage window;
+// record when/where/how long so the waiver is auditable instead of
+// estimated after the fact. Best-effort by design: pre-0043 (table
+// absent) or any write failure must never break metering itself.
+// Credential ref is stored only as a digest; waived bytes stay
+// NULL (unknown), never estimated into the ledger.
+async function recordMeteringGapEvent(db, {
+  sourceRef, channelRef, edgeCredentialRef, eventKind,
+  gapStartedAt = null, gapEndedAt,
+}) {
+  const gapMinutes = gapStartedAt
+    ? Math.max(0, Math.round(
+      (Date.parse(gapEndedAt) - Date.parse(gapStartedAt)) / 60_000))
+    : null;
+  log("warn", "metering_gap_recorded", {
+    subjectRef: channelRef, eventKind, gapMinutes,
+    gapStartedAt, gapEndedAt,
+  });
+  try {
+    await db.prepare(
+      `INSERT INTO platform_metering_gap_events
+         (id, source_ref, channel_ref, credential_digest, event_kind,
+          gap_started_at, gap_ended_at, gap_minutes, detail_json,
+          created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)`,
+    ).bind(
+      "gap_" + sha256([sourceRef, channelRef, edgeCredentialRef,
+        eventKind, gapEndedAt].join("\0")).slice(0, 24),
+      sourceRef, channelRef,
+      sha256(String(edgeCredentialRef)).slice(0, 24),
+      eventKind, gapStartedAt, gapEndedAt, gapMinutes,
+      new Date().toISOString(),
+    ).run();
+  } catch { /* pre-0043 or write failure: log line above is the trace */ }
+}
 
 const REF = /^[A-Za-z0-9._:-]{1,128}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -675,6 +712,11 @@ export async function recordCumulativeUsageIsolated({
     }
     const baselineEpoch = cursor ? cursor.epoch + 1 : 0;
     await f.batch([cursorUpsert(baselineEpoch)]);
+    await recordMeteringGapEvent(db, {
+      sourceRef, channelRef, edgeCredentialRef,
+      eventKind: "baseline_recorded",
+      gapStartedAt: cursor?.observed_at ?? null, gapEndedAt: observedAt,
+    });
     return finish("baseline_recorded", false, baselineEpoch);
   }
   try {
@@ -689,6 +731,10 @@ export async function recordCumulativeUsageIsolated({
         sourceRef, channelRef, edgeCredentialRef,
         sourceRef, channelRef, edgeCredentialRef,
         cumulativeUploadBytes, cumulativeDownloadBytes, observedAt, at)]);
+      await recordMeteringGapEvent(db, {
+        sourceRef, channelRef, edgeCredentialRef,
+        eventKind: "cursor_initialized", gapEndedAt: observedAt,
+      });
       return finish("cursor_initialized", false, 0);
     }
     if (Date.parse(observedAt) <= Date.parse(cursor.observed_at)) {
@@ -697,6 +743,11 @@ export async function recordCumulativeUsageIsolated({
     if (cumulativeUploadBytes < cursor.upload_bytes
         || cumulativeDownloadBytes < cursor.download_bytes) {
       await f.batch([cursorUpsert(cursor.epoch + 1)]);
+      await recordMeteringGapEvent(db, {
+        sourceRef, channelRef, edgeCredentialRef,
+        eventKind: "counter_reset_detected",
+        gapStartedAt: cursor.observed_at, gapEndedAt: observedAt,
+      });
       return finish("counter_reset_detected", false, cursor.epoch + 1);
     }
     const uploadBytes = cumulativeUploadBytes - cursor.upload_bytes;
@@ -788,7 +839,14 @@ export async function recordDeltaUsageIsolated({
   // Explicit baseline (clean restart): the collector has already
   // read-and-cleared the accumulated delta; discard it here so the
   // outage window is waived instead of landing as one lump.
-  if (baseline === true) return finish("baseline_discarded", false);
+  if (baseline === true) {
+    await recordMeteringGapEvent(db, {
+      sourceRef, channelRef, edgeCredentialRef,
+      eventKind: "baseline_discarded",
+      gapStartedAt: intervalStartedAt, gapEndedAt: intervalEndedAt,
+    });
+    return finish("baseline_discarded", false);
+  }
   const prior = await db.prepare(
     "SELECT id FROM platform_usage_samples WHERE sample_digest=?")
     .bind(sampleDigest).first().catch(() => null);
