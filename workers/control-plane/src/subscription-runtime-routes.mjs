@@ -52,7 +52,9 @@ import {
 import { resolveThirdPartyPlanIdFromBinding } from "../../../server/services/platform/third-party-subscription-tier.mjs";
 import {
   displayCycleUsageFromRollup, usageCycleFiltersForBinding,
+  usageCycleForBinding,
 } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
+import { enforcedExtraBytes } from "./slope-billing.mjs";
 import {
   activatePendingLink, activationForTenant, voidPendingLink,
 } from "./subscription-activation.mjs";
@@ -402,6 +404,25 @@ async function usageForTenant(db, tenantId) {
       .bind(id, safeTenantRef(id)).first();
     if (!binding) return null;
     const totalBytes = Number(binding.traffic_limit_bytes) || 0;
+    // Slope billing: enforced extra bytes for the current cycle
+    // count toward the quota stop gate exactly as in quotaView /
+    // quotaExhaustedEntitlements; shadow rows never do. Read
+    // fault / pre-0047 yields 0 (raw caliber, no false stop).
+    // Extra rides on downloadBytes so subscription-userinfo
+    // (upload+download) matches the billed usedBytes clients see.
+    const slopeExtraBytes = await enforcedExtraBytes(db, {
+      entitlementId: binding.entitlement_id,
+      cycleStartedAt: usageCycleForBinding({
+        plan: binding.plan, validFrom: binding.valid_from,
+        validUntil: binding.valid_until,
+      }, new Date().toISOString())?.startedAt ?? null,
+    });
+    const withSlopeExtra = (usage) => ({
+      ...usage,
+      downloadBytes: usage.downloadBytes + slopeExtraBytes,
+      usedBytes: usage.usedBytes + slopeExtraBytes,
+      slopeExtraBytes,
+    });
     const { results: rollupRows } = await db.prepare(
       `SELECT upload_bytes, download_bytes, total_bytes, cycle_started_at,
               cycle_baseline_upload_bytes, cycle_baseline_download_bytes,
@@ -420,7 +441,7 @@ async function usageForTenant(db, tenantId) {
         downloadBytes += cycle.downloadBytes;
         usedBytes += cycle.totalBytes;
       }
-      return { uploadBytes, downloadBytes, usedBytes, totalBytes };
+      return withSlopeExtra({ uploadBytes, downloadBytes, usedBytes, totalBytes });
     }
     const cycle = usageCycleFiltersForBinding({
       plan: binding.plan, validFrom: binding.valid_from,
@@ -438,12 +459,12 @@ async function usageForTenant(db, tenantId) {
     if (samples && Number(samples.c) > 0) {
       const uploadBytes = Number(samples.up) || 0;
       const downloadBytes = Number(samples.down) || 0;
-      return {
+      return withSlopeExtra({
         uploadBytes,
         downloadBytes,
         usedBytes: uploadBytes + downloadBytes,
         totalBytes,
-      };
+      });
     }
     if (binding.edge_credential_ref) {
       const rollup = await db.prepare(
@@ -457,15 +478,15 @@ async function usageForTenant(db, tenantId) {
           plan: binding.plan, validFrom: binding.valid_from,
           validUntil: binding.valid_until,
         }, new Date().toISOString());
-        return {
+        return withSlopeExtra({
           uploadBytes: cycle.uploadBytes,
           downloadBytes: cycle.downloadBytes,
           usedBytes: cycle.totalBytes,
           totalBytes,
-        };
+        });
       }
     }
-    return { uploadBytes: 0, downloadBytes: 0, usedBytes: 0, totalBytes };
+    return withSlopeExtra({ uploadBytes: 0, downloadBytes: 0, usedBytes: 0, totalBytes });
   } catch { return null; }
 }
 

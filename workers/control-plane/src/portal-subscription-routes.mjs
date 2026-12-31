@@ -31,8 +31,10 @@ import {
 } from "./internal-node-auth.mjs";
 import { createPortalTotpSecretProtector } from
   "../../../shared/domain/security/portal-totp-verifier.mjs";
-import { displayCycleUsageFromRollup } from
-  "../../../shared/domain/billing/usage-billing-cycle.mjs";
+import {
+  displayCycleUsageFromRollup, usageCycleForBinding,
+} from "../../../shared/domain/billing/usage-billing-cycle.mjs";
+import { enforcedExtraBytes } from "./slope-billing.mjs";
 
 const MAX_BODY_BYTES = 4096;
 const REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -533,7 +535,18 @@ async function quotaExhaustedEntitlements(db, rows, atIso) {
       (usedByEntitlement.get(rollup.entitlement_id) || 0) + cycle.totalBytes);
   }
   for (const [id, binding] of byId) {
-    if ((usedByEntitlement.get(id) || 0) >= Number(binding.traffic_limit_bytes)) {
+    // Slope billing: enforced extra bytes count toward exhaustion
+    // exactly as in quotaView; shadow rows never do. Read fault
+    // yields 0 (raw caliber), never a false stop.
+    const extra = await enforcedExtraBytes(db, {
+      entitlementId: id,
+      cycleStartedAt: usageCycleForBinding({
+        plan: binding.plan, validFrom: binding.valid_from,
+        validUntil: binding.valid_until,
+      }, atIso)?.startedAt ?? null,
+    });
+    if ((usedByEntitlement.get(id) || 0) + extra
+        >= Number(binding.traffic_limit_bytes)) {
       exhausted.add(id);
     }
   }

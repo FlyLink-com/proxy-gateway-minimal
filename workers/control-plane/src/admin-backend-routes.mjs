@@ -57,6 +57,8 @@ import { handleAdminNodes } from "./admin-node-routes.mjs";
 import { handleAdminOpsAlerts } from "./admin-ops-alert-routes.mjs";
 import { handleAdminCostMultiplier }
   from "./admin-cost-multiplier-routes.mjs";
+import { handleAdminSlopeBilling }
+  from "./admin-slope-billing-routes.mjs";
 import { handleAdminUserAccounts } from "./admin-user-account-routes.mjs";
 import {
   EMAIL_DISPLAY_FALLBACK, maskEmail,
@@ -2226,6 +2228,12 @@ export async function handleAdminBackend(request, env, options) {
       request, env, options, session.actor,
     );
     if (costMultiplier) return costMultiplier;
+    // Slope-billing shadow comparison read. ops.read/node.read
+    // gate lives inside the handler; also rides ops health.
+    const slopeBilling = await handleAdminSlopeBilling(
+      request, env, options, session.actor,
+    );
+    if (slopeBilling) return slopeBilling;
     // User soft-disable/enable (single + batch). Fresh MFA, write
     // gate, protected-account rules and audit live inside the
     // handler; mounting enables nothing by itself.
