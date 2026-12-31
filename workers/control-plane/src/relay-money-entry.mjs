@@ -579,6 +579,37 @@ export function resolveRelayCostMultiplierRoute(pathname, search = "") {
   });
 }
 
+// Admin user soft-disable/enable (2026-12-30): independent kind
+// "user_admin_write". Admin entries rewrite
+// /api/write/v1/admin/platform/user-monitor/accounts/... onto the
+// Worker /api/admin/platform/user-monitor/accounts/... surface.
+// Only Authorization forwards, no query string. The Worker
+// re-checks role (never support_agent), fresh MFA, the ADMIN write
+// gate and the protected-account rules itself; the whitelist alone
+// enables nothing.
+const USER_ADMIN_WRITE_SINGLE_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/user-monitor\/accounts\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/(disable|enable)$/;
+const USER_ADMIN_WRITE_BATCH_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/user-monitor\/accounts\/(batch-disable|batch-enable)$/;
+
+export function resolveRelayUserAdminRoute(pathname, search = "") {
+  if (search !== "") return null;
+  const batch = USER_ADMIN_WRITE_BATCH_PATH.exec(pathname);
+  if (batch) {
+    return Object.freeze({
+      workerPath: `/api/admin/platform/user-monitor/accounts/${batch[1]}`,
+      kind: "user_admin_write", method: "POST",
+    });
+  }
+  const single = USER_ADMIN_WRITE_SINGLE_PATH.exec(pathname);
+  if (!single) return null;
+  return Object.freeze({
+    workerPath:
+      `/api/admin/platform/user-monitor/accounts/${single[1]}/${single[2]}`,
+    kind: "user_admin_write", method: "POST",
+  });
+}
+
 const NOTIFICATION_READ_LIST_PATH =
   /^\/(?:api\/read\/v1|api)\/me\/notifications$/;
 const NOTIFICATION_READ_UNREAD_PATH =
@@ -888,6 +919,8 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
   if (opsAlert) return opsAlert;
   const costMultiplier = resolveRelayCostMultiplierRoute(pathname, search);
   if (costMultiplier) return costMultiplier;
+  const userAdmin = resolveRelayUserAdminRoute(pathname, search);
+  if (userAdmin) return userAdmin;
   const notification = resolveRelayNotificationRoute(pathname, search);
   if (notification) return notification;
   if (search !== "") return null;
@@ -972,7 +1005,8 @@ export function relayForwardHeaders(kind, headers = {}, route = null) {
   }
   if (kind === "node_admin_write" || kind === "node_admin_read"
       || kind === "node_write" || kind === "node_read"
-      || kind === "ops_alert_read" || kind === "ops_alert_write") {
+      || kind === "ops_alert_read" || kind === "ops_alert_write"
+      || kind === "user_admin_write") {
     // Node skeleton: only the Bearer (Cognito Admin or per-node API
     // token). Enroll normally carries no Authorization (one-time
     // token in body); a stray cookie/Origin must not reach Worker.
