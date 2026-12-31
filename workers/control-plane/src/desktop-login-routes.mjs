@@ -11,7 +11,8 @@
 // the desktop redeems code+verifier+state at
 // POST /v1/desktop-login/redeem for the Worker's own revocable
 // session (fldt_ access 15 min / fldtr_ refresh absolute 30 d,
-// rotated, reuse revokes — desktop-login-session.mjs). Refresh
+// rotated, prev-token grace then reuse revokes —
+// desktop-login-session.mjs). Refresh
 // and revoke are POST /v1/desktop-login/{refresh,revoke}.
 // No Cognito refresh token is shared or stored.
 //
@@ -22,9 +23,12 @@
 // changes nothing for production until Yi separately approves
 // merge, deploy, migration 0034 and flag-on.
 //
-// Error surface does not distinguish details: invalid code /
-// verifier / state / refresh is one
-// 401 {error:{code:"desktop_login_invalid"}}. Confirm requires a
+// Error surface: invalid code / verifier / state / refresh is
+// 401 {error:{code:"desktop_login_invalid"}}; refresh failures
+// additionally carry error.reason (revoked / expired / reuse /
+// invalid) so the client can log why a session died. The reason
+// is only revealed to whoever presented the token itself.
+// Confirm requires a
 // real Cognito portal session — an fldt_ desktop session or an
 // isolated test login can never mint a new code. Codes, states,
 // verifiers and tokens never enter logs or error bodies.
@@ -32,7 +36,8 @@
 import { authenticatePortalAccount } from "./business-read-routes.mjs";
 import {
   DESKTOP_ACCESS_TTL_MS, DESKTOP_CODE_MAX_ATTEMPTS, DESKTOP_CODE_TTL_MS,
-  DESKTOP_REFRESH_TTL_MS, desktopTokenHash, desktopWebLoginEnabled,
+  DESKTOP_REFRESH_PREV_GRACE_MS, DESKTOP_REFRESH_TTL_MS,
+  desktopTokenHash, desktopWebLoginEnabled,
   isDesktopRefreshToken, mintDesktopAccessToken, mintDesktopLoginCode,
   mintDesktopRefreshToken,
 } from "./desktop-login-session.mjs";
@@ -57,8 +62,13 @@ const jsonError = (status, code, message) =>
   jsonResponse(status, { error: { code, message } });
 const unavailable = () => jsonError(503, "desktop_login_unavailable",
   "desktop web login is unavailable");
-const invalid = (status = 401) => jsonError(status, "desktop_login_invalid",
-  "desktop login is invalid");
+const invalid = (status = 401, reason) => jsonResponse(status, {
+  error: {
+    code: "desktop_login_invalid",
+    message: "desktop login is invalid",
+    ...(reason ? { reason } : {}),
+  },
+});
 
 const exactKeys = (obj, keys) =>
   Object.keys(obj).length === keys.length
@@ -299,7 +309,8 @@ export async function handleDesktopLoginRedeem(request, env, options) {
   });
 }
 
-// --- POST /v1/desktop-login/refresh (rotate, reuse revokes) ---
+// --- POST /v1/desktop-login/refresh (rotate, prev grace,
+// reuse after grace revokes) ---
 export async function handleDesktopLoginRefresh(request, env, options) {
   if (request.method !== "POST") {
     return jsonError(405, "method_not_allowed", "method not allowed");
@@ -308,80 +319,113 @@ export async function handleDesktopLoginRefresh(request, env, options) {
   const body = await readBody(request);
   if (!body || !exactKeys(body, ["refreshToken"])
       || !isDesktopRefreshToken(body.refreshToken)) {
-    return invalid();
+    return invalid(401, "invalid");
   }
   const nowMs = nowOf(options);
   const db = env.CONTROL_DB;
   const refreshHash = await desktopTokenHash(body.refreshToken);
-  let session;
-  try {
-    session = await db.prepare(
-      `SELECT id, account_id, binding_id, subject_ref, email,
-              refresh_expires_at_ms, revoked_at_ms
-         FROM platform_desktop_sessions WHERE refresh_hash = ?`,
-    ).bind(refreshHash).first();
-  } catch { return unavailable(); }
-  if (!session) {
-    // Not the current refresh: if it is the rotated-out one,
-    // that is reuse (theft or a replayed old token) and the
-    // whole session is revoked, per contract.
-    try {
-      const reused = await db.prepare(
-        `SELECT id FROM platform_desktop_sessions
-          WHERE prev_refresh_hash = ? AND revoked_at_ms IS NULL`,
-      ).bind(refreshHash).first();
-      if (reused) {
-        await db.prepare(
-          `UPDATE platform_desktop_sessions SET revoked_at_ms = ?,
-                  updated_at_ms = ?
-            WHERE id = ? AND revoked_at_ms IS NULL`,
-        ).bind(nowMs, nowMs, reused.id).run();
-      }
-    } catch { return unavailable(); }
-    return invalid();
-  }
-  if (session.revoked_at_ms !== null
-      || Number(session.refresh_expires_at_ms) <= nowMs) {
-    return invalid();
-  }
-  try {
-    if (!await bindingStillValid(db, {
-      accountId: session.account_id,
-      bindingId: session.binding_id,
-      subjectRef: session.subject_ref,
-    })) return invalid();
-  } catch { return unavailable(); }
-  const accessToken = mintDesktopAccessToken();
-  const refreshToken = mintDesktopRefreshToken();
-  const accessExpiresAtMs = Math.min(
-    nowMs + DESKTOP_ACCESS_TTL_MS, Number(session.refresh_expires_at_ms));
-  let rotated;
-  try {
-    // Conditional on the presented hash still being current:
-    // a concurrent refresh with the same token loses here and
-    // gets a plain 401 without revoking the winner's session.
-    rotated = await db.prepare(
+  const selectSession = (column) => db.prepare(
+    `SELECT id, account_id, binding_id, subject_ref, email,
+            refresh_hash, prev_refresh_hash, refresh_expires_at_ms,
+            revoked_at_ms, updated_at_ms
+       FROM platform_desktop_sessions WHERE ${column} = ?`,
+  ).bind(refreshHash).first();
+
+  // Rotate conditional on the row still being exactly as read:
+  // a concurrent refresh that already rotated loses the UPDATE
+  // (changes !== 1) instead of clobbering the winner.
+  async function rotate(session) {
+    const accessToken = mintDesktopAccessToken();
+    const refreshToken = mintDesktopRefreshToken();
+    const accessExpiresAtMs = Math.min(
+      nowMs + DESKTOP_ACCESS_TTL_MS, Number(session.refresh_expires_at_ms));
+    const rotated = await db.prepare(
       `UPDATE platform_desktop_sessions
           SET access_hash = ?, access_expires_at_ms = ?,
               prev_refresh_hash = refresh_hash, refresh_hash = ?,
               updated_at_ms = ?
-        WHERE id = ? AND refresh_hash = ? AND revoked_at_ms IS NULL
-          AND refresh_expires_at_ms > ?`,
+        WHERE id = ? AND refresh_hash = ? AND prev_refresh_hash IS ?
+          AND revoked_at_ms IS NULL AND refresh_expires_at_ms > ?`,
     ).bind(
       await desktopTokenHash(accessToken),
       accessExpiresAtMs,
       await desktopTokenHash(refreshToken),
       nowMs,
       session.id,
-      refreshHash,
+      session.refresh_hash,
+      session.prev_refresh_hash ?? null,
       nowMs,
     ).run();
+    if (Number(rotated?.meta?.changes ?? 0) !== 1) return null;
+    return sessionResponse({
+      accessToken, refreshToken, accessExpiresAtMs, nowMs,
+      accountId: session.account_id, email: session.email,
+    });
+  }
+  async function bindingOk(session) {
+    return bindingStillValid(db, {
+      accountId: session.account_id,
+      bindingId: session.binding_id,
+      subjectRef: session.subject_ref,
+    });
+  }
+  // Why a found session cannot refresh, or null when it can.
+  const deadReason = (session) =>
+    session.revoked_at_ms !== null ? "revoked"
+      : Number(session.refresh_expires_at_ms) <= nowMs ? "expired"
+        : null;
+
+  let session;
+  try {
+    session = await selectSession("refresh_hash");
   } catch { return unavailable(); }
-  if (Number(rotated?.meta?.changes ?? 0) !== 1) return invalid();
-  return sessionResponse({
-    accessToken, refreshToken, accessExpiresAtMs, nowMs,
-    accountId: session.account_id, email: session.email,
-  });
+  if (session) {
+    const dead = deadReason(session);
+    if (dead) return invalid(401, dead);
+    try {
+      if (!await bindingOk(session)) return invalid(401, "invalid");
+      const rotated = await rotate(session);
+      if (rotated) return rotated;
+    } catch { return unavailable(); }
+    // Lost a concurrent rotation: the presented token is now
+    // the prev token. Fall through to the grace path below
+    // instead of failing — the winner's session must not be
+    // revoked and the loser is the same client retrying.
+  }
+
+  // Not (or no longer) the current refresh. If it is the
+  // rotated-out prev token, updated_at_ms is when it was
+  // rotated out (rotation and revoke are the only writers, and
+  // revoked sessions are excluded by deadReason). Within the
+  // grace window this is a lost-response retry: rotate again
+  // and issue a fresh pair. After the grace it is reuse (theft
+  // or replay) and the whole session is revoked.
+  let prev;
+  try {
+    prev = await selectSession("prev_refresh_hash");
+  } catch { return unavailable(); }
+  if (!prev) return invalid(401, "invalid");
+  const dead = deadReason(prev);
+  if (dead) return invalid(401, dead);
+  if (nowMs - Number(prev.updated_at_ms) > DESKTOP_REFRESH_PREV_GRACE_MS) {
+    try {
+      await db.prepare(
+        `UPDATE platform_desktop_sessions SET revoked_at_ms = ?,
+                updated_at_ms = ?
+          WHERE id = ? AND revoked_at_ms IS NULL`,
+      ).bind(nowMs, nowMs, prev.id).run();
+    } catch { return unavailable(); }
+    return invalid(401, "reuse");
+  }
+  try {
+    if (!await bindingOk(prev)) return invalid(401, "invalid");
+    const rotated = await rotate(prev);
+    if (rotated) return rotated;
+  } catch { return unavailable(); }
+  // Another rotation raced the grace retry and won; the
+  // presented token is no longer prev either. Plain invalid,
+  // never a revocation.
+  return invalid(401, "invalid");
 }
 
 // --- POST /v1/desktop-login/revoke (desktop sign-out) ---
