@@ -201,6 +201,22 @@ test("rewrite __relay_path restores the original multi-segment path", async () =
   assert.deepEqual(seen.at(-1), ["money", "/api/sub"]);
   await dispatch(req("/api/index?__relay_path=pay/recharge/ref1&ref=ref1"));
   assert.deepEqual(seen.at(-1), ["money", "/pay/recharge/ref1"]);
+  // Real Vercel shape (debug-preview proven): original pathname
+  // plus merged __relay_path/path query injections.
+  await dispatch(req("/api/read/v1/me/wallet?__relay_path=read%2Fv1%2Fme%2Fwallet&path=read%2Fv1%2Fme%2Fwallet"));
+  assert.deepEqual(seen.at(-1), ["read", "/api/read/v1/me/wallet"]);
+  await dispatch(req("/api/write/v1/admin/platform/user-monitor/accounts/batch-disable?__relay_path=write%2Fv1%2Fadmin%2Fplatform%2Fuser-monitor%2Faccounts%2Fbatch-disable&path=write%2Fv1%2Fadmin%2Fplatform%2Fuser-monitor%2Faccounts%2Fbatch-disable", undefined, { method: "POST" }));
+  assert.deepEqual(seen.at(-1),
+    ["money", "/api/write/v1/admin/platform/user-monitor/accounts/batch-disable"]);
+  await dispatch(req("/v1/agent/desired-state?__relay_path=desired-state&path=desired-state&nodeRef=n1&channelRefs=c1"));
+  assert.deepEqual(seen.at(-1), ["agent:desired-state", "/api/desired-state?nodeRef=n1&channelRefs=c1"]);
+  await dispatch(req("/sub/clash.yaml?__relay_path=sub%2Fclash.yaml&path=sub%2Fclash.yaml&token=t", "sub.flinkvpn.com"));
+  assert.deepEqual(seen.at(-1), ["money", "/api/sub?token=t&__subpath=clash.yaml"]);
+  await dispatch(req("/pay/recharge/ref1?__relay_path=pay%2Frecharge%2Fref1&path=pay%2Frecharge%2Fref1&ref=ref1"));
+  assert.deepEqual(seen.at(-1), ["money", "/pay/recharge/ref1"]);
+  // Mismatched caller __relay_path on an /api path is not consumed.
+  await dispatch(req("/api/read/v1/me/wallet?__relay_path=evil&path=evil"));
+  assert.deepEqual(seen.at(-1), ["read", "/api/read/v1/me/wallet?__relay_path=evil&path=evil"]);
 });
 
 test("spoofed or malformed __relay_path fails closed", async () => {
