@@ -14,21 +14,28 @@ production.
 This tree is the same relay as **one function**:
 
 ```
-api/[...all].mjs        the only function (maxDuration 60)
+api/index.mjs           the only function (maxDuration 60)
 handler.mjs             agent front door (desired-state/writer-readback/receipts), unchanged
 lib/relay-dispatch.mjs  route table + host checks, reproduces wrapper selection
 lib/relay-admin-handler.mjs   Admin surface handler + whitelist (incl. metrics/detail)
 lib/relay-money-handler.mjs   money/write/read handler (Vercel-adapted copy)
 lib/relay-money-entry.mjs     whitelist; byte-identical to ../src/relay-money-entry.mjs (test-guarded)
 lib/relay-read-core.mjs       read-only core handler
-vercel.json             rewrites, unchanged from production
+vercel.json             rewrites: /api/:path* + agent/sub/pay -> /api/index?__relay_path=...
 ```
 
 Behaviour equivalence and the deliberate deltas (unknown-path 404
-body shape, `?all=` catch-all injection stripping, pending
-whitelist routes becoming reachable) are documented at the top of
-`lib/relay-dispatch.mjs` and covered by
+body shape, pending whitelist routes becoming reachable) are
+documented at the top of `lib/relay-dispatch.mjs` and covered by
 `../test/relay-vercel-slim.test.mjs`.
+
+The first single-function deploy used `api/[...all].mjs`;
+production probes proved Vercel's zero-config catch-all route
+only matched one segment, so every nested `/api/*` path 404'd at
+the platform and the deploy was rolled back. The function is now
+`api/index.mjs` behind the `/api/:path*` rewrite, which carries
+the original segments in `__relay_path` for the dispatcher to
+restore (duplicate/malformed values fail closed).
 
 ## Adding a route
 
