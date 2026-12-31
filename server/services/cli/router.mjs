@@ -108,7 +108,6 @@ const SPECIAL_COMMAND_ENTRIES = [
   ["release status", null, "release", "C", "read-only", "Read local release metadata without deploying"],
   ["self check", null, "env", "C", "read-only", "Check gccgw bootstrap, local binary, npm script, and PATH availability"],
   ["service status", null, "service", "C", "read-only", "Read local service, Nginx, and health status without changing runtime state"],
-  ["server start", null, "server", "B", "local-runtime", "Start local gateway server"],
   ["project verify", null, "project", "B", "verify", "Run repository verification"],
   ["env check", null, "env", "C", "read-only", "Check local environment shape"],
   ["ops network-status", null, "ops", "C", "read-only", "Print redacted local network status"]
@@ -1571,7 +1570,6 @@ const PROJECT_ARCHITECTURE_LAYERS = [
     modules: [
       "bin/gccgw.mjs",
       "scripts/*.mjs",
-      "server/routes/*.mjs",
       "admin/src/*"
     ],
     rule: "Adapters parse input, authenticate, gate, and call services; they must not own business state transitions."
@@ -1601,7 +1599,6 @@ const PROJECT_ARCHITECTURE_LAYERS = [
     layer: "output",
     purpose: "Return safe summaries, public site assets, subscription YAML, resource packages, and operator handoff material.",
     modules: [
-      "server/routes/subscription.mjs",
       "server/services/subscriptions/serializer.mjs",
       "server/services/platform/resource-package.mjs",
       "handoff/ (gitignored)"
@@ -1639,7 +1636,6 @@ const PROJECT_ARCHITECTURE_FLOWS = [
     name: "User portal access",
     path: [
       "portal entry / session",
-      "server/routes/user-portal.mjs",
       "platform user portal services",
       "subscription-control DB",
       "safe portal state"
@@ -1651,7 +1647,6 @@ const PROJECT_ARCHITECTURE_FLOWS = [
     name: "Public subscription rendering",
     path: [
       "subscription client",
-      "server/routes/subscription.mjs",
       "subscription-route-resolver + core",
       "node registry + serializer",
       "Clash/Mihomo YAML"
@@ -1916,7 +1911,6 @@ Usage:
   gccgw package apply <package-dir> --import-plan <reviewed-package-import-plan.json> --config-plan <reviewed-install-configure-plan.json> --execute-production-mutation --apply
   gccgw self check
   gccgw service status [--json]
-  gccgw server start
   gccgw project check
   gccgw project export --json
   gccgw project drift --input <project-export.json> --json
@@ -2033,7 +2027,7 @@ function requiresRiskAExecutionPrompt(command) {
 export function resolveCliCommand(argv = []) {
   const args = [...argv];
   if (args.length === 0) {
-    return { kind: "start-server" };
+    return { kind: "help" };
   }
   if (isHelpArg(args[0])) {
     return { kind: "help" };
@@ -2201,9 +2195,6 @@ export function resolveCliCommand(argv = []) {
       kind: "command-help",
       query: commandKey
     };
-  }
-  if (args[0] === "server" && (args[1] === undefined || args[1] === "start")) {
-    return { kind: "start-server" };
   }
   if (args[0] === "install" && args[1] === "configure") {
     if (!args.includes("--dry-run")) {
@@ -2464,7 +2455,6 @@ export async function runProxyGatewayCli(argv, {
   runInstallConfigure,
   runEdgeMaterialHandoffPreflight,
   readJsonFile,
-  startServer,
   confirmRiskAExecution,
   writeStdout = (text) => process.stdout.write(text),
   writeStderr = (text) => process.stderr.write(text)
@@ -2653,9 +2643,6 @@ export async function runProxyGatewayCli(argv, {
       const plan = buildReleasePlan({ format: command.format });
       writeStdout(command.format === "json" ? `${JSON.stringify(plan, null, 2)}\n` : `${JSON.stringify(plan, null, 2)}\n`);
       return 0;
-    }
-    if (command.kind === "start-server") {
-      return await startServer();
     }
     if (command.kind === "node-script") {
       const approval = requiresRiskAExecutionPrompt(command);

@@ -5,7 +5,10 @@
 > Node 服务，**冻结新增功能**，勿在此施工新功能；其中 15 个文件仍被
 > 生产 Worker / 计量 Agent 引用，归档前必须先处理，清单见
 > [`docs/PROTECTED_LEGACY_DEPENDENCIES.md`](../docs/PROTECTED_LEGACY_DEPENDENCIES.md)。
-> 移动/删除不在当前批次，等观测与恢复证明后一次一个目录、独立 PR。
+> 第 6 批（2026-12-31）已删旧入口：`routes/`、`middleware/`（保留
+> `admin-public-login.mjs`，`state.mjs` 仍引用）、`app/index/start.mjs` 与
+> 根 `index.mjs`；旧 Node 服务不再可启动（Yi 确认不回滚）。`state.mjs`
+> 暂留：CLI `platform issue-subscription` 与计量采集脚本仍引用，待后续批次。
 
 This file is a responsibility and navigation entry point. It does not establish
 global, release, deployment, runtime, or production authority.
@@ -24,10 +27,9 @@ the runtime composition used by the application process.
 
 ## Entry Points
 
-- [index.mjs](index.mjs) loads the environment and starts the process.
-- [start.mjs](start.mjs) contains the shared startup lifecycle.
-- [app.mjs](app.mjs) composes the Express application and routes.
-- [state.mjs](state.mjs) composes the current runtime dependencies.
+- [state.mjs](state.mjs) composes the current runtime dependencies
+  (retained for CLI/operator scripts; the HTTP entry points were removed
+  in cleanup batch 6).
 - [routes](routes) and [services](services) contain HTTP adapters and domain or
   integration services; [tests](tests) contains the Node test suite.
 

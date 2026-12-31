@@ -68,7 +68,6 @@ test("gccgw CLI help exposes normalized command groups", () => {
   assert.match(help, /gccgw self check/);
   assert.match(help, /gccgw install plan/);
   assert.match(help, /gccgw platform issue-subscription/);
-  assert.match(help, /gccgw server start/);
   assert.doesNotMatch(help, /proxy-gateway/);
 });
 
@@ -2534,20 +2533,16 @@ test("gccgw env check, install checks, service status, self check, and ops netwo
   ]);
 });
 
-test("gccgw CLI preserves no-arg server start compatibility", async () => {
-  const calls = [];
+test("gccgw CLI shows help with no args (old server entry retired)", async () => {
+  let stdout = "";
   const exitCode = await runProxyGatewayCli([], {
     runNodeScript: async () => {
-      throw new Error("script runner must not execute for server start");
+      throw new Error("script runner must not execute for help");
     },
-    startServer: async () => {
-      calls.push("start");
-      return 0;
-    },
-    writeStdout: () => {},
+    writeStdout: (text) => { stdout += text; },
     writeStderr: () => {}
   });
 
   assert.equal(exitCode, 0);
-  assert.deepEqual(calls, ["start"]);
+  assert.match(stdout, /gccgw/);
 });
