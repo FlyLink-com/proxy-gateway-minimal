@@ -118,7 +118,7 @@ const ROUTES = [
   [/^\/api\/write\/v1\/me\/checkout\/quote$/, "money", []], // api/write/v1/me/checkout/quote.mjs
   [/^\/api\/write\/v1\/me\/checkout\/refund$/, "money", []], // api/write/v1/me/checkout/refund.mjs
   [/^\/api\/write\/v1\/me\/giftcard\/gift\-email$/, "money", []], // api/write/v1/me/giftcard/gift-email.mjs
-  [/^\/api\/write\/v1\/me\/giftcard\/my\-gifts\/index$/, "money", []], // api/write/v1/me/giftcard/my-gifts/index.mjs
+  [/^\/api\/write\/v1\/me\/giftcard\/my\-gifts$/, "money", []], // api/write/v1/me/giftcard/my-gifts/index.mjs (index file serves the directory path, not /index)
   [/^\/api\/write\/v1\/me\/giftcard\/purchase$/, "money", []], // api/write/v1/me/giftcard/purchase.mjs
   [/^\/api\/write\/v1\/me\/giftcard\/redeem$/, "money", []], // api/write/v1/me/giftcard/redeem.mjs
   [/^\/api\/write\/v1\/me\/notifications\/read\-all$/, "money", []], // api/write/v1/me/notifications/read-all.mjs

@@ -116,6 +116,9 @@ test("unknown paths 404 without reaching a handler", async () => {
     "/api/read/v1/nope", "/api/write/v1/admin/platform/user-monitor/accounts",
     "/api/write/v1/admin/platform/user-monitor/accounts/batch-delete",
     "/api/me/unknown", "/api/subx", "/other", "/",
+    // index.mjs files serve their directory path; the literal
+    // /index suffix had no function file and stays 404.
+    "/api/write/v1/me/giftcard/my-gifts/index",
   ]) {
     seen.length = 0;
     const res = await dispatch(req(path));
@@ -377,7 +380,7 @@ const LEGACY_ROUTES = [
   ["/api/write/v1/me/giftcard/gift-email", "money", "agent-control"],
   ["/api/write/v1/me/giftcard/purchase", "money", "agent-control"],
   ["/api/write/v1/me/giftcard/redeem", "money", "agent-control"],
-  ["/api/write/v1/me/giftcard/my-gifts/index", "money", "agent-control"],
+  ["/api/write/v1/me/giftcard/my-gifts", "money", "agent-control"], // index.mjs served the directory path
   ["/api/write/v1/me/giftcard/my-gifts/sample1/reissue", "money", "agent-control"],
   ["/api/write/v1/me/notifications/read-all", "money", "agent-control"],
   ["/api/write/v1/me/notifications/sample1/read", "money", "agent-control"],
