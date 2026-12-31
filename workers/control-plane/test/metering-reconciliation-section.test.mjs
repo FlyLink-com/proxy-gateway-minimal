@@ -112,6 +112,15 @@ test("health ride-along: days, ratio, verdicts, gap counts", async (t) => {
   await gap("g2", "channel-vultr-jp-01-tuic", "2026-12-29T10:00:00.000Z");
   await gap("g3", "channel-other-hy2", "2026-12-29T10:00:00.000Z");
   await gap("g4", "channel-vultr-jp-01-hy2", "2026-12-30T02:00:00.000Z");
+  // New-credential initialization on Beijing 2026-12-29 is a
+  // trace row, not a gap: the count stays 2.
+  await db.prepare(
+    `INSERT INTO platform_metering_gap_events
+       (id, source_ref, channel_ref, event_kind, gap_ended_at,
+        created_at)
+     VALUES ('g5', 'test', 'channel-vultr-jp-01-hy2',
+             'cursor_initialized', '2026-12-29T11:00:00.000Z',
+             '2026-12-29T11:00:00.000Z')`).run();
 
   for (const who of ["ops", "node"]) {
     const res = await healthGet(db, who);

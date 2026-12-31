@@ -13,11 +13,11 @@
 //     failures >= 3, samples >= 3, failure rate >= 50%. One channel
 //     = P1, both channels merge into one P0. Recovery: >= 2
 //     entry_ready successes since firing, or 15 min with no new
-//     failure. There is no probe/inspection marker on orders yet
-//     (probe marking is phase 2 in the alarm report), so inspection
-//     orders count like real ones -- they are the probe; the
-//     pure-probe downgrade from the payment report cannot be
-//     distinguished until the marker exists.
+//     failure. Backend probe attempts (2026-12-31,
+//     payment-probe.mjs) never write orders, so this caliber is
+//     real orders only; probe health alerts separately as
+//     payment_probe. Legacy browser-inspection orders already in
+//     the table still count like real ones until they age out.
 //   * node_degraded delivery: skeleton flips write the outbox row;
 //     this module connects it to Telegram (sole owned node = P0,
 //     otherwise P1), re-notifies, and sends the recovery notice
@@ -49,8 +49,10 @@ import {
 import { errorShapeOf } from "./structured-log.mjs";
 import { log } from "./structured-log.mjs";
 import {
-  certificateExpiryRows, certificateHealth, certificateVerdict,
-  subscriptionLightState, subscriptionRenderHeartbeatAt,
+  certificateCoverage, certificateExpiryRows, certificateHealth,
+  certificateVerdict, expectedCertificateDomains,
+  subscriptionHeartbeatEvidence, subscriptionLightState,
+  subscriptionRenderWindow,
 } from "./ops-health-signals.mjs";
 
 export const PAYMENT_CHANNELS = Object.freeze(["wechat_pay", "alipay"]);
@@ -179,14 +181,30 @@ export async function evaluatePaymentGatewayAlerts({
 
   const desired = [];
   const silentResolveKeys = new Set();
-  // Ack inheritance across merge/split: an acked single absorbed
-  // into the dual P0 (or acked dual splitting to a single) keeps
-  // the human confirmation -- no fresh notification storm.
+  // Ack inheritance carries what the confirmation covered
+  // (severity + channels): an acked dual P0 splitting to a
+  // single keeps the confirmation, but an acked single P1
+  // expanding to the dual P0 is an escalation -- reconcile
+  // re-notifies it once instead of inheriting silently.
   const ackInheritFrom = (...keys) => {
     for (const key of keys) {
       const row = openByKey.get(key);
       if (row?.state === "acked" && row.acked_by) {
-        return { ackedBy: row.acked_by, ackedAt: row.acked_at };
+        let payload = {};
+        try { payload = JSON.parse(row.payload_json ?? "{}"); } catch { /* legacy */ }
+        return {
+          ackedBy: row.acked_by,
+          ackedAt: row.acked_at,
+          coveredSeverity: payload.ack?.severity ?? row.severity,
+          coveredChannels: Array.isArray(payload.ack?.channels)
+            ? payload.ack.channels
+            : Array.isArray(payload.channels) ? payload.channels
+              : key === "payment_gateway:both" ? [...PAYMENT_CHANNELS]
+                : [key.replace("payment_gateway:", "")],
+          history: Array.isArray(payload.ackHistory)
+            ? payload.ackHistory : [],
+          inheritedFrom: key,
+        };
       }
     }
     return null;
@@ -322,15 +340,18 @@ export async function syncNodeDegradedAlerts({
   return { open: open.length, notified, severity };
 }
 
-// Certificate expiry (0046): one alert per domain, desired
-// while inside 14 days; severity escalates P2 -> P1 at 3 days /
-// expired on the same alert_key, so threshold crossings never
+// Certificate expiry (0046) + collection coverage (0050, A
+// batch): one expiry alert per domain, desired while inside 14
+// days; severity escalates P2 -> P1 at 3 days / expired on the
+// same alert_key, so threshold crossings never
 // resolve-and-refire as a fake recovery. Renewal (probe writes
 // a later not_after) drops it from desired and the engine sends
 // the recovery notice. No table / no rows: skipped with the
 // phase-1 reason, and -- critically -- no reconcile call, so a
 // missing source can never resolve a firing certificate alert
-// on an empty guess.
+// on an empty guess. Both kinds are in silent observe mode by
+// default (OPS_ALERT_OBSERVE_KINDS) until the >= 7-day
+// observation period is reviewed and switched off.
 export async function evaluateCertificateExpiryAlerts({
   db, env = {}, now = new Date(), fetchFn,
 }) {
@@ -358,11 +379,38 @@ export async function evaluateCertificateExpiryAlerts({
       },
     });
   }
+  // Collection health is a separate desired alert: once any
+  // probe data exists, missing expected domains, stale checks
+  // (>13h, i.e. two missed 6h cycles + grace) or >= 3
+  // consecutive probe failures mean coverage is incomplete.
+  // It resolves only on fresh complete coverage -- deleting
+  // rows or the probe going silent keeps it firing (rows empty
+  // returns skipped above and never reconciles), so recovery
+  // cannot be fabricated by data disappearing.
+  const coverage = certificateCoverage(rows, {
+    now: at, expectedDomains: expectedCertificateDomains(env),
+  });
+  if (!coverage.complete || coverage.failing.length > 0) {
+    desired.push({
+      alertKey: "certificate_collection:coverage",
+      kind: "certificate_collection",
+      subjectRef: "certificate_collection",
+      severity: "P2",
+      payload: {
+        missing: coverage.missing,
+        stale: coverage.stale,
+        failing: coverage.failing,
+        expected: coverage.expected,
+        staleThresholdHours: coverage.staleThresholdHours,
+      },
+    });
+  }
   const result = await reconcileOpsAlerts({
-    db, env, desired, ownedKinds: ["certificate_expiry"],
+    db, env, desired,
+    ownedKinds: ["certificate_expiry", "certificate_collection"],
     now: at, fetchFn,
   });
-  return { ...result, domains: rows.length };
+  return { ...result, domains: rows.length, coverage };
 }
 
 // P2 daily digest (Beijing day, from 09:00, once per day).
@@ -386,16 +434,18 @@ export async function sendP2DigestIfDue({
         < 60 * 60_000) {
     return { sent: false, reason: "digest_backoff" };
   }
-  const firing = (await db.prepare(
+  const firing = ((await db.prepare(
     `SELECT * FROM platform_ops_alerts
       WHERE severity = 'P2' AND state IN ('firing', 'acked')
-      ORDER BY first_fired_at`).all().then((r) => r.results)) ?? [];
-  const resolved = (await db.prepare(
+      ORDER BY first_fired_at`).all().then((r) => r.results)) ?? [])
+    .filter((row) => !parseAlertPayload(row.payload_json).observe);
+  const resolved = ((await db.prepare(
     `SELECT * FROM platform_ops_alerts
       WHERE severity = 'P2' AND state = 'resolved' AND resolved_at > ?
       ORDER BY resolved_at`,
   ).bind(new Date(at.getTime() - 24 * 3600_000).toISOString()).all()
-    .then((r) => r.results)) ?? [];
+    .then((r) => r.results)) ?? [])
+    .filter((row) => !parseAlertPayload(row.payload_json).observe);
   if (firing.length === 0 && resolved.length === 0) {
     return { sent: false, reason: "nothing_to_report" };
   }
@@ -669,7 +719,12 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
   const light = (state, detail) => ({ state, ...detail });
 
   const payment = await paymentChannelHealth(db, at);
-  const paymentState = byKind("payment_gateway").length > 0 ? "red"
+  // Real-order failures (payment_gateway) and backend probe
+  // failures (payment_probe) both redden the light, but stay
+  // separate calibers in the payload/alerts -- probe attempts
+  // never enter the real-order statistics above.
+  const paymentState = byKind("payment_gateway").length > 0
+      || byKind("payment_probe").length > 0 ? "red"
     : Object.values(payment).some((c) => c.state === "degraded") ? "yellow"
       : Object.values(payment).every((c) => c.state === "unknown")
         ? "unknown" : "green";
@@ -733,7 +788,11 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
   // annotation only -- it used to green this light for 24h after
   // one link activation even if rendering was broken for
   // everyone else.
-  const lastRenderAt = await subscriptionRenderHeartbeatAt(db);
+  const heartbeatEvidence = await subscriptionHeartbeatEvidence(db);
+  const lastRenderAt = heartbeatEvidence?.lastSuccessAt ?? null;
+  const renderWindow15m = await subscriptionRenderWindow(db, {
+    now: at, windowMs: 15 * 60_000,
+  });
   const lastFirstPullActivationAt = await maxIso(db,
     `SELECT MAX(activated_at) AS v FROM platform_subscription_activations
       WHERE state = 'activated'`);
@@ -743,6 +802,21 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
       lastSuccessAt: lastRenderAt,
       signal: "subscription_render_heartbeat",
       lastFirstPullActivationAt,
+      // A-batch evidence: freshness + why the heartbeat is or
+      // is not landing. window15m.successRate is the reserved
+      // 15-minute rate input; the light is still freshness-based
+      // until that batch wires the rate into verdicts/alerts.
+      heartbeat: {
+        lastAttemptAt: heartbeatEvidence?.lastAttemptAt ?? null,
+        lastFailureAt: heartbeatEvidence?.lastFailureAt ?? null,
+        lastFailureClass:
+          heartbeatEvidence?.lastFailureClass ?? null,
+        ageMinutes: lastRenderAt
+          ? Math.max(0, Math.round(
+            (at.getTime() - Date.parse(lastRenderAt)) / 60_000))
+          : null,
+      },
+      window15m: renderWindow15m,
     });
 
   let lastLogin = null;
@@ -796,6 +870,7 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
       staleThresholdMinutes: EVALUATOR_STALE_MS / 60_000,
     },
     certificate: certificateHealth(
-      await certificateExpiryRows(db), at),
+      await certificateExpiryRows(db), at,
+      { expectedDomains: expectedCertificateDomains(env) }),
   };
 }

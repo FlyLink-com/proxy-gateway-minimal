@@ -109,6 +109,22 @@ test("reconciliation persists multiplier and re-tick is idempotent", async (t) =
         rx_delta_bytes, tx_delta_bytes, source_ref, created_at)
      VALUES ('n1','nd1','node-vultr-jp-01','nic','eth0',?,?,?,?,?, 'test',?)`,
   ).bind(at, at, at, 78 * GB, 71.89 * GB, at).run();
+  // Full-day NIC coverage (400 zero-byte samples spanning the
+  // Beijing day): a lone noon sample is a half-covered day and
+  // freezes multiplier judgement as insufficient_sample.
+  const covAt = "strftime('%Y-%m-%dT%H:%M:%S.000Z',"
+    + " '2026-12-29T16:00:00.000Z', printf('+%d seconds', n * 216))";
+  await db.prepare(
+    `WITH RECURSIVE seq(n) AS (
+       SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 399)
+     INSERT INTO platform_node_traffic_samples
+       (id, sample_digest, node_ref, counter_kind, counter_key,
+        interval_started_at, interval_ended_at, observed_at,
+        rx_delta_bytes, tx_delta_bytes, source_ref, created_at)
+     SELECT 'cov' || n, 'covd' || n, 'node-vultr-jp-01', 'nic',
+       'eth0', ${covAt}, ${covAt}, ${covAt}, 0, 0, 'coverage', ${covAt}
+     FROM seq`,
+  ).run();
   const now = new Date("2026-12-31T07:00:00.000Z");
   await evaluateMeteringHealth({ db, now });
   const row1 = await db.prepare(
@@ -500,3 +516,20 @@ test("projection days: latest 14 multiplier days, oldest first",
     assert.equal(other.multiplier_status, "not_collected");
     assert.deepEqual(other.days, []);
   });
+
+test("insufficient sample day never judges red", () => {
+  // Japan first-day shape: observed 1.329 on a half day would
+  // be red on a full day; with insufficient coverage judgement
+  // freezes neutral and control/gap/suggestion do not move.
+  const r = costMultiplierStep({
+    userBytes: 10 * GB, exitBytes: 13.29 * GB,
+    windowUserBytes: 0, windowExitBytes: 0,
+    previousControl: 1.2, previousGapBytes: 123,
+    insufficientSample: true,
+  });
+  assert.equal(r.multiplierStatus, "insufficient_sample");
+  assert.equal(r.costMultiplierControl, 1.2);
+  assert.equal(r.cumulativeGapBytes, 123);
+  assert.equal(r.costMultiplierSuggested, null);
+  assert.ok(Math.abs(r.costMultiplierObserved - 1.329) < 0.001);
+});

@@ -36,6 +36,11 @@ globalThis.crypto ??= webcrypto;
 
 const T0 = Date.parse("2026-12-29T01:00:00.000Z"); // 09:00 Beijing
 const iso = (ms) => new Date(ms).toISOString();
+// A batch: certificate coverage is judged against the
+// expected-domain list; this suite probes one domain.
+const CERT_TEST_ENV = {
+  OPS_CERT_EXPECTED_DOMAINS: "portal.example.test",
+};
 const TG_ENV = {
   OPS_ALERT_CHANNEL: "telegram",
   OPS_ALERT_TELEGRAM_BOT_TOKEN: "test-bot-token",
@@ -922,7 +927,7 @@ test("P1-3 pre-0040 degrade: skeleton flip + admin projection survive", async (t
   assert.ok(projection.nodes.length > 0); // Admin node page data ok
 });
 
-test("ack inheritance across payment merge and split", async (t) => {
+test("ack escalation across payment merge (split keeps ack)", async (t) => {
   const { db } = await setup(t);
   const tg = telegramCapture();
   for (let i = 0; i < 3; i += 1) await failOrder(db, "wechat_pay", T0 + i * 60_000);
@@ -934,7 +939,9 @@ test("ack inheritance across payment merge and split", async (t) => {
     db, alertId: single.id, ackedBy: "cognito-admin:yi",
     now: new Date(T0 + 5 * 60_000),
   });
-  // Alipay starts failing too -> dual P0 inherits the ack, silent.
+  // Alipay starts failing too -> scope expands beyond the acked
+  // single P1: dual P0 is an escalation, re-notifies once and
+  // does not inherit the confirmation as acked.
   for (let i = 0; i < 3; i += 1) {
     await failOrder(db, "alipay", T0 + (6 + i) * 60_000);
   }
@@ -944,9 +951,12 @@ test("ack inheritance across payment merge and split", async (t) => {
   });
   const dual = (await alerts(db, "payment_gateway"))
     .find((row) => row.alert_key === "payment_gateway:both");
-  assert.equal(dual.state, "acked");
-  assert.equal(dual.acked_by, "cognito-admin:yi");
-  assert.equal(tg.sent.length, sentBefore);
+  assert.equal(dual.state, "firing");
+  assert.equal(dual.severity, "P0");
+  assert.equal(tg.sent.length, sentBefore + 1);
+  const dualPayload = JSON.parse(dual.payload_json);
+  assert.equal(dualPayload.ackHistory.length, 1);
+  assert.equal(dualPayload.escalatedFromAck.severity, "P1");
 });
 
 test("P2 digest failure backoff: hourly, not every tick", async (t) => {
@@ -1272,25 +1282,27 @@ test("certificate evaluator: fire, escalate, renew, health",
       `SELECT * FROM platform_certificate_expiry`).first();
     assert.equal(stored.not_after, iso(T0 + 10 * 86_400_000));
     await evaluateCertificateExpiryAlerts(
-      { db, env: {}, now: new Date(T0) });
+      { db, env: CERT_TEST_ENV, now: new Date(T0) });
     let open = (await alerts(db, "certificate_expiry"))
       .filter((row) => row.state !== "resolved");
     assert.equal(open.length, 1);
     assert.equal(open[0].severity, "P2");
     assert.equal(open[0].subject_ref, "portal.example.test");
     assert.equal(JSON.parse(open[0].payload_json).daysLeft, 10);
-    health = await opsHealthProjection(db, { now: new Date(T0) });
+    health = await opsHealthProjection(db,
+      { now: new Date(T0), env: CERT_TEST_ENV });
     assert.equal(health.certificate.state, "yellow");
     assert.equal(health.certificate.nearestDaysLeft, 10);
     // Eight days pass: same alert escalates to P1, no duplicate.
     const later = new Date(T0 + 8 * 86_400_000);
     await evaluateCertificateExpiryAlerts(
-      { db, env: {}, now: later });
+      { db, env: CERT_TEST_ENV, now: later });
     open = (await alerts(db, "certificate_expiry"))
       .filter((row) => row.state !== "resolved");
     assert.equal(open.length, 1);
     assert.equal(open[0].severity, "P1");
-    health = await opsHealthProjection(db, { now: later });
+    health = await opsHealthProjection(db,
+      { now: later, env: CERT_TEST_ENV });
     assert.equal(health.certificate.state, "red");
     // Renewal: probe writes a later expiry, alert resolves.
     await recordCertificateExpiry(db, {
@@ -1299,11 +1311,12 @@ test("certificate evaluator: fire, escalate, renew, health",
       checkedAt: later,
     });
     await evaluateCertificateExpiryAlerts(
-      { db, env: {}, now: later });
+      { db, env: CERT_TEST_ENV, now: later });
     open = (await alerts(db, "certificate_expiry"))
       .filter((row) => row.state !== "resolved");
     assert.equal(open.length, 0);
-    health = await opsHealthProjection(db, { now: later });
+    health = await opsHealthProjection(db,
+      { now: later, env: CERT_TEST_ENV });
     assert.equal(health.certificate.state, "green");
     await assert.rejects(recordCertificateExpiry(db, {
       domain: "not a domain", notAfter: iso(T0),
