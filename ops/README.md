@@ -87,7 +87,6 @@ Node dependencies:
 ```bash
 cd /opt/proxy-gateway-minimal
 npm ci
-npm run admin:build
 ```
 
 Create `.env` from `.env.example` and replace placeholder values.

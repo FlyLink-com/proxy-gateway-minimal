@@ -64,7 +64,6 @@ jobs:
         run: |
           npm test
           npm run admin:test
-          npm run admin:build
           npm run cloudflare:site:build
           npm run cloudflare:site:verify
           npm run project-state:check

@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createElement } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { App } from "../App";
+import { CompanySitePage } from "../features/company-site/company-site-page";
 import {
   captureCompanySiteAdsClickFromLocation,
   clearAdsClickData,
@@ -78,7 +78,7 @@ describe("company site route", () => {
   test("frames the desktop hero as a centered brand environment instead of a content card", () => {
     window.location.hash = "#/site";
 
-    const { container } = render(createElement(App));
+    const { container } = render(createElement(CompanySitePage));
     const hero = container.querySelector(".company-site-hero");
     const environment = hero?.querySelector("[data-brand-environment]");
     const states = Array.from(environment?.querySelectorAll("[data-brand-state]") ?? [])
@@ -115,7 +115,7 @@ describe("company site route", () => {
   test("leads with promotional GCC WebOS value without exposing private surfaces or invented claims", () => {
     window.location.hash = "#/site";
 
-    const { container } = render(createElement(App));
+    const { container } = render(createElement(CompanySitePage));
 
     expect(document.documentElement.lang).toBe("en");
     expect(document.title).toBe("GCC WebOS - Connect to the world. Start simply.");
@@ -177,7 +177,7 @@ describe("company site route", () => {
       value: "company_site_click_123"
     });
 
-    render(createElement(App));
+    render(createElement(CompanySitePage));
     const link = screen.getAllByRole("link", { name: "Get Started" })[0] as HTMLAnchorElement;
     expect(link.href).toBe(portalRegisterUrl);
 
@@ -194,7 +194,7 @@ describe("company site route", () => {
   test("separates the mobile concept stage from the vertically scrolling product story", () => {
     window.location.hash = "#/site";
 
-    const { container } = render(createElement(App));
+    const { container } = render(createElement(CompanySitePage));
     const viewport = container.querySelector("[data-mobile-viewport]");
     const conceptStage = container.querySelector("[data-mobile-concept-stage]");
     const detailScroller = container.querySelector("[data-mobile-detail-scroller]");
@@ -229,7 +229,7 @@ describe("company site route", () => {
   test("keeps mobile account destinations direct without a start chooser", () => {
     window.location.hash = "#/site";
 
-    const { container } = render(createElement(App));
+    const { container } = render(createElement(CompanySitePage));
     const accountLinks = container.querySelector(".company-site-mobile-account-links");
 
     expect(accountLinks).not.toBeNull();
@@ -243,7 +243,7 @@ describe("company site route", () => {
   test("keeps the mobile contact form compact until a visitor asks to start a conversation", () => {
     window.location.hash = "#/site";
 
-    render(createElement(App));
+    render(createElement(CompanySitePage));
 
     const opener = screen.getByRole("button", { name: "Start a conversation" });
     expect(opener.getAttribute("aria-expanded")).toBe("false");
@@ -268,7 +268,7 @@ describe("company site route", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const { container } = render(createElement(App));
+    const { container } = render(createElement(CompanySitePage));
 
     expect(screen.getByLabelText("Name or team")).not.toBeNull();
     expect(screen.getByLabelText("Email address")).not.toBeNull();
@@ -313,7 +313,7 @@ describe("company site route", () => {
     window.location.hash = "#/site";
     vi.stubGlobal("fetch", vi.fn(async () => new Response("unavailable", { status: 503 })));
 
-    render(createElement(App));
+    render(createElement(CompanySitePage));
 
     fireEvent.change(screen.getByLabelText("Name or team"), { target: { value: "GCC Pilot Team" } });
     fireEvent.change(screen.getByLabelText("Email address"), { target: { value: "ops@example.com" } });
@@ -327,7 +327,7 @@ describe("company site route", () => {
   test("presents product guidance, start steps, support links, and FAQ copy without a fake checkout", () => {
     window.location.hash = "#/site";
 
-    const { container } = render(createElement(App));
+    const { container } = render(createElement(CompanySitePage));
 
     ["Explore more perspectives", "Keep work moving"].forEach((product) => {
       expect(screen.getAllByText(product).length).toBeGreaterThan(0);
@@ -369,7 +369,7 @@ describe("company site route", () => {
   test("keeps product detail chapters in one compact vertical reading flow", () => {
     window.location.hash = "#/site";
 
-    const { container } = render(createElement(App));
+    const { container } = render(createElement(CompanySitePage));
     const detailScroller = container.querySelector("[data-mobile-detail-scroller]");
     const layouts = Array.from(detailScroller?.querySelectorAll("[data-mobile-layout]") ?? []);
 
@@ -386,7 +386,7 @@ describe("company site route", () => {
     setBrowserLanguage("zh-CN");
     window.location.hash = "#/site";
 
-    render(createElement(App));
+    render(createElement(CompanySitePage));
 
     expect(document.documentElement.lang).toBe("zh-CN");
     expect(document.title).toBe("GCC WebOS - 连接世界，从简单开始");
@@ -421,7 +421,7 @@ describe("company site route", () => {
     setBrowserLanguage("en-US");
     window.location.hash = "#/site";
 
-    render(createElement(App));
+    render(createElement(CompanySitePage));
 
     expect(screen.getByRole("heading", { name: "Connect to the world. Start simply." })).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "中" }));
@@ -432,7 +432,7 @@ describe("company site route", () => {
 
     cleanup();
     window.location.hash = "#/site";
-    render(createElement(App));
+    render(createElement(CompanySitePage));
 
     expect(document.documentElement.lang).toBe("zh-CN");
     expect(screen.getByRole("heading", { name: "连接世界，从简单开始" })).not.toBeNull();
@@ -446,7 +446,7 @@ describe("company site route", () => {
   test("keeps the site hash route when scrolling through public site navigation", () => {
     window.location.hash = "#/site";
 
-    const { container } = render(createElement(App));
+    const { container } = render(createElement(CompanySitePage));
     const siteShell = container.querySelector(".company-site-shell");
     const siteNav = screen.getByRole("navigation", { name: "GCC WebOS website navigation" });
     expect(siteShell?.getAttribute("data-active-section")).toBe("top");
@@ -484,7 +484,7 @@ describe("company site route", () => {
     setBrowserLanguage("zh-CN");
     window.location.hash = "#/site";
 
-    const { container } = render(createElement(App));
+    const { container } = render(createElement(CompanySitePage));
     const header = container.querySelector(".company-site-header");
     const siteNav = screen.getByRole("navigation", { name: "GCC WebOS 官网导航" });
     const menuButton = screen.getByRole("button", { name: "打开导航" });
@@ -518,7 +518,7 @@ describe("company site route", () => {
     setBrowserLanguage("zh-CN");
     window.location.hash = "#/site";
 
-    const { container } = render(createElement(App));
+    const { container } = render(createElement(CompanySitePage));
     const footer = container.querySelector(".company-site-footer");
     if (!footer) {
       throw new Error("company site footer was not rendered");
@@ -565,7 +565,7 @@ describe("company site route", () => {
   test("does not embed Telegram signup, raw subscription, or bypass-positioning content", () => {
     window.location.hash = "#/site";
 
-    const { container } = render(createElement(App));
+    const { container } = render(createElement(CompanySitePage));
 
     expect(screen.queryByRole("link", { name: /Telegram/i })).toBeNull();
     expect(screen.queryByRole("heading", { name: /Telegram/i })).toBeNull();

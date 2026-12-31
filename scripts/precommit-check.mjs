@@ -67,7 +67,7 @@ export function buildPrecommitCheckPlan({ changedFiles = [] } = {}) {
 
   if (hasAdmin) {
     commands.push(command("npm run admin:test", "run Admin UI tests for UI changes"));
-    commands.push(command("npm run admin:build", "build Admin UI for UI changes"));
+    commands.push(command("npm run admin:portal:build", "build Portal UI for UI changes"));
     commands.push(command("npm test", "run shared server regression tests"));
   } else if (hasServerOrSharedCode) {
     commands.push(command("npm test", "run server/shared regression tests"));

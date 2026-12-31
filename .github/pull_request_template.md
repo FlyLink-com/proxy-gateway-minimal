@@ -68,7 +68,7 @@ parsers, guards or controllers. Use this section, not a second status report. --
 - [ ] Targeted tests:
 - [ ] `npm test` (server/shared code or B-tier repo tooling)
 - [ ] `npm run admin:test` (Admin UI changes)
-- [ ] `npm run admin:build` (Admin UI changes)
+- [ ] `npm run admin:portal:build` (Portal UI changes)
 - [ ] Manual CI lane:
 - [ ] Risk A runbook-specific validation:
 - [ ] Identity Gate declaration/evidence reviewed (`identity_impact: true` only)
