@@ -68,7 +68,6 @@ test("gccgw CLI help exposes normalized command groups", () => {
   assert.match(help, /gccgw self check/);
   assert.match(help, /gccgw install plan/);
   assert.match(help, /gccgw platform issue-subscription/);
-  assert.match(help, /gccgw channel validate/);
   assert.match(help, /gccgw server start/);
   assert.doesNotMatch(help, /proxy-gateway/);
 });
@@ -1815,10 +1814,6 @@ test("gccgw CLI resolves docs navigation commands as read-only project commands"
 });
 
 test("gccgw CLI resolves command-scoped help before dispatching scripts", async () => {
-  assert.deepEqual(resolveCliCommand(["channel", "validate", "--help"]), {
-    kind: "command-help",
-    query: "channel validate"
-  });
   assert.deepEqual(resolveCliCommand(["platform", "issue-subscription", "--help"]), {
     kind: "command-help",
     query: "platform issue-subscription"
@@ -1829,7 +1824,7 @@ test("gccgw CLI resolves command-scoped help before dispatching scripts", async 
   });
 
   let stdout = "";
-  const exitCode = await runProxyGatewayCli(["channel", "validate", "--help"], {
+  const exitCode = await runProxyGatewayCli(["platform", "issue-subscription", "--help"], {
     runNodeScript: async () => {
       throw new Error("node script must not run for command-scoped help");
     },
@@ -1846,38 +1841,9 @@ test("gccgw CLI resolves command-scoped help before dispatching scripts", async 
   });
 
   assert.equal(exitCode, 0);
-  assert.match(stdout, /gccgw channel validate/);
-  assert.match(stdout, /Risk: B/);
-  assert.match(stdout, /Alias of: gccgw channel dry-run/);
+  assert.match(stdout, /Risk: A/);
+  assert.match(stdout, /gccgw platform issue-subscription/);
   assert.match(stdout, /Docs:/);
-});
-
-test("gccgw CLI resolves stable channel facade commands to existing pipeline scripts", () => {
-  assert.deepEqual(resolveCliCommand(["channel", "validate", "config.json"]), {
-    kind: "node-script",
-    script: "scripts/channel-config-dry-run.mjs",
-    args: ["config.json"]
-  });
-  assert.deepEqual(resolveCliCommand(["channel", "measure", "manifest.json"]), {
-    kind: "node-script",
-    script: "scripts/channel-measurement-bundle.mjs",
-    args: ["manifest.json"]
-  });
-  assert.deepEqual(resolveCliCommand(["channel", "decide", "packet.json"]), {
-    kind: "node-script",
-    script: "scripts/channel-system-decision-flow.mjs",
-    args: ["packet.json"]
-  });
-  assert.deepEqual(resolveCliCommand(["channel", "package", "fixture.json", "config.json"]), {
-    kind: "node-script",
-    script: "scripts/channel-subscription-activation-package.mjs",
-    args: ["fixture.json", "config.json"]
-  });
-  assert.deepEqual(resolveCliCommand(["channel", "record", "fixture.json"]), {
-    kind: "node-script",
-    script: "scripts/channel-subscription-activation-record-template.mjs",
-    args: ["fixture.json"]
-  });
 });
 
 test("gccgw CLI resolves local project, admin, site, and package scripts", () => {
@@ -1926,8 +1892,6 @@ test("gccgw CLI exposes a structured command map for editor surfaces", async () 
   assert.ok(names.includes("gccgw project drift"));
   assert.ok(names.includes("gccgw platform issue-subscription"));
   assert.ok(names.includes("gccgw platform issue-portal-initial-account"));
-  assert.ok(names.includes("gccgw channel validate"));
-  assert.ok(names.includes("gccgw channel subscription-render-proof"));
 
   const projectExport = commands.find((command) => command.command === "gccgw project export");
   assert.equal(projectExport.domain, "project");
@@ -1962,14 +1926,7 @@ test("gccgw CLI exposes a structured command map for editor surfaces", async () 
   assert.equal(revokeAccess.mode, "dry-run-only");
   assert.equal(revokeAccess.approvalPrompt, undefined);
 
-  const renderProof = commands.find((command) => command.command === "gccgw channel subscription-render-proof");
-  assert.equal(renderProof.surface, "advanced");
-  assert.ok(renderProof.sourceDocs.includes("docs/CHANNEL_RUNTIME_CANARY_RUNBOOK.md"));
 
-  const channelValidate = commands.find((command) => command.command === "gccgw channel validate");
-  assert.equal(channelValidate.surface, "operator");
-  assert.equal(channelValidate.mode, "dry-run");
-  assert.equal(channelValidate.aliasOf, "gccgw channel dry-run");
 
   const selfCheck = commands.find((command) => command.command === "gccgw self check");
   assert.equal(selfCheck.domain, "env");
