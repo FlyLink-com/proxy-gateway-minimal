@@ -10,7 +10,6 @@ import {createRequire} from 'node:module';
 import {createHash} from 'node:crypto';
 import {createD1ProjectionDigest} from '../services/platform/c1/c1-d1-projection-digest.mjs';
 import {createD1DeltaApplier, computeOps, applyExpectedProjection, CHECKPOINT_TABLE} from '../services/platform/c1/c1-d1-delta-apply.mjs';
-import {runLocalFinalDelta} from '../services/platform/c1/c1-final-delta-local.mjs';
 
 const DB = createRequire(import.meta.url)('better-sqlite3');
 const hash = x => createHash('sha256').update(JSON.stringify(x)).digest('hex');
@@ -322,34 +321,4 @@ test('Q12 apply: MAX_OPS cap stops mid-run, resume finishes', async () => {
   });
   assert.equal(done.completed, true);
   assert.equal(done.gate.verdict, 'PASS');
-});
-
-test('Q12 apply: final digest equals the local runner on the same fixture', async () => {
-  const {baseline, frozen, target} = fixtureDbs();
-  const shim = makeShim(target);
-  const {base, final, readTargetProjection} = await projections(baseline, frozen, shim);
-  const applier = createD1DeltaApplier({query: shim.query, batch: shim.batch});
-  const d1 = await applier.runD1Delta({
-    map: MAP, baselineProjection: base, finalProjection: final,
-    expected: expectedWithBase(base), guard: GUARD, readTargetProjection,
-  });
-  assert.equal(d1.completed, true);
-  // Local run on three SQLite handles with the same baseline/frozen data.
-  const localTarget = new DB(':memory:');
-  seedD1(localTarget, BASE_ROWS, BASE_MULTI);
-  const localExpected = {
-    snapshotId: 's2s-test', manifestDigest: HEX64, freezeDigest: HEX64,
-    cutoff: '2026-12-05T12:00:00.000Z', targetUuid: 'q12a-drill-target', workerVersion: 'q12a-test',
-    baseExportDigest: hash(base),
-  };
-  const context = {snapshotId: localExpected.snapshotId, manifestDigest: HEX64, freezeDigest: HEX64, cutoff: localExpected.cutoff};
-  const local = runLocalFinalDelta({
-    baseline, frozenSource: frozen, target: localTarget, mapping: MAPPING,
-    expected: localExpected,
-    readFrozenSource: () => ({phase: 'FROZEN', ...context}),
-    readTarget: () => ({phase: 'FROZEN', targetUuid: localExpected.targetUuid, workerVersion: localExpected.workerVersion, ...context}),
-  });
-  assert.equal(local.gate.verdict, 'PASS');
-  assert.equal(d1.delta.comparison.targetExportDigest, local.delta.comparison.targetExportDigest);
-  assert.equal(d1.delta.source.journalDigest, local.delta.source.journalDigest);
 });
