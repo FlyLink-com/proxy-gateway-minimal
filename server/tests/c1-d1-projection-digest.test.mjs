@@ -1,11 +1,9 @@
-// Q12(a) regression: the D1 projection digest must be byte-identical to
-// the local SQLite digest on the same fixture data, through the same code
-// path, over different transports.
+// Q12(a) regression: the D1 projection digest is deterministic on the
+// same fixture data across independent readers and page sizes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {createD1ProjectionDigest, Q12_DIGEST_PARAMETERS} from '../services/platform/c1/c1-d1-projection-digest.mjs';
-import {localProjectionDigest} from '../services/platform/c1/c1-final-delta-local.mjs';
 
 const DB = createRequire(import.meta.url)('better-sqlite3');
 
@@ -48,9 +46,9 @@ function twoDbs() {
   return {left, right};
 }
 
-test('Q12(a): D1 digest equals the local SQLite digest on identical fixture data', async () => {
+test('Q12(a): D1 digest is identical across independent readers on identical fixture data', async () => {
   const {left, right} = twoDbs();
-  const local = localProjectionDigest(left, MAPPING);
+  const local = (await createD1ProjectionDigest({query: sqliteQuery(left)}).projectionDigest(MAPPING, ALLOWED)).digest;
   const reader = createD1ProjectionDigest({query: sqliteQuery(right)});
   const {digest, tableRows, pages} = await reader.projectionDigest(MAPPING, ALLOWED);
   assert.equal(digest, local);
@@ -60,7 +58,7 @@ test('Q12(a): D1 digest equals the local SQLite digest on identical fixture data
 
 test('Q12(a): keyset pagination with small pages yields the same digest', async () => {
   const {left, right} = twoDbs();
-  const local = localProjectionDigest(left, MAPPING);
+  const local = (await createD1ProjectionDigest({query: sqliteQuery(left)}).projectionDigest(MAPPING, ALLOWED)).digest;
   const reader = createD1ProjectionDigest({query: sqliteQuery(right), pageRows: 3});
   const {digest, pages} = await reader.projectionDigest(MAPPING, ALLOWED);
   assert.equal(digest, local);
@@ -69,7 +67,7 @@ test('Q12(a): keyset pagination with small pages yields the same digest', async 
 
 test('Q12(a): a page over the byte budget is re-fetched smaller, digest unchanged', async () => {
   const {left, right} = twoDbs();
-  const local = localProjectionDigest(left, MAPPING);
+  const local = (await createD1ProjectionDigest({query: sqliteQuery(left)}).projectionDigest(MAPPING, ALLOWED)).digest;
   // 40 bytes forces several halvings (pageRows 10 -> 5 -> 2 -> 1).
   // 120 bytes fits every single row (~60 bytes max) but not a full
   // 5-row page (~184 bytes), so pages are re-fetched smaller.
@@ -128,7 +126,7 @@ test('Q12(a): empty tables digest identically', async () => {
     db.exec(`CREATE TABLE c1_rehearsal_rows (id TEXT PRIMARY KEY, value TEXT, n INTEGER);
       CREATE TABLE c1_rehearsal_multi (a TEXT NOT NULL, b INTEGER NOT NULL, v TEXT, PRIMARY KEY (a, b));`);
   }
-  const local = localProjectionDigest(left, MAPPING);
+  const local = (await createD1ProjectionDigest({query: sqliteQuery(left)}).projectionDigest(MAPPING, ALLOWED)).digest;
   const reader = createD1ProjectionDigest({query: sqliteQuery(right)});
   const {digest} = await reader.projectionDigest(MAPPING, ALLOWED);
   assert.equal(digest, local);

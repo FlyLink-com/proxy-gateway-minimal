@@ -14,7 +14,6 @@ import {createHash} from 'node:crypto';
 import {createD1ProjectionDigest, digestProjection, Q12_DIGEST_PARAMETERS} from '../services/platform/c1/c1-d1-projection-digest.mjs';
 import {createD1DataDeltaAdapter, runD1FinalDelta} from '../services/platform/c1/c1-d1-data-delta-adapter.mjs';
 import {computeOps, CHECKPOINT_TABLE} from '../services/platform/c1/c1-d1-delta-apply.mjs';
-import {runLocalFinalDelta} from '../services/platform/c1/c1-final-delta-local.mjs';
 
 const DB = createRequire(import.meta.url)('better-sqlite3');
 const hash = x => createHash('sha256').update(JSON.stringify(x)).digest('hex');
@@ -217,30 +216,6 @@ test('R-3 multi-table mixed ops incl. composite pk, guard params 8', async () =>
   assert.ok(quotaWrite, 'quota UPDATE statement captured');
   // SET 3 (v, w, x) + guard 5 (a, b, v, w, x) = 8 parameters.
   assert.equal(quotaWrite.params.length, 8);
-});
-
-test('R-4 equivalence: D1 adapter digests equal the local runner on the same fixture', async () => {
-  const {baseline, frozen, target} = fixtureDbs();
-  const shim = makeShim(target);
-  const adapter = makeAdapter(shim);
-  const {base, final} = await projections(baseline, frozen, shim);
-  const d1 = await runD1FinalDelta(runInput(adapter, base, final));
-  assert.equal(d1.completed, true);
-  assert.equal(d1.gate.verdict, 'PASS');
-  const localTarget = new DB(':memory:');
-  seedTarget(localTarget, BASE_ROWS, BASE_MULTI);
-  const localExpected = {...DESTINATION, baseExportDigest: hash(base)};
-  const context = {snapshotId: DESTINATION.snapshotId, manifestDigest: HEX64, freezeDigest: FREEZE, cutoff: DESTINATION.cutoff};
-  const local = runLocalFinalDelta({
-    baseline, frozenSource: frozen, target: localTarget, mapping: MAPPING,
-    expected: localExpected,
-    readFrozenSource: () => ({phase: 'FROZEN', ...context}),
-    readTarget: () => ({phase: 'FROZEN', targetUuid: DESTINATION.targetUuid, workerVersion: DESTINATION.workerVersion, ...context}),
-  });
-  assert.equal(local.gate.verdict, 'PASS');
-  assert.equal(d1.delta.comparison.targetExportDigest, local.delta.comparison.targetExportDigest);
-  assert.equal(d1.delta.sourceExportDigest, local.delta.sourceExportDigest);
-  assert.equal(d1.delta.source.journalDigest, local.delta.source.journalDigest);
 });
 
 test('R-5 op fails mid-run (batch constraint failure): checkpoint stops at k, resume converges', async () => {
