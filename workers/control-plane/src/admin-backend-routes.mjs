@@ -7,6 +7,9 @@
 //   GET /api/admin/platform/subscription-usage-monitor
 //   GET /api/admin/platform/traffic-collector-status
 //   GET /api/admin/platform/node-traffic (node-traffic data layer)
+//   GET /api/admin/platform/metering/cost-multiplier
+//     (dynamic cost multiplier, internal cost only;
+//     admin-cost-multiplier-routes.mjs, ops.read/node.read gate)
 //   GET /api/admin/platform/user-monitor/growth | accounts | registrations
 //   GET /api/admin/platform/user-monitor/stats
 //     accounts accepts q (server-side email/id substring, including
@@ -48,6 +51,8 @@ import { handleAdminRechargeLedger } from "./admin-recharge-ledger-routes.mjs";
 import { nodeTrafficSummary } from "./admin-node-traffic-routes.mjs";
 import { handleAdminNodes } from "./admin-node-routes.mjs";
 import { handleAdminOpsAlerts } from "./admin-ops-alert-routes.mjs";
+import { handleAdminCostMultiplier }
+  from "./admin-cost-multiplier-routes.mjs";
 import {
   EMAIL_DISPLAY_FALLBACK, maskEmail,
 } from "../../../server/services/platform/email-masking.mjs";
@@ -2198,6 +2203,12 @@ export async function handleAdminBackend(request, env, options) {
       request, env, options, session.actor,
     );
     if (opsAlerts) return opsAlerts;
+    // Dynamic cost multiplier read (internal cost only).
+    // ops.read/node.read gate lives inside the handler.
+    const costMultiplier = await handleAdminCostMultiplier(
+      request, env, options, session.actor,
+    );
+    if (costMultiplier) return costMultiplier;
     const accountMatch = /^\/api\/admin\/platform\/user-monitor\/accounts\/([^/]+)\/(coins|traffic|detail)$/
       .exec(pathname);
     if (accountMatch) {

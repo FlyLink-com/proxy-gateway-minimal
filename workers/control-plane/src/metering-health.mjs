@@ -342,18 +342,32 @@ export async function evaluateMeteringHealth({
       let multiplierState = {
         control: COST_MULTIPLIER_TARGET, gapBytes: 0,
         windowUserBytes: 0, windowExitBytes: 0,
+        // Raw suggestions of the prior days for the 3-day
+        // median (window stability). Seeded from the last two
+        // persisted control values before the window -- the
+        // closest persisted proxy; inside the window the exact
+        // raw suggestions are carried day to day.
+        suggestions: [],
       };
       if (tables.multiplier) {
-        const seed = await db.prepare(
+        const seeds = await db.prepare(
           `SELECT cost_multiplier_control, cumulative_gap_bytes
              FROM platform_metering_daily_reconciliation
             WHERE node_ref = ? AND beijing_day < ?
               AND cost_multiplier_control IS NOT NULL
-            ORDER BY beijing_day DESC LIMIT 1`,
-        ).bind(nodeRef, windows[0].beijingDay).first().catch(() => null);
-        if (seed) {
-          multiplierState.control = Number(seed.cost_multiplier_control);
-          multiplierState.gapBytes = Number(seed.cumulative_gap_bytes ?? 0);
+              AND (multiplier_status IS NULL
+                   OR multiplier_status <> 'frozen')
+            ORDER BY beijing_day DESC LIMIT 2`,
+        ).bind(nodeRef, windows[0].beijingDay).all()
+          .then((r) => r.results).catch(() => null);
+        if (seeds?.length) {
+          multiplierState.control =
+            Number(seeds[0].cost_multiplier_control);
+          multiplierState.gapBytes =
+            Number(seeds[0].cumulative_gap_bytes ?? 0);
+          multiplierState.suggestions = seeds
+            .map((row) => Number(row.cost_multiplier_control))
+            .filter(Number.isFinite).reverse();
         }
       }
       for (const win of windows) {
@@ -412,10 +426,17 @@ export async function evaluateMeteringHealth({
             windowExitBytes: multiplierState.windowExitBytes,
             previousControl: multiplierState.control,
             previousGapBytes: multiplierState.gapBytes,
+            previousSuggestions: multiplierState.suggestions,
             frozen: gapDay || verdict !== "ok",
           });
           multiplierState.control = multiplier.costMultiplierControl;
           multiplierState.gapBytes = multiplier.cumulativeGapBytes;
+          if (Number.isFinite(multiplier.costMultiplierSuggested)) {
+            multiplierState.suggestions = [
+              ...multiplierState.suggestions,
+              multiplier.costMultiplierSuggested,
+            ].slice(-2);
+          }
         }
         const baseValues = [win.beijingDay, nodeRef,
           Number(user?.up ?? 0), Number(user?.down ?? 0),

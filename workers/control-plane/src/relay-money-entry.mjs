@@ -555,6 +555,30 @@ export function resolveRelayOpsAlertRoute(pathname, search = "") {
   });
 }
 
+// Dynamic cost multiplier read (2026-12-31): one exact entry,
+// no query, same kind as the ops-alert reads so only the
+// Authorization header forwards and the BFF ops_read switch
+// covers it. The Worker re-checks ops.read/node.read itself;
+// the whitelist alone enables nothing. Internal cost accounting
+// only -- this surface never touches user deduction.
+const COST_MULTIPLIER_READ_PATH =
+  /^\/api\/read\/v1\/admin\/platform\/metering\/cost-multiplier$/;
+
+export function resolveRelayCostMultiplierRoute(pathname, search = "") {
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  if (search !== "" || !COST_MULTIPLIER_READ_PATH.test(pathname)) {
+    return null;
+  }
+  return Object.freeze({
+    workerPath: "/api/admin/platform/metering/cost-multiplier",
+    kind: "ops_alert_read", method: "GET",
+  });
+}
+
 const NOTIFICATION_READ_LIST_PATH =
   /^\/(?:api\/read\/v1|api)\/me\/notifications$/;
 const NOTIFICATION_READ_UNREAD_PATH =
@@ -862,6 +886,8 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
   if (node) return node;
   const opsAlert = resolveRelayOpsAlertRoute(pathname, search);
   if (opsAlert) return opsAlert;
+  const costMultiplier = resolveRelayCostMultiplierRoute(pathname, search);
+  if (costMultiplier) return costMultiplier;
   const notification = resolveRelayNotificationRoute(pathname, search);
   if (notification) return notification;
   if (search !== "") return null;

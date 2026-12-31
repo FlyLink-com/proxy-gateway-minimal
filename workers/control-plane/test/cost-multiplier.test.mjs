@@ -8,6 +8,11 @@ import { Miniflare } from "miniflare";
 import { splitMigrationStatements } from "./helpers.mjs";
 import { costMultiplierStep } from "../src/cost-multiplier.mjs";
 import { evaluateMeteringHealth } from "../src/metering-health.mjs";
+import { handleAdminCostMultiplier }
+  from "../src/admin-cost-multiplier-routes.mjs";
+import {
+  resolveRelayCostMultiplierRoute, resolveRelayMoneyRoute,
+} from "../src/relay-money-entry.mjs";
 
 globalThis.crypto ??= webcrypto;
 const GB = 1_000_000_000;
@@ -118,4 +123,219 @@ test("reconciliation persists multiplier and re-tick is idempotent", async (t) =
   ).first();
   assert.equal(row2.cumulative_gap_bytes, row1.cumulative_gap_bytes);
   assert.equal(row2.cost_multiplier_control, row1.cost_multiplier_control);
+});
+
+test("asymmetric slope: up 0.02/day, down 0.01/day", () => {
+  const up = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 135 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 135 * GB,
+  });
+  assert.ok(Math.abs(up.costMultiplierControl - 1.22) < 1e-9);
+  const down = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 110 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 110 * GB,
+  });
+  // Suggestion is far below, but the down slope caps the move.
+  assert.ok(down.costMultiplierSuggested < 1.19);
+  assert.ok(Math.abs(down.costMultiplierControl - 1.19) < 1e-9);
+});
+
+test("correction term clamped to ±0.05 on its own", () => {
+  const high = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 150 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 150 * GB,
+    previousGapBytes: 50 * GB,
+  });
+  assert.ok(Math.abs(high.costMultiplierSuggested - 1.25) < 1e-9);
+  const low = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 95 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 95 * GB,
+    previousGapBytes: -50 * GB,
+  });
+  assert.ok(Math.abs(low.costMultiplierSuggested - 1.15) < 1e-9);
+});
+
+test("deadband: near anchor + negligible gap -> exactly anchor", () => {
+  const r = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 120.5 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 120.5 * GB,
+    previousControl: 1.22, previousGapBytes: 1.4 * GB,
+  });
+  assert.equal(r.costMultiplierControl, 1.20);
+  assert.equal(r.costMultiplierSuggested, 1.20);
+  // Same observation but a material gap: no deadband.
+  const material = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 120.5 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 120.5 * GB,
+    previousControl: 1.22, previousGapBytes: 6 * GB,
+  });
+  assert.notEqual(material.costMultiplierControl, 1.20);
+});
+
+test("saturation anti-windup: D pauses while saturated", () => {
+  // Slope-saturated upward with a positive gap delta: D frozen.
+  const slopeSat = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 135 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 135 * GB,
+    previousGapBytes: 2 * GB,
+  });
+  assert.equal(slopeSat.cumulativeGapBytes, 2 * GB);
+  assert.ok(slopeSat.gapDeltaBytes > 0);
+  // Previous control already at the hard clamp, gap still
+  // growing: D frozen even though control eases down the slope.
+  const atClamp = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 145 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 145 * GB,
+    previousControl: 1.40, previousGapBytes: 5 * GB,
+  });
+  assert.equal(atClamp.cumulativeGapBytes, 5 * GB);
+  // A delta that unwinds D always accumulates, saturated or not.
+  const unwind = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 120 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 135 * GB,
+    previousControl: 1.22, previousGapBytes: 6 * GB,
+  });
+  assert.ok(unwind.gapDeltaBytes < 0);
+  assert.ok(Math.abs(unwind.costMultiplierControl - 1.24) < 1e-9);
+  assert.equal(unwind.cumulativeGapBytes,
+    6 * GB + unwind.gapDeltaBytes);
+});
+
+test("window stability: 3-day suggestion median ignores spikes", () => {
+  const spike = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 135 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 135 * GB,
+    previousSuggestions: [1.20, 1.20],
+  });
+  assert.ok(spike.costMultiplierSuggested > 1.20);
+  assert.equal(spike.costMultiplierControl, 1.20);
+  // Sustained shift passes the median and moves on the slope.
+  const sustained = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 135 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 135 * GB,
+    previousSuggestions: [1.20, 1.25],
+  });
+  assert.ok(Math.abs(sustained.costMultiplierControl - 1.22) < 1e-9);
+});
+
+test("relay whitelist: exact cost-multiplier read, no query", () => {
+  assert.deepEqual(
+    resolveRelayCostMultiplierRoute(
+      "/api/read/v1/admin/platform/metering/cost-multiplier"),
+    {
+      workerPath: "/api/admin/platform/metering/cost-multiplier",
+      kind: "ops_alert_read", method: "GET",
+    });
+  assert.equal(resolveRelayCostMultiplierRoute(
+    "/api/read/v1/admin/platform/metering/cost-multiplier",
+    "?x=1"), null);
+  assert.equal(resolveRelayCostMultiplierRoute(
+    "/api/write/v1/admin/platform/metering/cost-multiplier"), null);
+  assert.deepEqual(
+    resolveRelayMoneyRoute(
+      "/api/read/v1/admin/platform/metering/cost-multiplier"),
+    {
+      workerPath: "/api/admin/platform/metering/cost-multiplier",
+      kind: "ops_alert_read", method: "GET",
+    });
+});
+
+async function routeDb(t, { migrations = [] } = {}) {
+  const mf = new Miniflare({
+    host: "127.0.0.1", modules: true, script: "export default {}",
+    d1Databases: { DB: "cost-multiplier-route" }, d1Persist: false,
+  });
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("DB");
+  await db.prepare(`CREATE TABLE platform_accounts (
+    id TEXT PRIMARY KEY, metadata_json TEXT)`).run();
+  await db.batch([
+    db.prepare("INSERT INTO platform_accounts VALUES ('plain', '{}')"),
+    db.prepare(`INSERT INTO platform_accounts VALUES ('ops', ?)`)
+      .bind(JSON.stringify({ ops_capabilities: ["ops.read"] })),
+    db.prepare(`INSERT INTO platform_accounts VALUES ('node', ?)`)
+      .bind(JSON.stringify({ node_capabilities: ["node.read"] })),
+  ]);
+  for (const m of migrations) await applyMigration(db, m);
+  return db;
+}
+
+function routeGet(db, accountRef, path =
+  "/api/admin/platform/metering/cost-multiplier") {
+  return handleAdminCostMultiplier(
+    new Request(`https://worker.test${path}`),
+    { CONTROL_DB: db },
+    { now: Date.parse("2026-12-31T00:00:00.000Z") },
+    { subject: "admin-1", accountRef });
+}
+
+test("route: permission gate, pre-migration not_collected", async (t) => {
+  const db = await routeDb(t);
+  const denied = await routeGet(db, "plain");
+  assert.equal(denied.status, 403);
+  assert.equal((await denied.json()).error, "ops_capability_forbidden");
+  for (const who of ["ops", "node"]) {
+    const res = await routeGet(db, who);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.schemaVersion, "admin-cost-multiplier/v1");
+    assert.equal(body.generatedAt, "2026-12-31T00:00:00.000Z");
+    assert.ok(body.nodes.length >= 1);
+    for (const node of body.nodes) {
+      assert.equal(node.multiplier_status, "not_collected");
+      assert.equal(node.cost_multiplier_observed, null);
+      assert.equal(node.cost_multiplier_target, 1.20);
+      assert.equal(node.cost_multiplier_control, null);
+      assert.equal(node.cumulative_gap_gb, 0);
+      assert.equal(node.user_traffic_gb, null);
+      assert.equal(node.egress_traffic_gb, null);
+      assert.equal(node.window_days, null);
+      assert.equal(node.updated_at, null);
+    }
+  }
+  const badQuery = await routeGet(db, "ops",
+    "/api/admin/platform/metering/cost-multiplier?x=1");
+  assert.equal(badQuery.status, 400);
+  const wrongPath = await routeGet(db, "ops", "/api/admin/other");
+  assert.equal(wrongPath, null);
+});
+
+test("route: snake-case measured node from reconciliation", async (t) => {
+  const db = await routeDb(t, {
+    migrations: ["0043_metering_health.sql",
+      "0045_cost_multiplier.sql"],
+  });
+  await db.prepare(
+    `INSERT INTO platform_metering_daily_reconciliation
+       (beijing_day, node_ref, user_upload_bytes,
+        user_download_bytes, user_sample_rows, nic_rx_bytes,
+        nic_tx_bytes, protocol_json, user_to_nic_ratio, verdict,
+        created_at, updated_at, cost_multiplier_observed,
+        cost_multiplier_target, cost_multiplier_control,
+        cumulative_gap_bytes, gap_delta_bytes, multiplier_status)
+     VALUES ('2026-12-30', 'node-vultr-jp-01', 20100000000,
+             40000000000, 1, 78000000000, 71890000000, '{}',
+             0.836, 'ok', '2026-12-30T16:00:00.000Z',
+             '2026-12-30T16:00:00.000Z', 1.196, 1.20, 1.194,
+             -230000000, -230000000, 'green')`,
+  ).run();
+  const res = await routeGet(db, "node");
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  const jp = body.nodes.find((n) => n.nodeRef === "node-vultr-jp-01");
+  assert.equal(jp.nodeLabel, "日本东京节点");
+  assert.equal(jp.cost_multiplier_observed, 1.196);
+  assert.equal(jp.cost_multiplier_target, 1.20);
+  assert.equal(jp.cost_multiplier_control, 1.194);
+  assert.ok(Math.abs(jp.cumulative_gap_gb - -0.23) < 1e-9);
+  assert.equal(jp.multiplier_status, "green");
+  assert.ok(Math.abs(jp.user_traffic_gb - 60.1) < 1e-9);
+  assert.ok(Math.abs(jp.egress_traffic_gb - 71.89) < 1e-9);
+  assert.equal(jp.window_days, 1);
+  assert.equal(jp.updated_at, "2026-12-30T16:00:00.000Z");
+  // The other known node has no row: honest not_collected.
+  const other = body.nodes.find((n) => n.nodeRef !== "node-vultr-jp-01");
+  assert.equal(other.multiplier_status, "not_collected");
+  // No camelCase multiplier fields leak into the snake contract.
+  assert.equal("costMultiplierControl" in jp, false);
 });
