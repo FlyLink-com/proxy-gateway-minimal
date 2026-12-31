@@ -21,7 +21,6 @@ import { inspectProductionArtifactBoundary } from "../platform/production-artifa
 const DOMAIN_SOURCE_DOCS = {
   admin: ["docs/OPERATOR_CLI_PLATFORM_BOUNDARY.md"],
   backup: ["ops/README.md", "docs/RUNTIME_LANE_AUTHORITY.md"],
-  channel: ["docs/CHANNEL_RUNTIME_CANARY_RUNBOOK.md", "docs/LOCAL_EDGE_CHANNEL_TECHNICAL_MVP.md"],
   config: ["config/gccgw.config.example.json", "docs/OPERATOR_CLI_PLATFORM_BOUNDARY.md"],
   edge: ["docs/EDGE_CREDENTIAL_RECONCILIATION_GATEWAY_DESIGN.md", "docs/JAPAN_TUIC_PER_ORDER_CREDENTIAL_UPGRADE_RUNBOOK.md", "docs/CHANNEL_MULTI_CHANNEL_NODE_DESIGN.md", "ops/edge-node/README.md"],
   env: ["docs/LIGHTWEIGHT_OPERATING_DEV_ENVIRONMENT.md"],
@@ -43,34 +42,6 @@ const NODE_SCRIPT_COMMAND_ENTRIES = [
   ["project export", "scripts/project-export.mjs", "project", "C", "read-only", "Export a redacted live GitHub Projects v2 projection", ["docs/GITHUB_ISSUE_PR_WORKFLOW.md", "docs/PROJECT_CONTROL_PLANE.md"]],
   ["project drift", "scripts/project-drift.mjs", "project", "C", "report", "Report deterministic drift within the evidence collected by a Project export", ["docs/GITHUB_ISSUE_PR_WORKFLOW.md", "docs/PROJECT_CONTROL_PLANE.md"]],
   ["project handoff-brief", "scripts/project-handoff-brief.mjs", "project", "C", "report", "Generate a dated compatibility handoff scaffold that requires a fresh native Issue/PR read", ["docs/PROJECT_CONTEXT.md"]],
-  ["channel validate", "scripts/channel-config-dry-run.mjs", "channel", "B", "dry-run", "Validate channel configuration candidates", undefined, { surface: "operator", aliasOf: "gccgw channel dry-run" }],
-  ["channel measure", "scripts/channel-measurement-bundle.mjs", "channel", "C", "report", "Build channel measurement bundle evidence", undefined, { surface: "operator", aliasOf: "gccgw channel measurement-bundle" }],
-  ["channel decide", "scripts/channel-system-decision-flow.mjs", "channel", "C", "report", "Build end-to-end channel decision evidence", undefined, { surface: "operator", aliasOf: "gccgw channel system-decision-flow" }],
-  ["channel package", "scripts/channel-subscription-activation-package.mjs", "channel", "C", "gate-preview", "Build subscription activation package preview", undefined, { surface: "operator", aliasOf: "gccgw channel subscription-activation-package" }],
-  ["channel record", "scripts/channel-subscription-activation-record-template.mjs", "channel", "C", "template", "Create subscription activation execution record template", undefined, { surface: "operator", aliasOf: "gccgw channel subscription-activation-record-template" }],
-  ["channel dry-run", "scripts/channel-config-dry-run.mjs", "channel", "B", "dry-run", "Validate channel configuration candidates"],
-  ["channel benchmark-run", "scripts/channel-benchmark-runner.mjs", "channel", "B", "local-runner", "Run an explicit local benchmark runner"],
-  ["channel benchmark-fixture", "scripts/channel-benchmark-fixture.mjs", "channel", "C", "fixture", "Create editable benchmark sample placeholders"],
-  ["channel benchmark-summary", "scripts/channel-benchmark-summary.mjs", "channel", "C", "summary", "Summarize benchmark samples"],
-  ["channel benchmark-score", "scripts/channel-benchmark-score.mjs", "channel", "C", "summary", "Score benchmark readiness"],
-  ["channel candidate-report", "scripts/channel-candidate-report.mjs", "channel", "C", "report", "Build candidate recommendation evidence"],
-  ["channel candidate-comparison", "scripts/channel-candidate-comparison.mjs", "channel", "C", "report", "Plan protocol comparison candidates"],
-  ["channel decision-pack", "scripts/channel-decision-pack.mjs", "channel", "C", "report", "Build operator decision evidence"],
-  ["channel extended-assessment", "scripts/channel-extended-assessment.mjs", "channel", "C", "report", "Assess extended measurement readiness"],
-  ["channel extended-report", "scripts/channel-extended-report.mjs", "channel", "C", "report", "Aggregate extended measurement windows"],
-  ["channel measurement-bundle", "scripts/channel-measurement-bundle.mjs", "channel", "C", "report", "Build measurement bundle evidence"],
-  ["channel measurement-investigation", "scripts/channel-measurement-investigation.mjs", "channel", "C", "report", "Summarize measurement investigation evidence"],
-  ["channel runtime-gate-packet", "scripts/channel-runtime-gate-packet.mjs", "channel", "C", "gate-preview", "Build runtime gate packet"],
-  ["channel runtime-evidence-bridge", "scripts/channel-runtime-evidence-bridge.mjs", "channel", "C", "gate-preview", "Bridge runtime evidence into readiness state"],
-  ["channel runtime-inventory-summary", "scripts/channel-runtime-inventory-summary.mjs", "channel", "C", "summary", "Summarize runtime inventory"],
-  ["channel runtime-registry", "scripts/channel-runtime-registry.mjs", "channel", "C", "summary", "Build channel runtime registry state"],
-  ["channel system-decision-flow", "scripts/channel-system-decision-flow.mjs", "channel", "C", "report", "Build end-to-end channel decision flow"],
-  ["channel subscription-activation-fixture", "scripts/channel-subscription-activation-flow-fixture.mjs", "channel", "C", "fixture", "Create activation flow fixture"],
-  ["channel subscription-activation-replay", "scripts/channel-subscription-activation-flow-replay.mjs", "channel", "C", "replay", "Replay activation flow fixture"],
-  ["channel subscription-activation-package", "scripts/channel-subscription-activation-package.mjs", "channel", "C", "gate-preview", "Build activation package preview"],
-  ["channel production-module", "scripts/channel-production-module.mjs", "channel", "C", "gate-preview", "Prepare production module evidence"],
-  ["channel subscription-activation-record-template", "scripts/channel-subscription-activation-record-template.mjs", "channel", "C", "template", "Create activation record template"],
-  ["channel subscription-render-proof", "scripts/channel-subscription-render-proof.mjs", "channel", "C", "render-proof", "Produce subscription render proof"],
   ["platform controlled-open", "scripts/platform-controlled-open.mjs", "platform", "B", "dry-run", "Build controlled-open delivery plan"],
   ["platform provisioning-form", "scripts/platform-provisioning-form.mjs", "platform", "B", "preview", "Convert operator facts into issuance input"],
   ["platform issue-subscription", "scripts/platform-issue-subscription.mjs", "platform", "A", "execution-gated", "Issue a controlled subscription after approval", ["docs/CLI_PRODUCTION_PROVISIONING_SOP.md", "docs/SUBSCRIPTION_CONTROL_DATABASE.md", "docs/OPERATOR_CLI_PLATFORM_BOUNDARY.md"]],
@@ -156,7 +127,7 @@ function unique(values = []) {
 }
 
 function commandEntry([command, target, domain, riskTier, mode, description, sourceDocs, metadata = {}], handler) {
-  const surface = metadata.surface || (domain === "channel" ? "advanced" : "operator");
+  const surface = metadata.surface || "operator";
   return {
     command: `gccgw ${command}`,
     domain,
@@ -253,12 +224,6 @@ const CAPABILITY_GROUPS = [
       "gccgw platform resource-package",
       "gccgw platform revoke-access"
     ]
-  },
-  {
-    id: "channel",
-    title: "Channel Technical MVP",
-    purpose: "Validate, measure, decide, package, and record channel runtime evidence.",
-    domains: ["channel"]
   },
   {
     id: "config",
@@ -1613,11 +1578,10 @@ const PROJECT_ARCHITECTURE_LAYERS = [
   },
   {
     layer: "service",
-    purpose: "Own the business functions behind subscription control, portal access, channel evidence, and local gateway behavior.",
+    purpose: "Own the business functions behind subscription control, portal access, local gateway behavior.",
     modules: [
       "server/services/platform/*.mjs",
       "server/services/subscriptions/*.mjs",
-      "server/services/channel-*.mjs",
       "server/services/*.mjs"
     ],
     rule: "Services are the source of business behavior and should be callable from CLI, HTTP, or tests without depending on a specific presentation shell."
@@ -1698,9 +1662,6 @@ const PROJECT_ARCHITECTURE_FLOWS = [
   {
     name: "Channel technical MVP",
     path: [
-      "gccgw channel ...",
-      "scripts/channel-*.mjs",
-      "server/services/channel-*.mjs",
       "benchmark / readiness / gate evidence",
       "operator decision packet"
     ],
@@ -1970,7 +1931,6 @@ Usage:
   gccgw site verify
   gccgw package dry-run
   gccgw platform <command> [...args]
-  gccgw channel <command> [...args]
 
 Common commands:
   gccgw commands
@@ -2028,11 +1988,6 @@ Common commands:
   gccgw platform issue-portal-entry [--dry-run] <input.json>
   gccgw platform issue-portal-initial-account [--dry-run] <input.json>
   gccgw platform revoke-access <tenant-ref> --dry-run
-  gccgw channel validate <config.json>
-  gccgw channel measure <manifest.json>
-  gccgw channel decide <packet.json>
-  gccgw channel package <fixture.json> [proxy-servers.json]
-  gccgw channel record <fixture.json>
 
 Risk A execution prompt:
   Any A-tier command carrying --execute-production-mutation requires an
