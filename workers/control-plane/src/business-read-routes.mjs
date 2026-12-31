@@ -447,8 +447,27 @@ export async function handleMyCommerceOrders(request, env, options) {
       ).bind(...binds).all();
     const page = results.slice(0, limit);
     const last = page[page.length - 1];
+    // Per-row tolerance: one legacy order whose snapshot shape no
+    // longer parses must not 503 the whole list (it froze both the
+    // owned-data-packs list and the order history). Bad rows are
+    // skipped and counted; the log carries only the failure class,
+    // never snapshot contents or account identifiers.
+    const orders = [];
+    let skipped = 0;
+    for (const row of page) {
+      try {
+        orders.push(projectOrderRow(row));
+      } catch (error) {
+        skipped += 1;
+        console.warn("commerce_order_projection_skipped", JSON.stringify({
+          reason: error instanceof SyntaxError ? "snapshot_parse_failed"
+            : "snapshot_shape_invalid",
+        }));
+      }
+    }
     return jsonResponse(200, {
-      orders: page.map(projectOrderRow),
+      orders,
+      skipped,
       nextCursor: results.length > limit && last
         ? { afterCreatedAt: last.created_at, afterOrderRef: last.order_ref }
         : null,
