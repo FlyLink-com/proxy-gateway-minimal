@@ -205,6 +205,23 @@ test("certificate stale/incomplete coverage never reads green",
     assert.equal(failingRow.consecutive_failures, 1);
     assert.equal(failingRow.last_error_class, "tls_timeout");
 
+    // Unauthorized-but-observed expiry (expired cert) is kept
+    // for the verdict while coverage stays incomplete.
+    await recordCertificateProbeFailure(db, {
+      domain: "b.example.test", errorClass: "cert_has_expired",
+      notAfter: iso(T0 - DAY), checkedAt: new Date(T0),
+    });
+    rows = (await db.prepare(
+      "SELECT * FROM platform_certificate_expiry").all()).results;
+    const expiredRow = rows.find((r) => r.domain === "b.example.test");
+    assert.equal(expiredRow.not_after, iso(T0 - DAY));
+    assert.equal(expiredRow.checked_at, null);
+    assert.equal(expiredRow.consecutive_failures, 2);
+    health = certificateHealth(rows, new Date(T0),
+      { expectedDomains: EXPECTED });
+    assert.equal(health.state, "red");
+    assert.equal(health.coverage.complete, false);
+
     await recordCertificateExpiry(db, {
       domain: "b.example.test", notAfter: iso(T0 + 60 * DAY),
       checkedAt: new Date(T0),
@@ -395,6 +412,21 @@ test("cert probe write-back: auth, allowlist, replay window",
         notAfter: iso(T0 + DAY), checkedAt: iso(T0 - 3600_000) }],
     }, { now: new Date(T0), expectedDomains: EXPECTED }).error,
     "checked_at_out_of_window");
+    // Failure carrying an observed (expired) expiry is kept,
+    // range-checked; out-of-range is rejected.
+    const failedWithExpiry = validateCertificateProbeBody({
+      results: [{ domain: "a.example.test", ok: false,
+        errorClass: "cert_has_expired",
+        notAfter: iso(T0 - DAY), checkedAt: iso(T0) }],
+    }, { now: new Date(T0), expectedDomains: EXPECTED });
+    assert.equal(failedWithExpiry.results[0].notAfter,
+      iso(T0 - DAY));
+    assert.equal(validateCertificateProbeBody({
+      results: [{ domain: "a.example.test", ok: false,
+        errorClass: "cert_has_expired",
+        notAfter: iso(T0 - 400 * DAY), checkedAt: iso(T0) }],
+    }, { now: new Date(T0), expectedDomains: EXPECTED }).error,
+    "not_after_out_of_range");
 
     const ok = await post(goodBody, "s".repeat(40));
     assert.equal(ok.status, 200);

@@ -109,7 +109,21 @@ export function validateCertificateProbeBody(body, {
       const errorClass = String(entry.errorClass ?? "probe_failed")
         .replace(/[^a-z0-9_:-]/gi, "_").slice(0, 64)
         || "probe_failed";
-      results.push({ domain, ok: false, checkedAt, errorClass });
+      // A failed probe may still have observed the certificate
+      // (expired/self-signed): keep its expiry for the verdict,
+      // range-checked exactly like a success.
+      let notAfter = null;
+      if (entry.notAfter != null) {
+        const notAfterMs = Date.parse(entry.notAfter);
+        if (!Number.isFinite(notAfterMs)
+            || notAfterMs < atMs - 365 * DAY_MS
+            || notAfterMs > atMs + 2 * 365 * DAY_MS) {
+          return { error: "not_after_out_of_range" };
+        }
+        notAfter = new Date(notAfterMs).toISOString();
+      }
+      results.push({ domain, ok: false, checkedAt, errorClass,
+        ...(notAfter ? { notAfter } : {}) });
     } else {
       return { error: "invalid_result" };
     }
@@ -176,6 +190,7 @@ export async function handleCertificateProbeWriteBack(
       await recordCertificateProbeFailure(db, {
         domain: result.domain, errorClass: result.errorClass,
         checkedAt: result.checkedAt, source: validated.source,
+        notAfter: result.notAfter ?? null,
       });
     }
     written.push({ domain: result.domain, ok: result.ok });

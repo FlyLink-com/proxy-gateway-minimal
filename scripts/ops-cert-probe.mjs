@@ -47,7 +47,19 @@ function probeDomain(domain) {
     const checkedAt = new Date().toISOString();
     const socket = tls.connect({
       host: domain, port: 443, servername: domain,
-      timeout: TIMEOUT_MS, rejectUnauthorized: false,
+      timeout: TIMEOUT_MS,
+      // Certificate metadata only: with validation on, Node
+      // destroys the socket on authorization error and
+      // getPeerCertificate() returns nothing (verified locally
+      // against a self-signed endpoint, Node 24), so an expired
+      // or misissued certificate -- the exact condition this
+      // probe exists to report -- would be unreadable. No
+      // credentials or business data are sent on this socket;
+      // authorization is still judged manually below via
+      // socket.authorized, and write-back uses the separate
+      // secret-authenticated HTTPS route.
+      // codeql[js/disabling-certificate-validation]
+      rejectUnauthorized: false,
     });
     const done = (result) => {
       socket.destroy();
@@ -57,11 +69,29 @@ function probeDomain(domain) {
       const cert = socket.getPeerCertificate();
       const notAfter = cert?.valid_to
         ? new Date(cert.valid_to) : null;
-      if (!notAfter || !Number.isFinite(notAfter.getTime())) {
+      const notAfterIso = notAfter
+          && Number.isFinite(notAfter.getTime())
+        ? notAfter.toISOString() : null;
+      if (!socket.authorized) {
+        // Expired/self-signed/misissued: a failure, never a
+        // green success -- but carry the observed expiry so
+        // the expiry verdict still sees the date.
+        done({
+          ok: false,
+          errorClass: String(
+            socket.authorizationError?.code
+            ?? (notAfterIso && Date.parse(notAfterIso) < Date.now()
+              ? "cert_has_expired" : "cert_unauthorized"))
+            .toLowerCase().replace(/[^a-z0-9_:-]/g, "_").slice(0, 64),
+          ...(notAfterIso ? { notAfter: notAfterIso } : {}),
+        });
+        return;
+      }
+      if (!notAfterIso) {
         done({ ok: false, errorClass: "cert_unreadable" });
         return;
       }
-      done({ ok: true, notAfter: notAfter.toISOString() });
+      done({ ok: true, notAfter: notAfterIso });
     });
     socket.once("timeout", () =>
       done({ ok: false, errorClass: "tls_timeout" }));

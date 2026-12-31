@@ -421,7 +421,7 @@ export async function recordCertificateExpiry(db, {
 // silently absent. Stale replays (older attempt) do not count.
 export async function recordCertificateProbeFailure(db, {
   domain, errorClass = "probe_failed", checkedAt = new Date(),
-  source = "external_probe",
+  source = "external_probe", notAfter = null,
 } = {}) {
   const name = checkedDomain(domain);
   const checkedIsoValue = checkedIso(
@@ -429,12 +429,19 @@ export async function recordCertificateProbeFailure(db, {
   const classText = String(errorClass ?? "probe_failed")
     .replace(/[^a-z0-9_:-]/gi, "_").slice(0, 64) || "probe_failed";
   const sourceText = String(source ?? "external_probe").slice(0, 64);
+  // Observed-but-unauthorized expiry (expired/self-signed) is
+  // recorded for the verdict; checked_at stays success-only so
+  // coverage still reads incomplete until a probe succeeds.
+  const notAfterIso = notAfter == null ? null
+    : checkedIso(notAfter, "certificate_expiry_invalid");
   await db.batch([db.prepare(
     `INSERT INTO platform_certificate_expiry
        (domain, not_after, checked_at, source, last_attempt_at,
         consecutive_failures, last_error_class)
-     VALUES (?, NULL, NULL, ?, ?, 1, ?)
+     VALUES (?, ?, NULL, ?, ?, 1, ?)
      ON CONFLICT(domain) DO UPDATE SET
+       not_after = COALESCE(excluded.not_after,
+         platform_certificate_expiry.not_after),
        source = excluded.source,
        last_attempt_at = excluded.last_attempt_at,
        consecutive_failures =
@@ -443,7 +450,8 @@ export async function recordCertificateProbeFailure(db, {
      WHERE platform_certificate_expiry.last_attempt_at IS NULL
         OR excluded.last_attempt_at
            >= platform_certificate_expiry.last_attempt_at`,
-  ).bind(name, sourceText, checkedIsoValue, classText)]);
+  ).bind(name, notAfterIso, sourceText, checkedIsoValue,
+    classText)]);
   return { domain: name, checkedAt: checkedIsoValue,
     errorClass: classText };
 }
