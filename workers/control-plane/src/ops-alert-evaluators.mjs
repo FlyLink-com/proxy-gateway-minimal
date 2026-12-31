@@ -13,11 +13,11 @@
 //     failures >= 3, samples >= 3, failure rate >= 50%. One channel
 //     = P1, both channels merge into one P0. Recovery: >= 2
 //     entry_ready successes since firing, or 15 min with no new
-//     failure. There is no probe/inspection marker on orders yet
-//     (probe marking is phase 2 in the alarm report), so inspection
-//     orders count like real ones -- they are the probe; the
-//     pure-probe downgrade from the payment report cannot be
-//     distinguished until the marker exists.
+//     failure. Backend probe attempts (2026-12-31,
+//     payment-probe.mjs) never write orders, so this caliber is
+//     real orders only; probe health alerts separately as
+//     payment_probe. Legacy browser-inspection orders already in
+//     the table still count like real ones until they age out.
 //   * node_degraded delivery: skeleton flips write the outbox row;
 //     this module connects it to Telegram (sole owned node = P0,
 //     otherwise P1), re-notifies, and sends the recovery notice
@@ -179,14 +179,30 @@ export async function evaluatePaymentGatewayAlerts({
 
   const desired = [];
   const silentResolveKeys = new Set();
-  // Ack inheritance across merge/split: an acked single absorbed
-  // into the dual P0 (or acked dual splitting to a single) keeps
-  // the human confirmation -- no fresh notification storm.
+  // Ack inheritance carries what the confirmation covered
+  // (severity + channels): an acked dual P0 splitting to a
+  // single keeps the confirmation, but an acked single P1
+  // expanding to the dual P0 is an escalation -- reconcile
+  // re-notifies it once instead of inheriting silently.
   const ackInheritFrom = (...keys) => {
     for (const key of keys) {
       const row = openByKey.get(key);
       if (row?.state === "acked" && row.acked_by) {
-        return { ackedBy: row.acked_by, ackedAt: row.acked_at };
+        let payload = {};
+        try { payload = JSON.parse(row.payload_json ?? "{}"); } catch { /* legacy */ }
+        return {
+          ackedBy: row.acked_by,
+          ackedAt: row.acked_at,
+          coveredSeverity: payload.ack?.severity ?? row.severity,
+          coveredChannels: Array.isArray(payload.ack?.channels)
+            ? payload.ack.channels
+            : Array.isArray(payload.channels) ? payload.channels
+              : key === "payment_gateway:both" ? [...PAYMENT_CHANNELS]
+                : [key.replace("payment_gateway:", "")],
+          history: Array.isArray(payload.ackHistory)
+            ? payload.ackHistory : [],
+          inheritedFrom: key,
+        };
       }
     }
     return null;
@@ -669,7 +685,12 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
   const light = (state, detail) => ({ state, ...detail });
 
   const payment = await paymentChannelHealth(db, at);
-  const paymentState = byKind("payment_gateway").length > 0 ? "red"
+  // Real-order failures (payment_gateway) and backend probe
+  // failures (payment_probe) both redden the light, but stay
+  // separate calibers in the payload/alerts -- probe attempts
+  // never enter the real-order statistics above.
+  const paymentState = byKind("payment_gateway").length > 0
+      || byKind("payment_probe").length > 0 ? "red"
     : Object.values(payment).some((c) => c.state === "degraded") ? "yellow"
       : Object.values(payment).every((c) => c.state === "unknown")
         ? "unknown" : "green";

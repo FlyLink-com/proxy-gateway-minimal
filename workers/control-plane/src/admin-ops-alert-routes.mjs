@@ -227,10 +227,23 @@ export async function handleAdminOpsAlerts(request, env, options, actor) {
         return jsonResponse(200, health);
       }
       if (pathname === `${ROOT}/payment-health`) {
+        // Three separate calibers, never merged: channels =
+        // real orders only; probes = backend entry-creation
+        // probe attempts only (no orders/revenue); callback
+        // latency = real paid orders, entry->callback.
+        const { paymentProbeHealth, callbackLatencyStats } =
+          await import("./payment-probe.mjs");
         return jsonResponse(200, {
           schemaVersion: "admin-payment-health/v1",
           generatedAt: now,
           channels: await paymentChannelHealth(env.CONTROL_DB, now),
+          probes: await paymentProbeHealth(env.CONTROL_DB, now, {
+            env,
+            configured:
+              env.PAYMENT_PROBE_WRITE_PRODUCTION_ENABLED === "true",
+          }),
+          callbackLatency: await callbackLatencyStats(
+            env.CONTROL_DB, now),
         });
       }
       return bareError(404, "not_found");
