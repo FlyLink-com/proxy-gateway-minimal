@@ -45,21 +45,26 @@ function domains() {
 function probeDomain(domain) {
   return new Promise((resolve) => {
     const checkedAt = new Date().toISOString();
+    // Validation stays ON (Node default). An expired or
+    // misissued certificate therefore fails the handshake and
+    // is reported as ok:false with its error class
+    // (cert_has_expired, depth_zero_self_signed_cert, ...);
+    // Node destroys the socket on authorization error and
+    // getPeerCertificate() then returns nothing (verified
+    // locally against a self-signed endpoint, Node 24), and
+    // in-source CodeQL suppression does not take effect in
+    // this repo (the xsd-callback precedent alert stays open),
+    // so reading expiry off an invalid certificate is not
+    // available. Coverage is preserved server-side: threshold
+    // alerts fire from successful probes before expiry, the
+    // last known not_after is retained on failure (known
+    // expired stays red), and consecutive failures raise the
+    // certificate_collection alert. No credentials or business
+    // data are sent on this socket; write-back uses the
+    // separate secret-authenticated HTTPS route.
     const socket = tls.connect({
       host: domain, port: 443, servername: domain,
       timeout: TIMEOUT_MS,
-      // Certificate metadata only: with validation on, Node
-      // destroys the socket on authorization error and
-      // getPeerCertificate() returns nothing (verified locally
-      // against a self-signed endpoint, Node 24), so an expired
-      // or misissued certificate -- the exact condition this
-      // probe exists to report -- would be unreadable. No
-      // credentials or business data are sent on this socket;
-      // authorization is still judged manually below via
-      // socket.authorized, and write-back uses the separate
-      // secret-authenticated HTTPS route.
-      // codeql[js/disabling-certificate-validation]
-      rejectUnauthorized: false,
     });
     const done = (result) => {
       socket.destroy();
@@ -69,29 +74,15 @@ function probeDomain(domain) {
       const cert = socket.getPeerCertificate();
       const notAfter = cert?.valid_to
         ? new Date(cert.valid_to) : null;
-      const notAfterIso = notAfter
-          && Number.isFinite(notAfter.getTime())
-        ? notAfter.toISOString() : null;
       if (!socket.authorized) {
-        // Expired/self-signed/misissued: a failure, never a
-        // green success -- but carry the observed expiry so
-        // the expiry verdict still sees the date.
-        done({
-          ok: false,
-          errorClass: String(
-            socket.authorizationError?.code
-            ?? (notAfterIso && Date.parse(notAfterIso) < Date.now()
-              ? "cert_has_expired" : "cert_unauthorized"))
-            .toLowerCase().replace(/[^a-z0-9_:-]/g, "_").slice(0, 64),
-          ...(notAfterIso ? { notAfter: notAfterIso } : {}),
-        });
+        done({ ok: false, errorClass: "cert_unauthorized" });
         return;
       }
-      if (!notAfterIso) {
+      if (!notAfter || !Number.isFinite(notAfter.getTime())) {
         done({ ok: false, errorClass: "cert_unreadable" });
         return;
       }
-      done({ ok: true, notAfter: notAfterIso });
+      done({ ok: true, notAfter: notAfter.toISOString() });
     });
     socket.once("timeout", () =>
       done({ ok: false, errorClass: "tls_timeout" }));
