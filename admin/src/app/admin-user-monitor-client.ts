@@ -61,7 +61,7 @@ export type UserMonitorGrowth = {
   generatedAt: string;
   from: string;
   to: string;
-  timezone: "UTC";
+  timezone: "Asia/Shanghai" | "UTC";
   registeredCount: number;
   otherCreatedCount: number;
   points: UserMonitorGrowthPoint[];
@@ -448,10 +448,19 @@ function floorUtc(ms: number, bucket: UserMonitorBucket): number {
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
 }
 
-function expectedGrowthAts(fromIso: string, toIso: string): string[] {
+// Shanghai calendar days: day start is 16:00 UTC the previous day
+// (backend growthBody splits at Shanghai midnight, #1206).
+const SHANGHAI_OFFSET_MS = 8 * 3_600_000;
+function shanghaiDayStartMs(ms: number): number {
+  return Math.floor((ms + SHANGHAI_OFFSET_MS) / 86_400_000) * 86_400_000 - SHANGHAI_OFFSET_MS;
+}
+function expectedGrowthAts(fromIso: string, toIso: string, timezone: "Asia/Shanghai" | "UTC" = "Asia/Shanghai"): string[] {
   const toMs = Date.parse(toIso);
   const ats: string[] = [];
-  for (let time = floorUtc(Date.parse(fromIso), "day"); time < toMs; time += 86_400_000) {
+  const start = timezone === "Asia/Shanghai"
+    ? shanghaiDayStartMs(Date.parse(fromIso))
+    : floorUtc(Date.parse(fromIso), "day");
+  for (let time = start; time < toMs; time += 86_400_000) {
     ats.push(new Date(time).toISOString());
   }
   return ats;
@@ -494,11 +503,11 @@ function expectedDeltas(
 
 function mapGrowth(body: Record<string, unknown>, request: UserMonitorRange): UserMonitorGrowth {
   const generatedAt = envelope(body);
-  if (body.timezone !== "UTC") fail("invalid");
+  if (body.timezone !== "Asia/Shanghai" && body.timezone !== "UTC") fail("invalid");
   const registeredCount = requiredNonnegInt(body.registeredCount);
   const otherCreatedCount = requiredNonnegInt(body.otherCreatedCount);
   const points = mapArray(body.points, mapGrowthPoint, 40);
-  const expected = expectedGrowthAts(request.from, request.to);
+  const expected = expectedGrowthAts(request.from, request.to, body.timezone as "Asia/Shanghai" | "UTC");
   if (points.length !== expected.length) fail("invalid");
   if (requiredIso(body.from) !== request.from || requiredIso(body.to) !== request.to) fail("invalid");
   let sumRegistered = 0;
@@ -514,7 +523,7 @@ function mapGrowth(body: Record<string, unknown>, request: UserMonitorRange): Us
     generatedAt,
     from: request.from,
     to: request.to,
-    timezone: "UTC",
+    timezone: body.timezone as "Asia/Shanghai" | "UTC",
     registeredCount,
     otherCreatedCount,
     points
