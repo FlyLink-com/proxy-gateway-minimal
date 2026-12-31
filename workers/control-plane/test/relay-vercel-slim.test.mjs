@@ -31,14 +31,20 @@ test("relay-money-entry copy is byte-identical to the Worker source", () => {
 test("vercel.json rewrites every surface into the single index function", () => {
   const { rewrites } = JSON.parse(readFileSync(new URL("vercel.json", RELAY_DIR), "utf8"));
   assert.deepEqual(rewrites, [
-    { source: "/v1/agent/writer-readback", destination: "/api/index?__relay_path=writer-readback" },
-    { source: "/v1/agent/desired-state", destination: "/api/index?__relay_path=desired-state" },
-    { source: "/v1/agent/receipts", destination: "/api/index?__relay_path=receipts" },
-    { source: "/sub/clash.yaml", destination: "/api/index?__relay_path=sub/clash.yaml" },
-    { source: "/sub/a/:artifact/profile.yaml", destination: "/api/index?__relay_path=sub/a/:artifact/profile.yaml" },
-    { source: "/sub/a/:artifact/provider.yaml", destination: "/api/index?__relay_path=sub/a/:artifact/provider.yaml" },
-    { source: "/sub/a/:artifact", destination: "/api/index?__relay_path=sub/a/:artifact" },
-    { source: "/pay/recharge/:ref", destination: "/api/index?__relay_path=pay/recharge/:ref" },
+    // Agent/sub/pay front doors keep their original /api/...
+    // destinations so the /api/:path* rewrite chains as the
+    // second hop into the index function. Pointing them straight
+    // at /api/index?__relay_path=... gets matched by /api/:path*
+    // again and arrives with a duplicate __relay_path
+    // (fail-closed 404, rolled back 2026-12-31).
+    { source: "/v1/agent/writer-readback", destination: "/api/writer-readback" },
+    { source: "/v1/agent/desired-state", destination: "/api/desired-state" },
+    { source: "/v1/agent/receipts", destination: "/api/receipts" },
+    { source: "/sub/clash.yaml", destination: "/api/sub/clash.yaml" },
+    { source: "/sub/a/:artifact/profile.yaml", destination: "/api/sub/a/:artifact/profile.yaml" },
+    { source: "/sub/a/:artifact/provider.yaml", destination: "/api/sub/a/:artifact/provider.yaml" },
+    { source: "/sub/a/:artifact", destination: "/api/sub/a/:artifact" },
+    { source: "/pay/recharge/:ref", destination: "/api/pay/recharge/:ref" },
     // Multi-segment /api/* must reach the function: the previous
     // api/[...all].mjs catch-all only matched one segment in
     // production (platform 404, rolled back 2026-12-31).
@@ -195,6 +201,22 @@ test("rewrite __relay_path restores the original multi-segment path", async () =
   assert.deepEqual(seen.at(-1), ["money", "/api/sub"]);
   await dispatch(req("/api/index?__relay_path=pay/recharge/ref1&ref=ref1"));
   assert.deepEqual(seen.at(-1), ["money", "/pay/recharge/ref1"]);
+  // Real Vercel shape (debug-preview proven): original pathname
+  // plus merged __relay_path/path query injections.
+  await dispatch(req("/api/read/v1/me/wallet?__relay_path=read%2Fv1%2Fme%2Fwallet&path=read%2Fv1%2Fme%2Fwallet"));
+  assert.deepEqual(seen.at(-1), ["read", "/api/read/v1/me/wallet"]);
+  await dispatch(req("/api/write/v1/admin/platform/user-monitor/accounts/batch-disable?__relay_path=write%2Fv1%2Fadmin%2Fplatform%2Fuser-monitor%2Faccounts%2Fbatch-disable&path=write%2Fv1%2Fadmin%2Fplatform%2Fuser-monitor%2Faccounts%2Fbatch-disable", undefined, { method: "POST" }));
+  assert.deepEqual(seen.at(-1),
+    ["money", "/api/write/v1/admin/platform/user-monitor/accounts/batch-disable"]);
+  await dispatch(req("/v1/agent/desired-state?__relay_path=desired-state&path=desired-state&nodeRef=n1&channelRefs=c1"));
+  assert.deepEqual(seen.at(-1), ["agent:desired-state", "/api/desired-state?nodeRef=n1&channelRefs=c1"]);
+  await dispatch(req("/sub/clash.yaml?__relay_path=sub%2Fclash.yaml&path=sub%2Fclash.yaml&token=t", "sub.flinkvpn.com"));
+  assert.deepEqual(seen.at(-1), ["money", "/api/sub?token=t&__subpath=clash.yaml"]);
+  await dispatch(req("/pay/recharge/ref1?__relay_path=pay%2Frecharge%2Fref1&path=pay%2Frecharge%2Fref1&ref=ref1"));
+  assert.deepEqual(seen.at(-1), ["money", "/pay/recharge/ref1"]);
+  // Mismatched caller __relay_path on an /api path is not consumed.
+  await dispatch(req("/api/read/v1/me/wallet?__relay_path=evil&path=evil"));
+  assert.deepEqual(seen.at(-1), ["read", "/api/read/v1/me/wallet?__relay_path=evil&path=evil"]);
 });
 
 test("spoofed or malformed __relay_path fails closed", async () => {
@@ -223,6 +245,15 @@ test("spoofed or malformed __relay_path fails closed", async () => {
   // query and is preserved for the whitelist to reject.
   await dispatch(req("/api/index?__relay_path=read/v1/me/wallet&all=evil"));
   assert.deepEqual(seen.at(-1), ["read", "/api/read/v1/me/wallet?all=evil"]);
+  // The :path* rewrite injects ?path=<segments>; stripped only
+  // when it matches the restored path (production probe lesson:
+  // unstripped, whitelists turned 401 into 404/400).
+  await dispatch(req("/api/index?__relay_path=read/v1/me/wallet&path=read&path=v1&path=me&path=wallet"));
+  assert.deepEqual(seen.at(-1), ["read", "/api/read/v1/me/wallet"]);
+  await dispatch(req("/api/index?__relay_path=read/v1/me/wallet&path=read%2Fv1%2Fme%2Fwallet"));
+  assert.deepEqual(seen.at(-1), ["read", "/api/read/v1/me/wallet"]);
+  await dispatch(req("/api/index?__relay_path=read/v1/me/wallet&path=evil"));
+  assert.deepEqual(seen.at(-1), ["read", "/api/read/v1/me/wallet?path=evil"]);
 });
 
 // End-to-end through the real money handler + whitelist with a

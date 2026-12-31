@@ -34,12 +34,23 @@
 //   /api/* path returned the platform 404 and the deploy was
 //   rolled back (2026-12-31). The function is now api/index.mjs
 //   and vercel.json rewrites /api/:path* (plus the agent/sub/pay
-//   front doors) to /api/index?__relay_path=<original segments>;
-//   restoreRelayPath rebuilds the original pathname from that
-//   single injected param and deletes it, so handlers see exactly
-//   the URL the old wrappers saw. A duplicate __relay_path (a
-//   caller trying to spoof the rewrite) or a malformed value
-//   (empty/dot segments, backslash, overlong) fails closed 404.
+//   front doors, chained) to /api/index?__relay_path=<segments>.
+//   The function receives the original pathname with that param
+//   (plus a ?path= injection) merged into the query;
+//   restoreRelayPath consumes both only when they match the
+//   original pathname, so handlers see exactly the URL the old
+//   wrappers saw.
+//   Two production-probe lessons from the first index deploy
+//   (rolled back, 2026-12-31): Vercel also injects the named
+//   rewrite param as ?path=<segments>, which the handler
+//   whitelists reject as unknown query (401 became 404/400), so
+//   restoreRelayPath strips exactly that injection when it
+//   matches the restored segments; and the agent/sub/pay front
+//   doors must keep their original /api/... rewrite destinations
+//   so the /api/:path* rewrite chains as the second hop --
+//   pointing them straight at /api/index?__relay_path=... gets
+//   matched by /api/:path* again and arrives with a duplicate
+//   __relay_path (fail-closed 404).
 // - support-assistant respond wrappers carried maxDuration: 60;
 //   the single function carries it for all routes (a ceiling, not
 //   a behaviour change for the other routes).
@@ -192,24 +203,58 @@ const notFound = () => Response.json(
   { status: 404, headers: { "cache-control": "no-store" } },
 );
 
-// Returns false when the request must fail closed (spoofed or
-// malformed __relay_path). Only the rewrite destination
-// /api/index consumes the param; on any other pathname a
+// Vercel rewrite shape (debug-preview proven 2026-12-31): the
+// function receives the ORIGINAL pathname, with the rewrite
+// destination query merged in: /api/read/v1/me/wallet arrives as
+// pathname /api/read/v1/me/wallet plus
+// ?__relay_path=read%2Fv1%2Fme%2Fwallet&path=read%2Fv1%2Fme%2Fwallet;
+// the agent front door arrives as pathname /v1/agent/desired-state
+// plus ?__relay_path=desired-state&path=desired-state (the
+// /api/desired-state destination chained through /api/:path*).
+// So: consume __relay_path only when it exactly matches the
+// original pathname (or the agent/sub/pay front-door mapping),
+// strip it and the matching ?path= injection, and rebuild the
+// /api/... pathname for front doors. A mismatched or duplicate
 // caller-supplied __relay_path is left in place so the handler
-// whitelists reject it as an unknown query param, as before.
+// whitelists reject it as unknown query, as before; only a direct
+// /api/index hit with a malformed/duplicate value fails closed
+// here. A direct /api/index?__relay_path=<segments> is equivalent
+// to requesting /api/<segments> directly (same host/whitelist
+// checks downstream).
 function restoreRelayPath(url) {
-  if (url.pathname !== "/api/index") return true;
   const values = url.searchParams.getAll("__relay_path");
-  if (values.length !== 1) return false;
+  if (values.length === 0) return true;
+  if (values.length !== 1) return url.pathname !== "/api/index";
   const raw = values[0];
-  if (!raw || raw.length > 512 || raw.includes("\\")) return false;
+  const malformed = !raw || raw.length > 512 || raw.includes("\\") ||
+    raw.split("/").some((segment) =>
+      !segment || segment === "." || segment === ".." ||
+      !/^[A-Za-z0-9._~!$&'()*+,;=:@%-]+$/.test(segment));
+  if (malformed) return url.pathname !== "/api/index";
   const segments = raw.split("/");
-  for (const segment of segments) {
-    if (!segment || segment === "." || segment === "..") return false;
-    if (!/^[A-Za-z0-9._~!$&'()*+,;=:@%-]+$/.test(segment)) return false;
+  const frontDoor = AGENT_ROUTES.has(raw)
+    ? "/v1/agent/" + raw
+    : raw.startsWith("sub/") || raw.startsWith("pay/")
+      ? "/" + raw
+      : null;
+  if (url.pathname === "/api/index") {
+    url.pathname = "/api/" + raw;
+  } else if (url.pathname === "/api/" + raw) {
+    // Original /api/* pathname already correct; strip params only.
+  } else if (frontDoor && url.pathname === frontDoor) {
+    url.pathname = "/api/" + raw;
+  } else {
+    return true; // caller-supplied mismatch: whitelist rejects it
   }
-  url.pathname = "/api/" + segments.join("/");
   url.searchParams.delete("__relay_path");
+  // Strip the ?path= injection of the :path* rewrite param, only
+  // when it exactly matches the restored segments.
+  const pathValues = url.searchParams.getAll("path");
+  const pathInjected = pathValues.length === segments.length
+    ? pathValues.every((v, i) => v === segments[i])
+    : pathValues.length === 1 &&
+      (pathValues[0] === raw || pathValues[0] === segments.join(","));
+  if (pathInjected) url.searchParams.delete("path");
   return true;
 }
 
