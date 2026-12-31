@@ -93,7 +93,7 @@ function registrationGrowth(value: unknown): RegistrationGrowth {
   }
   if (
     value.availability !== "ready"
-    || value.timezone !== "UTC"
+    || (value.timezone !== "Asia/Shanghai" && value.timezone !== "UTC")
     || value.definition !== "account_created_at"
     || typeof value.from !== "string"
     || typeof value.to !== "string"

@@ -45,6 +45,27 @@ const summary = {
 };
 
 describe("operations dashboard client", () => {
+  test.each(["Asia/Shanghai", "UTC"])("accepts registration growth timezone %s (#1206)", (timezone) => {
+    const parsed = parseOperationsDashboardSummary({
+      ...summary,
+      data: {
+        ...summary.data,
+        registrationGrowth: { ...summary.data.registrationGrowth, timezone }
+      }
+    });
+    expect(parsed.registrationGrowth.availability).toBe("ready");
+  });
+
+  test("rejects unknown registration growth timezone", () => {
+    expect(() => parseOperationsDashboardSummary({
+      ...summary,
+      data: {
+        ...summary.data,
+        registrationGrowth: { ...summary.data.registrationGrowth, timezone: "Europe/London" }
+      }
+    })).toThrow(OperationsDashboardReadError);
+  });
+
   test("accepts subscription tenant counts and rejects invented metric values", () => {
     expect(parseOperationsDashboardSummary(summary).subscriptions).toEqual({
       total: 12,

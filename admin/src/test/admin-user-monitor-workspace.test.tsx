@@ -9,7 +9,7 @@ const TS = '2026-09-12T00:00:00.000Z';
 const ID = 'acct_monitor_1';
 
 function growthOf(from: string, to: string) {
-  return { generatedAt: TS, from, to, timezone: 'UTC' as const, registeredCount: 2, otherCreatedCount: 1, points: [{ at: from, registeredCount: 2, otherCreatedCount: 1 }] };
+  return { generatedAt: TS, from, to, timezone: 'Asia/Shanghai' as const, registeredCount: 2, otherCreatedCount: 1, points: [{ at: from, registeredCount: 2, otherCreatedCount: 1 }] };
 }
 
 function coinsOf(accountId: string, nextCursor: string | null = 'coin-next') {

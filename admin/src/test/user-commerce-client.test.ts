@@ -17,6 +17,21 @@ describe("user commerce client", () => {
     expect(fetcher.mock.calls[0][0]).toBe("/api/admin/user-commerce/orders?accountId=acct_sample&from=2026-10-01&to=2026-10-22");
   });
 
+  it.each([
+    ["orders", { orders: [], nextCursor: "cursor_1" }, (c: ReturnType<typeof createUserCommerceClient>) => c.readOrders({ accountId: "acct_sample", from: "2026-10-01", to: "2026-10-22" })],
+    ["entries", { entries: [], nextCursor: null }, (c: ReturnType<typeof createUserCommerceClient>) => c.readLedger({ accountId: "acct_sample", from: "2026-10-01", to: "2026-10-22" })],
+    ["users", { users: [], nextCursor: "cursor_2" }, (c: ReturnType<typeof createUserCommerceClient>) => c.readShareUsers({ accountId: "acct_sample", from: "2026-10-01", to: "2026-10-22" })]
+  ] as const)("accepts backend nextCursor on %s (#1206)", async (_name, body, read) => {
+    const client = createUserCommerceClient({ fetcher: vi.fn(() => json(body)) });
+    await expect(read(client)).resolves.toEqual([]);
+  });
+
+  it("rejects a non-string nextCursor", async () => {
+    const client = createUserCommerceClient({ fetcher: vi.fn(() => json({ orders: [], nextCursor: 7 })) });
+    await expect(client.readOrders({ accountId: "acct_sample", from: "2026-10-01", to: "2026-10-22" }))
+      .rejects.toMatchObject({ code: "invalid" });
+  });
+
   it("maps a missing admin route to unavailable", async () => {
     const client = createUserCommerceClient({ fetcher: vi.fn(() => json({ error: "not_found" }, 404)) });
     await expect(client.readLedger({ accountId: "acct_sample", from: "2026-10-01", to: "2026-10-22" })).rejects.toMatchObject({ code: "unavailable" });

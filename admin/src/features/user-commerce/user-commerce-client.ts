@@ -80,6 +80,15 @@ function exactKeys(value: object, keys: string[]) {
   return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
 }
 
+// Backend #1206 pages orders/ledger/share rows with an opaque nextCursor;
+// older backends omit it. Accept exactly those two shapes (string or null).
+function checkNextCursor(value: object) {
+  const cursor = (value as { nextCursor?: unknown }).nextCursor;
+  if (cursor !== undefined && cursor !== null && typeof cursor !== "string") {
+    throw new UserCommerceError("invalid");
+  }
+}
+
 function accountId(value: unknown): string {
   if (typeof value !== "string" || !ACCOUNT.test(value)) throw new UserCommerceError("invalid");
   return value;
@@ -118,7 +127,8 @@ function settlement(value: unknown): SettlementSnapshot {
 }
 
 function orders(value: unknown): CommerceOrder[] {
-  if (!value || typeof value !== "object" || !exactKeys(value, ["orders"])) throw new UserCommerceError("invalid");
+  if (!value || typeof value !== "object" || !(exactKeys(value, ["orders"]) || exactKeys(value, ["orders", "nextCursor"]))) throw new UserCommerceError("invalid");
+  checkNextCursor(value);
   const rows = (value as { orders: unknown }).orders;
   if (!Array.isArray(rows) || rows.length > 100) throw new UserCommerceError("invalid");
   return rows.map((row) => {
@@ -140,7 +150,8 @@ function orders(value: unknown): CommerceOrder[] {
 }
 
 function entries(value: unknown): LedgerEntry[] {
-  if (!value || typeof value !== "object" || !exactKeys(value, ["entries"])) throw new UserCommerceError("invalid");
+  if (!value || typeof value !== "object" || !(exactKeys(value, ["entries"]) || exactKeys(value, ["entries", "nextCursor"]))) throw new UserCommerceError("invalid");
+  checkNextCursor(value);
   const rows = (value as { entries: unknown }).entries;
   if (!Array.isArray(rows) || rows.length > 100) throw new UserCommerceError("invalid");
   return rows.map((row) => {
@@ -163,7 +174,8 @@ function entries(value: unknown): LedgerEntry[] {
 }
 
 function shareUsers(value: unknown): ShareUser[] {
-  if (!value || typeof value !== "object" || !exactKeys(value, ["users"])) throw new UserCommerceError("invalid");
+  if (!value || typeof value !== "object" || !(exactKeys(value, ["users"]) || exactKeys(value, ["users", "nextCursor"]))) throw new UserCommerceError("invalid");
+  checkNextCursor(value);
   const rows = (value as { users: unknown }).users;
   if (!Array.isArray(rows) || rows.length > 100) throw new UserCommerceError("invalid");
   return rows.map((row) => {

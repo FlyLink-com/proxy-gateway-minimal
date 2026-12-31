@@ -986,7 +986,18 @@ function orderPageProjection(
   limit: number,
   requestCursor: OrderCursor | null
 ): PortalCoinOrderPage {
-  const value = exactObject(input, ["orders", "nextCursor"]);
+  // Backend #1221 always sends `skipped` (0 when every row projected);
+  // older backends omit it. Accept exactly those two shapes, nothing else.
+  let value: Record<string, unknown>;
+  try {
+    value = exactObject(input, ["orders", "nextCursor", "skipped"]);
+    if (!Number.isSafeInteger(value.skipped) || (value.skipped as number) < 0) {
+      return invalidProjection();
+    }
+  } catch (error) {
+    if (!(error instanceof PortalCoinCommerceClientError)) throw error;
+    value = exactObject(input, ["orders", "nextCursor"]);
+  }
   const orders = exactArray(value.orders).map(orderProjection);
   if (orders.length > limit) return invalidProjection();
   const seenOrderRefs = new Set<string>();

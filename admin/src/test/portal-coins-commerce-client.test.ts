@@ -791,6 +791,31 @@ describe("Portal Coins Commerce HTTP client", () => {
     expect(typeof commerce.listOrders).toBe("function");
   });
 
+  test.each([0, 2])("accepts backend skipped=%s on order page (#1221)", async (skipped) => {
+    const newest = heldOrderAt("order_page_newest", "2026-07-27T12:00:00.000Z");
+    const commerce = commerceOf(createHttpUserPortalClient({
+      fetchFn: vi.fn<typeof fetch>().mockResolvedValue(wireResponse({
+        orders: [newest],
+        skipped,
+        nextCursor: null
+      }))
+    }));
+    await expect(commerce.listOrders({ sessionRef: "session_alpha", limit: 25 }))
+      .resolves.toEqual({ orders: [newest], nextCursor: null });
+  });
+
+  test("rejects a negative skipped count on order page", async () => {
+    const commerce = commerceOf(createHttpUserPortalClient({
+      fetchFn: vi.fn<typeof fetch>().mockResolvedValue(wireResponse({
+        orders: [],
+        skipped: -1,
+        nextCursor: null
+      }))
+    }));
+    await expect(commerce.listOrders({ sessionRef: "session_alpha", limit: 25 }))
+      .rejects.toBeInstanceOf(Error);
+  });
+
   test("uses only the fixed relative order-list GET with stable paired cursor query", async () => {
     const newest = heldOrderAt(
       "order_page_newest",
