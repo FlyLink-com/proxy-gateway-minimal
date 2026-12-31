@@ -20,7 +20,7 @@ import {
   generateSubscriptionQuotaExhaustedNotice,
   SUBSCRIPTION_RENEWAL_URL
 } from "../../shared/domain/subscription/subscription-expiry-notice.mjs";
-import { applyThirdPartyProxyConfig } from "../services/platform/third-party-subscription-render.mjs";
+import { applyThirdPartyProxyConfig, nameOwnServersInList } from "../services/platform/third-party-subscription-render.mjs";
 
 function safeRef(prefix, value) {
   return `${prefix}ref_${createHash("sha256").update(String(value)).digest("hex").slice(0, 16)}`;
@@ -225,7 +225,8 @@ export function subscriptionRoutes(state, options = {}) {
     })}/sub/a/${encodeURIComponent(resolved.rawArtifact)}/provider.yaml`;
     const lifecycle = await subscriptionLifecycle(resolved.result);
     if (sendQuotaExhaustedIfNeeded(res, lifecycle)) return;
-    const proxyConfig = applyThirdPartyProxyConfig(state, resolved.result);
+    const applied = applyThirdPartyProxyConfig(state, resolved.result);
+    const proxyConfig = applied ? { ...applied, servers: nameOwnServersInList(applied.servers) } : applied;
     sendSubscriptionYaml(
       res,
       lifecycle,
@@ -241,7 +242,8 @@ export function subscriptionRoutes(state, options = {}) {
 
     const lifecycle = await subscriptionLifecycle(resolved.result);
     if (sendQuotaExhaustedIfNeeded(res, lifecycle, { providerOnly: true })) return;
-    const proxyConfig = applyThirdPartyProxyConfig(state, resolved.result);
+    const applied = applyThirdPartyProxyConfig(state, resolved.result);
+    const proxyConfig = applied ? { ...applied, servers: nameOwnServersInList(applied.servers) } : applied;
     sendSubscriptionYaml(
       res,
       lifecycle,
@@ -257,7 +259,8 @@ export function subscriptionRoutes(state, options = {}) {
 
     const lifecycle = await subscriptionLifecycle(resolved.result);
     if (sendQuotaExhaustedIfNeeded(res, lifecycle)) return;
-    const proxyConfig = applyThirdPartyProxyConfig(state, resolved.result);
+    const applied = applyThirdPartyProxyConfig(state, resolved.result);
+    const proxyConfig = applied ? { ...applied, servers: nameOwnServersInList(applied.servers) } : applied;
     sendSubscriptionYaml(
       res,
       lifecycle,
@@ -281,7 +284,8 @@ export function subscriptionRoutes(state, options = {}) {
 
     const lifecycle = await subscriptionLifecycle(result.result);
     if (sendQuotaExhaustedIfNeeded(res, lifecycle)) return;
-    const proxyConfig = applyThirdPartyProxyConfig(state, result.result);
+    const applied = applyThirdPartyProxyConfig(state, result.result);
+    const proxyConfig = applied ? { ...applied, servers: nameOwnServersInList(applied.servers) } : applied;
     sendSubscriptionYaml(
       res,
       lifecycle,
