@@ -19,7 +19,6 @@ import {
   redactNetworkStatus,
   runProxyGatewayCli
 } from "../server/services/cli/router.mjs";
-import { installProcessHandlers, startProxyGateway } from "../server/start.mjs";
 import { createFileBackedEdgeCredentialMaterialStore } from "../shared/edge-node/credential-material-store.mjs";
 import { buildProtectedMaterialHandoffPreflight } from "../server/services/edge/material-handoff-preflight.mjs";
 import { createReadOnlyMaterialHandoffControlStore } from "../server/services/edge/material-handoff-readonly-control-store.mjs";
@@ -555,12 +554,6 @@ async function runServiceStatus(command) {
   return report.ok ? 0 : 1;
 }
 
-async function startServer() {
-  const handle = await startProxyGateway();
-  installProcessHandlers(handle);
-  return 0;
-}
-
 async function confirmRiskAExecution(approval) {
   const phrase = `EXECUTE ${approval.command}`;
   process.stderr.write([
@@ -609,7 +602,6 @@ try {
     runInstallConfigure,
     runEdgeMaterialHandoffPreflight,
     readJsonFile: readJsonFileInsideRoot,
-    startServer,
     confirmRiskAExecution
   });
   if (Number.isInteger(exitCode)) {

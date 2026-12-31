@@ -49,9 +49,6 @@ function isServerOrSharedCode(path) {
     path.startsWith("agent/") ||
     path.startsWith("scripts/") ||
     path.startsWith("bin/") ||
-    path === "index.mjs" ||
-    path === "daemon.mjs" ||
-    path === "candidate-start.mjs" ||
     path === "package.json"
   );
 }
