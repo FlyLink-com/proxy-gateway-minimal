@@ -97,6 +97,7 @@ import {
   handleNodeReceipt,
 } from "./node-agent-routes.mjs";
 import { handleNotificationRequest, isNotificationPath } from "./notification-routes.mjs";
+import { CERT_PROBE_PATH, handleCertificateProbeWriteBack } from "./ops-cert-probe-routes.mjs";
 import { notificationWritesEnabled } from "./notification-write-gate.mjs";
 import { log, requestIdFrom } from "./structured-log.mjs";
 
@@ -478,6 +479,7 @@ async function handleFetch(request, env) {
       if (pathname === "/v1/me/checkout/confirm") return await handleConfirmCheckout(request, env);
       if (pathname === "/v1/me/checkout/cancel") return await handleCancelCheckout(request, env);
       if (pathname === "/v1/internal/checkout/scheduler/tick") return await handleSchedulerTick(request, env);
+      if (pathname === CERT_PROBE_PATH) return await handleCertificateProbeWriteBack(request, env);
       if (pathname === "/v1/recharge/offers") return handleRechargeOffers(request, env);
       const aggregatePayMatch = /^\/pay\/recharge\/([^/]+)$/.exec(pathname);
       if (aggregatePayMatch) return await handleAggregatePay(request, env, safeDecodeRef(aggregatePayMatch[1]));
