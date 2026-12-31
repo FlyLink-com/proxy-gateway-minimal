@@ -922,7 +922,7 @@ test("P1-3 pre-0040 degrade: skeleton flip + admin projection survive", async (t
   assert.ok(projection.nodes.length > 0); // Admin node page data ok
 });
 
-test("ack inheritance across payment merge and split", async (t) => {
+test("ack escalation across payment merge (split keeps ack)", async (t) => {
   const { db } = await setup(t);
   const tg = telegramCapture();
   for (let i = 0; i < 3; i += 1) await failOrder(db, "wechat_pay", T0 + i * 60_000);
@@ -934,7 +934,9 @@ test("ack inheritance across payment merge and split", async (t) => {
     db, alertId: single.id, ackedBy: "cognito-admin:yi",
     now: new Date(T0 + 5 * 60_000),
   });
-  // Alipay starts failing too -> dual P0 inherits the ack, silent.
+  // Alipay starts failing too -> scope expands beyond the acked
+  // single P1: dual P0 is an escalation, re-notifies once and
+  // does not inherit the confirmation as acked.
   for (let i = 0; i < 3; i += 1) {
     await failOrder(db, "alipay", T0 + (6 + i) * 60_000);
   }
@@ -944,9 +946,12 @@ test("ack inheritance across payment merge and split", async (t) => {
   });
   const dual = (await alerts(db, "payment_gateway"))
     .find((row) => row.alert_key === "payment_gateway:both");
-  assert.equal(dual.state, "acked");
-  assert.equal(dual.acked_by, "cognito-admin:yi");
-  assert.equal(tg.sent.length, sentBefore);
+  assert.equal(dual.state, "firing");
+  assert.equal(dual.severity, "P0");
+  assert.equal(tg.sent.length, sentBefore + 1);
+  const dualPayload = JSON.parse(dual.payload_json);
+  assert.equal(dualPayload.ackHistory.length, 1);
+  assert.equal(dualPayload.escalatedFromAck.severity, "P1");
 });
 
 test("P2 digest failure backoff: hourly, not every tick", async (t) => {

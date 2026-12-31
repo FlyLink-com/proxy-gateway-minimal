@@ -731,6 +731,36 @@ export default {
         }));
       } catch { /* fail closed: no evaluation on gate mismatch */ }
     }
+    // Payment probe tick: backend XSD entry-creation probe for
+    // WeChat/Alipay (create-entry only, never pays; probe rows
+    // isolated in platform_payment_probes, never orders/revenue).
+    // Invoked on the 5-minute slot, self-throttled per channel
+    // (default 30 min, PAYMENT_PROBE_INTERVAL_MINUTES 15..360).
+    // Own default-off switch PAYMENT_PROBE_WRITE_PRODUCTION_
+    // ENABLED; requires migration 0049. Failures alert through
+    // the existing ops reconcile engine (kind payment_probe).
+    if (env?.BUSINESS_WRITE_ISOLATION_MODE === "production"
+        && env.PAYMENT_PROBE_WRITE_PRODUCTION_ENABLED === "true"
+        && env.CONTROL_DB
+        && new Date(event?.scheduledTime ?? Date.now()).getUTCMinutes() % 5 === 0) {
+      try {
+        const { resolveMoneyWriteGate } = await import("./business-write-gate.mjs");
+        const gate = await resolveMoneyWriteGate(env, {
+          allowProduction: true,
+          productionFlag: "PAYMENT_PROBE_WRITE_PRODUCTION_ENABLED",
+        });
+        const { createEpochFencedD1Global } = await import("./epoch-fenced-d1.mjs");
+        const { xsdCreateEntryFromEnv } = await import("./xsd-create-client.mjs");
+        const { runPaymentProbeTick } = await import("./payment-probe.mjs");
+        ctx.waitUntil(runPaymentProbeTick({
+          db: createEpochFencedD1Global(env.CONTROL_DB, gate.epoch),
+          env, now: event?.scheduledTime ?? Date.now(),
+          createEntry: xsdCreateEntryFromEnv(env, fetch),
+        }).catch((error) => {
+          log("error", "payment_probe_tick_failed", { errorShape: error });
+        }));
+      } catch { /* fail closed: no probe on gate mismatch */ }
+    }
     // First-pull activation void sweep: pending Admin links past
     // their 90-day activation deadline void to plain expiry (the
     // pull path also voids lazily; this keeps material回收 timely
