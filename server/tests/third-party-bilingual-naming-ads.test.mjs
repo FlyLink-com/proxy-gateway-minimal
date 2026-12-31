@@ -143,3 +143,37 @@ test("3P-AUTO/3P-FALLBACK exclude infoSlot ads", () => {
     assert.doesNotMatch(block, /flinkvpn\.com|售后支持/);
   }
 });
+
+test("own preset labels gain country flag, groups reference flagged names", () => {
+  const own = nameOwnServers([
+    { name: "channel-vultr-jp-01-vless-reality-tcp", id: "channel_vultr_jp_01_vless_reality_tcp",
+      countryCode: "JP", region: "nrt", protocol: "vless", host: "jp.example", port: 8443,
+      uuid: "00000000-0000-4000-8000-000000000001", network: "tcp", tls: true,
+      subscriptionDisplayName: "日本东京 · VLESS Reality", autoEligible: true },
+    { name: "channel-vultr-jp-01-hy2", countryCode: "JP", region: "nrt",
+      protocol: "hysteria2", host: "jp.example", port: 10443, password: "x",
+      subscriptionDisplayName: "🇯🇵 日本东京 · Hysteria2", autoEligible: true, qualityClass: "weak-network" },
+    { name: "channel-hk-01", countryCode: "HK", protocol: "vless",
+      host: "hk.example", port: 443,
+      uuid: "00000000-0000-4000-8000-000000000002", network: "tcp", tls: true,
+      subscriptionDisplayName: "香港 · VLESS" },
+  ]);
+  assert.deepEqual(own.map((n) => n.subscriptionDisplayName), [
+    "🇯🇵 日本东京 · VLESS Reality",
+    "🇯🇵 日本东京 · Hysteria2",
+    "🇭🇰 香港 · VLESS",
+  ]);
+  // Metering/credential keys untouched.
+  assert.equal(own[0].name, "channel-vultr-jp-01-vless-reality-tcp");
+  assert.equal(own[0].id, "channel_vultr_jp_01_vless_reality_tcp");
+  // Idempotent on re-render.
+  assert.deepEqual(nameOwnServers(own).map((n) => n.subscriptionDisplayName),
+    own.map((n) => n.subscriptionDisplayName));
+  const yaml = generateClashSubscription({ servers: own });
+  for (const group of ["AUTO", "WEAK-NETWORK", "FALLBACK"]) {
+    assert.match(yaml, new RegExp(`name: ${group}`));
+  }
+  // Proxy entries and group references carry the same flagged label.
+  assert.ok((yaml.match(/🇯🇵 日本东京 · VLESS Reality/g) || []).length >= 2);
+  assert.ok(!yaml.includes('"日本东京 · VLESS Reality"'));
+});
