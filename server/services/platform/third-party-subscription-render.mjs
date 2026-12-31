@@ -280,7 +280,7 @@ export function applyThirdPartyProxyConfig(state, result) {
 const LEADING_FLAG = /^[\u{1f1e6}-\u{1f1ff}]{2}\s*/u;
 export function nameOwnServers(servers) {
   const counters = new Map();
-  return (servers || []).map((server) => {
+  const named = (servers || []).map((server) => {
     const country = text(server.countryCode || server.region).toUpperCase();
     if (!THIRD_PARTY_REGION_NAMES[country]) return server;
     const next = (counters.get(country) || 0) + 1;
@@ -288,15 +288,33 @@ export function nameOwnServers(servers) {
     const preset = text(server.subscriptionDisplayName);
     if (preset) {
       if (LEADING_FLAG.test(preset)) return server;
-      return {
-        ...server,
-        subscriptionDisplayName: `${countryFlagEmoji(country)} ${preset}`,
-      };
+      const flagged = `${countryFlagEmoji(country)} ${preset}`;
+      // proxyDisplayName caps labels at 128 chars and throws past it,
+      // taking the whole subscription down; skip the flag rather
+      // than break rendering for a near-limit custom label.
+      if (flagged.length > 128) return server;
+      return { ...server, subscriptionDisplayName: flagged };
     }
     return {
       ...server,
       subscriptionDisplayName: bilingualThirdPartyName(country, next),
     };
+  });
+  // Flagging can collide two presets that differed only by the flag;
+  // suffix later duplicates instead of failing validateProxyDisplayNames.
+  const seen = new Set();
+  return named.map((server) => {
+    const label = text(server.subscriptionDisplayName);
+    if (!label) return server;
+    if (!seen.has(label.toUpperCase())) { seen.add(label.toUpperCase()); return server; }
+    let suffix = 2;
+    let candidate = `${label}~${suffix}`;
+    while (seen.has(candidate.toUpperCase()) || candidate.length > 128) {
+      suffix += 1;
+      candidate = `${label.slice(0, 128 - String(suffix).length - 1)}~${suffix}`;
+    }
+    seen.add(candidate.toUpperCase());
+    return { ...server, subscriptionDisplayName: candidate };
   });
 }
 

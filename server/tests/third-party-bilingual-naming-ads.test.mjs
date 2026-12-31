@@ -177,3 +177,15 @@ test("own preset labels gain country flag, groups reference flagged names", () =
   assert.ok((yaml.match(/🇯🇵 日本东京 · VLESS Reality/g) || []).length >= 2);
   assert.ok(!yaml.includes('"日本东京 · VLESS Reality"'));
 });
+
+test("flagging near-limit and colliding presets never breaks rendering", () => {
+  const long = "日".repeat(126);
+  const own = nameOwnServers([
+    { name: "a", countryCode: "JP", subscriptionDisplayName: long },
+    { name: "b", countryCode: "JP", subscriptionDisplayName: "日本东京 · VLESS" },
+    { name: "c", countryCode: "JP", subscriptionDisplayName: "🇯🇵 日本东京 · VLESS" },
+  ]);
+  assert.equal(own[0].subscriptionDisplayName, long);
+  assert.notEqual(own[1].subscriptionDisplayName, own[2].subscriptionDisplayName);
+  assert.ok(own.every((n) => n.subscriptionDisplayName.length <= 128));
+});
