@@ -8,7 +8,14 @@
 //       cost_multiplier_observed, cost_multiplier_target,
 //       cost_multiplier_control, cumulative_gap_gb,
 //       multiplier_status, user_traffic_gb, egress_traffic_gb,
-//       window_days, updated_at }] }
+//       window_days, updated_at,
+//       days: [{ beijing_day, observed, target, control,
+//                status }] }] }
+// days is the per-day multiplier series for the Admin curve:
+// the latest 14 reconciled multiplier days, oldest first
+// (chart order), observed/target/control mirroring the node's
+// cost_multiplier_* fields for that day. A not_collected node
+// carries days: [] -- no fabricated series.
 // multiplier_status is green|yellow|red|frozen for a measured
 // node and "not_collected" when there is no reconciled
 // multiplier row yet (pre-0045 schema, or no data): observed /
@@ -55,6 +62,7 @@ export const COST_MULTIPLIER_PATH =
   "/api/admin/platform/metering/cost-multiplier";
 
 const MEASURED_STATUSES = new Set(["green", "yellow", "red", "frozen"]);
+export const COST_MULTIPLIER_SERIES_DAYS = 14;
 const gb = (bytes) => Number(bytes ?? 0) / 1e9;
 
 function notCollectedNode(nodeRef) {
@@ -71,7 +79,32 @@ function notCollectedNode(nodeRef) {
     egress_traffic_gb: null,
     window_days: null,
     updated_at: null,
+    days: [],
   };
+}
+
+// Latest multiplier days, oldest first for the curve. Isolated
+// failure: a broken series query degrades to days: [] and never
+// blanks the measured node values above it.
+async function costMultiplierDays(db, nodeRef) {
+  try {
+    const { results } = await db.prepare(
+      `SELECT beijing_day, cost_multiplier_observed,
+              cost_multiplier_target, cost_multiplier_control,
+              multiplier_status
+         FROM platform_metering_daily_reconciliation
+        WHERE node_ref = ?
+          AND cost_multiplier_control IS NOT NULL
+        ORDER BY beijing_day DESC LIMIT ?`,
+    ).bind(nodeRef, COST_MULTIPLIER_SERIES_DAYS).all();
+    return (results ?? []).reverse().map((row) => ({
+      beijing_day: row.beijing_day,
+      observed: row.cost_multiplier_observed ?? null,
+      target: row.cost_multiplier_target ?? COST_MULTIPLIER_TARGET,
+      control: row.cost_multiplier_control ?? null,
+      status: row.multiplier_status ?? null,
+    }));
+  } catch { return []; }
 }
 
 async function costMultiplierNode(db, nodeRef) {
@@ -124,6 +157,7 @@ async function costMultiplierNode(db, nodeRef) {
     egress_traffic_gb: gb(row.nic_tx_bytes),
     window_days: windowDays,
     updated_at: row.updated_at ?? null,
+    days: await costMultiplierDays(db, nodeRef),
   };
 }
 

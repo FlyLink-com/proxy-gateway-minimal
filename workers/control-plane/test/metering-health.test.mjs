@@ -305,3 +305,96 @@ test("reconciliation backfills missing days after a stall", async (t) => {
   assert.equal(results[0].beijing_day, "2026-12-24");
   assert.equal(results.at(-1).beijing_day, "2026-12-30");
 });
+
+// Regression (2026-12-31 acceptance): production runs this
+// evaluator behind createEpochFencedD1Global, whose read path
+// only accepts plain SELECT. The multiplier column probe used
+// PRAGMA table_info, which the adapter rejects -- caught and
+// read as "pre-0045", so reconciliation persisted with every
+// multiplier column NULL. The probe is now
+// SELECT name FROM pragma_table_info(...). This test runs the
+// whole evaluator through the fenced adapter exactly like the
+// scheduled tick and asserts the multiplier actually lands.
+test("fenced db: multiplier probe survives epoch fence, lands",
+  async (t) => {
+    const { db } = await setup(t);
+    await applyMigration(db, "0045_cost_multiplier.sql");
+    // Global authority domain (0020) applied fixture-style:
+    // paragraph split keeps trigger bodies intact.
+    const sql0020 = await readFile(new URL(
+      "../migrations/0020_writer_authority_global_slice.sql",
+      import.meta.url), "utf8");
+    for (const group of sql0020.replace(/^--.*$/gm, "").trim()
+      .split(/\n[ \t]*\n+/)) {
+      const statements = group.startsWith("CREATE TABLE")
+        ? group.split(/;\s*(?=INSERT)/) : [group];
+      for (const statement of statements) {
+        if (statement.trim()) await db.prepare(statement.trim()).run();
+      }
+    }
+    await db.prepare(
+      `INSERT INTO platform_writer_authority_global
+         (singleton, authority, phase, epoch, changed_at, receipt_ref)
+       VALUES (1, 'BWH', 'FROZEN', 20, ?, 'synth-freeze-20')`,
+    ).bind(iso(NOW.getTime())).run();
+    await db.prepare(
+      `UPDATE platform_writer_authority_global
+          SET phase = 'D1_ACTIVE', authority = 'D1', epoch = 21
+        WHERE singleton = 1`).run();
+    // Yesterday (Beijing 2026-12-30): user 60.1GB, NIC tx 71.89GB.
+    const at = "2026-12-30T04:00:00.000Z";
+    await userSample(db, HY2, at, 20_100_000_000, 40_000_000_000);
+    await nicSample(db, at, 78_000_000_000, 71_890_000_000);
+    const { createEpochFencedD1Global } = await import(
+      "../src/epoch-fenced-d1.mjs");
+    const result = await evaluateMeteringHealth({
+      db: createEpochFencedD1Global(db, 21), now: NOW,
+    });
+    assert.equal(result.skippedParts.includes("multiplier"), false);
+    const row = await db.prepare(
+      `SELECT * FROM platform_metering_daily_reconciliation
+        WHERE beijing_day = '2026-12-30' AND node_ref = ?`,
+    ).bind(NODE).first();
+    assert.equal(row.multiplier_status, "green");
+    assert.equal(row.cost_multiplier_target, 1.2);
+    assert.ok(Math.abs(row.cost_multiplier_observed - 1.196) < 0.001);
+    assert.ok(row.cost_multiplier_control != null);
+    assert.equal(row.cumulative_gap_bytes, -230_000_000);
+  });
+
+test("multiplier probe failure skips only multiplier", async (t) => {
+  const { db } = await setup(t);
+  await applyMigration(db, "0045_cost_multiplier.sql");
+  const at = "2026-12-30T04:00:00.000Z";
+  await userSample(db, HY2, at, 20_100_000_000, 40_000_000_000);
+  await nicSample(db, at, 78_000_000_000, 71_890_000_000);
+  seq += 1;
+  await db.prepare(
+    `INSERT INTO platform_metering_gap_events
+       (id, source_ref, channel_ref, event_kind, gap_started_at,
+        gap_ended_at, gap_minutes, created_at)
+     VALUES (?, 'test', ?, 'counter_reset_detected', ?, ?, 60, ?)`,
+  ).bind(`gap${seq}`, HY2, iso(NOW.getTime() - 3600_000),
+    iso(NOW.getTime() - 1800_000), iso(NOW.getTime() - 1800_000)).run();
+  // Only the multiplier column probe fails; everything else
+  // (gap, reconciliation, alert reconcile) must still run.
+  const flaky = {
+    prepare(sql) {
+      if (sql.includes("pragma_table_info")
+          && sql.includes("daily_reconciliation")) {
+        throw new Error("probe down");
+      }
+      return db.prepare(sql);
+    },
+    batch: (statements) => db.batch(statements),
+  };
+  const result = await evaluateMeteringHealth({ db: flaky, now: NOW });
+  assert.deepEqual(result.skippedParts, ["multiplier"]);
+  assert.ok(result.desired.includes(`metering_gap:${HY2}:2026-12-31`));
+  const row = await db.prepare(
+    `SELECT * FROM platform_metering_daily_reconciliation
+      WHERE beijing_day = '2026-12-30' AND node_ref = ?`,
+  ).bind(NODE).first();
+  assert.equal(row.verdict, "ok");
+  assert.equal(row.cost_multiplier_control, null);
+});

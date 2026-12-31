@@ -451,3 +451,52 @@ test("health ride-along: multiplier failure degrades, lights stay",
     assert.ok(projection.nodes
       .every((n) => n.multiplier_status === "not_collected"));
   });
+
+test("projection days: latest 14 multiplier days, oldest first",
+  async (t) => {
+    const db = await routeDb(t, {
+      migrations: ["0043_metering_health.sql",
+        "0045_cost_multiplier.sql"],
+    });
+    // 16 reconciled days (2026-12-15..30); the series keeps the
+    // latest 14 in chart order with per-day observed/target/
+    // control/status for the Admin curve.
+    for (let i = 0; i < 16; i += 1) {
+      const day = `2026-12-${String(15 + i).padStart(2, "0")}`;
+      await db.prepare(
+        `INSERT INTO platform_metering_daily_reconciliation
+           (beijing_day, node_ref, user_upload_bytes,
+            user_download_bytes, user_sample_rows, nic_rx_bytes,
+            nic_tx_bytes, protocol_json, user_to_nic_ratio, verdict,
+            created_at, updated_at, cost_multiplier_observed,
+            cost_multiplier_target, cost_multiplier_control,
+            cumulative_gap_bytes, gap_delta_bytes, multiplier_status)
+         VALUES (?, 'node-vultr-jp-01', 0, 60000000000, 1,
+                 78000000000, 71890000000, '{}', 0.4, 'ok',
+                 '2026-12-31T00:00:00.000Z',
+                 '2026-12-31T00:00:00.000Z', ?, 1.2, ?, 0, 0,
+                 'green')`,
+      ).bind(day, 1.19 + i * 0.001, 1.195 + i * 0.001).run();
+    }
+    const projection = await costMultiplierProjection(
+      db, "2026-12-31T00:00:00.000Z");
+    const jp = projection.nodes
+      .find((n) => n.nodeRef === "node-vultr-jp-01");
+    assert.equal(jp.days.length, 14);
+    assert.equal(jp.days[0].beijing_day, "2026-12-17");
+    assert.equal(jp.days.at(-1).beijing_day, "2026-12-30");
+    assert.deepEqual(Object.keys(jp.days[0]).sort(),
+      ["beijing_day", "control", "observed", "status", "target"]);
+    assert.ok(Math.abs(jp.days.at(-1).observed - 1.205) < 1e-9);
+    assert.equal(jp.days.at(-1).target, 1.2);
+    assert.ok(Math.abs(jp.days.at(-1).control - 1.21) < 1e-9);
+    assert.equal(jp.days.at(-1).status, "green");
+    // Ascending, no gaps in the retained window.
+    const days = jp.days.map((d) => d.beijing_day);
+    assert.deepEqual(days, [...days].sort());
+    // The unmeasured node carries an empty series, not a fake one.
+    const other = projection.nodes
+      .find((n) => n.nodeRef !== "node-vultr-jp-01");
+    assert.equal(other.multiplier_status, "not_collected");
+    assert.deepEqual(other.days, []);
+  });
