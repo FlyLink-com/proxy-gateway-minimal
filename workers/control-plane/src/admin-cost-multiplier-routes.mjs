@@ -27,6 +27,16 @@
 // Admin session in the dispatcher, then ops.read OR node.read
 // (backward compatibility, exactly like admin-ops-alert-routes);
 // a plain admin without a grant gets 403, never the data.
+//
+// Relay bypass (2026-12-31, subscription-aggregate precedent
+// #1227): the relay cannot gain new route files on the Vercel
+// Hobby 12-function cap, so its cost-multiplier read 404s in
+// production while this Worker route is live. The projection
+// below is therefore also attached to the ops-alerts/health
+// response (already relay-reachable, same ops.read/node.read
+// gate, so no access widening) as `costMultiplier`, with the
+// identical contract. This standalone route stays for direct
+// Worker consumers and for when the relay cap is lifted.
 
 import { bareError, jsonResponse, nowIso }
   from "./admin-backend-shared.mjs";
@@ -117,6 +127,52 @@ async function costMultiplierNode(db, nodeRef) {
   };
 }
 
+// The reusable projection behind both the standalone route and
+// the ops-alerts/health ride-along. Never throws: any source
+// failure (pre-0043/0045 schema, a broken db handle, ...) degrades
+// every known node to the honest not_collected placeholder, so a
+// multiplier fault can never blank the health lights it rides on
+// nor fabricate a measurement.
+export async function costMultiplierProjection(db, generatedAt) {
+  const at = typeof generatedAt === "string" && generatedAt
+    ? generatedAt : nowIso();
+  try {
+    // Known metering nodes first (stable order), then any node the
+    // reconciliation table knows about that the static map does
+    // not, so a future node appears without a code change. A
+    // missing table (pre-0043) simply contributes nothing.
+    const nodeRefs = [...Object.keys(NODE_TRAFFIC_NODE_CHANNELS)];
+    try {
+      const { results } = await db.prepare(
+        `SELECT DISTINCT node_ref
+           FROM platform_metering_daily_reconciliation
+          ORDER BY node_ref`,
+      ).all();
+      for (const row of results ?? []) {
+        if (row.node_ref && !nodeRefs.includes(row.node_ref)) {
+          nodeRefs.push(row.node_ref);
+        }
+      }
+    } catch { /* pre-0043: static node list only */ }
+    const nodes = [];
+    for (const nodeRef of nodeRefs) {
+      nodes.push(await costMultiplierNode(db, nodeRef));
+    }
+    return {
+      schemaVersion: "admin-cost-multiplier/v1",
+      generatedAt: at,
+      nodes,
+    };
+  } catch {
+    return {
+      schemaVersion: "admin-cost-multiplier/v1",
+      generatedAt: at,
+      nodes: Object.keys(NODE_TRAFFIC_NODE_CHANNELS)
+        .map((nodeRef) => notCollectedNode(nodeRef)),
+    };
+  }
+}
+
 // Returns a Response for the cost-multiplier Admin path, or null
 // when the path is not ours (dispatcher continues).
 export async function handleAdminCostMultiplier(
@@ -144,31 +200,6 @@ export async function handleAdminCostMultiplier(
       && !hasNodeCapability(nodeCapabilities, NODE_READ)) {
     return bareError(403, "ops_capability_forbidden");
   }
-  const db = env.CONTROL_DB;
-  // Known metering nodes first (stable order), then any node the
-  // reconciliation table knows about that the static map does
-  // not, so a future node appears without a code change. A
-  // missing table (pre-0043) simply contributes nothing.
-  const nodeRefs = [...Object.keys(NODE_TRAFFIC_NODE_CHANNELS)];
-  try {
-    const { results } = await db.prepare(
-      `SELECT DISTINCT node_ref
-         FROM platform_metering_daily_reconciliation
-        ORDER BY node_ref`,
-    ).all();
-    for (const row of results ?? []) {
-      if (row.node_ref && !nodeRefs.includes(row.node_ref)) {
-        nodeRefs.push(row.node_ref);
-      }
-    }
-  } catch { /* pre-0043: static node list only */ }
-  const nodes = [];
-  for (const nodeRef of nodeRefs) {
-    nodes.push(await costMultiplierNode(db, nodeRef));
-  }
-  return jsonResponse(200, {
-    schemaVersion: "admin-cost-multiplier/v1",
-    generatedAt: nowIso(options),
-    nodes,
-  });
+  return jsonResponse(200, await costMultiplierProjection(
+    env.CONTROL_DB, nowIso(options)));
 }
