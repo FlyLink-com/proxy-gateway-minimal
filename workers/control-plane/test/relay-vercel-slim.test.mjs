@@ -31,22 +31,24 @@ test("relay-money-entry copy is byte-identical to the Worker source", () => {
 test("vercel.json rewrites every surface into the single index function", () => {
   const { rewrites } = JSON.parse(readFileSync(new URL("vercel.json", RELAY_DIR), "utf8"));
   assert.deepEqual(rewrites, [
+    // Agent/sub/pay front doors keep their original /api/...
+    // destinations so the /api/:path* rewrite chains as the
+    // second hop into the index function. Pointing them straight
+    // at /api/index?__relay_path=... gets matched by /api/:path*
+    // again and arrives with a duplicate __relay_path
+    // (fail-closed 404, rolled back 2026-12-31).
+    { source: "/v1/agent/writer-readback", destination: "/api/writer-readback" },
+    { source: "/v1/agent/desired-state", destination: "/api/desired-state" },
+    { source: "/v1/agent/receipts", destination: "/api/receipts" },
+    { source: "/sub/clash.yaml", destination: "/api/sub/clash.yaml" },
+    { source: "/sub/a/:artifact/profile.yaml", destination: "/api/sub/a/:artifact/profile.yaml" },
+    { source: "/sub/a/:artifact/provider.yaml", destination: "/api/sub/a/:artifact/provider.yaml" },
+    { source: "/sub/a/:artifact", destination: "/api/sub/a/:artifact" },
+    { source: "/pay/recharge/:ref", destination: "/api/pay/recharge/:ref" },
     // Multi-segment /api/* must reach the function: the previous
     // api/[...all].mjs catch-all only matched one segment in
-    // production (platform 404, rolled back 2026-12-31). This
-    // rewrite must stay FIRST: if it came after the agent/sub/pay
-    // rules, their /api/index destinations would match it a second
-    // time and arrive with a duplicate __relay_path (fail-closed
-    // 404, also rolled back 2026-12-31).
+    // production (platform 404, rolled back 2026-12-31).
     { source: "/api/:path*", destination: "/api/index?__relay_path=:path*" },
-    { source: "/v1/agent/writer-readback", destination: "/api/index?__relay_path=writer-readback" },
-    { source: "/v1/agent/desired-state", destination: "/api/index?__relay_path=desired-state" },
-    { source: "/v1/agent/receipts", destination: "/api/index?__relay_path=receipts" },
-    { source: "/sub/clash.yaml", destination: "/api/index?__relay_path=sub/clash.yaml" },
-    { source: "/sub/a/:artifact/profile.yaml", destination: "/api/index?__relay_path=sub/a/:artifact/profile.yaml" },
-    { source: "/sub/a/:artifact/provider.yaml", destination: "/api/index?__relay_path=sub/a/:artifact/provider.yaml" },
-    { source: "/sub/a/:artifact", destination: "/api/index?__relay_path=sub/a/:artifact" },
-    { source: "/pay/recharge/:ref", destination: "/api/index?__relay_path=pay/recharge/:ref" },
   ]);
 });
 

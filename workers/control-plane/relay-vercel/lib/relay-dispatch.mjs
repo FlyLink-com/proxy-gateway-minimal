@@ -45,10 +45,12 @@
 //   rewrite param as ?path=<segments>, which the handler
 //   whitelists reject as unknown query (401 became 404/400), so
 //   restoreRelayPath strips exactly that injection when it
-//   matches the restored segments; and the /api/:path* rewrite
-//   must come FIRST in vercel.json, otherwise the agent/sub/pay
-//   rewrite destinations (/api/index?...) match it a second time
-//   and arrive with a duplicate __relay_path.
+//   matches the restored segments; and the agent/sub/pay front
+//   doors must keep their original /api/... rewrite destinations
+//   so the /api/:path* rewrite chains as the second hop --
+//   pointing them straight at /api/index?__relay_path=... gets
+//   matched by /api/:path* again and arrives with a duplicate
+//   __relay_path (fail-closed 404).
 // - support-assistant respond wrappers carried maxDuration: 60;
 //   the single function carries it for all routes (a ceiling, not
 //   a behaviour change for the other routes).
