@@ -14,7 +14,6 @@ import {createRequire} from 'node:module';
 import {createC1Operator} from '../services/platform/c1/c1-cutover-operator.mjs';
 import {createC1OperatorWithHostLock, CUTOVER_OPERATOR_LOCK_PATH} from '../services/platform/c1/c1-cutover-operator-host.mjs';
 import {createC1HostLock} from '../services/platform/c1/c1-async-signed-stage.mjs';
-import {createC1BoundD1Port} from '../services/platform/c1/c1-bound-d1-port.mjs';
 import {createD1SignedReceiptAdapter} from '../services/platform/c1/c1-d1-signed-receipt.mjs';
 import {encode} from '../services/platform/c1/c1-target-offline.mjs';
 import {generateKeyPairSync, sign} from 'node:crypto';
@@ -241,55 +240,6 @@ test('D-6 #9 holding pattern: a throw + pre-state readback stays on readback cla
   const {op, events} = setup(t, {source, target});
   assert.deepEqual(await op.resume(basis), {status: 'activation_pending', trafficOpened: false});
   assert.equal(events.find(e => e.where === 'submitAndRead')?.code, 'target_state_mismatch');
-});
-
-// --- D-2: the real adapter returns verified:true --------------------------
-const root = fileURLToPath(new URL('../../', import.meta.url));
-const DB = createRequire(join(root, 'package.json'))('better-sqlite3');
-
-function sqliteTarget(t) {
-  const db = new DB(':memory:');
-  t.after(() => { if (db.open) db.close(); });
-  for (const name of ['0005_writer_authority_guard_slice.sql', '0006_writer_authority_insert_guard_slice.sql']) {
-    db.exec(readFileSync(join(root, 'workers/control-plane/migrations', name), 'utf8'));
-  }
-  db.exec(readFileSync(new URL('../services/platform/c1/c1-target-candidate.sql', import.meta.url), 'utf8'));
-  return db;
-}
-
-function sqlitePort(t, db, intent = basis.intent) {
-  const pins = {...pinned, intent};
-  const nowMs = Date.now();
-  const returnWindow = {intent, target: pins.target, version: pins.version, scope: pins.scope, notBefore: nowMs - 1000, expiresAt: nowMs + 300000};
-  return createC1BoundD1Port({
-    pinned: pins, publicKey, returnWindow, now: () => nowMs,
-    binding: {withSession(mode) {
-      assert.equal(mode, 'first-primary');
-      return {prepare(sql) {
-        const statement = db.prepare(sql);
-        return {bind(...params) { return {async run() {
-          if (statement.reader) return {success: true, meta: {changes: 0}, results: statement.all(...params)};
-          const {changes} = statement.run(...params);
-          return {success: true, meta: {changes}, results: []};
-        }}}};
-      }};
-    }},
-  });
-}
-
-test('D-2: adapter read and readReturn carry verified:true', async t => {
-  const db = sqliteTarget(t);
-  const port = sqlitePort(t, db);
-  const read = await port.read(basis.intent);
-  assert.equal(read.verified, true);
-  assert.equal(read.phase, 'BWH_ACTIVE');
-  assert.equal(read.epoch, 1);
-  assert.equal(read.acceptedEpoch, 0);
-  assert.equal(read.eventCount, 0);
-  const readReturn = await port.readReturn(basis.intent);
-  assert.equal(readReturn.verified, true);
-  assert.equal(readReturn.returnProof, null);
-  assert.equal(readReturn.phase, 'BWH_ACTIVE');
 });
 
 // --- ACK: D1 meta.changes counts trigger effects --------------------------

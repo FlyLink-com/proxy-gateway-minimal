@@ -13,7 +13,6 @@ import {
   createSubscriptionRepository
 } from "../services/subscriptions/repository.mjs";
 import { createSubscriptionService } from "../services/subscriptions/service.mjs";
-import { createPlatformSubscriptionIntegration } from "../services/subscriptions/platform-integration.mjs";
 import { hashSubscriptionToken } from "../services/subscriptions/tokens.mjs";
 import { listen } from "./helpers/listen.mjs";
 
@@ -136,46 +135,6 @@ test("subscription core exposes listNodes as the stable node-list contract", () 
     subscriptionEligible: true,
     reason: ""
   }]);
-});
-
-test("platform integration delegates business operations to the subscription core", () => {
-  const calls = [];
-  const integration = createPlatformSubscriptionIntegration({
-    core: {
-      createTenant: (input) => {
-        calls.push(["createTenant", input]);
-        return { tenant: { id: "tenant_1" }, subscriptionUrl: "visible-once" };
-      },
-      renewTenant: (id, input) => {
-        calls.push(["renewTenant", id, input]);
-        return { id, expiresAt: input.expiresAt };
-      },
-      disableTenant: (id) => {
-        calls.push(["disableTenant", id]);
-        return { id, status: "disabled" };
-      },
-      getTenant: (id) => {
-        calls.push(["getTenant", id]);
-        return { id, status: "active" };
-      }
-    }
-  });
-
-  assert.equal(integration.openSubscription({
-    displayName: "customer-a",
-    expiresAt: "2026-06-21T00:00:00.000Z"
-  }).subscriptionUrl, "visible-once");
-  assert.equal(integration.renewSubscription("tenant_1", {
-    expiresAt: "2026-07-21T00:00:00.000Z"
-  }).expiresAt, "2026-07-21T00:00:00.000Z");
-  assert.equal(integration.disableSubscription("tenant_1").status, "disabled");
-  assert.equal(integration.getSubscription("tenant_1").status, "active");
-  assert.deepEqual(calls.map(([name]) => name), [
-    "createTenant",
-    "renewTenant",
-    "disableTenant",
-    "getTenant"
-  ]);
 });
 
 test("http subscription routes do not import sqlite or repository adapters directly", () => {

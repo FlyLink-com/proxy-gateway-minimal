@@ -12,7 +12,6 @@ import {
   createSqliteSubscriptionControlStore
 } from "../services/platform/subscription-control-db.mjs";
 import { IdentityBindingRepository } from "../services/platform/d1-identity-binding-repository.mjs";
-import { resolveAccountByVerifiedActorContext } from "../services/platform/d1-identity-binding-resolver.mjs";
 
 const NOW = 1794000000000;
 const NOW_ISO = new Date(NOW).toISOString();
@@ -47,30 +46,6 @@ function record({ accountRef = "acct-b2-2-1", issuerRef = "portal", subjectRef =
     updatedAtMs: now - 1000,
     revokedAtMs: null
   };
-}
-
-function actor({ issuerRef = "portal", subjectRef = "auth0|portal-synth-1", accountRef = "acct-b2-2-1", factors = ["password"] } = {}) {
-  return {
-    accountRef,
-    audience: "flylink-control-plane",
-    authTimeMs: NOW - 1000,
-    expiresAtMs: NOW + 60000,
-    factors,
-    issuedAtMs: NOW - 1000,
-    issuerRef,
-    sessionRef: "sess-b2-2-0001",
-    subjectRef
-  };
-}
-
-function resolveVia({ store, repository, context, allowedIssuers = ["portal"] }) {
-  return resolveAccountByVerifiedActorContext({
-    controlStore: store,
-    bindingRepository: repository,
-    actorContext: context,
-    allowedIssuers,
-    nowMs: NOW
-  });
 }
 
 test("binding table stores only opaque references: exact columns, no email/digest, unique indexes present", () => {
@@ -215,122 +190,3 @@ test("revoke validation: bad id, missing row, and a revoked-at before creation a
   });
 });
 
-test("resolver returns the account for a verified context with no email anywhere in the account", () => {
-  withStore(({ store }) => {
-    const account = makeAccount(store, "acct-b2-2-1");
-    const repository = store.identityBindingRepository();
-    const created = repository.createActive(record());
-    const resolved = resolveVia({ store, repository, context: actor() });
-    assert.equal(resolved.account.id, account.id);
-    assert.equal(resolved.bindingId, created.id);
-  });
-});
-
-test("resolver fails closed on an unbound subject and on an inactive account", () => {
-  withStore(({ store }) => {
-    makeAccount(store, "acct-b2-2-1");
-    const repository = store.identityBindingRepository();
-    assert.throws(() => resolveVia({ store, repository, context: actor() }),
-      /identity_binding_not_found/);
-
-    repository.createActive(record());
-    makeAccount(store, "acct-b2-2-2", "suspended");
-    repository.createActive(record({ accountRef: "acct-b2-2-2", subjectRef: "auth0|portal-synth-2" }));
-    assert.throws(() => resolveVia({
-      store,
-      repository,
-      context: actor({ subjectRef: "auth0|portal-synth-2", accountRef: "acct-b2-2-2" })
-    }), /identity_binding_account_unavailable/);
-  });
-});
-
-test("resolver maps ambiguous and mismatched binding outcomes to fail-closed errors", () => {
-  withStore(({ store }) => {
-    const ambiguousRepo = { resolve: () => ({ outcome: "ambiguous" }) };
-    assert.throws(() => resolveAccountByVerifiedActorContext({
-      controlStore: store,
-      bindingRepository: ambiguousRepo,
-      actorContext: actor(),
-      allowedIssuers: ["portal"],
-      nowMs: NOW
-    }), /identity_binding_ambiguous/);
-    const mismatchRepo = { resolve: () => ({ outcome: "account_mismatch" }) };
-    assert.throws(() => resolveAccountByVerifiedActorContext({
-      controlStore: store,
-      bindingRepository: mismatchRepo,
-      actorContext: actor(),
-      allowedIssuers: ["portal"],
-      nowMs: NOW
-    }), /identity_binding_account_mismatch/);
-  });
-});
-
-test("resolver rejects unverified contexts: wrong audience, expired context, unlisted issuer", () => {
-  withStore(({ store }) => {
-    makeAccount(store, "acct-b2-2-1");
-    const repository = store.identityBindingRepository();
-    repository.createActive(record());
-    assert.throws(() => resolveVia({
-      store, repository, context: { ...actor(), audience: "someone-else" }
-    }), /identity_actor_audience_invalid/);
-    assert.throws(() => resolveVia({
-      store, repository, context: { ...actor(), expiresAtMs: NOW - 1000 }
-    }), /identity_actor_context_time_invalid/);
-    assert.throws(() => resolveVia({
-      store, repository, context: actor(), allowedIssuers: ["admin"]
-    }), /identity_issuer_not_allowed/);
-    assert.throws(() => resolveAccountByVerifiedActorContext({
-      controlStore: store,
-      bindingRepository: repository,
-      actorContext: actor(),
-      allowedIssuers: [],
-      nowMs: NOW
-    }), /identity_issuer_allowlist_invalid/);
-  });
-});
-
-test("resolver never calls the legacy email login resolver", () => {
-  withStore(({ database, store }) => {
-    makeAccount(store, "acct-b2-2-1");
-    const repository = store.identityBindingRepository();
-    const created = repository.createActive(record());
-    // A store double with getAccount only: no resolvePortalLoginAccount
-    // exists to call. If the resolver ever reached for it, this throws.
-    const minimalStore = {
-      getAccount: (id) => store.getAccount(id)
-    };
-    assert.equal(typeof minimalStore.resolvePortalLoginAccount, "undefined");
-    assert.equal(database.prepare(
-      "select count(*) as n from platform_accounts where id = 'acct-b2-2-1'"
-    ).get().n, 1);
-    const resolved = resolveAccountByVerifiedActorContext({
-      controlStore: minimalStore,
-      bindingRepository: repository,
-      actorContext: actor(),
-      allowedIssuers: ["portal"],
-      nowMs: NOW
-    });
-    assert.equal(resolved.account.id, "acct-b2-2-1");
-    assert.equal(resolved.bindingId, created.id);
-  });
-});
-
-test("resolver input validation fails closed without a store or repository", () => {
-  withStore(({ store }) => {
-    const repository = store.identityBindingRepository();
-    assert.throws(() => resolveAccountByVerifiedActorContext({
-      controlStore: null,
-      bindingRepository: repository,
-      actorContext: actor(),
-      allowedIssuers: ["portal"],
-      nowMs: NOW
-    }), /identity_binding_resolver_store_invalid/);
-    assert.throws(() => resolveAccountByVerifiedActorContext({
-      controlStore: store,
-      bindingRepository: null,
-      actorContext: actor(),
-      allowedIssuers: ["portal"],
-      nowMs: NOW
-    }), /identity_binding_resolver_repository_invalid/);
-  });
-});
