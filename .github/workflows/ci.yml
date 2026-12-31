@@ -304,14 +304,6 @@ jobs:
         if: needs.source-checks.outputs.run_full != '0'
         run: npm ci --prefix admin
 
-      - name: Build admin app
-        if: needs.source-checks.outputs.run_full != '0'
-        run: npm run admin:build
-
-      - name: Verify admin build boundary
-        if: needs.source-checks.outputs.run_full != '0'
-        run: npm run admin:verify
-
       - name: Build Portal app
         if: needs.source-checks.outputs.run_full != '0'
         run: npm run admin:portal:build

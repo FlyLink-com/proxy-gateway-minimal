@@ -15,11 +15,6 @@ const adminOsStyles = [
 const publicSiteStyles = readCssWithImports("src/styles/public-site.css");
 const responsiveStyles = readCssWithImports("src/styles/responsive.css");
 const faviconSvg = readFileSync(resolve("public/favicon.svg"), "utf8").replace(/\r\n?/g, "\n");
-const primitiveSources = [
-  "src/components/primitives/metric-card.tsx"
-]
-  .map((filePath) => readFileSync(resolve(filePath), "utf8").replace(/\r\n?/g, "\n"))
-  .join("\n");
 
 function readCssWithImports(filePath: string, seen = new Set<string>()): string {
   const resolvedPath = resolve(filePath);
@@ -108,9 +103,6 @@ describe("admin style token contract", () => {
     expect(adminOsStyles).not.toMatch(/outline:\s*(?:none|0)\s*;/);
     expect(adminOsStyles).not.toMatch(/stroke-width:\s*2\.[0-9]/);
     expect(adminOsStyles).not.toMatch(/(?:width|height):\s*(13|14|15|17|19|21)px;/);
-    expect(primitiveSources).not.toMatch(/strokeWidth=\{2\.[0-9]/);
-    expect(primitiveSources).not.toMatch(/size=\{(13|14|15|17|19|21)\}/);
-    expect(primitiveSources).toContain("<svg width=\"92\" height=\"34\" viewBox=\"0 0 92 34\"");
   });
 
   test("declares shared New Admin visual tokens", () => {

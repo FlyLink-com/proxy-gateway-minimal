@@ -1854,9 +1854,9 @@ test("gccgw CLI resolves local project, admin, site, and package scripts", () =>
     kind: "package-script",
     script: "admin:test"
   });
-  assert.deepEqual(resolveCliCommand(["admin", "build"]), {
+  assert.deepEqual(resolveCliCommand(["portal", "build"]), {
     kind: "package-script",
-    script: "admin:build"
+    script: "admin:portal:build"
   });
   assert.deepEqual(resolveCliCommand(["site", "build"]), {
     kind: "package-script",
@@ -2428,7 +2428,7 @@ test("gccgw project verify runs repository checks in order and keeps admin optio
     ["node-script", "scripts/check-project-state.mjs", []],
     ["package-script", "test"],
     ["package-script", "admin:test"],
-    ["package-script", "admin:build"]
+    ["package-script", "admin:portal:build"]
   ]);
 });
 

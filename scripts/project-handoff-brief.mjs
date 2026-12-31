@@ -45,7 +45,7 @@ const ALLOWED_MODEL_VALIDATION_COMMANDS = new Set([
   ...SAFE_VALIDATION_COMMANDS,
   "npm test",
   "npm run admin:test",
-  "npm run admin:build",
+  "npm run admin:portal:build",
   "npm run docs:authority:check",
   "npm run docs:authority:strict"
 ]);

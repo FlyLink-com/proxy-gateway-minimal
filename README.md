@@ -103,14 +103,14 @@ npm test
 
 ### 启动本地开发界面
 
-需要开发 Admin / Portal 界面时：
+需要开发 Portal / 官网界面时：
 
 ~~~bash
 npm ci --prefix admin
 npm run admin:dev
 ~~~
 
-Vite 开发服务器绑定本机回环地址。不要将本地开发服务器作为公网 Admin 服务使用。
+Vite 开发服务器绑定本机回环地址（Portal 入口）。不要将本地开发服务器作为公网服务使用。
 
 需要启动后端服务时，先阅读 [Server Workspace](server/README.md) 和 [本地开发环境边界](docs/LIGHTWEIGHT_OPERATING_DEV_ENVIRONMENT.md)，为本机准备隔离的本地配置与测试数据，再执行：
 

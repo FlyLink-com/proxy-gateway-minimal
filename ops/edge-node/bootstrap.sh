@@ -68,8 +68,6 @@ chmod 750 "${APP_DIR}/.proxy-gateway"
 
 cd "${REPO_ROOT}"
 npm ci
-npm ci --prefix admin
-npm run admin:build
 
 install -m 0644 "${SCRIPT_DIR}/systemd/proxy-gateway-console.service" \
   /etc/systemd/system/proxy-gateway-console.service

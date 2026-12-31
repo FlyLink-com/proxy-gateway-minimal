@@ -64,16 +64,11 @@ const NON_EXECUTABLE_LEAF_EXTENSIONS = new Set([
 ]);
 
 const ENTRYPOINTS = {
-  admin: "admin/src/main.tsx",
   portal: "admin/src/portal-main.tsx",
   site: "admin/src/site-main.tsx"
 };
 
 const ENTRY_HTML = {
-  admin: {
-    file: "admin/index.html",
-    module: "/src/main.tsx"
-  },
   portal: {
     file: "admin/portal/index.html",
     module: "../src/portal-main.tsx"
@@ -89,8 +84,6 @@ const ENTRY_HTML = {
 };
 
 const EXPECTED_ENTRY_HTML_SHA256 = {
-  "admin/index.html":
-    "35ac077fd177e228dbd9c6e327decaa8cfa1e1e4fb5227b91db6c09e3f1eec11",
   "admin/portal/index.html":
     "769faa6d44c0973166cc4ba248d04c127440d82878fd235635e6109acb7cece4",
   "admin/portal-web/index.html":
@@ -103,10 +96,6 @@ const EXPECTED_TSCONFIG_SHA256 =
   "ccfb0d2c7b4c35a224762935ef838bec71bcd61b6a7c4bc3ef140f7a8b178701";
 
 const EXPECTED_ENTRY_IMPORTS = {
-  "admin/src/main.tsx": [
-    "./App",
-    "./styles.css"
-  ],
   "admin/src/portal-main.tsx": [
     "./features/user-portal/user-portal-client",
     "./features/user-portal/user-portal-page",
@@ -152,42 +141,7 @@ const EXPECTED_CSS_IMPORTS = {
   ]
 };
 
-const EXPECTED_APP_SENSITIVE_IMPORTS = [
-  "./app/admin-fixture-preview",
-  "./pages/admin-auth-boundary",
-  "./pages/admin-operations-shell",
-  "./pages/admin-production-baseline-preview",
-  "./features/company-site/company-site-page",
-  "./features/user-portal/user-portal-preview-client",
-  "./features/user-portal/user-portal-page",
-  "./features/user-portal/user-portal-route"
-];
-
-const EXPECTED_ADMIN_TO_PORTAL_EDGES = new Set([
-  "admin/src/App.tsx -> admin/src/features/user-portal/user-portal-preview-client.ts",
-  "admin/src/App.tsx -> admin/src/features/user-portal/user-portal-page.tsx",
-  "admin/src/App.tsx -> admin/src/features/user-portal/user-portal-route.tsx"
-]);
-
-const EXPECTED_ADMIN_TO_SITE_EDGES = new Set([
-  "admin/src/App.tsx -> admin/src/features/company-site/company-site-page.tsx"
-]);
-
-const EXPECTED_FIXTURE_EDGES = new Set([
-  "admin/src/App.tsx -> admin/src/app/admin-fixture-preview.ts",
-  "admin/src/App.tsx -> admin/src/pages/admin-production-baseline-preview.tsx",
-  "admin/src/app/admin-ui-projection.ts -> admin/src/app/admin-fixture-preview.ts",
-  "admin/src/components/primitives/panel-frame.tsx -> admin/src/app/admin-fixture-preview.ts",
-  "admin/src/App.tsx -> admin/src/features/user-portal/user-portal-preview-client.ts",
-  "admin/src/features/user-portal/user-portal-local.ts -> admin/src/features/user-portal/totp-preview.ts",
-  "admin/src/features/user-portal/user-portal-local.ts -> admin/src/features/user-portal/user-portal-preview-data.ts",
-  "admin/src/features/user-portal/user-portal-preview-client.ts -> admin/src/features/user-portal/user-portal-preview-data.ts",
-  "admin/src/features/user-portal/user-portal-route.tsx -> admin/src/features/user-portal/user-portal-preview-client.ts",
-  "admin/src/pages/subscription-usage-monitor-page.tsx -> admin/src/features/subscriptions/usage-runtime-fixture.ts"
-]);
-
 const EXPECTED_FIXTURE_EDGES_BY_SURFACE = {
-  admin: EXPECTED_FIXTURE_EDGES,
   portal: new Set(),
   site: new Set()
 };
@@ -981,28 +935,6 @@ function checkDirectImportContracts(rootDirectory) {
     }));
   }
 
-  const appFile = "admin/src/App.tsx";
-  try {
-    const sensitive = inspectDirectImports(rootDirectory, appFile).specifiers
-      .filter((specifier) => (
-        specifier.includes("/features/user-portal/")
-        || specifier.includes("/features/company-site/")
-        || specifier === "./pages/admin-auth-boundary"
-        || specifier === "./pages/admin-operations-shell"
-        || specifier === "./pages/admin-production-baseline-preview"
-        || /(?:fixture|preview)/iu.test(specifier)
-      ));
-    issues.push(...compareExactSet({
-      actual: new Set(sensitive),
-      expected: new Set(EXPECTED_APP_SENSITIVE_IMPORTS),
-      missingCode: "app_sensitive_import_missing",
-      unexpectedCode: "app_sensitive_import_unexpected",
-      details: { file: appFile }
-    }));
-  } catch {
-    issues.push(issue("boundary_contract_unreadable", { file: appFile }));
-  }
-
   return issues;
 }
 
@@ -1291,8 +1223,6 @@ function checkBuildContracts(rootDirectory) {
   const expectedScripts = {
     root: {
       "frontend:boundaries:check": "node scripts/check-frontend-source-boundaries.mjs",
-      "admin:build": "npm run build --prefix admin",
-      "admin:verify": "npm run verify:admin-build --prefix admin",
       "admin:portal:build": "npm run build:portal --prefix admin",
       "admin:portal:web:build": "npm run build:portal:web --prefix admin",
       "admin:portal:verify": "npm run verify:portal-build --prefix admin",
@@ -1305,11 +1235,9 @@ function checkBuildContracts(rootDirectory) {
       "cloudflare:site:validate": "npm run cloudflare:site:build && npm run cloudflare:site:verify && npm run cloudflare:site:dry-run"
     },
     admin: {
-      build: "tsc --noEmit && vite build",
       "build:portal": "tsc --noEmit && vite build --config vite.portal.config.ts",
       "build:portal:web": "tsc --noEmit && vite build --config vite.portal-web.config.ts",
       "build:site": "tsc --noEmit && vite build --config vite.site.config.ts",
-      "verify:admin-build": "node ../scripts/verify-admin-build.mjs dist",
       "verify:portal-build": "node ../scripts/verify-portal-build.mjs dist-portal",
       "verify:portal:web": "node ../scripts/verify-portal-build.mjs dist-portal-web",
       "verify:site-build": "node ../scripts/verify-public-site-build.mjs dist-site"
@@ -1481,19 +1409,7 @@ function checkGraphPolicies(graphs) {
     }
   }
 
-  const adminToPortal = new Set();
-  const adminToSite = new Set();
   const fixtureEdges = new Set();
-  for (const edge of graphs.admin.edges) {
-    const key = edgeKey(edge);
-    if (isPortalOwned(edge.to) && !isPortalOwned(edge.from)) {
-      adminToPortal.add(key);
-    }
-    if (isSiteOwned(edge.to) && !isSiteOwned(edge.from)) {
-      adminToSite.add(key);
-    }
-  }
-
   for (const [surface, graph] of Object.entries(graphs)) {
     const surfaceFixtureEdges = new Set(
       graph.edges
@@ -1510,23 +1426,9 @@ function checkGraphPolicies(graphs) {
     }));
   }
 
-  issues.push(...compareExactSet({
-    actual: adminToPortal,
-    expected: EXPECTED_ADMIN_TO_PORTAL_EDGES,
-    missingCode: "known_admin_portal_edge_missing",
-    unexpectedCode: "admin_portal_edge_unexpected"
-  }));
-  issues.push(...compareExactSet({
-    actual: adminToSite,
-    expected: EXPECTED_ADMIN_TO_SITE_EDGES,
-    missingCode: "known_admin_site_edge_missing",
-    unexpectedCode: "admin_site_edge_unexpected"
-  }));
   return {
     issues,
     knownDebt: {
-      adminToPortal: adminToPortal.size,
-      adminToSite: adminToSite.size,
       fixtureEdges: fixtureEdges.size
     }
   };
@@ -1568,11 +1470,10 @@ export function verifyFrontendSourceBoundaries({
     ),
     knownDebt: graphPolicy.knownDebt,
     cssImports: {
-      admin: EXPECTED_CSS_IMPORTS["admin/src/styles.css"].length,
+      site: EXPECTED_CSS_IMPORTS["admin/src/styles.css"].length,
       portal: EXPECTED_CSS_IMPORTS["admin/src/portal-static-preserve.css"].length
     },
     buildOutputs: {
-      admin: "admin/dist",
       portal: "admin/dist-portal",
       portalWeb: "admin/dist-portal-web",
       site: "admin/dist-site"

@@ -22,13 +22,6 @@ test("country allowlist is shared, finite, unique and included in publish manife
   assert.ok(manifest.files.includes("shared/third-party-country-codes.json"));
 });
 
-test("Admin-local country allowlist mirrors the canonical backend list exactly", () => {
-  const adminCodes = JSON.parse(readFileSync(new URL("../../admin/src/features/third-party-node-names/third-party-country-codes.json", import.meta.url), "utf8"));
-  assert.equal(adminCodes.length, 249);
-  assert.equal(new Set(adminCodes).size, 249);
-  assert.deepEqual(adminCodes, countryCodes);
-});
-
 test("explicit flag override strips existing flags without touching middle-of-name flags", () => {
   assert.equal(applyThirdPartyCountryFlag("🇯🇵 🇺🇸 Node 🇬🇧", "SG"), "🇸🇬 Node 🇬🇧");
   assert.equal(applyThirdPartyCountryFlag("[3P] JP 1 | 🇯🇵 🇺🇸 Node", "SG"), "🇸🇬 [3P] JP 1 | Node");

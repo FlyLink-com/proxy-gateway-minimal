@@ -46,7 +46,7 @@ const VALIDATION_COMMANDS = [
   "npm run project-state:check",
   "npm test",
   "npm run admin:test",
-  "npm run admin:build"
+  "npm run admin:portal:build"
 ];
 
 function readJson(rootDir, path, errors) {
