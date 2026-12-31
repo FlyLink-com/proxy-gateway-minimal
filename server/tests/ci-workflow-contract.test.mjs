@@ -74,17 +74,6 @@ const EXPECTED_WORKFLOW_ACTIONS = {
     "actions/setup-node",
     "actions/upload-artifact"
   ],
-  "pr-domain-validation.yml": [
-    "actions/checkout",
-    "actions/setup-node",
-    "actions/setup-python",
-    "actions/upload-artifact",
-    "actions/checkout",
-    "actions/setup-node",
-    "actions/upload-artifact",
-    "actions/checkout",
-    "actions/setup-node"
-  ],
   "release-artifact.yml": [
     "actions/checkout",
     "actions/setup-node",
@@ -125,7 +114,7 @@ const REVIEWED_ACTION_PINS = {
   "actions/checkout": {
     sha: DEFAULT_CHECKOUT_PIN,
     annotation: "v6",
-    count: 31
+    count: 28
   },
   "actions/download-artifact": {
     sha: "3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
@@ -135,17 +124,12 @@ const REVIEWED_ACTION_PINS = {
   "actions/setup-node": {
     sha: "249970729cb0ef3589644e2896645e5dc5ba9c38",
     annotation: "v6",
-    count: 26
-  },
-  "actions/setup-python": {
-    sha: "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
-    annotation: "v7.1.0",
-    count: 1
+    count: 23
   },
   "actions/upload-artifact": {
     sha: "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
     annotation: "v7",
-    count: 10
+    count: 8
   },
   "github/codeql-action/init": {
     sha: "33d7b85da1a04171e211befe2c739303b9a4c066",
@@ -158,14 +142,13 @@ const REVIEWED_ACTION_PINS = {
     count: 1
   }
 };
-const EXPECTED_ACTION_REFERENCE_COUNT = 75;
+const EXPECTED_ACTION_REFERENCE_COUNT = 66;
 const EXPECTED_ACTION_REVISION_COUNTS = {
-  [`actions/checkout@${DEFAULT_CHECKOUT_PIN}`]: 29,
+  [`actions/checkout@${DEFAULT_CHECKOUT_PIN}`]: 26,
   [`actions/checkout@${TRUSTED_GOVERNANCE_CHECKOUT_PIN}`]: 2,
   [`actions/download-artifact@${REVIEWED_ACTION_PINS["actions/download-artifact"].sha}`]: 5,
-  [`actions/setup-node@${REVIEWED_ACTION_PINS["actions/setup-node"].sha}`]: 26,
-  [`actions/setup-python@${REVIEWED_ACTION_PINS["actions/setup-python"].sha}`]: 1,
-  [`actions/upload-artifact@${REVIEWED_ACTION_PINS["actions/upload-artifact"].sha}`]: 10,
+  [`actions/setup-node@${REVIEWED_ACTION_PINS["actions/setup-node"].sha}`]: 23,
+  [`actions/upload-artifact@${REVIEWED_ACTION_PINS["actions/upload-artifact"].sha}`]: 8,
   [`github/codeql-action/init@${REVIEWED_ACTION_PINS["github/codeql-action/init"].sha}`]: 1,
   [`github/codeql-action/analyze@${REVIEWED_ACTION_PINS["github/codeql-action/analyze"].sha}`]: 1
 };
@@ -315,7 +298,7 @@ function inspectWorkflowActionInventory(
     // Same-checkout reusable workflows are reviewed job calls, not third-party
     // Actions. Keep this exception exact and job-level; the DAG contract tests
     // bind their callers, permissions, conditions, and failure propagation.
-    if (workflowFile === "ci.yml" && /^    uses: \.\/\.github\/workflows\/(?:control-plane-dependency-artifact|control-plane-foundation-toolchain-inventory|pr-domain-validation)\.yml$/u.test(line)) {
+    if (workflowFile === "ci.yml" && /^    uses: \.\/\.github\/workflows\/(?:control-plane-dependency-artifact|control-plane-foundation-toolchain-inventory)\.yml$/u.test(line)) {
       continue;
     }
     const separator = reference.lastIndexOf("@");
@@ -649,42 +632,6 @@ test("CI no longer calls the one-time PR domain validation branch gate", () => {
   assert.match(aggregate, /needs: \[governance-evidence, governance-snapshot, source-checks, foundation-inventory\]/);
 });
 
-
-test("PR domain validation verifies the merged DDD authority snapshot at its exact HEAD", () => {
-  const workflow = readRepositoryFile(".github/workflows/pr-domain-validation.yml");
-  const ddd = jobBlock(workflow, "ddd-documents", "ci-workflow-contract");
-
-  assert.match(ddd, /PR_NUMBER: 856/);
-  assert.match(ddd, /EXPECTED_HEAD_REF: docs\/ddd-context-map-20261111/);
-  assert.match(ddd, /EXPECTED_BASE_REF: master/);
-  assert.match(ddd, /EXPECTED_HEAD_SHA: 2372094ff7c7deec860edc953fd5ed18bfd6c599/);
-  assert.match(ddd, /EXPECTED_BASE_SHA: b6e9b111a430b42c71ff10b80cbfdb2527b391ce/);
-  assert.match(ddd, /EXPECTED_MERGE_COMMIT_SHA: 3c5da93f95b34a4926cffe94f174270ddf22ed4f/);
-  assert.match(
-    ddd,
-    /\.state == "closed"[\s\S]*\.draft == false[\s\S]*\.merged_at != null[\s\S]*\.merge_commit_sha == \$merge_commit_sha/s
-  );
-  assert.match(ddd, /\.head\.sha == \$head_sha/);
-  assert.match(ddd, /\.base\.sha == \$base_sha/);
-  assert.match(ddd, /ref: 2372094ff7c7deec860edc953fd5ed18bfd6c599/);
-  assert.match(ddd, /git diff --check "\$EXPECTED_BASE_SHA\.\.\.\$EXPECTED_HEAD_SHA"/);
-});
-
-
-test("validation workflow summaries avoid shell command substitution", () => {
-  const workflow = readRepositoryFile(".github/workflows/pr-domain-validation.yml");
-  assert.doesNotMatch(workflow, /^\s*echo .*\x60/m);
-});
-
-test("PR domain validation runs the workflow contract suite on the exact caller head", () => {
-  const workflow = readRepositoryFile(".github/workflows/pr-domain-validation.yml");
-  const contract = jobBlock(workflow, "ci-workflow-contract");
-
-  assert.match(contract, /^    permissions:\r?\n      contents: read$/m);
-  assert.match(contract, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
-  assert.match(contract, /EXPECTED_CALLER_HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
-  assert.match(contract, /node --test server\/tests\/ci-workflow-contract\.test\.mjs/);
-});
 
 test("CI separates read-only governance evidence from manual snapshot validation", () => {
   const workflow = readRepositoryFile(".github/workflows/ci.yml");

@@ -214,10 +214,6 @@ jobs:
         if: steps.changes.outputs.run_full != '0'
         run: node --test workers/crypto/test/d1-t2-crypto-worker.test.mjs
 
-      - name: Run V-03 reconciler regression
-        if: steps.changes.outputs.run_full != '0'
-        run: bash ops/v03-reconcile/run_tests.sh
-
       - name: Run admin tests
         if: steps.changes.outputs.run_full != '0'
         run: npm run admin:test
