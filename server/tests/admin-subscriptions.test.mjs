@@ -7,7 +7,6 @@ import { adminSubscriptionRoutes } from "../routes/admin-subscriptions.mjs";
 import { buildTrafficCollectorAdminProjection } from "../services/platform/traffic-collector-admin-projection.mjs";
 import { createSubscriptionCore } from "../services/subscriptions/core.mjs";
 import { createSubscriptionRepository } from "../services/subscriptions/repository.mjs";
-import { createSubscriptionService } from "../services/subscriptions/service.mjs";
 import { hashSubscriptionToken } from "../services/subscriptions/tokens.mjs";
 import { createSqliteSubscriptionControlStore } from "../services/platform/subscription-control-db.mjs";
 import { createTrafficAccountingService } from "../services/platform/traffic-accounting.mjs";
@@ -159,7 +158,7 @@ function realSubscriptionContext({ nowFn = () => new Date("2026-05-21T00:00:00.0
   const database = new Database(":memory:");
   const repository = createSubscriptionRepository({ database });
   const proxyConfig = sampleProxyConfig();
-  const service = createSubscriptionService({
+  const service = createSubscriptionCore({
     repository,
     proxyConfig,
     publicSubscriptionBaseUrl: "https://gateway.example.com",

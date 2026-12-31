@@ -14,7 +14,6 @@ const PHASE_ONE_ROOTS = Object.freeze([
   "server/services/platform/payment-money-codec.mjs",
   "server/services/platform/payment-provider-adapter-contract.mjs",
   "server/services/platform/payment-provider-adapter-registry.mjs",
-  "server/services/platform/payment-provider-adapter-template.mjs",
   "server/services/platform/unverified-payment-adapter.mjs",
   "server/services/platform/paypal-payment-adapter.mjs",
   "server/services/platform/xsd-payment-adapter.mjs",
@@ -22,14 +21,8 @@ const PHASE_ONE_ROOTS = Object.freeze([
   "server/services/platform/chaojipay-payment-protocol-codec.mjs",
   "server/services/platform/paypal-payment-protocol-codec.mjs",
   "server/services/platform/xsd-payment-protocol-codec.mjs",
-  "server/services/platform/xsd-payment-protocol-boundary.mjs",
-  "server/services/platform/xsd-documented-payment-candidate.mjs",
-  "server/services/platform/chaojipay-documented-payment-candidate.mjs",
 ]);
-const DOCUMENTED_CANDIDATE_ROOTS = Object.freeze([
-  "server/services/platform/xsd-documented-payment-candidate.mjs",
-  "server/services/platform/chaojipay-documented-payment-candidate.mjs",
-]);
+const DOCUMENTED_CANDIDATE_ROOTS = Object.freeze([]);
 const ROOT_EXECUTABLE_SOURCE_PATTERN = /\.(?:bat|cjs|js|mjs|ps1)$/u;
 const EXCLUDED_PRODUCTION_SURFACE_DIRECTORIES = new Set([
   "__tests__",
