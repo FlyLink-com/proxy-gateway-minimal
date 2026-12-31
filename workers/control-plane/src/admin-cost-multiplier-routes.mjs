@@ -1,0 +1,174 @@
+// GET /api/admin/platform/metering/cost-multiplier
+// (dynamic cost multiplier, internal cost accounting only --
+// never user quota deduction; Yi ruling 2026-12-31).
+//
+// Snake-case contract adopted from the Admin frontend (#71):
+//   { schemaVersion, generatedAt, nodes: [{
+//       nodeRef, nodeLabel,
+//       cost_multiplier_observed, cost_multiplier_target,
+//       cost_multiplier_control, cumulative_gap_gb,
+//       multiplier_status, user_traffic_gb, egress_traffic_gb,
+//       window_days, updated_at }] }
+// multiplier_status is green|yellow|red|frozen for a measured
+// node and "not_collected" when there is no reconciled
+// multiplier row yet (pre-0045 schema, or no data): observed /
+// control / traffic are then null, the target still reports the
+// constant anchor and cumulative_gap_gb is 0, so the frontend
+// renders an honest placeholder instead of fabricated numbers
+// (its parser maps the unknown status to "unknown", never
+// green). GB is decimal (bytes / 1e9), matching the frontend
+// example (60.1 GB user / 71.89 GB exit). user/egress traffic
+// are the latest reconciled day's totals, so their ratio is the
+// reported observed multiplier; window_days counts reconciled
+// multiplier days inside the trailing 7-day window.
+//
+// Authorization mirrors the ops-alert reads (the frontend
+// assumption was node.read, same gate as the alert center):
+// Admin session in the dispatcher, then ops.read OR node.read
+// (backward compatibility, exactly like admin-ops-alert-routes);
+// a plain admin without a grant gets 403, never the data.
+
+import { bareError, jsonResponse, nowIso }
+  from "./admin-backend-shared.mjs";
+import { COST_MULTIPLIER_TARGET } from "./cost-multiplier.mjs";
+import { NODE_TRAFFIC_NODE_CHANNELS }
+  from "./commerce/node-traffic-metering-isolated.mjs";
+import {
+  NODE_READ, hasNodeCapability, resolveNodeCapabilities,
+} from "./node-capabilities.mjs";
+import {
+  OPS_READ, hasOpsCapability, resolveOpsCapabilities,
+} from "./ops-capabilities.mjs";
+import { nodeDisplayName } from "./ops-alerts.mjs";
+
+export const COST_MULTIPLIER_PATH =
+  "/api/admin/platform/metering/cost-multiplier";
+
+const MEASURED_STATUSES = new Set(["green", "yellow", "red", "frozen"]);
+const gb = (bytes) => Number(bytes ?? 0) / 1e9;
+
+function notCollectedNode(nodeRef) {
+  const label = nodeDisplayName(nodeRef);
+  return {
+    nodeRef,
+    nodeLabel: label === nodeRef ? null : label,
+    cost_multiplier_observed: null,
+    cost_multiplier_target: COST_MULTIPLIER_TARGET,
+    cost_multiplier_control: null,
+    cumulative_gap_gb: 0,
+    multiplier_status: "not_collected",
+    user_traffic_gb: null,
+    egress_traffic_gb: null,
+    window_days: null,
+    updated_at: null,
+  };
+}
+
+async function costMultiplierNode(db, nodeRef) {
+  let row = null;
+  let windowDays = null;
+  try {
+    row = await db.prepare(
+      `SELECT beijing_day, cost_multiplier_observed,
+              cost_multiplier_target, cost_multiplier_control,
+              cumulative_gap_bytes, multiplier_status,
+              user_upload_bytes, user_download_bytes,
+              nic_tx_bytes, updated_at
+         FROM platform_metering_daily_reconciliation
+        WHERE node_ref = ?
+          AND cost_multiplier_control IS NOT NULL
+        ORDER BY beijing_day DESC LIMIT 1`,
+    ).bind(nodeRef).first();
+    if (row) {
+      const counted = await db.prepare(
+        `SELECT COUNT(*) AS n
+           FROM platform_metering_daily_reconciliation
+          WHERE node_ref = ?
+            AND cost_multiplier_control IS NOT NULL
+            AND beijing_day > date(?, '-7 days')
+            AND beijing_day <= ?`,
+      ).bind(nodeRef, row.beijing_day, row.beijing_day).first();
+      windowDays = Number(counted?.n ?? 0) || null;
+    }
+  } catch {
+    // Pre-0045 columns / pre-0043 table: not_collected, never a
+    // fabricated measurement and never a 503 that would blank
+    // the whole panel during the deploy-order window.
+    return notCollectedNode(nodeRef);
+  }
+  if (!row || !MEASURED_STATUSES.has(row.multiplier_status)) {
+    return notCollectedNode(nodeRef);
+  }
+  const label = nodeDisplayName(nodeRef);
+  return {
+    nodeRef,
+    nodeLabel: label === nodeRef ? null : label,
+    cost_multiplier_observed: row.cost_multiplier_observed ?? null,
+    cost_multiplier_target:
+      row.cost_multiplier_target ?? COST_MULTIPLIER_TARGET,
+    cost_multiplier_control: row.cost_multiplier_control ?? null,
+    cumulative_gap_gb: gb(row.cumulative_gap_bytes),
+    multiplier_status: row.multiplier_status,
+    user_traffic_gb: gb(Number(row.user_upload_bytes ?? 0)
+      + Number(row.user_download_bytes ?? 0)),
+    egress_traffic_gb: gb(row.nic_tx_bytes),
+    window_days: windowDays,
+    updated_at: row.updated_at ?? null,
+  };
+}
+
+// Returns a Response for the cost-multiplier Admin path, or null
+// when the path is not ours (dispatcher continues).
+export async function handleAdminCostMultiplier(
+  request, env, options, actor,
+) {
+  const url = new URL(request.url);
+  if (url.pathname !== COST_MULTIPLIER_PATH) return null;
+  if (request.method !== "GET") {
+    return bareError(405, "method_not_allowed");
+  }
+  if ([...url.searchParams.keys()].length !== 0) {
+    return bareError(400, "invalid_query");
+  }
+  let opsCapabilities;
+  let nodeCapabilities;
+  try {
+    [opsCapabilities, nodeCapabilities] = await Promise.all([
+      resolveOpsCapabilities(env.CONTROL_DB, actor.accountRef),
+      resolveNodeCapabilities(env.CONTROL_DB, actor.accountRef),
+    ]);
+  } catch {
+    return bareError(503, "ops_capability_source_unavailable");
+  }
+  if (!hasOpsCapability(opsCapabilities, OPS_READ)
+      && !hasNodeCapability(nodeCapabilities, NODE_READ)) {
+    return bareError(403, "ops_capability_forbidden");
+  }
+  const db = env.CONTROL_DB;
+  // Known metering nodes first (stable order), then any node the
+  // reconciliation table knows about that the static map does
+  // not, so a future node appears without a code change. A
+  // missing table (pre-0043) simply contributes nothing.
+  const nodeRefs = [...Object.keys(NODE_TRAFFIC_NODE_CHANNELS)];
+  try {
+    const { results } = await db.prepare(
+      `SELECT DISTINCT node_ref
+         FROM platform_metering_daily_reconciliation
+        ORDER BY node_ref`,
+    ).all();
+    for (const row of results ?? []) {
+      if (row.node_ref && !nodeRefs.includes(row.node_ref)) {
+        nodeRefs.push(row.node_ref);
+      }
+    }
+  } catch { /* pre-0043: static node list only */ }
+  const nodes = [];
+  for (const nodeRef of nodeRefs) {
+    nodes.push(await costMultiplierNode(db, nodeRef));
+  }
+  return jsonResponse(200, {
+    schemaVersion: "admin-cost-multiplier/v1",
+    generatedAt: nowIso(options),
+    nodes,
+  });
+}
