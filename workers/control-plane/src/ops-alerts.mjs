@@ -13,6 +13,18 @@
 // original severity and notifies (anti-flap without hiding a
 // genuinely flapping fault).
 //
+// Ack escalation (2026-12-31): an ack records what it covered
+// (payload.ack: severity + channels/scope). If a confirmed fault
+// expands in scope or rises in severity (acked single-channel
+// P1 -> dual-channel P0), the old confirmation does NOT suppress
+// it: the alert returns to firing and re-notifies once,
+// bypassing the ack and the ordinary cooldown. Downgrades and
+// same-fault continuation keep the confirmation and its history
+// (payload.ackHistory). Notification sending is atomically
+// claimed (notify_claim, migration 0049; last_attempt_at CAS
+// pre-0049): only the claim winner sends, so concurrent
+// reconciles cannot double-send.
+//
 // Ownership rule (the known P2 this fixes): an evaluator only ever
 // resolves alerts of the kinds it owns. reconcileOpsAlerts takes
 // ownedKinds explicitly and never touches other kinds -- the
@@ -42,7 +54,9 @@ export const OPS_ALERT_KINDS = Object.freeze([
   "node_quota",
   "node_degraded",
   "payment_gateway",
+  "payment_probe",
   "certificate_expiry",
+  "certificate_collection",
   "evaluator_stall",
   "node_rate_policy",
   "metering_sample_stale",
@@ -57,6 +71,56 @@ export const RENOTIFY_MS = Object.freeze({
 });
 export const COOLDOWN_MS = 30 * 60_000;
 export const DELIVERY_MAX_ATTEMPTS = 3;
+
+// ---- silent observe mode (A batch, 2026-12-31) -------------------
+// New rules / new collectors start in observe mode: alerts are
+// recorded and visible in Admin (payload.observe=true,
+// delivery_state 'disabled') but nothing is sent -- no first
+// notification, no re-notify, no escalation notice, no recovery
+// notice, no P2 digest line, and no fake delivery-failure
+// record. Observe is per kind, resolved from
+// OPS_ALERT_OBSERVE_KINDS (comma separated; "none" or "" =
+// observe nothing, i.e. fully live). Unset defaults to the
+// certificate kinds, whose data source is new in this batch.
+// Observation period: at least 7 days, and going live is a
+// deliberate config change after review (coverage complete,
+// fault-injection fire/recover as expected, zero outbound
+// during observation) -- never automatic on a timer.
+//
+// Lifecycle definitions (distinct on purpose):
+//   * ack (确认): a human confirms a KNOWN severity+scope;
+//     re-notify stops, the alert stays open, and any severity
+//     rise or scope expansion breaks the ack and re-notifies
+//     once (ackCoversDesired / ack escalation below).
+//   * observe (静默观察): system-level, per kind, before a rule
+//     is trusted; records everything, sends nothing. An ack on
+//     an observed alert is recorded but changes no delivery
+//     (there is none to stop).
+//   * recovery (恢复): only fresh valid evidence that the fault
+//     cleared resolves an alert. Missing/stale data, a disabled
+//     collector, or leaving observe mode never fabricates a
+//     recovery; evaluators must not reconcile on empty guesses.
+//   * re-notify (重发): P0 every 15 min, P1 every 60 min while
+//     firing and unacked; P2 via the Beijing 09:00 daily digest;
+//     P3 record-only. Observed alerts are excluded from all of
+//     these until they go live, then the first formal
+//     notification fires on the next tick (last_notified_at is
+//     still null).
+export const DEFAULT_OBSERVE_KINDS = Object.freeze([
+  "certificate_expiry", "certificate_collection",
+]);
+export function resolveObserveKinds(env = {}) {
+  const raw = env?.OPS_ALERT_OBSERVE_KINDS;
+  if (raw == null) return new Set(DEFAULT_OBSERVE_KINDS);
+  const text = String(raw).trim().toLowerCase();
+  if (text === "" || text === "none") return new Set();
+  return new Set(text.split(",").map((part) => part.trim())
+    .filter((part) => KIND_SET.has(part)));
+}
+export function isObservedAlert(alert) {
+  return safeJson(alert?.payload_json ?? alert?.payload ?? {})
+    .observe === true;
+}
 
 export function isOpsAlertKind(kind) { return KIND_SET.has(kind); }
 export function isSeverity(value) { return value in SEVERITY_RANK; }
@@ -89,6 +153,47 @@ export async function hasOpsAlertPhase1Columns(db) {
     if (ok) phase1ColumnsCache.set(db, true);
     return ok;
   } catch { return false; }
+}
+
+// 0049 notify_claim column presence, cached only when positive.
+const notifyClaimCache = new WeakMap();
+export async function hasNotifyClaimColumn(db) {
+  if (!db || typeof db.prepare !== "function") return false;
+  if (notifyClaimCache.get(db) === true) return true;
+  try {
+    const { results } = await db.prepare(
+      "SELECT name FROM pragma_table_info('platform_ops_alerts')").all();
+    const ok = (results ?? []).some((row) => row.name === "notify_claim");
+    if (ok) notifyClaimCache.set(db, true);
+    return ok;
+  } catch { return false; }
+}
+
+function ackCoverageOf(row, payload) {
+  const channels = Array.isArray(payload?.ack?.channels)
+    ? payload.ack.channels
+    : Array.isArray(payload?.channels) ? payload.channels : null;
+  return {
+    severity: payload?.ack?.severity ?? row?.severity ?? null,
+    channels,
+    scope: payload?.ack?.scope ?? payload?.scope ?? null,
+  };
+}
+// Does an ack coverage cover a desired alert? Legacy acks with
+// no recorded coverage cover their own alert (same key/shape);
+// severity rise or channel-scope expansion is an escalation.
+export function ackCoversDesired(coverage, want) {
+  if (!coverage?.severity) return false;
+  if (SEVERITY_RANK[want.severity] < SEVERITY_RANK[coverage.severity]) {
+    return false;
+  }
+  const wantChannels = Array.isArray(want.payload?.channels)
+    ? want.payload.channels : null;
+  if (wantChannels && coverage.channels
+      && wantChannels.some((c) => !coverage.channels.includes(c))) {
+    return false;
+  }
+  return true;
 }
 
 // ---- delivery channel config (existing OPS_ALERT_* env) ------------
@@ -202,7 +307,9 @@ const KIND_LABELS = Object.freeze({
   node_quota: "节点额度",
   node_degraded: "节点",
   payment_gateway: "支付",
+  payment_probe: "支付探针",
   certificate_expiry: "证书",
+  certificate_collection: "证书采集",
   evaluator_stall: "告警系统",
   node_rate_policy: "节点配速",
   metering_sample_stale: "计量",
@@ -272,6 +379,24 @@ export function formatOpsAlertText(alert, env = {}) {
     if (payload.affectedOrders) {
       lines.push(`受影响订单 ${payload.affectedOrders} 笔。`);
     }
+  } else if (alert.kind === "payment_probe") {
+    // Backend entry-creation probe (no real order involved):
+    // say so plainly so it is never read as user impact proof.
+    const channels = Array.isArray(payload.channels)
+      ? payload.channels : [];
+    const names = channels.map((c) => CHANNEL_LABELS[c] ?? c).join("和");
+    if (resolved) {
+      lines.push(`【${severity} 支付探针】${names}渠道探针出码已恢复。`);
+    } else {
+      const fails = channels
+        .map((c) => payload.perChannel?.[c]?.consecutiveFailures)
+        .filter((n) => Number.isFinite(n));
+      lines.push(`【${severity} 支付探针】${names}渠道后端探针`
+        + `连续 ${fails.length ? Math.max(...fails) : "?"} 次出码失败`
+        + `${payload.failureShapeText ? `（${payload.failureShapeText}）` : ""}，`
+        + "真实用户充值可能受影响，请尽快处理。");
+      lines.push("探针只出码不付款，不产生真实订单。");
+    }
   } else if (alert.kind === "collector_stall") {
     const collector = collectorDisplayName(payload.collectorKey);
     const threshold = payload.thresholdMinutes ?? 15;
@@ -331,11 +456,29 @@ export function formatOpsAlertText(alert, env = {}) {
       lines.push(`最后一条样本：${payload.lastSampleAt}`);
     }
   } else if (alert.kind === "metering_gap") {
+    // One aggregated alert per collector per day: a restart
+    // resets every credential at once, so name the affected
+    // credential count and the waived estimate instead of
+    // reading as N separate stalls.
+    const waivedBytes = payload.waivedUploadBytes != null
+        || payload.waivedDownloadBytes != null
+      ? Number(payload.waivedUploadBytes ?? 0)
+        + Number(payload.waivedDownloadBytes ?? 0)
+      : null;
+    const waivedText = waivedBytes != null
+      ? `豁免流量估算约 ${waivedBytes < 100_000_000
+        ? `${(waivedBytes / 1e6).toFixed(1)} MB`
+        : formatBytesGb(waivedBytes)}`
+        + `${payload.waivedUnknownEvents
+          ? `（另有 ${payload.waivedUnknownEvents} 次无法估算）` : ""}，`
+      : "豁免流量无法估算（已标 unknown），";
     lines.push(`【${severity} 计量】${node}的`
       + `${collectorDisplayName(`user:${payload.protocol ?? ""}`)}`
       + `出现计量空窗 ${payload.events ?? "?"} 次`
+      + `${payload.affectedCredentials
+        ? `，涉及 ${payload.affectedCredentials} 个用户凭据` : ""}`
       + `${payload.maxGapMinutes ? `，最长约 ${payload.maxGapMinutes} 分钟` : ""}`
-      + "，空窗流量已豁免不补扣，记录在计量空窗事件表。");
+      + `，${waivedText}空窗流量已豁免不补扣，记录在计量空窗事件表。`);
   } else if (alert.kind === "metering_reconciliation"
       && payload.multiplier) {
     lines.push(`【${severity} 成本倍率】${node} ${payload.beijingDay ?? ""} `
@@ -357,6 +500,22 @@ export function formatOpsAlertText(alert, env = {}) {
           + "请立即续期。"
         : `【${severity} 证书】${alert.subject_ref ?? node}证书还有 `
           + `${payload.daysLeft ?? "?"} 天到期，请安排续期。`);
+  } else if (alert.kind === "certificate_collection") {
+    const parts = [];
+    if (payload.missing?.length) {
+      parts.push(`缺失 ${payload.missing.join("、")}`);
+    }
+    if (payload.stale?.length) {
+      parts.push(`数据过期 ${payload.stale.join("、")}`);
+    }
+    if (payload.failing?.length) {
+      parts.push(`连续采集失败 ${payload.failing.join("、")}`);
+    }
+    lines.push(resolved
+      ? "【" + severity + " 证书采集】证书采集已恢复全量覆盖。"
+      : `【${severity} 证书采集】证书到期采集不完整`
+        + `${parts.length ? `（${parts.join("；")}）` : ""}，`
+        + "证书灯显示未知，请检查外部证书探针。");
   } else if (alert.kind === "evaluator_stall") {
     lines.push(resolved
       ? `【${severity} 告警系统】告警评估器曾停摆，现已恢复评估。`
@@ -393,6 +552,7 @@ function newAlertId() {
 // payload.renotify === false pins one-shot alerts (quota tiers).
 export function shouldNotifyOpsAlert(alert, now) {
   if (!alert || alert.state !== "firing") return false;
+  if (isObservedAlert(alert)) return false;
   const interval = RENOTIFY_MS[alert.severity ?? "P1"];
   if (!interval) return false;
   // Failed delivery backs off 15 min between rounds (each round
@@ -447,10 +607,62 @@ export async function notifyOpsAlert({
       payload: safeJson(alert.payload_json ?? {}),
     };
   }
-  const result = await deliverOpsAlertText(env, text, {
-    fetchFn,
-    idempotencyKey: `ops-alert:${alert.id}:${alert.notify_count ?? 0}:${recovery ? "recovery" : "firing"}`,
-  });
+  // Atomic send claim: only the UPDATE winner may send. Two
+  // concurrent reconciles (incl. both creating the same P0, or
+  // both resolving it) therefore send at most once. A claim
+  // abandoned by a crashed sender can be stolen after 10 min.
+  const claimToken = `claim_${crypto.randomUUID().replaceAll("-", "")}`;
+  const stealBefore = new Date(
+    Date.parse(atIso) - 10 * 60_000).toISOString();
+  const phase1 = await hasOpsAlertPhase1Columns(db);
+  const claimColumn = phase1 && await hasNotifyClaimColumn(db);
+  let claimResult;
+  if (claimColumn) {
+    claimResult = await db.prepare(
+      `UPDATE platform_ops_alerts
+          SET notify_claim = ?, last_attempt_at = ?
+        WHERE id = ?
+          AND (notify_claim IS NULL OR last_attempt_at IS NULL
+               OR last_attempt_at < ?)`,
+    ).bind(claimToken, atIso, alert.id, stealBefore).run();
+  } else if (phase1) {
+    // Pre-0049 fallback CAS on the snapshot the caller read.
+    claimResult = await db.prepare(
+      `UPDATE platform_ops_alerts
+          SET delivery_state = 'pending', last_attempt_at = ?
+        WHERE id = ? AND last_attempt_at IS ?
+          AND (delivery_state <> 'pending' OR last_attempt_at IS NULL
+               OR last_attempt_at < ?)`,
+    ).bind(atIso, alert.id, alert.last_attempt_at ?? null,
+      stealBefore).run();
+  }
+  if (phase1 && (claimResult?.meta?.changes ?? 0) === 0) {
+    return {
+      deliveryState: alert.delivery_state ?? "pending",
+      sent: false, sentChannels: [], attempts: 0,
+      skipped: "claimed_by_other",
+      severity: alert.severity ?? "P1",
+      payload: safeJson(alert.payload_json ?? {}),
+    };
+  }
+  let result;
+  try {
+    result = await deliverOpsAlertText(env, text, {
+      fetchFn,
+      idempotencyKey: `ops-alert:${alert.id}:${alert.notify_count ?? 0}:${recovery ? "recovery" : "firing"}`,
+    });
+  } catch (error) {
+    // Release the claim so a later tick can retry the send.
+    try {
+      if (claimColumn) {
+        await db.prepare(
+          `UPDATE platform_ops_alerts SET notify_claim = NULL
+            WHERE id = ? AND notify_claim = ?`,
+        ).bind(alert.id, claimToken).run();
+      }
+    } catch { /* steal window covers a stuck claim */ }
+    throw error;
+  }
   const payload = safeJson(alert.payload_json ?? {});
   payload.deliveredChannels = result.sentChannels;
   let severity = alert.severity ?? "P1";
@@ -470,18 +682,20 @@ export async function notifyOpsAlert({
   }
   if (recovery && result.sent) payload.recoveryNotifiedAt = atIso;
   if (recovery && !result.sent) payload.recoveryAttemptAt = atIso;
-  if (await hasOpsAlertPhase1Columns(db)) {
+  if (phase1) {
     await db.batch([db.prepare(
       `UPDATE platform_ops_alerts
           SET delivery_state = ?, delivery_attempts = ?,
               last_attempt_at = ?,
               last_notified_at = CASE WHEN ? THEN ? ELSE last_notified_at END,
               notify_count = notify_count + ?, severity = ?,
-              payload_json = ?
-        WHERE id = ?`,
+              payload_json = ?${claimColumn ? ", notify_claim = NULL" : ""}
+        WHERE id = ?${claimColumn
+          ? " AND (notify_claim = ? OR notify_claim IS NULL)" : ""}`,
     ).bind(result.deliveryState, result.attempts, atIso,
       result.sent ? 1 : 0, atIso, result.sent ? 1 : 0, severity,
-      JSON.stringify(payload), alert.id)]);
+      JSON.stringify(payload), alert.id,
+      ...(claimColumn ? [claimToken] : []))]);
   } else {
     // Pre-0040 shape: old columns only, never fail the caller.
     await db.batch([db.prepare(
@@ -513,8 +727,9 @@ export async function notifyOpsAlert({
 // Returns {fired, resolved, notified, open}.
 export async function reconcileOpsAlerts({
   db, env = {}, desired = [], ownedKinds, now = new Date(), fetchFn,
-  silentResolveKeys = new Set(),
+  silentResolveKeys = new Set(), observeKinds,
 }) {
+  const observed = observeKinds ?? resolveObserveKinds(env);
   const at = now instanceof Date ? now : new Date(now);
   const atIso = at.toISOString();
   const owned = new Set(ownedKinds);
@@ -554,6 +769,12 @@ export async function reconcileOpsAlerts({
         ...existingPayload, ...want.payload,
         ...(want.renotify === false ? { renotify: false } : {}),
       };
+      // Observe stamping follows current config: entering
+      // observe silences future sends; leaving observe clears
+      // the flag and (last_notified_at still null) the next
+      // shouldNotify check sends the first formal notification.
+      if (observed.has(want.kind)) payload.observe = true;
+      else delete payload.observe;
       // Cooldown anti-flap (P1-1): a suppressed P3 row must NOT be
       // upgraded by later ticks while still desired inside the
       // cooldown window; only the 3rd-recurrence count (at creation
@@ -561,9 +782,49 @@ export async function reconcileOpsAlerts({
       const cooldownUntil = existingPayload.cooldownUntil
         ? Date.parse(existingPayload.cooldownUntil)
         : Date.parse(existing.first_fired_at) + COOLDOWN_MS;
+      // Ack escalation: a confirmed fault that expands in scope
+      // or rises in severity is NOT covered by the old ack. It
+      // returns to firing and re-notifies once, bypassing the
+      // ack and any cooldown suppression; the prior confirmation
+      // moves to ackHistory. Downgrade / same-fault continuation
+      // keeps the ack exactly as before.
+      const coverage = ackCoverageOf(existing, existingPayload);
+      const ackEscalated = existing.state === "acked"
+        && !ackCoversDesired(coverage, want);
       let severity;
-      if (existing.state === "acked") {
+      if (ackEscalated) {
+        severity = higherSeverity(existing.severity, want.severity);
+        payload.ackHistory = [
+          ...(Array.isArray(existingPayload.ackHistory)
+            ? existingPayload.ackHistory : []),
+          existingPayload.ack ?? {
+            by: existing.acked_by, at: existing.acked_at,
+            severity: coverage.severity,
+            channels: coverage.channels,
+            alertKey: existing.alert_key,
+          },
+        ];
+        delete payload.ack;
+        payload.escalatedFromAck = {
+          severity: coverage.severity, channels: coverage.channels,
+          toSeverity: want.severity,
+          toChannels: want.payload?.channels ?? null, at: atIso,
+        };
+        delete payload.cooldownSuppressed;
+        delete payload.cooldownUntil;
+        delete payload.originalSeverity;
+      } else if (existing.state === "acked") {
         severity = existing.severity;
+        // Keep the recorded coverage in step with the payload
+        // shape for legacy acks that predate payload.ack.
+        if (!payload.ack && existing.acked_by) {
+          payload.ack = {
+            by: existing.acked_by, at: existing.acked_at,
+            severity: coverage.severity,
+            channels: coverage.channels,
+            alertKey: existing.alert_key,
+          };
+        }
       } else if (existingPayload.cooldownSuppressed
           && at.getTime() < cooldownUntil) {
         severity = existing.severity; // stays P3, silent
@@ -580,13 +841,27 @@ export async function reconcileOpsAlerts({
       } else {
         severity = higherSeverity(existing.severity, want.severity);
       }
-      statements.push(db.prepare(
-        `UPDATE platform_ops_alerts
-            SET severity = ?, payload_json = ?, last_evaluated_at = ?
-          WHERE id = ? AND state IN ('firing', 'acked')`,
-      ).bind(severity, JSON.stringify(payload), atIso, existing.id));
+      if (ackEscalated) {
+        statements.push(db.prepare(
+          `UPDATE platform_ops_alerts
+              SET severity = ?, payload_json = ?, last_evaluated_at = ?,
+                  state = 'firing', acked_by = NULL, acked_at = NULL,
+                  last_notified_at = NULL, last_attempt_at = NULL
+            WHERE id = ? AND state = 'acked'`,
+        ).bind(severity, JSON.stringify(payload), atIso, existing.id));
+      } else {
+        statements.push(db.prepare(
+          `UPDATE platform_ops_alerts
+              SET severity = ?, payload_json = ?, last_evaluated_at = ?
+            WHERE id = ? AND state IN ('firing', 'acked')`,
+        ).bind(severity, JSON.stringify(payload), atIso, existing.id));
+      }
       const merged = {
         ...existing, severity, payload_json: JSON.stringify(payload),
+        ...(ackEscalated
+          ? { state: "firing", acked_by: null, acked_at: null,
+              last_notified_at: null, last_attempt_at: null }
+          : {}),
       };
       if (shouldNotifyOpsAlert(merged, at)) toNotify.push(merged);
       continue;
@@ -611,10 +886,24 @@ export async function reconcileOpsAlerts({
       .then((r) => r.results)) ?? [];
     const recent = recentRows.filter(
       (row) => !safeJson(row.payload_json).absorbedResolve).length;
-    const suppressed = recent > 0 && recent < 3;
+    // Ack inheritance only honoured when the confirmation
+    // covered this severity+scope. An uncovered inherit is an
+    // escalation (e.g. acked single P1 -> dual P0): it fires
+    // unacked, re-notifies, and bypasses the ordinary cooldown.
+    const ackInheritRaw = want.ackInherit?.ackedBy
+      ? want.ackInherit : null;
+    const inheritCoverage = ackInheritRaw ? {
+      severity: ackInheritRaw.coveredSeverity ?? want.severity,
+      channels: ackInheritRaw.coveredChannels
+        ?? want.payload?.channels ?? null,
+    } : null;
+    const inheritEscalated = Boolean(ackInheritRaw)
+      && !ackCoversDesired(inheritCoverage, want);
+    const suppressed = recent > 0 && recent < 3 && !inheritEscalated;
     const severity = suppressed ? "P3" : want.severity;
     const payload = {
       ...want.payload,
+      ...(observed.has(want.kind) ? { observe: true } : {}),
       ...(want.renotify === false ? { renotify: false } : {}),
       ...(suppressed
         ? {
@@ -624,8 +913,35 @@ export async function reconcileOpsAlerts({
         }
         : {}),
     };
-    const ackInherit = want.ackInherit?.ackedBy
-      ? want.ackInherit : null;
+    const ackInherit = inheritEscalated ? null : ackInheritRaw;
+    if (ackInheritRaw) {
+      payload.ackHistory = [
+        ...(Array.isArray(ackInheritRaw.history)
+          ? ackInheritRaw.history : []),
+        ...(inheritEscalated ? [{
+          by: ackInheritRaw.ackedBy, at: ackInheritRaw.ackedAt,
+          severity: inheritCoverage.severity,
+          channels: inheritCoverage.channels,
+          alertKey: ackInheritRaw.inheritedFrom ?? null,
+        }] : []),
+      ];
+      if (inheritEscalated) {
+        payload.escalatedFromAck = {
+          severity: inheritCoverage.severity,
+          channels: inheritCoverage.channels,
+          toSeverity: want.severity,
+          toChannels: want.payload?.channels ?? null, at: atIso,
+        };
+      } else {
+        payload.ack = {
+          by: ackInheritRaw.ackedBy, at: ackInheritRaw.ackedAt,
+          severity: inheritCoverage.severity,
+          channels: inheritCoverage.channels,
+          alertKey: want.alertKey,
+          inheritedFrom: ackInheritRaw.inheritedFrom ?? null,
+        };
+      }
+    }
     const row = {
       id: newAlertId(), alert_key: want.alertKey, kind: want.kind,
       node_ref: want.nodeRef ?? null, subject_ref: want.subjectRef,
@@ -635,7 +951,8 @@ export async function reconcileOpsAlerts({
       last_evaluated_at: atIso, notify_count: 0, delivery_attempts: 0,
       acked_by: ackInherit?.ackedBy ?? null,
       acked_at: ackInherit?.ackedAt ?? null, resolved_at: null,
-      delivery_state: resolveOpsAlertDelivery(env).mode === "none"
+      delivery_state: observed.has(want.kind)
+        || resolveOpsAlertDelivery(env).mode === "none"
         ? "disabled" : "pending",
       payload_json: JSON.stringify(payload),
     };
@@ -693,6 +1010,7 @@ export async function reconcileOpsAlerts({
     const payload = safeJson(row.payload_json);
     const wantsRecovery = (row.severity === "P0" || row.severity === "P1")
       && !payload.cooldownSuppressed
+      && !payload.observe
       && !silentResolveKeys.has(row.alert_key);
     if (!wantsRecovery) continue;
     const result = await notifyOpsAlert({
@@ -809,11 +1127,23 @@ export async function ackOpsAlert({ db, alertId, ackedBy, now }) {
     "SELECT * FROM platform_ops_alerts WHERE id = ?").bind(alertId).first();
   if (!row || row.state === "resolved") return null;
   if (row.state === "acked") return row;
+  // Record exactly what this confirmation covers (severity +
+  // channels/scope) so a later expansion/escalation can be told
+  // apart from same-fault continuation.
+  const payload = safeJson(row.payload_json);
+  payload.ack = {
+    by: ackedBy, at: atIso,
+    severity: row.severity ?? "P1",
+    channels: Array.isArray(payload.channels) ? payload.channels : null,
+    scope: payload.scope ?? row.subject_ref ?? null,
+    alertKey: row.alert_key,
+  };
   await db.batch([db.prepare(
     `UPDATE platform_ops_alerts
-        SET state = 'acked', acked_by = ?, acked_at = ?
+        SET state = 'acked', acked_by = ?, acked_at = ?,
+            payload_json = ?
       WHERE id = ? AND state = 'firing'`,
-  ).bind(ackedBy, atIso, alertId)]);
+  ).bind(ackedBy, atIso, JSON.stringify(payload), alertId)]);
   return db.prepare("SELECT * FROM platform_ops_alerts WHERE id = ?")
     .bind(alertId).first();
 }

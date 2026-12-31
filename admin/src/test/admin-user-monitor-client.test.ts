@@ -38,8 +38,9 @@ function zeroDayPoints(fromIso: string, toIso: string): Array<{ at: string; regi
   const toMs = Date.parse(toIso);
   const fromDate = new Date(Date.parse(fromIso));
   const points: Array<{ at: string; registeredCount: number; otherCreatedCount: number }> = [];
+  const offset = 8 * 3_600_000;
   for (
-    let time = Date.UTC(fromDate.getUTCFullYear(), fromDate.getUTCMonth(), fromDate.getUTCDate());
+    let time = Math.floor((Date.parse(fromIso) + offset) / 86_400_000) * 86_400_000 - offset;
     time < toMs;
     time += 86_400_000
   ) {
@@ -56,7 +57,7 @@ function growthBody(over: Record<string, unknown> = {}) {
     generatedAt: GEN,
     from,
     to,
-    timezone: "UTC",
+    timezone: "Asia/Shanghai",
     registeredCount: 0,
     otherCreatedCount: 0,
     points: zeroDayPoints(from, to),
@@ -216,7 +217,7 @@ describe("admin user monitor client", () => {
     expect(growth).toMatchObject({
       from: FROM,
       to: TO,
-      timezone: "UTC",
+      timezone: "Asia/Shanghai",
       registeredCount: 0,
       otherCreatedCount: 0,
       points: zeroDayPoints(FROM, TO)
@@ -301,15 +302,13 @@ describe("admin user monitor client", () => {
       registeredCount: 2,
       otherCreatedCount: 1,
       points: [
-        { at: "2026-09-11T00:00:00.000Z", registeredCount: 2, otherCreatedCount: 0, token: "secret" },
-        { at: "2026-09-12T00:00:00.000Z", registeredCount: 0, otherCreatedCount: 1 }
+        { at: "2026-09-11T16:00:00.000Z", registeredCount: 2, otherCreatedCount: 1, token: "secret" }
       ]
     })));
     const growth = await clientWith(growthFetcher).growth(RANGE);
     expect(growth.registeredCount).toBe(2);
     expect(growth.points).toEqual([
-      { at: "2026-09-11T00:00:00.000Z", registeredCount: 2, otherCreatedCount: 0 },
-      { at: "2026-09-12T00:00:00.000Z", registeredCount: 0, otherCreatedCount: 1 }
+      { at: "2026-09-11T16:00:00.000Z", registeredCount: 2, otherCreatedCount: 1 }
     ]);
     expect(JSON.stringify(growth)).not.toMatch(LEAK);
 

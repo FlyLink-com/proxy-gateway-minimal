@@ -63,8 +63,10 @@ import { filterServersBySupply, supplyForTenant } from
 import {
   nodeRenderFromD1Enabled, resolveOwnedServers,
 } from "./node-skeleton.mjs";
-import { recordSubscriptionRenderHeartbeat }
-  from "./ops-health-signals.mjs";
+import {
+  recordRenderOutcome,
+  recordSubscriptionRenderHeartbeatDetailed,
+} from "./ops-health-signals.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(String(value), "utf8").digest("hex");
 
@@ -650,7 +652,7 @@ async function boundEntitlementExpired(db, tenant) {
   return true;
 }
 
-async function renderForTenant(request, env, tenant, kind, rawArtifact) {
+async function renderForTenantInner(request, env, tenant, kind, rawArtifact) {
   const status = tenantStatus(tenant);
   if (status === "disabled") return jsonError(403, "subscription_disabled", "Subscription disabled");
   // First-pull activation (opt-in Admin links): a pending row inside
@@ -815,8 +817,38 @@ async function renderForTenant(request, env, tenant, kind, rawArtifact) {
   // reject notices return earlier and must not count as proof
   // rendering works. Single-row, SQL-throttled to one update a
   // minute, fail-open, and records no token/user/tenant.
-  await recordSubscriptionRenderHeartbeat(env.CONTROL_DB);
+  // A batch: the write result is classified, never swallowed --
+  // a failed stamp lands in the heartbeat_write_failure minute
+  // bucket + classified log, so "zero heartbeat rows" can be
+  // told apart from "no renders reached here".
+  const heartbeat = await recordSubscriptionRenderHeartbeatDetailed(
+    env.CONTROL_DB);
+  if (!heartbeat.ok) {
+    await recordRenderOutcome(env.CONTROL_DB, {
+      kind, outcome: "heartbeat_write_failure",
+    });
+  }
   return yamlResponse(yaml, tenant, usage);
+}
+
+// Outcome classification for the minute buckets (A batch):
+// rendered = real node yaml (200 without a reject marker);
+// business_reject = expired/quota notice (also HTTP 200, marked
+// x-subscription-status) or a 4xx refusal; system_failure =
+// 5xx. Counts only -- no token/user/tenant is recorded. The
+// buckets feed the reserved 15-minute success rate
+// (rendered / (rendered + system_failure)); profile and
+// provider stay separate kinds so one client refresh is never
+// read as two users.
+async function renderForTenant(request, env, tenant, kind, rawArtifact) {
+  const response = await renderForTenantInner(
+    request, env, tenant, kind, rawArtifact);
+  const rejectMarker = response.headers.get("x-subscription-status");
+  const outcome = response.status >= 500 ? "system_failure"
+    : response.status === 200 && !rejectMarker ? "rendered"
+      : "business_reject";
+  await recordRenderOutcome(env.CONTROL_DB, { kind, outcome });
+  return response;
 }
 
 async function touchTenant(db, tenantId) {
@@ -843,12 +875,19 @@ export async function handleSubscriptionArtifact(request, env, rawArtifact, kind
   } catch {
     return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
   }
-  if (!artifact) return jsonError(404, "not_found", "Not found");
-  if (artifact.artifact_status === "revoked") {
-    return jsonError(410, "subscription_artifact_revoked", "Subscription artifact revoked");
-  }
-  if (artifact.artifact_status === "rotated") {
-    return jsonError(410, "subscription_artifact_rotated", "Subscription artifact rotated");
+  if (!artifact || artifact.artifact_status === "revoked"
+      || artifact.artifact_status === "rotated") {
+    await recordRenderOutcome(env.CONTROL_DB, {
+      kind, outcome: "business_reject",
+    });
+    if (!artifact) return jsonError(404, "not_found", "Not found");
+    return jsonError(410,
+      artifact.artifact_status === "revoked"
+        ? "subscription_artifact_revoked"
+        : "subscription_artifact_rotated",
+      artifact.artifact_status === "revoked"
+        ? "Subscription artifact revoked"
+        : "Subscription artifact rotated");
   }
   const response = await renderForTenant(request, env, artifact, kind, secret);
   if (response.status === 200) {
@@ -883,8 +922,16 @@ export async function handleSubscriptionToken(request, env) {
            FROM subscription_temp_links l
            JOIN subscription_tenants t ON t.id = l.tenant_id
           WHERE l.token_hash = ?`).bind(hash).first();
-      if (!temp) return jsonError(401, "unauthorized", "Unauthorized");
+      if (!temp) {
+        await recordRenderOutcome(env.CONTROL_DB, {
+          kind: "full", outcome: "business_reject",
+        });
+        return jsonError(401, "unauthorized", "Unauthorized");
+      }
       if (Date.parse(temp.temp_expires_at) <= Date.now()) {
+        await recordRenderOutcome(env.CONTROL_DB, {
+          kind: "full", outcome: "business_reject",
+        });
         return jsonError(403, "subscription_link_expired", "Subscription link expired");
       }
       tenant = temp;

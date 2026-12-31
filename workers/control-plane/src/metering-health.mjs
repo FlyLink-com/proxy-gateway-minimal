@@ -10,16 +10,28 @@
 //      only a node-level P1 fires, when every channel with a
 //      heartbeat is stale at once. Quiet channels never fire on
 //      their own (zero-delta observations insert nothing).
-//   2. gap trace (P2): baseline/reset/init events recorded by the
+//   2. gap trace (P2): baseline/reset events recorded by the
 //      metering write path (platform_metering_gap_events, 0043)
-//      surface as one P2 per channel per Beijing day, keyed by
-//      the event's own Beijing day so crossing midnight inside
-//      the 24h lookback does not re-fire under a new key.
+//      surface as ONE aggregated P2 per channel (collector) per
+//      Beijing day, keyed by the event's own Beijing day so
+//      crossing midnight inside the 24h lookback does not
+//      re-fire under a new key. One collector restart resets
+//      every credential counter at once (Japan VLESS: 11
+//      credentials, one restart) -- the payload carries the
+//      affected credential count and the summed waived-byte
+//      estimate, so it reads as one incident, not N stalls.
+//      cursor_initialized (new credential) is trace only and
+//      never alerts, freezes the multiplier, or counts as a gap.
 //   3. daily reconciliation (P2 on anomaly): user ledger vs NIC
 //      ledger per Beijing day per node, persisted; ratio outside
 //      the sane band with meaningful NIC volume fires. Missing
 //      days inside the backfill window are computed too, so an
-//      evaluator stall does not leave permanent holes.
+//      evaluator stall does not leave permanent holes. A first /
+//      half-covered day (NIC coverage below the full-day
+//      thresholds) freezes judgement as insufficient_data /
+//      insufficient_sample instead of anomaly/red: partial-day
+//      ratios are not measurements (Japan first day 1.329 on a
+//      half day, ~1.24 on the full days after).
 // Freshness needs only pre-0043 tables and always runs; gap and
 // reconciliation each skip only when their own 0043 table is
 // absent. Metering writes never depend on these tables.
@@ -39,6 +51,19 @@ export const RECON_MIN_NIC_BYTES = 100_000_000;
 export const RECON_RATIO_MIN = 0.1;
 export const RECON_RATIO_MAX = 0.9;
 export const RECON_BACKFILL_DAYS = 7;
+// Full-day coverage thresholds for reconciliation/multiplier
+// judgement. NIC samples are minute-level (~1440 rows on a full
+// day), so a judged day must span at least 18h from first to
+// last NIC sample with at least 180 sample rows. The span is
+// the discriminator (a half day, node joined mid-day, spans
+// ~12h); the row floor only guards against stray samples
+// spanning a day they did not cover, and stays well below even
+// a 5-minute cadence (288 rows/day) so a cadence change cannot
+// silently freeze judgement forever. A mid-day outage of a few
+// hours still leaves a judgeable day -- gap events freeze the
+// multiplier for those separately.
+export const RECON_MIN_COVERAGE_SPAN_MINUTES = 18 * 60;
+export const RECON_MIN_NIC_SAMPLE_ROWS = 180;
 export const METERING_HEALTH_KINDS = Object.freeze([
   "metering_sample_stale", "metering_gap", "metering_reconciliation",
 ]);
@@ -84,14 +109,42 @@ export function evaluateSampleFreshness({
   };
 }
 
+// Pure coverage verdict (unit-tested): is this day's NIC sample
+// coverage close enough to a full day to judge ratios on it?
+export function reconciliationCoverage({
+  nicSampleRows, firstNicSampleAt, lastNicSampleAt,
+}) {
+  const rows = Number(nicSampleRows) || 0;
+  const firstMs = firstNicSampleAt ? Date.parse(firstNicSampleAt) : NaN;
+  const lastMs = lastNicSampleAt ? Date.parse(lastNicSampleAt) : NaN;
+  const spanMinutes = Number.isFinite(firstMs) && Number.isFinite(lastMs)
+    && lastMs >= firstMs
+    ? Math.round((lastMs - firstMs) / 60_000) : null;
+  return {
+    sufficient: rows >= RECON_MIN_NIC_SAMPLE_ROWS
+      && spanMinutes !== null
+      && spanMinutes >= RECON_MIN_COVERAGE_SPAN_MINUTES,
+    sampleRows: rows,
+    spanMinutes,
+  };
+}
+
 // Pure reconciliation verdict (unit-tested). Proxy traffic crosses
 // the NIC twice (rx+tx ~= 2x user bytes), so a healthy ratio sits
 // near 0.5; early downlink-only accounting sat far below it.
-export function reconciliationVerdict({ userBytes, nicBytes }) {
+// Insufficient coverage (first/half day) freezes the verdict as
+// insufficient_data; the ratio is still reported as a measured
+// fact when volume exists, it just cannot fire anomaly.
+export function reconciliationVerdict({
+  userBytes, nicBytes, coverageSufficient = true,
+}) {
   if (!(Number(nicBytes) >= RECON_MIN_NIC_BYTES)) {
     return { verdict: "insufficient_data", ratio: null };
   }
   const ratio = Number(userBytes) / Number(nicBytes);
+  if (!coverageSufficient) {
+    return { verdict: "insufficient_data", ratio };
+  }
   const anomaly = ratio < RECON_RATIO_MIN || ratio > RECON_RATIO_MAX;
   return { verdict: anomaly ? "anomaly" : "ok", ratio };
 }
@@ -124,7 +177,10 @@ async function meteringHealthTables(db) {
     log("warn", "metering_health_table_probe_failed", {
       subjectRef: "evaluator:metering_health", errorShape: error,
     });
-    return { gap: false, reconciliation: false, multiplier: false };
+    return {
+      gap: false, reconciliation: false, multiplier: false,
+      coverage: false,
+    };
   }
   // Multiplier column probe is isolated: its failure disables only
   // the multiplier, never gap/reconciliation. It must be a plain
@@ -135,13 +191,20 @@ async function meteringHealthTables(db) {
   // reconciliation itself persisted (2026-12-31 acceptance).
   // pragma_table_info as a SELECT is the ops-alerts.mjs precedent.
   let multiplier = false;
+  // 0048 coverage columns double as the marker that the widened
+  // multiplier_status CHECK ('insufficient_sample') exists.
+  // Pre-0048 an insufficient-sample day persists as 'frozen'
+  // (same freeze semantics, older label) instead of violating
+  // the 0045 CHECK and failing the whole tick.
+  let coverage = false;
   if (names.has("platform_metering_daily_reconciliation")) {
     try {
       const { results } = await db.prepare(
         `SELECT name FROM pragma_table_info(
            'platform_metering_daily_reconciliation')`).all();
-      multiplier = (results ?? []).some(
-        (c) => c.name === "cost_multiplier_control");
+      const columns = new Set((results ?? []).map((c) => c.name));
+      multiplier = columns.has("cost_multiplier_control");
+      coverage = columns.has("coverage_nic_sample_rows");
       if (!multiplier) {
         log("warn", "metering_multiplier_columns_absent", {
           subjectRef: "evaluator:metering_health",
@@ -149,6 +212,7 @@ async function meteringHealthTables(db) {
       }
     } catch (error) {
       multiplier = false;
+      coverage = false;
       log("warn", "metering_multiplier_probe_failed", {
         subjectRef: "evaluator:metering_health", errorShape: error,
       });
@@ -158,6 +222,7 @@ async function meteringHealthTables(db) {
     gap: names.has("platform_metering_gap_events"),
     reconciliation: names.has("platform_metering_daily_reconciliation"),
     multiplier,
+    coverage,
   };
 }
 
@@ -289,61 +354,76 @@ export async function evaluateMeteringHealth({
     }
   }
 
-  // 2) Gap trace: one P2 per channel per Beijing day, keyed by
-  // the event's own Beijing day. The 24h lookback keeps it
-  // desired for a day; keying by event day (not evaluation day)
-  // means crossing midnight does not re-fire it as a new alert.
+  // 2) Gap trace: ONE aggregated P2 per channel (collector) per
+  // Beijing day, keyed by the event's own Beijing day. The 24h
+  // lookback keeps it desired for a day; keying by event day
+  // (not evaluation day) means crossing midnight does not
+  // re-fire it as a new alert. A collector restart resets every
+  // credential counter in the same batch: those rows aggregate
+  // into this single alert with the affected credential count
+  // and summed waived estimate, never one alert per credential.
+  // cursor_initialized is excluded: a new credential starting
+  // its cursor is not a metering gap (trace row only).
   if (tables.gap) {
     const gapRows = (await db.prepare(
-      `SELECT channel_ref, event_kind,
+      `SELECT channel_ref,
               date(created_at, '+8 hours') AS beijing_day,
               COUNT(*) AS n,
+              SUM(event_kind = 'counter_reset_detected') AS resets,
+              SUM(event_kind = 'baseline_recorded') AS baselines,
+              SUM(event_kind = 'baseline_discarded') AS discards,
+              COUNT(DISTINCT credential_digest) AS credentials,
               MAX(gap_minutes) AS max_gap_minutes,
               MIN(gap_started_at) AS first_gap_started_at,
-              MAX(gap_ended_at) AS last_gap_ended_at
+              MAX(gap_ended_at) AS last_gap_ended_at,
+              SUM(waived_upload_bytes) AS waived_up,
+              SUM(waived_download_bytes) AS waived_down,
+              SUM(waived_upload_bytes IS NULL
+                  AND waived_download_bytes IS NULL)
+                AS waived_unknown_events
          FROM platform_metering_gap_events
         WHERE created_at >= ?
-        GROUP BY channel_ref, event_kind, beijing_day`,
+          AND event_kind <> 'cursor_initialized'
+        GROUP BY channel_ref, beijing_day`,
     ).bind(new Date(at.getTime() - 24 * 3600_000).toISOString()).all()
       .then((r) => r.results)) ?? [];
-    const gapByChannelDay = new Map();
     for (const row of gapRows) {
-      const mapKey = `${row.channel_ref}\0${row.beijing_day}`;
-      const entry = gapByChannelDay.get(mapKey) ?? {
-        channelRef: row.channel_ref, beijingDay: row.beijing_day,
-        events: 0, kinds: {}, maxGapMinutes: null,
-        firstGapStartedAt: null, lastGapEndedAt: null,
-      };
-      entry.events += Number(row.n);
-      entry.kinds[row.event_kind] = Number(row.n);
-      if (row.max_gap_minutes != null) {
-        entry.maxGapMinutes = Math.max(
-          entry.maxGapMinutes ?? 0, Number(row.max_gap_minutes));
-      }
-      entry.firstGapStartedAt ??= row.first_gap_started_at;
-      if (row.last_gap_ended_at
-          && (!entry.lastGapEndedAt
-            || row.last_gap_ended_at > entry.lastGapEndedAt)) {
-        entry.lastGapEndedAt = row.last_gap_ended_at;
-      }
-      gapByChannelDay.set(mapKey, entry);
-    }
-    for (const entry of gapByChannelDay.values()) {
       const nodeRef = Object.entries(NODE_TRAFFIC_NODE_CHANNELS)
-        .find(([, channels]) => channels.includes(entry.channelRef))?.[0]
+        .find(([, channels]) => channels.includes(row.channel_ref))?.[0]
         ?? null;
+      const kinds = {};
+      if (Number(row.resets) > 0) {
+        kinds.counter_reset_detected = Number(row.resets);
+      }
+      if (Number(row.baselines) > 0) {
+        kinds.baseline_recorded = Number(row.baselines);
+      }
+      if (Number(row.discards) > 0) {
+        kinds.baseline_discarded = Number(row.discards);
+      }
       desired.push({
-        alertKey: `metering_gap:${entry.channelRef}:${entry.beijingDay}`,
+        alertKey: `metering_gap:${row.channel_ref}:${row.beijing_day}`,
         kind: "metering_gap",
-        subjectRef: nodeRef ?? entry.channelRef, nodeRef, severity: "P2",
+        subjectRef: nodeRef ?? row.channel_ref, nodeRef, severity: "P2",
         payload: {
-          channelRef: entry.channelRef,
-          protocol: protocolForChannel(entry.channelRef),
-          beijingDay: entry.beijingDay,
-          events: entry.events, kinds: entry.kinds,
-          maxGapMinutes: entry.maxGapMinutes,
-          firstGapStartedAt: entry.firstGapStartedAt,
-          lastGapEndedAt: entry.lastGapEndedAt,
+          channelRef: row.channel_ref,
+          protocol: protocolForChannel(row.channel_ref),
+          beijingDay: row.beijing_day,
+          events: Number(row.n), kinds,
+          // Distinct credentials behind the batch (digest count;
+          // NULL digests on synthetic rows count as none).
+          affectedCredentials: Number(row.credentials ?? 0),
+          maxGapMinutes: row.max_gap_minutes != null
+            ? Number(row.max_gap_minutes) : null,
+          firstGapStartedAt: row.first_gap_started_at,
+          lastGapEndedAt: row.last_gap_ended_at,
+          // Summed waived estimate; NULL when every event's
+          // waived bytes are unknown (never a fabricated 0).
+          waivedUploadBytes: row.waived_up != null
+            ? Number(row.waived_up) : null,
+          waivedDownloadBytes: row.waived_down != null
+            ? Number(row.waived_down) : null,
+          waivedUnknownEvents: Number(row.waived_unknown_events ?? 0),
         },
       });
     }
@@ -388,7 +468,8 @@ export async function evaluateMeteringHealth({
             WHERE node_ref = ? AND beijing_day < ?
               AND cost_multiplier_control IS NOT NULL
               AND (multiplier_status IS NULL
-                   OR multiplier_status <> 'frozen')
+                   OR multiplier_status NOT IN
+                     ('frozen', 'insufficient_sample'))
             ORDER BY beijing_day DESC LIMIT 2`,
         ).bind(nodeRef, windows[0].beijingDay).all()
           .then((r) => r.results).catch(() => null);
@@ -427,27 +508,47 @@ export async function evaluateMeteringHealth({
         }
         const nic = await db.prepare(
           `SELECT COALESCE(SUM(rx_delta_bytes), 0) AS rx,
-                  COALESCE(SUM(tx_delta_bytes), 0) AS tx
+                  COALESCE(SUM(tx_delta_bytes), 0) AS tx,
+                  COUNT(*) AS sample_rows,
+                  MIN(observed_at) AS first_sample_at,
+                  MAX(observed_at) AS last_sample_at
              FROM platform_node_traffic_samples
             WHERE node_ref = ? AND counter_kind = 'nic'
               AND observed_at >= ? AND observed_at < ?`,
         ).bind(nodeRef, win.startIso, win.endIso).first();
         const userBytes = Number(user?.up ?? 0) + Number(user?.down ?? 0);
         const nicBytes = Number(nic?.rx ?? 0) + Number(nic?.tx ?? 0);
-        const { verdict, ratio } = reconciliationVerdict({ userBytes, nicBytes });
+        // First / half-covered day: freeze judgement (see
+        // RECON_MIN_COVERAGE_* thresholds). The day's numbers
+        // still persist; only anomaly/red judgement waits for a
+        // full day.
+        const coverage = reconciliationCoverage({
+          nicSampleRows: nic?.sample_rows,
+          firstNicSampleAt: nic?.first_sample_at,
+          lastNicSampleAt: nic?.last_sample_at,
+        });
+        const { verdict, ratio } = reconciliationVerdict({
+          userBytes, nicBytes, coverageSufficient: coverage.sufficient,
+        });
         // Dynamic cost multiplier: exit = NIC tx (provider bills
         // outbound only). Gap-event days and anomaly/insufficient
         // verdicts freeze control and pause the integral.
+        // Insufficient-coverage days additionally stay OUT of the
+        // smoothing window: a partial first day must not skew
+        // the smoothed ratio of the full days after it.
         let multiplier = null;
         if (tables.multiplier) {
-          multiplierState.windowUserBytes += userBytes;
-          multiplierState.windowExitBytes += Number(nic?.tx ?? 0);
+          if (coverage.sufficient) {
+            multiplierState.windowUserBytes += userBytes;
+            multiplierState.windowExitBytes += Number(nic?.tx ?? 0);
+          }
           let gapDay = false;
           if (tables.gap) {
             const placeholders2 = channels.map(() => "?").join(",");
             const gapRow = await db.prepare(
               `SELECT COUNT(*) AS n FROM platform_metering_gap_events
                 WHERE channel_ref IN (${placeholders2})
+                  AND event_kind <> 'cursor_initialized'
                   AND date(created_at, '+8 hours') = ?`,
             ).bind(...channels, win.beijingDay).first().catch(() => null);
             gapDay = Number(gapRow?.n ?? 0) > 0;
@@ -460,6 +561,7 @@ export async function evaluateMeteringHealth({
             previousGapBytes: multiplierState.gapBytes,
             previousSuggestions: multiplierState.suggestions,
             frozen: gapDay || verdict !== "ok",
+            insufficientSample: !coverage.sufficient,
           });
           multiplierState.control = multiplier.costMultiplierControl;
           multiplierState.gapBytes = multiplier.cumulativeGapBytes;
@@ -476,39 +578,88 @@ export async function evaluateMeteringHealth({
           Number(nic?.tx ?? 0), JSON.stringify(perProtocol),
           ratio, verdict, at.toISOString(), at.toISOString()];
         if (multiplier) {
-          await db.batch([db.prepare(
-            `INSERT INTO platform_metering_daily_reconciliation
-               (beijing_day, node_ref, user_upload_bytes,
-                user_download_bytes, user_sample_rows, nic_rx_bytes,
-                nic_tx_bytes, protocol_json, user_to_nic_ratio,
-                verdict, created_at, updated_at,
-                cost_multiplier_observed, cost_multiplier_target,
-                cost_multiplier_control, cumulative_gap_bytes,
-                gap_delta_bytes, multiplier_status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(beijing_day, node_ref) DO UPDATE SET
-               user_upload_bytes = excluded.user_upload_bytes,
-               user_download_bytes = excluded.user_download_bytes,
-               user_sample_rows = excluded.user_sample_rows,
-               nic_rx_bytes = excluded.nic_rx_bytes,
-               nic_tx_bytes = excluded.nic_tx_bytes,
-               protocol_json = excluded.protocol_json,
-               user_to_nic_ratio = excluded.user_to_nic_ratio,
-               verdict = excluded.verdict,
-               updated_at = excluded.updated_at,
-               cost_multiplier_observed =
-                 excluded.cost_multiplier_observed,
-               cost_multiplier_target = excluded.cost_multiplier_target,
-               cost_multiplier_control =
-                 excluded.cost_multiplier_control,
-               cumulative_gap_bytes = excluded.cumulative_gap_bytes,
-               gap_delta_bytes = excluded.gap_delta_bytes,
-               multiplier_status = excluded.multiplier_status`,
-          ).bind(...baseValues, multiplier.costMultiplierObserved,
+          // Pre-0048 the status CHECK has no
+          // 'insufficient_sample'; persist the same freeze under
+          // the older 'frozen' label until 0048 lands.
+          const persistedStatus =
+            multiplier.multiplierStatus === "insufficient_sample"
+              && !tables.coverage
+              ? "frozen" : multiplier.multiplierStatus;
+          const multiplierValues = [...baseValues,
+            multiplier.costMultiplierObserved,
             multiplier.costMultiplierTarget,
             multiplier.costMultiplierControl,
             multiplier.cumulativeGapBytes, multiplier.gapDeltaBytes,
-            multiplier.multiplierStatus)]);
+            persistedStatus];
+          if (tables.coverage) {
+            await db.batch([db.prepare(
+              `INSERT INTO platform_metering_daily_reconciliation
+                 (beijing_day, node_ref, user_upload_bytes,
+                  user_download_bytes, user_sample_rows, nic_rx_bytes,
+                  nic_tx_bytes, protocol_json, user_to_nic_ratio,
+                  verdict, created_at, updated_at,
+                  cost_multiplier_observed, cost_multiplier_target,
+                  cost_multiplier_control, cumulative_gap_bytes,
+                  gap_delta_bytes, multiplier_status,
+                  coverage_nic_sample_rows, coverage_span_minutes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(beijing_day, node_ref) DO UPDATE SET
+                 user_upload_bytes = excluded.user_upload_bytes,
+                 user_download_bytes = excluded.user_download_bytes,
+                 user_sample_rows = excluded.user_sample_rows,
+                 nic_rx_bytes = excluded.nic_rx_bytes,
+                 nic_tx_bytes = excluded.nic_tx_bytes,
+                 protocol_json = excluded.protocol_json,
+                 user_to_nic_ratio = excluded.user_to_nic_ratio,
+                 verdict = excluded.verdict,
+                 updated_at = excluded.updated_at,
+                 cost_multiplier_observed =
+                   excluded.cost_multiplier_observed,
+                 cost_multiplier_target =
+                   excluded.cost_multiplier_target,
+                 cost_multiplier_control =
+                   excluded.cost_multiplier_control,
+                 cumulative_gap_bytes = excluded.cumulative_gap_bytes,
+                 gap_delta_bytes = excluded.gap_delta_bytes,
+                 multiplier_status = excluded.multiplier_status,
+                 coverage_nic_sample_rows =
+                   excluded.coverage_nic_sample_rows,
+                 coverage_span_minutes =
+                   excluded.coverage_span_minutes`,
+            ).bind(...multiplierValues, coverage.sampleRows,
+              coverage.spanMinutes)]);
+          } else {
+            await db.batch([db.prepare(
+              `INSERT INTO platform_metering_daily_reconciliation
+                 (beijing_day, node_ref, user_upload_bytes,
+                  user_download_bytes, user_sample_rows, nic_rx_bytes,
+                  nic_tx_bytes, protocol_json, user_to_nic_ratio,
+                  verdict, created_at, updated_at,
+                  cost_multiplier_observed, cost_multiplier_target,
+                  cost_multiplier_control, cumulative_gap_bytes,
+                  gap_delta_bytes, multiplier_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(beijing_day, node_ref) DO UPDATE SET
+                 user_upload_bytes = excluded.user_upload_bytes,
+                 user_download_bytes = excluded.user_download_bytes,
+                 user_sample_rows = excluded.user_sample_rows,
+                 nic_rx_bytes = excluded.nic_rx_bytes,
+                 nic_tx_bytes = excluded.nic_tx_bytes,
+                 protocol_json = excluded.protocol_json,
+                 user_to_nic_ratio = excluded.user_to_nic_ratio,
+                 verdict = excluded.verdict,
+                 updated_at = excluded.updated_at,
+                 cost_multiplier_observed =
+                   excluded.cost_multiplier_observed,
+                 cost_multiplier_target =
+                   excluded.cost_multiplier_target,
+                 cost_multiplier_control =
+                   excluded.cost_multiplier_control,
+                 cumulative_gap_bytes = excluded.cumulative_gap_bytes,
+                 gap_delta_bytes = excluded.gap_delta_bytes,
+                 multiplier_status = excluded.multiplier_status`,
+            ).bind(...multiplierValues)]);
+          }
         } else {
           await db.batch([db.prepare(
             `INSERT INTO platform_metering_daily_reconciliation
@@ -531,7 +682,11 @@ export async function evaluateMeteringHealth({
         }
         reconciliations.push({
           nodeRef, beijingDay: win.beijingDay, verdict, ratio,
-          userBytes, nicBytes, ...(multiplier ?? {}),
+          userBytes, nicBytes,
+          coverageSufficient: coverage.sufficient,
+          coverageNicSampleRows: coverage.sampleRows,
+          coverageSpanMinutes: coverage.spanMinutes,
+          ...(multiplier ?? {}),
         });
         if (multiplier?.multiplierStatus === "red") {
           desired.push({

@@ -31,7 +31,9 @@
 // ok, "insufficient_data" (NIC volume below the meaningful
 // floor, ratio null) -> warn (never green), "anomaly" -> bad.
 // gap_event_count counts platform_metering_gap_events for the
-// node's channels on that Beijing day; it is null (not a
+// node's channels on that Beijing day, excluding
+// cursor_initialized (new-credential trace rows are not gaps);
+// it is null (not a
 // fabricated 0) when the gap table is absent (pre-0043).
 // A node with no reconciliation rows (pre-0043 schema or no
 // data yet) reports status "not_collected" with empty days --
@@ -83,6 +85,7 @@ async function gapCountsByDay(db, nodeRef, days) {
               COUNT(*) AS n
          FROM platform_metering_gap_events
         WHERE channel_ref IN (${channelMarks})
+          AND event_kind <> 'cursor_initialized'
           AND date(created_at, '+8 hours') IN (${dayMarks})
         GROUP BY beijing_day`,
     ).bind(...channels, ...days).all();
