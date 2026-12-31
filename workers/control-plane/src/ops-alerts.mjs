@@ -331,11 +331,29 @@ export function formatOpsAlertText(alert, env = {}) {
       lines.push(`最后一条样本：${payload.lastSampleAt}`);
     }
   } else if (alert.kind === "metering_gap") {
+    // One aggregated alert per collector per day: a restart
+    // resets every credential at once, so name the affected
+    // credential count and the waived estimate instead of
+    // reading as N separate stalls.
+    const waivedBytes = payload.waivedUploadBytes != null
+        || payload.waivedDownloadBytes != null
+      ? Number(payload.waivedUploadBytes ?? 0)
+        + Number(payload.waivedDownloadBytes ?? 0)
+      : null;
+    const waivedText = waivedBytes != null
+      ? `豁免流量估算约 ${waivedBytes < 100_000_000
+        ? `${(waivedBytes / 1e6).toFixed(1)} MB`
+        : formatBytesGb(waivedBytes)}`
+        + `${payload.waivedUnknownEvents
+          ? `（另有 ${payload.waivedUnknownEvents} 次无法估算）` : ""}，`
+      : "豁免流量无法估算（已标 unknown），";
     lines.push(`【${severity} 计量】${node}的`
       + `${collectorDisplayName(`user:${payload.protocol ?? ""}`)}`
       + `出现计量空窗 ${payload.events ?? "?"} 次`
+      + `${payload.affectedCredentials
+        ? `，涉及 ${payload.affectedCredentials} 个用户凭据` : ""}`
       + `${payload.maxGapMinutes ? `，最长约 ${payload.maxGapMinutes} 分钟` : ""}`
-      + "，空窗流量已豁免不补扣，记录在计量空窗事件表。");
+      + `，${waivedText}空窗流量已豁免不补扣，记录在计量空窗事件表。`);
   } else if (alert.kind === "metering_reconciliation"
       && payload.multiplier) {
     lines.push(`【${severity} 成本倍率】${node} ${payload.beijingDay ?? ""} `
