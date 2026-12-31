@@ -675,6 +675,19 @@ async function listLinks(request, env, options) {
   const hasMore = start + page.length < items.length;
   const firstPage = query.cursor === null;
   const nodes = firstPage ? await activeNodes(db) : [];
+  // Platform aggregates ride the first page too: the relay cannot
+  // gain new route files on the Hobby function cap, so /metrics
+  // alone is unreachable in production; the list route is. The
+  // aggregates are always over every link, never the filtered set.
+  let metrics = null;
+  if (firstPage) {
+    const unfiltered = !where.sql && !query.status
+      && !query.attention && !query.q;
+    const allItems = unfiltered ? items : await projectRows(db,
+      await all(db, `${LINK_SELECT} ORDER BY l.created_at DESC, l.id DESC`),
+      nowMs);
+    metrics = computeMetrics(allItems, nowMs);
+  }
   return jsonResponse(200, {
     // Catalog/nodes ride the first page only; the workspace keeps
     // the last non-empty catalog across pages.
@@ -682,6 +695,7 @@ async function listLinks(request, env, options) {
       nodes: nodes.map((row) => ({ id: row.node_ref, region: row.region_ref })),
       supplyCatalog: await supplyCatalog(db, nodes),
       summary: await systemUsageSummary(db, nowMs),
+      metrics,
     } : { nodes: [], supplyCatalog: { own: [], thirdParty: [] } }),
     items: page,
     total,
@@ -693,12 +707,7 @@ async function listLinks(request, env, options) {
 // totals over every link, never derived from a loaded page.
 // cycleUsedBytes mirrors the workspace bucket口径 (collected
 // current-cycle usage summed); sources feeds the source filter.
-async function metricsLinks(env, options) {
-  const db = env.CONTROL_DB;
-  const nowMs = Date.parse(nowIso(options));
-  const rows = await all(db,
-    `${LINK_SELECT} ORDER BY l.created_at DESC, l.id DESC`);
-  const items = await projectRows(db, rows, nowMs);
+function computeMetrics(items, nowMs) {
   const statusCounts = Object.fromEntries(
     LINK_STATUSES.map((status) => [status, 0]));
   let attention = 0;
@@ -710,16 +719,27 @@ async function metricsLinks(env, options) {
     if (item.usageCollected) cycleUsedBytes += item.trafficUsedBytes;
     sources.add(item.source);
   }
+  return {
+    total: items.length,
+    active: statusCounts.active,
+    unactivated: statusCounts.unactivated,
+    attention,
+    cycleUsedBytes,
+    statusCounts,
+    sources: [...sources].sort(),
+  };
+}
+
+async function metricsLinks(env, options) {
+  const db = env.CONTROL_DB;
+  const nowMs = Date.parse(nowIso(options));
+  const rows = await all(db,
+    `${LINK_SELECT} ORDER BY l.created_at DESC, l.id DESC`);
+  const items = await projectRows(db, rows, nowMs);
   const nodes = await activeNodes(db);
   return jsonResponse(200, {
     metrics: {
-      total: items.length,
-      active: statusCounts.active,
-      unactivated: statusCounts.unactivated,
-      attention,
-      cycleUsedBytes,
-      statusCounts,
-      sources: [...sources].sort(),
+      ...computeMetrics(items, nowMs),
       supplyCatalog: await supplyCatalog(db, nodes),
     },
   });
