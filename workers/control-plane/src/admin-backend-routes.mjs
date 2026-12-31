@@ -25,6 +25,10 @@
 //     support linkage state); wallet+orders detail stays on the
 //     coins and user-commerce endpoints
 //   GET /api/admin/platform/user-monitor/usage-ledger-summary
+//   POST /api/admin/platform/user-monitor/accounts/:id/disable|enable
+//   POST /api/admin/platform/user-monitor/accounts/batch-disable|batch-enable
+//     soft disable only (admin-user-account-routes.mjs); protected
+//     accounts are refused/skipped, never hard-deleted
 //   GET /api/admin/user-commerce/orders | ledger | share-users | settlement
 //   GET /api/admin/recharge-ledger/orders | orders/export.csv
 //     (site-wide recharge流水; admin-recharge-ledger-routes.mjs)
@@ -48,6 +52,7 @@ import { handleAdminRechargeLedger } from "./admin-recharge-ledger-routes.mjs";
 import { nodeTrafficSummary } from "./admin-node-traffic-routes.mjs";
 import { handleAdminNodes } from "./admin-node-routes.mjs";
 import { handleAdminOpsAlerts } from "./admin-ops-alert-routes.mjs";
+import { handleAdminUserAccounts } from "./admin-user-account-routes.mjs";
 import {
   EMAIL_DISPLAY_FALLBACK, maskEmail,
 } from "../../../server/services/platform/email-masking.mjs";
@@ -2198,6 +2203,13 @@ export async function handleAdminBackend(request, env, options) {
       request, env, options, session.actor,
     );
     if (opsAlerts) return opsAlerts;
+    // User soft-disable/enable (single + batch). Fresh MFA, write
+    // gate, protected-account rules and audit live inside the
+    // handler; mounting enables nothing by itself.
+    const userAccounts = await handleAdminUserAccounts(
+      request, env, options, session.actor,
+    );
+    if (userAccounts) return userAccounts;
     const accountMatch = /^\/api\/admin\/platform\/user-monitor\/accounts\/([^/]+)\/(coins|traffic|detail)$/
       .exec(pathname);
     if (accountMatch) {
