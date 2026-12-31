@@ -6,8 +6,9 @@
 //   access  fldt_<43 base64url>   15 min, Bearer on the same
 //           authenticatePortalAccount gate as Cognito tokens
 //   refresh fldtr_<43 base64url>  absolute 30 d from creation,
-//           rotated on every use, reuse of the rotated-out
-//           token revokes the whole session
+//           rotated on every use; the rotated-out token has a
+//           120 s grace (lost-response retry), reuse after the
+//           grace revokes the whole session
 // Only SHA-256 hashes are stored in D1 (migration 0034).
 //
 // HARD GATE: inert unless env.DESKTOP_WEB_LOGIN_ENABLED === "true".
@@ -28,6 +29,14 @@ export const DESKTOP_ACCESS_TTL_MS = 15 * 60 * 1000;
 export const DESKTOP_REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const DESKTOP_CODE_TTL_MS = 5 * 60 * 1000;
 export const DESKTOP_CODE_MAX_ATTEMPTS = 5;
+// Grace for the rotated-out (prev) refresh token: if a refresh
+// response is lost in transit (proxy timeout), the client still
+// holds the prev token and will present it again. Within this
+// window that is treated as the same client retrying, not reuse
+// theft: rotate again and issue a fresh pair. Outside it, prev
+// presentation still revokes the whole session. 120 s covers a
+// client retry cycle while keeping the theft window short.
+export const DESKTOP_REFRESH_PREV_GRACE_MS = 120 * 1000;
 
 const ACCESS_RE = /^fldt_[A-Za-z0-9_-]{43}$/;
 const REFRESH_RE = /^fldtr_[A-Za-z0-9_-]{43}$/;

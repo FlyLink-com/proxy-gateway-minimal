@@ -271,9 +271,16 @@ test("refresh rotates, old reuse revokes whole session, revoke is idempotent", a
     { headers: { authorization: `Bearer ${rotated.accessToken}` } }),
   env, { ...options, nowMs: NOW + 10 * 60 * 1000 });
   assert.equal(auth.account.id, "acct");
-  // Reuse of the rotated-out refresh revokes everything.
-  assert.equal((await refresh(first.refreshToken)).status, 401);
-  assert.equal((await refresh(rotated.refreshToken)).status, 401);
+  // Reuse of the rotated-out refresh AFTER the 120 s grace
+  // revokes everything, with reason=reuse.
+  const reuse = await refresh(first.refreshToken,
+    { ...options, nowMs: NOW + 10 * 60 * 1000 + 121 * 1000 });
+  assert.equal(reuse.status, 401);
+  assert.equal((await reuse.json()).error.reason, "reuse");
+  const afterRevoke = await refresh(rotated.refreshToken,
+    { ...options, nowMs: NOW + 10 * 60 * 1000 + 122 * 1000 });
+  assert.equal(afterRevoke.status, 401);
+  assert.equal((await afterRevoke.json()).error.reason, "revoked");
   const deadAuth = await authenticatePortalAccount(new Request(
     "https://worker.test/v1/me",
     { headers: { authorization: `Bearer ${rotated.accessToken}` } }),
@@ -284,7 +291,9 @@ test("refresh rotates, old reuse revokes whole session, revoke is idempotent", a
   const revoke = (token) => handleDesktopLogin(
     req("/v1/desktop-login/revoke", { refreshToken: token }), env, options);
   assert.equal((await revoke(second.refreshToken)).status, 200);
-  assert.equal((await refresh(second.refreshToken)).status, 401);
+  const revokedRefresh = await refresh(second.refreshToken);
+  assert.equal(revokedRefresh.status, 401);
+  assert.equal((await revokedRefresh.json()).error.reason, "revoked");
   // Unknown but well-formed: still ok, no existence oracle.
   assert.equal((await revoke(`fldtr_${b64url43(55)}`)).status, 200);
   assert.equal((await revoke("fldtr_short")).status, 401);
@@ -293,6 +302,84 @@ test("refresh rotates, old reuse revokes whole session, revoke is idempotent", a
   const atCap = await refresh(third.refreshToken,
     { ...options, nowMs: NOW + 30 * 24 * 60 * 60 * 1000 + 1 });
   assert.equal(atCap.status, 401);
+  assert.equal((await atCap.json()).error.reason, "expired");
+});
+
+test("refresh prev grace: lost-response retry within 120 s survives", async (t) => {
+  const { env, options, sqlite } = await makeEnv(t);
+  const first = await login(env, options);
+  const refresh = (token, nowMs) => handleDesktopLogin(
+    req("/v1/desktop-login/refresh", { refreshToken: token }),
+    env, { ...options, nowMs });
+  // Rotation happens server-side but the response is lost:
+  // the client still holds first.refreshToken.
+  const lost = await refresh(first.refreshToken, NOW + 60 * 1000);
+  assert.equal(lost.status, 200);
+  const lostPair = await lost.json();
+  // Retry with the prev token inside the grace: fresh pair,
+  // session NOT revoked.
+  const retry = await refresh(first.refreshToken, NOW + 90 * 1000);
+  assert.equal(retry.status, 200, await retry.clone().text());
+  const retryPair = await retry.json();
+  assert.notEqual(retryPair.refreshToken, first.refreshToken);
+  assert.notEqual(retryPair.refreshToken, lostPair.refreshToken);
+  assert.equal(sqlite.prepare(
+    "SELECT revoked_at_ms FROM platform_desktop_sessions").get()
+    .revoked_at_ms, null);
+  // The pair from the lost response is now prev; presenting it
+  // inside its own grace also survives (two holders converge).
+  const converge = await refresh(lostPair.refreshToken, NOW + 100 * 1000);
+  assert.equal(converge.status, 200);
+  // Boundary: exactly at grace end still accepted, 1 ms past
+  // the last rotation + grace is reuse and revokes.
+  const current = await converge.json();
+  const next = await refresh(current.refreshToken, NOW + 200 * 1000);
+  assert.equal(next.status, 200);
+  const nextPair = await next.json();
+  const atEdge = await refresh(current.refreshToken,
+    NOW + 200 * 1000 + 120 * 1000);
+  assert.equal(atEdge.status, 200);
+  const edgePair = await atEdge.json();
+  const pastEdge = await refresh(nextPair.refreshToken,
+    NOW + 200 * 1000 + 120 * 1000 + 120 * 1000 + 1);
+  assert.equal(pastEdge.status, 401);
+  assert.equal((await pastEdge.json()).error.reason, "reuse");
+  const dead = await refresh(edgePair.refreshToken,
+    NOW + 200 * 1000 + 240 * 1000 + 2);
+  assert.equal(dead.status, 401);
+  assert.equal((await dead.json()).error.reason, "revoked");
+});
+
+test("refresh concurrent same token: loser does not revoke winner", async (t) => {
+  const { env, options, sqlite } = await makeEnv(t);
+  const first = await login(env, options);
+  const refresh = (token, nowMs) => handleDesktopLogin(
+    req("/v1/desktop-login/refresh", { refreshToken: token }),
+    env, { ...options, nowMs });
+  const [a, b] = await Promise.all([
+    refresh(first.refreshToken, NOW + 60 * 1000),
+    refresh(first.refreshToken, NOW + 60 * 1000),
+  ]);
+  const statuses = [a.status, b.status].sort();
+  assert.ok(statuses.includes(200), `statuses ${statuses}`);
+  assert.equal(sqlite.prepare(
+    "SELECT revoked_at_ms FROM platform_desktop_sessions").get()
+    .revoked_at_ms, null);
+  // Whichever pair(s) were issued, the session is still alive:
+  // a follow-up refresh with an issued token inside grace works.
+  const issued = [];
+  for (const res of [a, b]) {
+    if (res.status === 200) issued.push((await res.json()).refreshToken);
+  }
+  let alive = false;
+  for (const token of issued) {
+    const follow = await refresh(token, NOW + 70 * 1000);
+    if (follow.status === 200) { alive = true; break; }
+  }
+  assert.ok(alive, "winner session must survive concurrent refresh");
+  assert.equal(sqlite.prepare(
+    "SELECT revoked_at_ms FROM platform_desktop_sessions").get()
+    .revoked_at_ms, null);
 });
 
 test("relay whitelist: desktop_login kind, confirm-only auth forwarding", () => {
