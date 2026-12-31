@@ -457,6 +457,10 @@ export async function evaluateOpsAlertsTick({
   await run("node_degraded", () => syncNodeDegradedAlerts({
     db, env, now: at, fetchFn,
   }));
+  await run("metering_health", async () => {
+    const { evaluateMeteringHealth } = await import("./metering-health.mjs");
+    return evaluateMeteringHealth({ db, env, now: at, fetchFn });
+  });
   await run("node_rate_policy", async () => {
     const { syncRatePolicyAlerts } = await import("./node-rate-policy.mjs");
     return syncRatePolicyAlerts({ db, env, now: at, fetchFn });
@@ -594,8 +598,11 @@ export async function opsHealthProjection(db, { now = new Date(), env = {} } = {
       : (counts.ready ?? 0) > 0 ? "green" : "unknown";
   } catch { /* table absent pre-0039: unknown, not green */ }
 
-  const meteringState = byKind("collector_stall").length > 0 ? "red"
-    : byKind("node_quota").length > 0 ? "yellow" : null;
+  const meteringState = byKind("collector_stall").length > 0
+      || byKind("metering_sample_stale").length > 0 ? "red"
+    : byKind("node_quota").length > 0
+      || byKind("metering_gap").length > 0
+      || byKind("metering_reconciliation").length > 0 ? "yellow" : null;
   const lastHeartbeat = await maxIso(db,
     `SELECT MAX(last_success_at) AS v
        FROM platform_node_collector_heartbeats`);
