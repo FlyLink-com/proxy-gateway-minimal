@@ -1,10 +1,10 @@
 # Admin Workspace
 
-> **退役标记（2026-12-30）**：生产 Admin 前端在分仓 `flylink-admin`
-> （Vercel 部署），不在本树。仓内 `admin/` 是分仓前的历史本体，
-> **冻结新增功能，勿在此施工**——改错地方不会上线。Admin 后端由
-> Cloudflare Worker（`workers/control-plane/`）提供。背景与旧代码
-> 保护清单见
+> **Admin 本体已删除（2026-12-31，清理第 7 批）**：生产 Admin 前端在
+> 分仓 `flylink-admin`（Vercel 部署），不在本树。仓内 `admin/` 现在只剩
+> Portal 与官网 site 的构建源（目录名保留未改，避免动发布链路径）。
+> Admin 后端由 Cloudflare Worker（`workers/control-plane/`）提供。背景与
+> 旧代码保护清单见
 > [`docs/PROTECTED_LEGACY_DEPENDENCIES.md`](../docs/PROTECTED_LEGACY_DEPENDENCIES.md)。
 
 This file is a responsibility and navigation entrypoint. It does not establish
@@ -16,19 +16,18 @@ global, release, deployment, runtime, or production authority.
 
 ## Responsibility
 
-`admin/` owns the React and Vite source workspace used to build the protected
-Admin console, the customer User Portal, and the public company site. Shared UI
-code lives here even though the three frontend surfaces remain distinct release
-and deployment units.
+`admin/` owns the React and Vite source workspace used to build the customer
+User Portal and the public company site. The Admin console source was removed
+in cleanup batch 7 (2026-12-31); the production Admin frontend lives in the
+separate `flylink-admin` repository.
 
 ## Entry Points
 
-- [src/main.tsx](src/main.tsx) starts the Admin console.
 - [src/portal-main.tsx](src/portal-main.tsx) starts the User Portal.
 - [src/site-main.tsx](src/site-main.tsx) starts the company site.
-- [vite.config.ts](vite.config.ts),
-  [vite.portal.config.ts](vite.portal.config.ts), and
-  [vite.site.config.ts](vite.site.config.ts) define the three builds.
+- [vite.portal.config.ts](vite.portal.config.ts) and
+  [vite.site.config.ts](vite.site.config.ts) define the Portal and site builds;
+  [vite.config.ts](vite.config.ts) only carries the Vitest configuration.
 - [package.json](package.json) defines the local frontend scripts.
 
 ## Development
@@ -39,16 +38,16 @@ entrypoint instead of assuming that one frontend bundle represents all three.
 
 ## Validation
 
-For Admin source changes, run `npm run admin:test`, `npm run admin:build`, and
-`npm test`, followed by `git diff --check origin/master...HEAD`. Portal or
-company-site build changes also use their corresponding build and verify
-scripts from the root [package.json](../package.json).
+For Portal or company-site source changes, run `npm run admin:test`, the
+corresponding build and verify scripts from the root
+[package.json](../package.json), and `npm test`, followed by
+`git diff --check origin/master...HEAD`.
 
 ## Boundary
 
 This workspace does not own control-plane APIs, provider settings, deployment,
-DNS, or runtime mutation. Admin must remain protected; a successful frontend
-build is artifact evidence only and does not establish production state.
+DNS, or runtime mutation. A successful frontend build is artifact evidence only
+and does not establish production state.
 
 ### Portal public source boundary
 

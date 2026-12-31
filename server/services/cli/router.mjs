@@ -65,7 +65,7 @@ const NODE_SCRIPT_COMMAND_ENTRIES = [
 const PACKAGE_SCRIPT_COMMAND_ENTRIES = [
   ["project test", "test", "project", "B", "test", "Run server test suite"],
   ["admin test", "admin:test", "admin", "B", "test", "Run admin UI tests"],
-  ["admin build", "admin:build", "admin", "B", "build", "Build admin UI"],
+  ["portal build", "admin:portal:build", "portal", "B", "build", "Build Portal UI"],
   ["site build", "admin:site:build", "site", "B", "build", "Build public site"],
   ["site verify", "admin:site:verify", "site", "B", "verify", "Verify public site build"],
   ["package dry-run", "pack:dry-run", "package", "C", "dry-run", "Preview npm package contents"]
@@ -2427,7 +2427,7 @@ async function runProjectVerify({ withAdmin }, {
   if (withAdmin) {
     steps.push(
       () => runPackageScript("admin:test"),
-      () => runPackageScript("admin:build")
+      () => runPackageScript("admin:portal:build")
     );
   }
 

@@ -103,14 +103,14 @@ npm test
 
 ### Start the local development UI
 
-For Admin / Portal UI development:
+For Portal / company-site UI development:
 
 ~~~bash
 npm ci --prefix admin
 npm run admin:dev
 ~~~
 
-The Vite development server binds to the local loopback interface. Do not use a local development server as a public Admin service.
+The Vite development server binds to the local loopback interface. Do not use a local development server as a public service.
 
 To start the backend locally, first read [Server Workspace](server/README.md) and the [local development environment boundary](docs/LIGHTWEIGHT_OPERATING_DEV_ENVIRONMENT.md). Prepare isolated local configuration and test data, then run:
 

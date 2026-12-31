@@ -308,46 +308,6 @@ test("production dry-run uploads only the explicit deploy packet files", () => {
   assert.doesNotMatch(uploadStep, /include-hidden-files:\s*true/);
 });
 
-test("Release Artifact workflow packages verified Admin output with the shared manifest schema", () => {
-  const workflow = readFileSync(
-    resolve(REPOSITORY_ROOT, ".github/workflows/release-artifact.yml"),
-    "utf8"
-  );
-  const adminJobIndex = workflow.indexOf("  admin-static:");
-
-  assert.ok(adminJobIndex >= 0, "workflow must define an independent admin-static job");
-
-  const adminJob = workflow.slice(adminJobIndex);
-  const buildIndex = adminJob.indexOf("- name: Build Admin static");
-  const verifyIndex = adminJob.indexOf("- name: Verify Admin static");
-  const zipIndex = adminJob.indexOf("- name: Create Admin static zip");
-  const roundTripIndex = adminJob.indexOf("- name: Re-extract and verify Admin static zip");
-  const checksumIndex = adminJob.indexOf("- name: Write Admin static checksum");
-  const manifestIndex = adminJob.indexOf("- name: Create Admin artifact manifest");
-  const uploadIndex = adminJob.indexOf("- name: Upload Admin artifact");
-
-  assert.ok(buildIndex >= 0, "Admin job must build the static bundle");
-  assert.ok(verifyIndex > buildIndex, "Admin job must verify the bundle after building it");
-  assert.ok(zipIndex > verifyIndex, "Admin job must package only the verified bundle");
-  assert.ok(roundTripIndex > zipIndex, "Admin job must re-extract the packaged ZIP");
-  assert.ok(checksumIndex > roundTripIndex, "Admin job must hash only the replay-verified ZIP");
-  assert.ok(manifestIndex > checksumIndex, "Admin job must create identity after replay verification");
-  assert.ok(uploadIndex > manifestIndex, "Admin job must upload only after identity exists");
-  assert.match(adminJob, /npm ci --prefix admin/);
-  assert.match(adminJob, /npm run admin:build/);
-  assert.match(adminJob, /npm run admin:verify/);
-  assert.match(adminJob, /unzip -q "\$artifact" -d "\$extracted"/);
-  assert.match(adminJob, /node scripts\/static-artifact-tree-verifier\.mjs\s+\\\r?\n\s+--expected admin\/dist\s+\\\r?\n\s+--actual "\$extracted"/u);
-  assert.match(adminJob, /node scripts\/verify-admin-build\.mjs "\$extracted"/);
-  assert.match(adminJob, /globalcircle-admin-\$\{\{ steps\.release\.outputs\.release \}\}\.zip/);
-  assert.match(adminJob, /--release-unit admin-static/);
-  assert.match(adminJob, /--source-commit "\$GITHUB_SHA"/);
-  assert.match(adminJob, /--artifact "\$artifact"/);
-  assert.match(adminJob, /--output \.release-artifacts\/artifact\.json/);
-  assert.ok(adminJob.includes(`uses: ${UPLOAD_ARTIFACT_REFERENCE} # v7`));
-  assert.doesNotMatch(adminJob, /\/var\/www|\b(?:scp|ssh|rsync|nginx)\b/);
-});
-
 test("Release Artifact workflow treats dispatch release labels as shell data", () => {
   const workflow = readFileSync(
     resolve(REPOSITORY_ROOT, ".github/workflows/release-artifact.yml"),
@@ -359,7 +319,7 @@ test("Release Artifact workflow treats dispatch release labels as shell data", (
 
   assert.equal(
     environmentBindings.length,
-    4,
+    3,
     "each artifact job must pass the dispatch input through the environment"
   );
   assert.doesNotMatch(
@@ -369,7 +329,7 @@ test("Release Artifact workflow treats dispatch release labels as shell data", (
   );
   assert.equal(
     (workflow.match(/release="\$RELEASE_INPUT"/g) ?? []).length,
-    4,
+    3,
     "each artifact job must validate the environment value"
   );
 });

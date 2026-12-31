@@ -4,7 +4,6 @@ import "@testing-library/jest-dom/vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { App } from "../App";
 import {
   isLocalPortalShellPreviewEnabled,
   UserPortalRoute
@@ -937,65 +936,6 @@ describe("user portal route", () => {
     expect(screen.getByRole("button", { name: "订单管理" })).not.toBeNull();
     expect(screen.queryByRole("button", { name: "订阅" })).toBeNull();
     expect(screen.queryByRole("region", { name: "用户登录" })).toBeNull();
-  });
-
-  test("does not expose the customer portal from the Admin app shell", async () => {
-    vi.stubEnv("DEV", false);
-    vi.stubEnv("VITE_ADMIN_BASELINE_PREVIEW", "false");
-    vi.stubEnv("VITE_ADMIN_FIXTURE_PREVIEW", "false");
-
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
-      new Response(
-        JSON.stringify({
-          authenticated: false,
-          operatorRef: "acct_test",
-          setupRequired: false,
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      ),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-
-    render(createElement(App));
-
-    await waitFor(() => {
-      expect(screen.getByLabelText("密码")).not.toBeNull();
-      expect(screen.getByRole("heading", { name: "Admin Console" })).not.toBeNull();
-    });
-    expect(screen.queryByLabelText("用户中心导航")).toBeNull();
-    expect(screen.queryByRole("heading", { name: "账号登录" })).toBeNull();
-    expect(screen.queryByLabelText("电子邮箱")).toBeNull();
-    expect(screen.queryByRole("button", { name: /portal/i })).toBeNull();
-
-    await act(async () => {
-      window.location.hash = "#/admin/userManagement";
-      window.dispatchEvent(new HashChangeEvent("hashchange"));
-    });
-
-    await waitFor(() => {
-      expect(screen.getByRole("heading", { name: "Admin Console" })).not.toBeNull();
-      expect(screen.getByLabelText("密码")).not.toBeNull();
-    });
-    expect(screen.queryByRole("heading", { name: "客户 Portal" })).toBeNull();
-    expect(screen.queryByLabelText("用户中心导航")).toBeNull();
-
-    // Cognito Admin login fetches no same-origin session probe.
-    expect(fetchMock).not.toHaveBeenCalled();
-    for (const call of fetchMock.mock.calls) {
-      const input = call[0];
-      const init = call[1] as RequestInit | undefined;
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : String((input as Request).url);
-      expect(url.startsWith("/") || url.startsWith(window.location.origin)).toBe(true);
-      expect(url).toContain("/api/admin-auth/session");
-      expect(url).not.toContain("/api/portal");
-      expect(init?.method ?? "GET").toBe("GET");
-      expect(init?.credentials).toBe("same-origin");
-    }
   });
 
   test("keeps local customer portal preview as a portal-only surface", async () => {
