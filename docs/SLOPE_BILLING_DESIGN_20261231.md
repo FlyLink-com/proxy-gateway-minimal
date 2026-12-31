@@ -1,5 +1,15 @@
 # 斜率入账设计（2026-12-31，Yi 批准「开始走斜率入账吧」）
 
+```yaml
+document_metadata:
+  doc_type: operational
+  lifecycle: active
+  authority_scope: slope_billing_design
+  superseded_by: null
+  last_verified_at: 2026-12-31
+  production_authority: false
+```
+
 Risk: A（计量扣额路径 + migration）。本 PR 只施工影子账与灰度
 开关，**不合并、不部署、不开灰度**；合并/部署/开影子/开强制
 每一步另等 Yi 点头。
