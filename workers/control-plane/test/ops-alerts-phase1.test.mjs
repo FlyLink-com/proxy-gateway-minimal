@@ -17,11 +17,16 @@ import {
   shouldNotifyOpsAlert,
 } from "../src/ops-alerts.mjs";
 import {
-  classifyPaymentOrder, evaluateOpsAlertsTick,
-  evaluatePaymentChannel, evaluatePaymentGatewayAlerts,
+  classifyPaymentOrder, evaluateCertificateExpiryAlerts,
+  evaluateOpsAlertsTick, evaluatePaymentChannel,
+  evaluatePaymentGatewayAlerts, nodeLightVerdict,
   opsHealthProjection, paymentChannelHealth, sendP2DigestIfDue,
   syncNodeDegradedAlerts,
 } from "../src/ops-alert-evaluators.mjs";
+import {
+  certificateVerdict, recordCertificateExpiry,
+  recordSubscriptionRenderHeartbeat, subscriptionLightState,
+} from "../src/ops-health-signals.mjs";
 import { handleAdminOpsAlerts } from "../src/admin-ops-alert-routes.mjs";
 import { resolveOpsCapabilities } from "../src/ops-capabilities.mjs";
 import { resolveRelayOpsAlertRoute } from "../src/relay-money-entry.mjs";
@@ -990,3 +995,320 @@ test("admin dispatcher rejects unauthenticated session", async () => {
     });
   assert.equal(response.status, 401);
 });
+
+// ---- 2026-12-31 acceptance fixes ------------------------------------
+
+// Payment filtering is deliberately asymmetric: a success state
+// wins over a diag ref, a diag ref wins over expired/failed, and
+// neither-shape orders are ignored. Lock the whole matrix so a
+// refactor cannot silently flip a channel's verdict.
+test("payment classification asymmetry matrix", () => {
+  for (const status of ["entry_ready", "pending",
+    "payment_verified", "credited", "reconciliation_required"]) {
+    assert.equal(classifyPaymentOrder({
+      status, provider_order_ref: "diag-http502-x",
+    }), "success", `${status} + diag must stay success`);
+    assert.equal(classifyPaymentOrder({
+      status, provider_order_ref: null,
+    }), "success", `${status} alone is success`);
+  }
+  for (const status of ["created", "expired", "failed_no_charge"]) {
+    assert.equal(classifyPaymentOrder({
+      status, provider_order_ref: "diag-fetch-x",
+    }), "failure", `${status} + diag is failure`);
+  }
+  for (const status of ["expired", "failed_no_charge"]) {
+    assert.equal(classifyPaymentOrder({
+      status, provider_order_ref: "prov-real",
+    }), "success", `${status} + real ref is success`);
+    assert.equal(classifyPaymentOrder({
+      status, provider_order_ref: null,
+    }), "ignored", `${status} + no ref is ignored`);
+  }
+  assert.equal(classifyPaymentOrder({
+    status: "created", provider_order_ref: null,
+  }), "ignored");
+  assert.equal(classifyPaymentOrder({
+    status: "created", provider_order_ref: "prov-real",
+  }), "ignored");
+  // Window asymmetry: old failures do not fire, a trailing
+  // success breaks the streak, successes dilute below 50%.
+  const diag = (at) => ({
+    status: "created", provider_order_ref: "diag-http502-x",
+    created_at: iso(at),
+  });
+  const ok = (at) => ({
+    status: "entry_ready", provider_order_ref: "prov",
+    created_at: iso(at),
+  });
+  assert.equal(evaluatePaymentChannel(
+    [diag(T0), diag(T0 + 60_000), diag(T0 + 120_000)],
+    new Date(T0 + 20 * 60_000)).firing, false);
+  assert.equal(evaluatePaymentChannel(
+    [diag(T0), diag(T0 + 60_000), diag(T0 + 120_000),
+      ok(T0 + 180_000)],
+    new Date(T0 + 240_000)).firing, false);
+  assert.equal(evaluatePaymentChannel(
+    [ok(T0), ok(T0 + 30_000), ok(T0 + 60_000), ok(T0 + 90_000),
+      diag(T0 + 120_000), diag(T0 + 150_000), diag(T0 + 180_000)],
+    new Date(T0 + 240_000)).firing, false);
+});
+
+test("payment asymmetry: one channel down, other stays normal",
+  async (t) => {
+    const { db } = await setup(t);
+    for (let i = 0; i < 3; i += 1) {
+      await failOrder(db, "wechat_pay", T0 + i * 60_000);
+    }
+    await okOrder(db, "alipay", T0);
+    await okOrder(db, "alipay", T0 + 60_000);
+    await evaluatePaymentGatewayAlerts({
+      db, env: {}, now: new Date(T0 + 180_000),
+    });
+    const open = (await alerts(db, "payment_gateway"))
+      .filter((row) => row.state !== "resolved");
+    assert.equal(open.length, 1);
+    assert.equal(open[0].alert_key, "payment_gateway:wechat_pay");
+    assert.equal(open[0].severity, "P1");
+    const payload = JSON.parse(open[0].payload_json);
+    assert.equal(payload.otherChannelState, "normal");
+    const health = await paymentChannelHealth(
+      db, new Date(T0 + 180_000));
+    assert.equal(health.wechat_pay.state, "firing");
+    assert.equal(health.alipay.state, "ok");
+  });
+
+test("payment asymmetry reversed: alipay down, wechat normal",
+  async (t) => {
+    const { db } = await setup(t);
+    for (let i = 0; i < 3; i += 1) {
+      await failOrder(db, "alipay", T0 + i * 60_000);
+    }
+    await okOrder(db, "wechat_pay", T0);
+    await evaluatePaymentGatewayAlerts({
+      db, env: {}, now: new Date(T0 + 180_000),
+    });
+    const open = (await alerts(db, "payment_gateway"))
+      .filter((row) => row.state !== "resolved");
+    assert.deepEqual(open.map((row) => row.alert_key),
+      ["payment_gateway:alipay"]);
+    assert.equal(
+      JSON.parse(open[0].payload_json).otherChannelState, "normal");
+  });
+
+test("node light verdict: heartbeat proof, fallback, degraded",
+  () => {
+    const now = new Date(T0);
+    const fresh = iso(T0 - 60_000);
+    const stale = iso(T0 - 3600_000);
+    assert.deepEqual(
+      nodeLightVerdict({ counts: { ready: 1 },
+        readyHeartbeatAt: fresh, now }).signal,
+      "skeleton_heartbeat");
+    // Ready label with a stale heartbeat is not green; the
+    // collector fallback greens it, labelled as the weaker proof.
+    const fallback = nodeLightVerdict({ counts: { ready: 1 },
+      readyHeartbeatAt: stale, collectorHeartbeatAt: fresh, now });
+    assert.equal(fallback.state, "green");
+    assert.equal(fallback.signal, "collector_heartbeat");
+    // No skeleton row at all (adopted node): collector fallback.
+    assert.equal(nodeLightVerdict({
+      counts: {}, collectorHeartbeatAt: fresh, now }).state, "green");
+    // Ready + everything stale: unknown, never false green.
+    assert.equal(nodeLightVerdict({ counts: { ready: 1 },
+      readyHeartbeatAt: stale, collectorHeartbeatAt: stale,
+      now }).state, "unknown");
+    assert.equal(nodeLightVerdict({ counts: {}, now }).state,
+      "unknown");
+    // Degraded beats a fresh collector heartbeat.
+    assert.equal(nodeLightVerdict({ counts: { degraded: 1 },
+      collectorHeartbeatAt: fresh, now }).state, "red");
+    assert.equal(nodeLightVerdict({ counts: { ready: 1 },
+      readyHeartbeatAt: fresh, degradedOpen: 1, now }).state, "red");
+  });
+
+test("node light health: collector fallback then unknown/red",
+  async (t) => {
+    const { db } = await setup(t);
+    await db.prepare(
+      `INSERT INTO platform_node_collector_heartbeats
+         (node_ref, collector_key, last_seen_at, last_success_at,
+          updated_at)
+       VALUES ('node-vultr-jp-01', 'user:hy2', ?, ?, ?)`,
+    ).bind(iso(T0 - 60_000), iso(T0 - 60_000), iso(T0 - 60_000)).run();
+    let health = await opsHealthProjection(db, { now: new Date(T0) });
+    assert.equal(health.lights.node.state, "green");
+    assert.equal(health.lights.node.signal, "collector_heartbeat");
+    // Collector goes stale and skeleton only says ready (stub
+    // shape without heartbeat_at): unknown, not green.
+    await db.prepare(
+      `UPDATE platform_node_collector_heartbeats
+          SET last_success_at = ?`).bind(iso(T0 - 3600_000)).run();
+    await db.prepare(
+      `INSERT INTO platform_node_skeleton VALUES
+         ('node-vultr-jp-01', 'ready')`).run();
+    health = await opsHealthProjection(db, { now: new Date(T0) });
+    assert.equal(health.lights.node.state, "unknown");
+    await db.prepare(
+      `UPDATE platform_node_skeleton SET state = 'degraded'`).run();
+    health = await opsHealthProjection(db, { now: new Date(T0) });
+    assert.equal(health.lights.node.state, "red");
+  });
+
+test("subscription light: render heartbeat bands, activation aux",
+  async (t) => {
+    const { db } = await setup(t);
+    await applyMigration(db, "0046_ops_health_signals.sql");
+    // Recent first-pull activation alone: unknown, aux field set.
+    await db.prepare(
+      `INSERT INTO platform_subscription_activations
+         VALUES ('a1', 'activated', ?)`).bind(iso(T0 - 3600_000)).run();
+    let health = await opsHealthProjection(db, { now: new Date(T0) });
+    assert.equal(health.lights.subscription.state, "unknown");
+    assert.equal(health.lights.subscription.signal,
+      "subscription_render_heartbeat");
+    assert.equal(health.lights.subscription.lastSuccessAt, null);
+    assert.equal(
+      health.lights.subscription.lastFirstPullActivationAt,
+      iso(T0 - 3600_000));
+    const stamp = async (at) => {
+      await db.prepare(
+        `INSERT INTO platform_subscription_render_heartbeats
+           VALUES ('subscription_render', ?, ?)
+         ON CONFLICT(signal_key) DO UPDATE SET
+           last_success_at = excluded.last_success_at,
+           updated_at = excluded.updated_at`,
+      ).bind(iso(at), iso(at)).run();
+      return opsHealthProjection(db, { now: new Date(T0) });
+    };
+    health = await stamp(T0 - 3600_000);
+    assert.equal(health.lights.subscription.state, "green");
+    health = await stamp(T0 - 12 * 3600_000);
+    assert.equal(health.lights.subscription.state, "yellow");
+    health = await stamp(T0 - 25 * 3600_000);
+    assert.equal(health.lights.subscription.state, "unknown");
+    assert.equal(subscriptionLightState(null, new Date(T0)),
+      "unknown");
+    assert.equal(subscriptionLightState(
+      iso(T0 - 6 * 3600_000), new Date(T0)), "green");
+    assert.equal(subscriptionLightState(
+      iso(T0 - 24 * 3600_000), new Date(T0)), "yellow");
+  });
+
+test("render heartbeat writer: throttle, single row, fail-open",
+  async (t) => {
+    const { db } = await setup(t);
+    // Pre-0046: fail-open, never throws into rendering.
+    assert.equal(await recordSubscriptionRenderHeartbeat(
+      db, new Date(T0)), false);
+    await applyMigration(db, "0046_ops_health_signals.sql");
+    assert.equal(await recordSubscriptionRenderHeartbeat(
+      db, new Date(T0)), true);
+    await recordSubscriptionRenderHeartbeat(
+      db, new Date(T0 + 30_000));
+    let row = await db.prepare(
+      `SELECT * FROM platform_subscription_render_heartbeats`).first();
+    assert.equal(row.last_success_at, iso(T0)); // throttled
+    await recordSubscriptionRenderHeartbeat(
+      db, new Date(T0 + 61_000));
+    row = await db.prepare(
+      `SELECT * FROM platform_subscription_render_heartbeats`).first();
+    assert.equal(row.last_success_at, iso(T0 + 61_000));
+    const { results } = await db.prepare(
+      `SELECT COUNT(*) AS n
+         FROM platform_subscription_render_heartbeats`).all();
+    assert.equal(results[0].n, 1);
+  });
+
+test("certificate verdict thresholds 14/7/3 and expired", () => {
+  const row = (days) => ({
+    domain: "portal.example.test",
+    not_after: iso(T0 + days * 86_400_000),
+    checked_at: iso(T0),
+  });
+  const now = new Date(T0);
+  assert.equal(certificateVerdict(row(30), now).firing, false);
+  assert.deepEqual(
+    [certificateVerdict(row(14), now).thresholdDays,
+      certificateVerdict(row(14), now).severity], [14, "P2"]);
+  assert.equal(certificateVerdict(row(7), now).thresholdDays, 7);
+  assert.deepEqual(
+    [certificateVerdict(row(3), now).thresholdDays,
+      certificateVerdict(row(3), now).severity], [3, "P1"]);
+  const expired = certificateVerdict(row(-1), now);
+  assert.equal(expired.firing, true);
+  assert.equal(expired.expired, true);
+  assert.equal(expired.severity, "P1");
+  assert.ok(expired.daysLeft <= 0);
+});
+
+test("certificate evaluator: fire, escalate, renew, health",
+  async (t) => {
+    const { db } = await setup(t);
+    // No table yet: skipped with the phase-1 reason.
+    assert.deepEqual(await evaluateCertificateExpiryAlerts(
+      { db, now: new Date(T0) }),
+    { skipped: "no_certificate_expiry_source" });
+    await applyMigration(db, "0046_ops_health_signals.sql");
+    // Table but no rows: still skipped/unknown, never green.
+    assert.deepEqual(await evaluateCertificateExpiryAlerts(
+      { db, now: new Date(T0) }),
+    { skipped: "no_certificate_expiry_source" });
+    let health = await opsHealthProjection(db, { now: new Date(T0) });
+    assert.deepEqual(health.certificate,
+      { state: "unknown", reason: "no_certificate_expiry_source" });
+    await recordCertificateExpiry(db, {
+      domain: "Portal.Example.Test",
+      notAfter: iso(T0 + 10 * 86_400_000),
+      checkedAt: new Date(T0),
+    });
+    // Stale probe replay must not overwrite fresher data.
+    await recordCertificateExpiry(db, {
+      domain: "portal.example.test",
+      notAfter: iso(T0 + 90 * 86_400_000),
+      checkedAt: new Date(T0 - 3600_000),
+    });
+    let stored = await db.prepare(
+      `SELECT * FROM platform_certificate_expiry`).first();
+    assert.equal(stored.not_after, iso(T0 + 10 * 86_400_000));
+    await evaluateCertificateExpiryAlerts(
+      { db, env: {}, now: new Date(T0) });
+    let open = (await alerts(db, "certificate_expiry"))
+      .filter((row) => row.state !== "resolved");
+    assert.equal(open.length, 1);
+    assert.equal(open[0].severity, "P2");
+    assert.equal(open[0].subject_ref, "portal.example.test");
+    assert.equal(JSON.parse(open[0].payload_json).daysLeft, 10);
+    health = await opsHealthProjection(db, { now: new Date(T0) });
+    assert.equal(health.certificate.state, "yellow");
+    assert.equal(health.certificate.nearestDaysLeft, 10);
+    // Eight days pass: same alert escalates to P1, no duplicate.
+    const later = new Date(T0 + 8 * 86_400_000);
+    await evaluateCertificateExpiryAlerts(
+      { db, env: {}, now: later });
+    open = (await alerts(db, "certificate_expiry"))
+      .filter((row) => row.state !== "resolved");
+    assert.equal(open.length, 1);
+    assert.equal(open[0].severity, "P1");
+    health = await opsHealthProjection(db, { now: later });
+    assert.equal(health.certificate.state, "red");
+    // Renewal: probe writes a later expiry, alert resolves.
+    await recordCertificateExpiry(db, {
+      domain: "portal.example.test",
+      notAfter: iso(T0 + 98 * 86_400_000),
+      checkedAt: later,
+    });
+    await evaluateCertificateExpiryAlerts(
+      { db, env: {}, now: later });
+    open = (await alerts(db, "certificate_expiry"))
+      .filter((row) => row.state !== "resolved");
+    assert.equal(open.length, 0);
+    health = await opsHealthProjection(db, { now: later });
+    assert.equal(health.certificate.state, "green");
+    await assert.rejects(recordCertificateExpiry(db, {
+      domain: "not a domain", notAfter: iso(T0),
+    }), /certificate_domain_invalid/);
+    stored = await db.prepare(
+      `SELECT * FROM platform_certificate_expiry`).first();
+    assert.equal(stored.domain, "portal.example.test");
+  });

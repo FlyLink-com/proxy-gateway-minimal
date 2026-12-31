@@ -113,26 +113,52 @@ export function beijingDayWindow(now, dayOffset = 0) {
 }
 
 async function meteringHealthTables(db) {
+  let names = new Set();
   try {
     const { results } = await db.prepare(
       `SELECT name FROM sqlite_master WHERE type='table'
         AND name IN ('platform_metering_gap_events',
                      'platform_metering_daily_reconciliation')`).all();
-    const names = new Set((results ?? []).map((r) => r.name));
-    let multiplier = false;
-    if (names.has("platform_metering_daily_reconciliation")) {
-      const cols = await db.prepare(
-        `PRAGMA table_info(platform_metering_daily_reconciliation)`)
-        .all().then((r) => r.results).catch(() => []);
-      multiplier = (cols ?? []).some(
+    names = new Set((results ?? []).map((r) => r.name));
+  } catch (error) {
+    log("warn", "metering_health_table_probe_failed", {
+      subjectRef: "evaluator:metering_health", errorShape: error,
+    });
+    return { gap: false, reconciliation: false, multiplier: false };
+  }
+  // Multiplier column probe is isolated: its failure disables only
+  // the multiplier, never gap/reconciliation. It must be a plain
+  // SELECT -- the epoch-fenced D1 adapter this evaluator runs
+  // behind in production rejects PRAGMA reads
+  // (writer_query_method_denied), which silently read as
+  // "pre-0045" and kept every multiplier column NULL while
+  // reconciliation itself persisted (2026-12-31 acceptance).
+  // pragma_table_info as a SELECT is the ops-alerts.mjs precedent.
+  let multiplier = false;
+  if (names.has("platform_metering_daily_reconciliation")) {
+    try {
+      const { results } = await db.prepare(
+        `SELECT name FROM pragma_table_info(
+           'platform_metering_daily_reconciliation')`).all();
+      multiplier = (results ?? []).some(
         (c) => c.name === "cost_multiplier_control");
+      if (!multiplier) {
+        log("warn", "metering_multiplier_columns_absent", {
+          subjectRef: "evaluator:metering_health",
+        });
+      }
+    } catch (error) {
+      multiplier = false;
+      log("warn", "metering_multiplier_probe_failed", {
+        subjectRef: "evaluator:metering_health", errorShape: error,
+      });
     }
-    return {
-      gap: names.has("platform_metering_gap_events"),
-      reconciliation: names.has("platform_metering_daily_reconciliation"),
-      multiplier,
-    };
-  } catch { return { gap: false, reconciliation: false, multiplier: false }; }
+  }
+  return {
+    gap: names.has("platform_metering_gap_events"),
+    reconciliation: names.has("platform_metering_daily_reconciliation"),
+    multiplier,
+  };
 }
 
 export async function evaluateMeteringHealth({
@@ -143,6 +169,12 @@ export async function evaluateMeteringHealth({
   const skippedParts = [
     ...(tables.gap ? [] : ["gap"]),
     ...(tables.reconciliation ? [] : ["reconciliation"]),
+    // Multiplier is a sub-part of reconciliation: surface it only
+    // when reconciliation runs but the multiplier does not
+    // (pre-0045 columns or a failed probe), so a silent
+    // multiplier outage is visible in the tick result.
+    ...(tables.reconciliation && !tables.multiplier
+      ? ["multiplier"] : []),
   ];
   const desired = [];
   const windowStart = new Date(at.getTime() - SAMPLE_STALE_MS).toISOString();

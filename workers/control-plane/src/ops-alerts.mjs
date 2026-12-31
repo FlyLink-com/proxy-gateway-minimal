@@ -352,8 +352,11 @@ export function formatOpsAlertText(alert, env = {}) {
   } else if (alert.kind === "certificate_expiry") {
     lines.push(resolved
       ? `【${severity} 证书】${alert.subject_ref ?? node}证书已更新。`
-      : `【${severity} 证书】${alert.subject_ref ?? node}证书还有 `
-        + `${payload.daysLeft ?? "?"} 天到期，请安排续期。`);
+      : payload.expired || (payload.daysLeft ?? 1) <= 0
+        ? `【${severity} 证书】${alert.subject_ref ?? node}证书已到期，`
+          + "请立即续期。"
+        : `【${severity} 证书】${alert.subject_ref ?? node}证书还有 `
+          + `${payload.daysLeft ?? "?"} 天到期，请安排续期。`);
   } else if (alert.kind === "evaluator_stall") {
     lines.push(resolved
       ? `【${severity} 告警系统】告警评估器曾停摆，现已恢复评估。`
