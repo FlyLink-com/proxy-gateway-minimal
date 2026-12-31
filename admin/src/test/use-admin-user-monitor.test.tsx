@@ -26,7 +26,7 @@ const growthFix: UserMonitorGrowth = {
   generatedAt: GEN,
   from: FROM,
   to: TO,
-  timezone: "UTC",
+  timezone: "Asia/Shanghai",
   registeredCount: 0,
   otherCreatedCount: 0,
   points: []
