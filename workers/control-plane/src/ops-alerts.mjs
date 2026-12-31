@@ -313,12 +313,20 @@ export function formatOpsAlertText(alert, env = {}) {
       lines.push(`本周期到 ${payload.cycleEndedAt} 结束。`);
     }
   } else if (alert.kind === "metering_sample_stale") {
-    const collector = collectorDisplayName(payload.collectorKey);
-    lines.push(resolved
-      ? `【${severity} 计量】${node}的${collector}样本已恢复写入。`
-      : `【${severity} 计量】${node}的${collector}采集器还活着、节点有流量，`
-        + `但用户账样本已超过 ${payload.thresholdMinutes ?? 30} 分钟没有写入，`
-        + "这段用量可能没记上，请检查计量写入。");
+    if (payload.scope === "node") {
+      lines.push(resolved
+        ? `【${severity} 计量】${node}用户账样本已恢复写入。`
+        : `【${severity} 计量】${node}采集器还活着、节点有流量，`
+          + `但各协议用户账样本均已超过 ${payload.thresholdMinutes ?? 30} 分钟`
+          + "没有写入，这段用量可能没记上，请检查计量写入。");
+    } else {
+      const collector = collectorDisplayName(payload.collectorKey);
+      lines.push(resolved
+        ? `【${severity} 计量】${node}的${collector}样本已恢复写入。`
+        : `【${severity} 计量】${node}的${collector}采集器还活着、节点有流量，`
+          + `但用户账样本已超过 ${payload.thresholdMinutes ?? 30} 分钟没有写入，`
+          + "这段用量可能没记上，请检查计量写入。");
+    }
     if (!resolved && payload.lastSampleAt) {
       lines.push(`最后一条样本：${payload.lastSampleAt}`);
     }
