@@ -84,7 +84,7 @@ function exactKeys(value: object, keys: string[]) {
 // older backends omit it. Accept exactly those two shapes (string or null).
 function checkNextCursor(value: object) {
   const cursor = (value as { nextCursor?: unknown }).nextCursor;
-  if (cursor !== undefined && cursor !== null && typeof cursor !== "string") {
+  if (cursor !== undefined && cursor !== null && (typeof cursor !== "string" || cursor.length === 0)) {
     throw new UserCommerceError("invalid");
   }
 }

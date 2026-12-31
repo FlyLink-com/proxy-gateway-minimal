@@ -989,13 +989,17 @@ function orderPageProjection(
   // Backend #1221 always sends `skipped` (0 when every row projected);
   // older backends omit it. Accept exactly those two shapes, nothing else.
   let value: Record<string, unknown>;
-  try {
+  let serverSkipped = 0;
+  const keys = input && typeof input === "object" && !Array.isArray(input)
+    ? Object.keys(input).sort().join(",")
+    : "";
+  if (keys === "nextCursor,orders,skipped") {
     value = exactObject(input, ["orders", "nextCursor", "skipped"]);
     if (!Number.isSafeInteger(value.skipped) || (value.skipped as number) < 0) {
       return invalidProjection();
     }
-  } catch (error) {
-    if (!(error instanceof PortalCoinCommerceClientError)) throw error;
+    serverSkipped = value.skipped as number;
+  } else {
     value = exactObject(input, ["orders", "nextCursor"]);
   }
   const orders = exactArray(value.orders).map(orderProjection);
@@ -1018,10 +1022,6 @@ function orderPageProjection(
       return invalidProjection();
     }
   }
-  if (orders.length === 0) {
-    if (value.nextCursor !== null) return invalidProjection();
-    return { orders, nextCursor: null };
-  }
   if (value.nextCursor === null) {
     return { orders, nextCursor: null };
   }
@@ -1033,12 +1033,19 @@ function orderPageProjection(
     afterCreatedAt: utcTimestamp(cursorValue.afterCreatedAt),
     afterOrderRef: commerceReference(cursorValue.afterOrderRef)
   };
-  const finalOrder = orders[orders.length - 1];
-  if (
-    nextCursor.afterCreatedAt !== finalOrder.createdAt
-    || nextCursor.afterOrderRef !== finalOrder.orderRef
-  ) {
-    return invalidProjection();
+  // Backend nextCursor points at the page's last RAW row, which may be a
+  // skipped row (#1221): with skipped > 0 the cursor need not match the
+  // last projected order (and orders may be empty). Format is still
+  // validated above; with skipped === 0 the strict match stands.
+  if (serverSkipped === 0) {
+    if (orders.length === 0) return invalidProjection();
+    const finalOrder = orders[orders.length - 1];
+    if (
+      nextCursor.afterCreatedAt !== finalOrder.createdAt
+      || nextCursor.afterOrderRef !== finalOrder.orderRef
+    ) {
+      return invalidProjection();
+    }
   }
   return { orders, nextCursor };
 }

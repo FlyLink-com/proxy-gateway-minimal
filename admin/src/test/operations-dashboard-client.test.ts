@@ -45,15 +45,39 @@ const summary = {
 };
 
 describe("operations dashboard client", () => {
-  test.each(["Asia/Shanghai", "UTC"])("accepts registration growth timezone %s (#1206)", (timezone) => {
+  test.each([
+    ["Asia/Shanghai", "2026-09-30T16:00:00.000Z"],
+    ["UTC", "2026-10-01T00:00:00.000Z"]
+  ])("accepts registration growth timezone %s with matching day point (#1206)", (timezone, at) => {
     const parsed = parseOperationsDashboardSummary({
       ...summary,
       data: {
         ...summary.data,
-        registrationGrowth: { ...summary.data.registrationGrowth, timezone }
+        registrationGrowth: {
+          ...summary.data.registrationGrowth,
+          timezone,
+          points: [{ at, registeredCount: 2, otherCreatedCount: 0, coverage: "queried" }]
+        }
       }
     });
     expect(parsed.registrationGrowth.availability).toBe("ready");
+  });
+
+  test.each([
+    ["Asia/Shanghai", "2026-10-01T00:00:00.000Z"],
+    ["UTC", "2026-09-30T16:00:00.000Z"]
+  ])("rejects timezone %s with mismatched day point", (timezone, at) => {
+    expect(() => parseOperationsDashboardSummary({
+      ...summary,
+      data: {
+        ...summary.data,
+        registrationGrowth: {
+          ...summary.data.registrationGrowth,
+          timezone,
+          points: [{ at, registeredCount: 2, otherCreatedCount: 0, coverage: "queried" }]
+        }
+      }
+    })).toThrow(OperationsDashboardReadError);
   });
 
   test("rejects unknown registration growth timezone", () => {
