@@ -451,9 +451,9 @@ async function quotaView(db, accountId, entitlementId, edgeCredentialRef) {
       cycleUsage = cycle;
     }
   }
-  // Slope billing (0046): enforced extra bytes for the current
+  // Slope billing (0047): enforced extra bytes for the current
   // cycle count on top of raw usage; shadow rows never count.
-  // Read fault / pre-0046 -> 0, quota stays raw (never suspend
+  // Read fault / pre-0047 -> 0, quota stays raw (never suspend
   // on a slope fault).
   const slopeExtraBytes = await enforcedExtraBytes(db, {
     entitlementId,
@@ -671,7 +671,7 @@ async function authorizeMeteringScope(db, {
 }
 
 // Slope ledger statement for one sample, or null when slope
-// billing is off / pre-0046 / unplannable. Lands in the same
+// billing is off / pre-0047 / unplannable. Lands in the same
 // fenced batch as sample+rollup so billed bytes can never exist
 // without the raw sample (or vice versa). Shadow rows deduct
 // nothing; enforce rows are counted by quotaView.

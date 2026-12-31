@@ -5,7 +5,7 @@
 // and ledger kind, raw bytes (actual deduction basis) vs billed
 // bytes and the difference (extra_gb / extra_ratio), plus mode
 // and allowlist size so Admin shows whether enforce is even on.
-// not_collected pre-0046; empty when the ledger exists but no
+// not_collected pre-0047; empty when the ledger exists but no
 // sample has been recorded yet. Authorization mirrors the
 // cost-multiplier read exactly: Admin session in the dispatcher,
 // then ops.read OR node.read, else 403.

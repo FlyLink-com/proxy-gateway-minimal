@@ -18,8 +18,8 @@
 -- Rollback: SLOPE_BILLING_MODE=off returns new samples to 1.0
 -- immediately; already-enforced extra stays counted for its cycle
 -- (不追溯) unless reversal rows are written to cancel it.
--- Deploy order: bookmark -> apply 0046 -> deploy Worker. Code
--- degrades pre-0046 (table absent -> no ledger rows, quota reads
+-- Deploy order: bookmark -> apply 0047 -> deploy Worker. Code
+-- degrades pre-0047 (table absent -> no ledger rows, quota reads
 -- raw only, Admin reports not_collected).
 -- Retention: shadow rows prune with usage samples (45d default);
 -- enforce/reversal rows are billing facts and never prune.

@@ -23,6 +23,8 @@ globalThis.crypto ??= webcrypto;
 const CHANNEL = "channel-vultr-jp-01-hy2";
 const DAY = 86_400_000;
 const iso = (ms) => new Date(ms).toISOString();
+const beijingDay = (ms) =>
+  new Date(ms + 8 * 3600_000).toISOString().slice(0, 10);
 
 test("config defaults off, invalid mode fails closed", () => {
   assert.equal(resolveSlopeBillingConfig({}).mode, "off");
@@ -57,6 +59,12 @@ test("compute: per-direction rounding, garbage rejected", () => {
   assert.equal(computeSlopeBilling({
     rawUploadBytes: 1, rawDownloadBytes: 1, multiplier: NaN,
   }), null);
+  // Quantized to 3 decimals before billing = disclosed value.
+  const q = computeSlopeBilling({
+    rawUploadBytes: 1000, rawDownloadBytes: 0, multiplier: 1.23349,
+  });
+  assert.equal(q.multiplier, 1.233);
+  assert.equal(q.billedTotalBytes, 1233);
 });
 
 test("disclosure: shadow says not in effect, enforce says counts", () => {
@@ -75,8 +83,20 @@ test("disclosure: shadow says not in effect, enforce says counts", () => {
     multiplier: 1.233, accountId: "acct-a",
   });
   assert.equal(enforce.billing_multiplier_applies, true);
-  assert.match(enforce.billing_multiplier_notice_zh, /1 GB 计 1\.23 GB/);
+  assert.match(enforce.billing_multiplier_notice_zh, /1 GB 计 1\.233 GB/);
+  assert.equal(enforce.billing_multiplier, 1.233);
   assert.match(enforce.billing_multiplier_notice_zh, /不追溯/);
+  // Frozen/red/stale control: disclosure must not claim applies.
+  const frozen = slopeBillingDisclosure({
+    config: resolveSlopeBillingConfig({
+      SLOPE_BILLING_MODE: "enforce",
+      SLOPE_BILLING_ALLOWLIST: "acct-a",
+    }),
+    multiplier: 1.233, multiplierEnforceable: false,
+    accountId: "acct-a",
+  });
+  assert.equal(frozen.billing_multiplier_applies, false);
+  assert.match(frozen.billing_multiplier_label_zh, /未生效/);
 });
 
 async function applyMigration(db, name) {
@@ -85,7 +105,8 @@ async function applyMigration(db, name) {
   await db.batch(splitMigrationStatements(sql).map((s) => db.prepare(s)));
 }
 
-async function fixture(t, { ledger = true, control = true } = {}) {
+async function fixture(t, { ledger = true, control = true,
+  controlStatus = "yellow", controlAgeDays = 1 } = {}) {
   resetSlopeLedgerTableCache();
   const mf = new Miniflare({
     host: "127.0.0.1", modules: true, script: "export default {}",
@@ -159,7 +180,7 @@ async function fixture(t, { ledger = true, control = true } = {}) {
   }
   await applyMigration(db, "0043_metering_health.sql");
   await applyMigration(db, "0045_cost_multiplier.sql");
-  if (ledger) await applyMigration(db, "0046_slope_billing_shadow.sql");
+  if (ledger) await applyMigration(db, "0047_slope_billing_shadow.sql");
   if (control) {
     await db.prepare(
       `INSERT INTO platform_metering_daily_reconciliation
@@ -167,9 +188,10 @@ async function fixture(t, { ledger = true, control = true } = {}) {
           cost_multiplier_target, cost_multiplier_control,
           cumulative_gap_bytes, gap_delta_bytes, multiplier_status,
           created_at, updated_at)
-       VALUES ('2026-12-30', 'node-vultr-jp-01', 1.28, 1.20, 1.233,
-               0, 0, 'yellow', ?, ?)`,
-    ).bind(iso(now), iso(now)).run();
+       VALUES (?, 'node-vultr-jp-01', 1.28, 1.20, 1.233,
+               0, 0, ?, ?, ?)`,
+    ).bind(beijingDay(now - controlAgeDays * DAY), controlStatus,
+      iso(now), iso(now)).run();
   }
   const meter = (who, atMs, up, down, config) => recordDeltaUsageIsolated({
     db, epoch: 21, gateMode: "synthetic", sourceRef: "collector-1",
@@ -244,7 +266,7 @@ test("enforce without control row degrades to anchor shadow",
     assert.equal(row.multiplier_source, "anchor_fallback");
   });
 
-test("off and pre-0046 write no ledger and meter normally",
+test("off and pre-0047 write no ledger and meter normally",
   async (t) => {
     const off = await fixture(t);
     const r1 = await off.meter("a", off.now - 3600_000, 100, 200, cfg("off"));
@@ -263,6 +285,25 @@ test("off and pre-0046 write no ledger and meter normally",
       config: cfg("shadow"), generatedAt: iso(pre.now),
     });
     assert.equal(report.status, "not_collected");
+  });
+
+test("enforce degrades to shadow on frozen/red/stale control",
+  async (t) => {
+    for (const opts of [
+      { controlStatus: "frozen" },
+      { controlStatus: "red" },
+      { controlAgeDays: 5 },
+    ]) {
+      const { db, now, meter } = await fixture(t, opts);
+      const r = await meter("a", now - 3600_000, 100, 200,
+        cfg("enforce", "acct-a"));
+      assert.equal(r.slopeBilling.kind, "shadow", JSON.stringify(opts));
+      assert.equal(r.slopeExtraBytes, 0);
+      assert.equal(r.usedBytes, 300);
+      const row = await db.prepare(
+        "SELECT kind FROM platform_slope_billing_ledger").first();
+      assert.equal(row.kind, "shadow");
+    }
   });
 
 test("reversal cancels enforced extra, idempotent, original kept",

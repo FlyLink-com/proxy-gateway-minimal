@@ -16,7 +16,7 @@ Risk: A（计量扣额路径 + migration）。本 PR 只施工影子账与灰度
 字节。观测倍率 m_obs = 节点出口 / 用户账、累计差额 D 都以
 原始账为分母；若把汇总改成入账字节，m_obs 会被压向 1.0、
 D 双重计算，控制律失效。入账字节只进新账本
-`platform_slope_billing_ledger`（migration 0046），每条计量
+`platform_slope_billing_ledger`（migration 0047），每条计量
 样本至多一行（sample_id 唯一，继承样本幂等）：
 
 - `shadow`：影子入账，用户扣额不变；
@@ -24,8 +24,11 @@ D 双重计算，控制律失效。入账字节只进新账本
 - `reversal`：冲正行，extra 为负，原行不改不删。
 
 配额判定（quotaView）、节点供给停用判定
-（quotaExhaustedEntitlements）、用量页 totalBytes 三处口径
-一致：原始周期用量 + 本周期 enforce/reversal 差额之和。
+（quotaExhaustedEntitlements）、订阅渲染停供门
+（subscription-runtime usageForTenant，含
+subscription-userinfo 按入账口径）、用量页 totalBytes
+四处口径一致：原始周期用量 + 本周期 enforce/reversal
+差额之和。shadow 行永不计入停供。
 账本行按写入时的周期起点盖戳，跨周期不串账。
 
 ## 灰度开关（默认关）
@@ -38,7 +41,15 @@ D 双重计算，控制律失效。入账字节只进新账本
 - enforce 无真实控制倍率行（未对账/0045 前）时降级为锚
   1.20 的 shadow（multiplier_source=anchor_fallback），
   绝不按编造系数扣用户。
-- 0046 未应用时全链路降级为现状：计量只写原始账、配额只
+- enforce 只认新鲜 green/yellow 控制行：multiplier_status
+  为 frozen/red、或 beijing_day 距样本北京日超过 2 天
+  （含未来日期）时一律降级 shadow（按持有系数记报表、
+  不扣额），公示文案同步说未生效。超红冻结不入账、
+  先告警（Yi 口径）。
+- 系数入账前量化到三位小数，公示与入账同精度：
+  1.233 入账就公示 ×1.233，不出现公示 ×1.23 实扣
+  ×1.233 的对不上。
+- 0047 未应用时全链路降级为现状：计量只写原始账、配额只
   读原始账、Admin 报表 not_collected。斜率故障不许拖垮
   计量（账本表探针带缓存，部署窗口自愈）。
 
@@ -64,11 +75,11 @@ shadow 行随样本 45 天保留期清理；enforce/reversal 是计费
 slopeExtraBytes 拆分）明示系数与生效状态，前端渲染另行
 施工。文案口径：
 
-- 生效时：「流量系数 ×1.23。套餐流量按系数 ×1.23 计入
-  额度：实际使用 1 GB 计 1.23 GB。系数随节点实际成本
+- 生效时：「流量系数 ×1.233。套餐流量按系数 ×1.233 计入
+  额度：实际使用 1 GB 计 1.233 GB。系数随节点实际成本
   动态调整，调整会在用量页提前公示，已计入的流量不追溯
   重算。」（英版同步在 slopeBillingDisclosure。）
-- 未生效（off/shadow）时明说：「公示系数 ×1.23 为节点
+- 未生效（off/shadow）时明说：「公示系数 ×1.233 为节点
   成本参考值，尚未生效；当前按 ×1.00（1:1）计量。如未来
   启用，会提前公示生效时间与系数。」提前公示不等于已扣。
 
@@ -93,17 +104,21 @@ slopeExtraBytes 拆分）明示系数与生效状态，前端渲染另行
   同步入账口径，逐个确认，不默认改）；
 - shadow 报表至少一个完整周期、差额率与预期（m_ctl−1）
   对得上，Yi 看过报表再点头开 allowlist；
-- 部署顺序：D1 bookmark → 应用 0046 → 部署 Worker
+- 部署顺序：D1 bookmark → 应用 0047 → 部署 Worker
   （mode 保持 off）→ 验 health slopeBilling=empty →
   再开 shadow。
 
 ## 验证
 
-`test/slope-billing.test.mjs` 11 项：开关默认关/非法关、
-名单语义、取整与垃圾系数拒绝、文案生效/未生效、shadow
-记账不扣额且原始账不变、重放幂等、enforce 只扣名单内、
-无控制行降级锚影子、off/0046 前降级、冲正抵消且幂等、
-差额报表、Admin 门禁、shadow 清理而 enforce 保留。
+`test/slope-billing.test.mjs`：开关默认关/非法关、
+名单语义、取整/三位小数量化与垃圾系数拒绝、文案
+生效/未生效同精度、shadow 记账不扣额且原始账不变、
+重放幂等、enforce 只扣名单内、无控制行降级锚影子、
+frozen/red/过期控制行降级影子、off/0047 前降级、
+冲正抵消且幂等、差额报表、Admin 门禁、shadow 清理
+而 enforce 保留。订阅停供门在
+`test/subscription-takeover.test.mjs`：raw 未超限、
+enforce 差额推过限额即 quota_exhausted，shadow 不停供。
 相邻：cost-multiplier + business-subscription-metering
 21/21，metering-health + ops-alerts 38/38，
 business-read-routes 14/14。

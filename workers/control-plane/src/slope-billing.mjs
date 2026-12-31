@@ -4,7 +4,7 @@
 // Design invariants (do not break):
 //   1. Samples/rollups stay RAW bytes. m_obs = exit / user ledger
 //      and gap D are computed from raw; billed bytes live only in
-//      platform_slope_billing_ledger (migration 0046).
+//      platform_slope_billing_ledger (migration 0047).
 //   2. Gray switch defaults OFF. SLOPE_BILLING_MODE=off|shadow|
 //      enforce; anything else (incl. unset) is off, fail-closed.
 //      shadow records would-be billed bytes for every account and
@@ -13,16 +13,20 @@
 //      account ids, or the explicit "*" for everyone); accounts
 //      outside the allowlist keep getting shadow rows so the
 //      comparison report stays complete during gray rollout.
-//   3. Enforce never bills on a fabricated multiplier: without a
-//      reconciled control row for the node it degrades to shadow
-//      at the 1.20 anchor (multiplier_source='anchor_fallback').
+//   3. Enforce never bills on a fabricated, frozen, red-band or
+//      stale multiplier: without a fresh green/yellow reconciled
+//      control row for the node it degrades to shadow (at the
+//      1.20 anchor with multiplier_source='anchor_fallback' when
+//      no row exists, else at the held control value for the
+//      comparison report). 超红/冻结/过期只记影子、先告警，
+//      绝不按问题系数扣用户。
 //   4. Rollback: mode=off returns new samples to 1.0 at once.
 //      Already-enforced extra bytes stay counted for their cycle
 //      (不追溯) unless reversal rows cancel them (冲正, signed
 //      extra_bytes, original row untouched). Both are supported;
 //      which one a rollback uses is an operator decision, and the
 //      reversal path is reverseSlopeBillingRows() below.
-//   5. Pre-0046 (ledger table absent) everything degrades to
+//   5. Pre-0047 (ledger table absent) everything degrades to
 //      today's behavior: metering writes raw only, quota reads
 //      raw only, Admin report is not_collected. A slope fault
 //      must never break metering or blank a panel.
@@ -64,17 +68,37 @@ export function nodeRefForChannel(channelRef) {
   return CHANNEL_NODE.get(channelRef) ?? null;
 }
 
+// Billing coefficient precision: the multiplier is quantized to
+// 3 decimals BEFORE billing, and disclosure prints the same
+// quantized value, so the published coefficient is exactly the
+// billed one (1.233 bills and reads ×1.233, never ×1.23).
+export function quantizeSlopeMultiplier(multiplier) {
+  const m = Number(multiplier);
+  if (!Number.isFinite(m)) return null;
+  return Math.round(m * 1000) / 1000;
+}
+export function formatSlopeMultiplier(multiplier) {
+  const q = quantizeSlopeMultiplier(multiplier);
+  if (q === null) return null;
+  // 3 decimals, trailing zero trimmed to a 2-decimal floor:
+  // 1.233 -> "1.233", 1.20 -> "1.20".
+  return q.toFixed(3).replace(/0$/, "");
+}
+
 // Pure billed-bytes math. Multiplier is sanity-clamped to the
 // control law's hard bounds; a non-finite/out-of-band value
 // returns null so the caller records nothing rather than billing
 // on garbage. Rounding is per direction, half-up (Math.round),
-// matching how a user would recompute 1 GB x 1.23 by hand.
+// matching how a user would recompute 1 GB x 1.233 by hand.
 export function computeSlopeBilling({
   rawUploadBytes, rawDownloadBytes, multiplier,
 } = {}) {
-  const m = Number(multiplier);
-  if (!Number.isFinite(m)
-      || m < COST_MULTIPLIER_MIN || m > COST_MULTIPLIER_MAX) return null;
+  const raw = Number(multiplier);
+  if (!Number.isFinite(raw)
+      || raw < COST_MULTIPLIER_MIN || raw > COST_MULTIPLIER_MAX) {
+    return null;
+  }
+  const m = quantizeSlopeMultiplier(raw);
   const up = Number(rawUploadBytes) || 0;
   const down = Number(rawDownloadBytes) || 0;
   if (up < 0 || down < 0) return null;
@@ -94,9 +118,33 @@ export function computeSlopeBilling({
   };
 }
 
+// Enforce freshness: reconciliation lands daily, so the latest
+// row is normally yesterday (Beijing). One missed tick (age 2)
+// still bills; older, future-dated, frozen or red-band rows are
+// shadow-only (invariant 3). Age is Beijing-day arithmetic
+// against the sample's observed time, not wall-clock luck.
+export const SLOPE_CONTROL_MAX_AGE_DAYS = 2;
+const beijingDayMs = (iso) => {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  const bj = new Date(ms + 8 * 3600_000);
+  return Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate());
+};
+export function slopeControlEnforceable(control, atIso) {
+  if (!control) return false;
+  if (!["green", "yellow"].includes(control.status)) return false;
+  const dayMs = Date.parse(`${control.beijingDay}T00:00:00Z`);
+  const atMs = beijingDayMs(atIso ?? new Date().toISOString());
+  if (!Number.isFinite(dayMs) || atMs === null) return false;
+  const ageDays = (atMs - dayMs) / 86_400_000;
+  return ageDays >= 0 && ageDays <= SLOPE_CONTROL_MAX_AGE_DAYS;
+}
+
 // Latest reconciled control multiplier for a node, or null when
 // there is no measured row yet (pre-0045 / no data). Never throws.
-export async function latestControlMultiplier(db, nodeRef) {
+// `enforceable` carries the frozen/red/stale gate so every caller
+// (billing, disclosure) judges the same way.
+export async function latestControlMultiplier(db, nodeRef, atIso) {
   if (!db || !nodeRef) return null;
   try {
     const row = await db.prepare(
@@ -110,40 +158,44 @@ export async function latestControlMultiplier(db, nodeRef) {
         || value < COST_MULTIPLIER_MIN || value > COST_MULTIPLIER_MAX) {
       return null;
     }
-    return {
-      multiplier: value,
+    const control = {
+      multiplier: quantizeSlopeMultiplier(value),
       status: row.multiplier_status ?? null,
       beijingDay: row.beijing_day ?? null,
     };
+    control.enforceable = slopeControlEnforceable(control, atIso);
+    return control;
   } catch {
     return null;
   }
 }
 
-// Current disclosure multiplier: first known node with a
-// reconciled control value (JP first in the static map), else
-// null (disclosure falls back to the anchor, labelled as such
-// by mode/applies semantics).
-export async function currentControlMultiplier(db) {
+// Current disclosure control: first known node with a reconciled
+// control value (JP first in the static map), else null
+// (disclosure falls back to the anchor, labelled as such by
+// mode/applies semantics). Returns the whole control object so
+// disclosure can refuse "applies" on frozen/red/stale rows.
+export async function currentControlMultiplier(db, atIso) {
   for (const nodeRef of Object.keys(NODE_TRAFFIC_NODE_CHANNELS)) {
-    const control = await latestControlMultiplier(db, nodeRef);
-    if (control) return control.multiplier;
+    const control = await latestControlMultiplier(db, nodeRef, atIso);
+    if (control) return control;
   }
   return null;
 }
 
 // Decide the ledger row for one metered sample, or null when
-// slope billing is off. Enforce without a real control value
-// degrades to shadow at the anchor (invariant 3).
+// slope billing is off. Enforce without a fresh green/yellow
+// control value degrades to shadow (invariant 3).
 export async function planSlopeLedgerRow(db, config, {
   sampleId, accountId, entitlementId, channelRef,
   rawUploadBytes, rawDownloadBytes, cycleStartedAt, observedAt,
 } = {}) {
   if (!config || config.mode === "off") return null;
   const nodeRef = nodeRefForChannel(channelRef);
-  const control = await latestControlMultiplier(db, nodeRef);
+  const control = await latestControlMultiplier(db, nodeRef, observedAt);
   const wantsEnforce = slopeEnforceApplies(config, accountId);
-  const kind = wantsEnforce && control ? "enforce" : "shadow";
+  const kind = wantsEnforce && control?.enforceable
+    ? "enforce" : "shadow";
   const multiplier = control?.multiplier ?? COST_MULTIPLIER_TARGET;
   const computed = computeSlopeBilling({
     rawUploadBytes, rawDownloadBytes, multiplier,
@@ -185,7 +237,7 @@ export function slopeLedgerInsertArgs(row, createdAt) {
 
 // Table-existence probe with a small cache: positive forever
 // (migrations don't un-apply), negative for 60s so the deploy
-// window (Worker before 0046) self-heals without a restart.
+// window (Worker before 0047) self-heals without a restart.
 let ledgerTableKnown = false;
 let ledgerTableCheckedAt = 0;
 export async function slopeLedgerTableExists(db) {
@@ -212,7 +264,7 @@ export function resetSlopeLedgerTableCache() {
 
 // Enforced extra bytes counting against one entitlement's
 // current cycle (enforce + reversal rows stamped with that cycle
-// start). 0 pre-0046 / on any read fault: quota falls back to
+// start). 0 pre-0047 / on any read fault: quota falls back to
 // raw, never mass-suspends on a slope read error.
 export async function enforcedExtraBytes(db, {
   entitlementId, cycleStartedAt,
@@ -294,15 +346,19 @@ export async function reverseSlopeBillingRows(db, {
 // always shown with its effective state: shadow/off must say
 // plainly that deduction is still 1.0, so publishing the number
 // early for transparency never reads as already-charging.
-export function slopeBillingDisclosure({ config, multiplier, accountId } = {}) {
+export function slopeBillingDisclosure({
+  config, multiplier, multiplierEnforceable = true, accountId,
+} = {}) {
   const hasMultiplier = multiplier !== null && multiplier !== undefined
     && Number.isFinite(Number(multiplier));
-  // No reconciled control value -> billing degrades to shadow,
-  // so disclosure must not claim the coefficient is in effect.
-  const applies = slopeEnforceApplies(config, accountId) && hasMultiplier;
+  // No fresh green/yellow control value -> billing degrades to
+  // shadow, so disclosure must not claim the coefficient is in
+  // effect (frozen/red/stale rows included).
+  const applies = slopeEnforceApplies(config, accountId)
+    && hasMultiplier && multiplierEnforceable === true;
   const shown = hasMultiplier
-    ? Number(multiplier) : COST_MULTIPLIER_TARGET;
-  const coef = shown.toFixed(2);
+    ? quantizeSlopeMultiplier(multiplier) : COST_MULTIPLIER_TARGET;
+  const coef = formatSlopeMultiplier(shown);
   return {
     billing_multiplier: shown,
     billing_multiplier_applies: applies,
@@ -335,7 +391,7 @@ export function slopeBillingDisclosure({ config, multiplier, accountId } = {}) {
 // Shadow-vs-actual comparison report for Admin: per Beijing day
 // and kind, raw (actual deduction basis) vs billed (shadow or
 // enforced) and the difference, so gray rollout is judged on
-// numbers before anyone flips enforce. not_collected pre-0046.
+// numbers before anyone flips enforce. not_collected pre-0047.
 export async function slopeBillingReport(db, {
   days = 7, config = { mode: "off", allowlist: new Set() },
   generatedAt = new Date().toISOString(),

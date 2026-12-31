@@ -367,11 +367,13 @@ export async function handleCatalogOffers(request, env, options) {
     // additive; the strict offer parser is untouched). 套餐页明示
     // 系数与生效状态, shadow/off 明说当前 ×1.00.
     const slopeConfig = resolveSlopeBillingConfig(env);
+    const slopeControl = await currentControlMultiplier(env.CONTROL_DB);
     return jsonResponse(200, {
       offers: results.map(projectOfferRow),
       slopeBilling: slopeBillingDisclosure({
         config: slopeConfig,
-        multiplier: await currentControlMultiplier(env.CONTROL_DB),
+        multiplier: slopeControl?.multiplier ?? null,
+        multiplierEnforceable: slopeControl?.enforceable ?? false,
         accountId: auth?.account?.id ?? null,
       }),
     });
@@ -877,7 +879,7 @@ export async function handleMyUsage(request, env, options) {
     // Slope billing: totalBytes is the billed caliber (raw +
     // enforced extra, same as quotaView); rawTotalBytes and
     // slopeExtraBytes keep the split visible on the usage page.
-    // Shadow rows never add. Pre-0046/fault -> extra 0, raw only.
+    // Shadow rows never add. Pre-0047/fault -> extra 0, raw only.
     const slopeConfig = resolveSlopeBillingConfig(env);
     for (const agg of usage) {
       const extra = await enforcedExtraBytes(env.CONTROL_DB, {
@@ -901,11 +903,13 @@ export async function handleMyUsage(request, env, options) {
            FROM platform_quota_counters
           WHERE account_id = ? ORDER BY entitlement_id, metric, period LIMIT 100`,
       ).bind(auth.account.id).all();
+    const slopeControl = await currentControlMultiplier(env.CONTROL_DB);
     return jsonResponse(200, {
       usage,
       slopeBilling: slopeBillingDisclosure({
         config: slopeConfig,
-        multiplier: await currentControlMultiplier(env.CONTROL_DB),
+        multiplier: slopeControl?.multiplier ?? null,
+        multiplierEnforceable: slopeControl?.enforceable ?? false,
         accountId: auth.account.id,
       }),
       quotas: quotas.map((r) => ({
