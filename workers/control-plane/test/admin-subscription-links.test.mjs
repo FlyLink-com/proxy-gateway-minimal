@@ -1399,6 +1399,11 @@ test("on-demand list paging/filter/search, metrics, detail", async (t) => {
   assert.equal(page1.body.items.length, 2);
   assert.ok(page1.body.nextCursor);
   assert.ok(page1.body.supplyCatalog.own.length > 0);
+  // Aggregates ride the first page (relay cannot gain routes on
+  // the Hobby function cap): platform totals, not the page's.
+  assert.equal(page1.body.metrics.total, 3);
+  assert.equal(page1.body.metrics.active, 2);
+  assert.equal(page1.body.metrics.unactivated, 1);
   const page2 = await call(
     `/api/admin/subscription-links?limit=2&cursor=${
       encodeURIComponent(page1.body.nextCursor)}`);
@@ -1414,6 +1419,8 @@ test("on-demand list paging/filter/search, metrics, detail", async (t) => {
     "/api/admin/subscription-links?status=unactivated");
   assert.deepEqual(unactivated.body.items.map((i) => i.id), [c.id]);
   assert.equal(unactivated.body.total, 1);
+  // Filtered first page still carries unfiltered aggregates.
+  assert.equal(unactivated.body.metrics.total, 3);
   const searched = await call(
     `/api/admin/subscription-links?q=${encodeURIComponent("渠道")}`);
   assert.equal(searched.body.total, 2);
