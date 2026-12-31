@@ -47,6 +47,8 @@ import { costMultiplierProjection }
   from "./admin-cost-multiplier-routes.mjs";
 import { meteringReconciliationProjection }
   from "./admin-metering-reconciliation.mjs";
+import { slopeBillingProjection }
+  from "./admin-slope-billing-routes.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import {
@@ -209,6 +211,9 @@ export async function handleAdminOpsAlerts(request, env, options, actor) {
         health.meteringReconciliation =
           await meteringReconciliationProjection(
             env.CONTROL_DB, health.generatedAt);
+        // Same relay bypass for the slope-billing shadow report.
+        health.slopeBilling = await slopeBillingProjection(
+          env.CONTROL_DB, env, health.generatedAt);
         return jsonResponse(200, health);
       }
       if (pathname === `${ROOT}/payment-health`) {

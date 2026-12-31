@@ -21,7 +21,13 @@ import { authenticateDesktopWebSession } from "./desktop-login-session.mjs";
 import { AccountRepository } from "./repositories/account-repository.mjs";
 import { IdentityBindingRepository } from "./repositories/identity-binding-repository.mjs";
 import { projectOfferRow as projectCatalogOfferRow } from "./write-response-projection.mjs";
-import { displayCycleUsageFromRollup } from "../../../shared/domain/billing/usage-billing-cycle.mjs";
+import {
+  displayCycleUsageFromRollup, usageCycleForBinding,
+} from "../../../shared/domain/billing/usage-billing-cycle.mjs";
+import {
+  currentControlMultiplier, enforcedExtraBytes,
+  resolveSlopeBillingConfig, slopeBillingDisclosure,
+} from "./slope-billing.mjs";
 import { currentReferralPolicy } from "./referral-policy.mjs";
 import { findCreditedAggregateSibling } from "./aggregate-pay.mjs";
 
@@ -345,7 +351,7 @@ function projectOfferRow(r) {
 }
 
 export async function handleCatalogOffers(request, env, options) {
-  return readRoute(request, env, options, async () => {
+  return readRoute(request, env, options, async (auth) => {
     if (!hasNoQuery(request)) return jsonError(400, "invalid_query", "query is invalid");
     const { results } = await env.CONTROL_DB
       .prepare(
@@ -357,7 +363,18 @@ export async function handleCatalogOffers(request, env, options) {
                               AND v2.status = 'published')
           ORDER BY offer_ref LIMIT 100`,
       ).bind().all();
-    return jsonResponse(200, { offers: results.map(projectOfferRow) });
+    // Slope-billing disclosure rides beside the offers (top-level
+    // additive; the strict offer parser is untouched). 套餐页明示
+    // 系数与生效状态, shadow/off 明说当前 ×1.00.
+    const slopeConfig = resolveSlopeBillingConfig(env);
+    return jsonResponse(200, {
+      offers: results.map(projectOfferRow),
+      slopeBilling: slopeBillingDisclosure({
+        config: slopeConfig,
+        multiplier: await currentControlMultiplier(env.CONTROL_DB),
+        accountId: auth?.account?.id ?? null,
+      }),
+    });
   });
 }
 
@@ -842,6 +859,9 @@ export async function handleMyUsage(request, env, options) {
         entitlementId: r.entitlement_id, uploadBytes: 0, downloadBytes: 0,
         totalBytes: 0, lastObservedAt: null,
         cycleUnknown: false, legacyHistoryBytes: 0,
+        binding: {
+          plan: r.plan, validFrom: r.valid_from, validUntil: r.valid_until,
+        },
       };
       agg.uploadBytes += cycle.uploadBytes;
       agg.downloadBytes += cycle.downloadBytes;
@@ -854,6 +874,27 @@ export async function handleMyUsage(request, env, options) {
       usageByEntitlement.set(r.entitlement_id, agg);
     }
     const usage = [...usageByEntitlement.values()].slice(0, 100);
+    // Slope billing: totalBytes is the billed caliber (raw +
+    // enforced extra, same as quotaView); rawTotalBytes and
+    // slopeExtraBytes keep the split visible on the usage page.
+    // Shadow rows never add. Pre-0046/fault -> extra 0, raw only.
+    const slopeConfig = resolveSlopeBillingConfig(env);
+    for (const agg of usage) {
+      const extra = await enforcedExtraBytes(env.CONTROL_DB, {
+        entitlementId: agg.entitlementId,
+        cycleStartedAt: usageCycleForBinding(agg.binding, nowIso)
+          ?.startedAt ?? null,
+      });
+      // Default-off stays byte-identical to the pre-slope shape;
+      // the split fields appear once slope billing is on or an
+      // enforced extra from a gray period still counts.
+      if (extra !== 0 || slopeConfig.mode !== "off") {
+        agg.rawTotalBytes = agg.totalBytes;
+        agg.slopeExtraBytes = extra;
+      }
+      agg.totalBytes += extra;
+      delete agg.binding;
+    }
     const { results: quotas } = await env.CONTROL_DB
       .prepare(
         `SELECT entitlement_id, metric, period, amount, updated_at
@@ -862,6 +903,11 @@ export async function handleMyUsage(request, env, options) {
       ).bind(auth.account.id).all();
     return jsonResponse(200, {
       usage,
+      slopeBilling: slopeBillingDisclosure({
+        config: slopeConfig,
+        multiplier: await currentControlMultiplier(env.CONTROL_DB),
+        accountId: auth.account.id,
+      }),
       quotas: quotas.map((r) => ({
         entitlementId: r.entitlement_id, metric: r.metric, period: r.period,
         amount: num(r.amount), updatedAt: r.updated_at,
