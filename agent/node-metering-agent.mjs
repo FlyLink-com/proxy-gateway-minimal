@@ -81,13 +81,13 @@ import { pathToFileURL } from "node:url";
 import { createHysteria2UsageCollector }
   from "../shared/edge-node/hysteria2-usage-collector.mjs";
 import { createMihomoTuicUsageCollector }
-  from "../server/services/edge/mihomo-tuic-usage-collector.mjs";
+  from "../shared/edge-node/mihomo-tuic-usage-collector.mjs";
 import { createXrayVlessUsageCollector }
   from "../shared/edge-node/xray-vless-usage-collector.mjs";
 import {
   createFileMihomoConnectionDeltaStateStore,
   createMihomoConnectionDeltaUsageReader,
-} from "../server/services/edge/mihomo-connection-delta-usage-reader.mjs";
+} from "../shared/edge-node/mihomo-connection-delta-usage-reader.mjs";
 import { createXrayStatsCliUsageSnapshotReader }
   from "../server/services/edge/xray-stats-cli-usage-reader.mjs";
 import { meteringWorkerRecorderFromEnv }
