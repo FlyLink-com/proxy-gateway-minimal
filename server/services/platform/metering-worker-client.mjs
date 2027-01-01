@@ -3,7 +3,8 @@
 // The implementation moved verbatim to
 // `shared/edge-node/metering-worker-client.mjs`. This shim only
 // forwards for the referencers that have not moved yet
-// (server/state.mjs imports the server path, as do the server tests)
+// (scripts/lib/traffic-collector-runtime.mjs imports the server path,
+// as do the server tests)
 // and can be deleted once they import the shared module (or are
 // retired).
 // Do not add logic here.

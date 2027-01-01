@@ -1,7 +1,7 @@
 // Standalone node-side metering agent (JP child node).
 //
 // The BWH collectors live inside the BWH Express process
-// (server/state.mjs createEnvEdgeUsageCollectors); a child node has no
+// (scripts/lib/traffic-collector-runtime.mjs createEnvEdgeUsageCollectors); a child node has no
 // Express, so this agent wires the SAME collector/reader modules and
 // the SAME metering-worker-client into a one-shot process meant to run
 // from a systemd timer (1 minute, see ops/jp-node/systemd/). No
@@ -250,7 +250,7 @@ export function readNicCounter({ env = {}, deps = {} } = {}) {
 
 // TUIC uuid -> credentialRef map from the material store that
 // credential-material-sync maintains (same derivation as
-// mihomoMaterialCredentialMap in server/state.mjs). Missing/unreadable
+// mihomoMaterialCredentialMap in scripts/lib/traffic-collector-runtime.mjs). Missing/unreadable
 // store yields an empty map; the collector then reports unresolved
 // instead of crashing the agent. Material values never leave process.
 export function tuicCredentialMapFromStore(storePath, channelRef) {
@@ -273,7 +273,7 @@ export function tuicCredentialMapFromStore(storePath, channelRef) {
 }
 
 // Hysteria2 traffic-stats HTTP reader (loopback only), same contract
-// as createHysteria2TrafficStatsReader in server/state.mjs.
+// as createHysteria2TrafficStatsReader in scripts/lib/traffic-collector-runtime.mjs.
 export function createHy2TrafficReader({ listen, secret, fetchFn = globalThis.fetch } = {}) {
   const raw = String(listen ?? "").trim();
   if (!raw) throw new Error("EDGE_HYSTERIA2_TRAFFIC_STATS_LISTEN is required");

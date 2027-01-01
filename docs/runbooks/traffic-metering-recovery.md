@@ -155,7 +155,7 @@ accounting authority，不能证明历史累计量属于哪个账期。
 | 日本 VLESS | Xray statsquery cumulative，命令不带 reset | 从日本来源非清零读取 T0，保存证据并定向建立新 cursor 边界，旧 epoch 不归零；之后仅计 T0 后差额。读数至提交间发生 reset/身份变化/并发 cursor 写入时停止重核，不重启 runtime 来归零。 |
 | SGP VLESS | 同类 Xray reader，实际 binary/server/channel scope 按各 source 配置 | 独立核实 SGP 来源，再取该源 T0 快照和定向 cursor 边界；不能复用日本返回值，也不能按相同 sourceRef 合并通道。本地转发可达不证明来源正确。 |
 
-上述 Hy2 来源共享是 `server/state.mjs` 中 `createHysteria2TrafficStatsReader`
+上述 Hy2 来源共享是 `scripts/lib/traffic-collector-runtime.mjs` 中 `createHysteria2TrafficStatsReader`
 及 Hy2 collector composition 的代码事实；已有现场证据未证明日本/SGP 来源
 独立，清零准入保持 NO-GO。远端清零后响应丢失或本地证据持久化失败，无法由
 SQLite 事务恢复远端计数，不能盲目重试后把零值当作成功 receipt。
@@ -600,7 +600,7 @@ privatePlan 摘要绕过。该次 Production Gate 因上述实际数据前提为
 
 - `scripts/traffic-usage-collect-once.mjs`。
 - `scripts/lib/traffic-usage-recovery-preflight.mjs`、`scripts/lib/traffic-recovery-online-backup.mjs`、`scripts/lib/traffic-recovery-protected-files.mjs`、`scripts/lib/traffic-vless-recovery-baseline.mjs`、`scripts/lib/traffic-vless-recovery-scope.mjs`。
-- `server/state.mjs`、`server/services/platform/runtime-usage-accounting.mjs`。
+- `scripts/lib/traffic-collector-runtime.mjs`、`server/services/platform/runtime-usage-accounting.mjs`。
 - `server/services/edge/xray-stats-cli-usage-reader.mjs`、`server/services/edge/xray-recovery-counter-parser.mjs`。
 
 该列表说明审查范围，不是可直接部署的 manifest。最终 source_commit、逐文件

@@ -64,7 +64,7 @@ async function digestKeys(codec, method, scope, raw, fallbackKind) {
 // Real D1 payment-table column completion (runbook blocker 6).
 // Values mirror the BWH payment-store contract
 // (server/services/platform/payment-store.mjs +
-// payment-recharge-offer-catalog.mjs + state.mjs XSD assembly):
+// payment-recharge-offer-catalog.mjs + the legacy state.mjs XSD assembly):
 // quote_version 1 / currency_exponent 2 from the production CNY
 // price book, quote_digest = sha256 of the canonical offer JSON,
 // adapter xsd_v1, merchant binding xsd_production_primary, and a

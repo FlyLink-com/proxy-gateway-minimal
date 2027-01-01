@@ -3,7 +3,7 @@
 // The implementation moved verbatim to
 // `shared/edge-node/mihomo-tuic-usage-collector.mjs`. This shim only
 // forwards for the referencers that have not moved yet
-// (server/state.mjs, scripts/mihomo-connection-delta-usage-sidecar.mjs
+// (scripts/lib/traffic-collector-runtime.mjs, scripts/mihomo-connection-delta-usage-sidecar.mjs
 // and scripts/tuic-per-credential-usage-proof.mjs import the server
 // path, as do the server tests) and can be deleted once they import
 // the shared module (or are retired).

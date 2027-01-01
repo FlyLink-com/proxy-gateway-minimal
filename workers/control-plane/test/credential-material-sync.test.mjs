@@ -119,7 +119,7 @@ test("sync additions refused under majority-orphan guard", () => {
 import { mergeTuicMaterialRecords } from "../../../agent/credential-material-sync.mjs";
 
 function meteringMap(store, channelRef) {
-  // Mirrors mihomoMaterialCredentialMap in server/state.mjs.
+  // Mirrors mihomoMaterialCredentialMap in scripts/lib/traffic-collector-runtime.mjs.
   const map = {};
   for (const record of store.records) {
     if (record.credentialRef.endsWith(`_${channelRef}`)) {

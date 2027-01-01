@@ -26,7 +26,7 @@
 //   70 internal_error
 //
 // THIRD_PARTY_SUBSCRIPTION_ENABLED must be a truthy env flag (1/true/yes/on,
-// same set as envFlag in server/state.mjs). Otherwise the process exits 0
+// same set as envFlag in scripts/lib/traffic-collector-runtime.mjs). Otherwise the process exits 0
 // with status disabled and does not open the database, read the secret, or
 // use the network.
 //

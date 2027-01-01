@@ -29,7 +29,7 @@ import {
 } from "../services/platform/coin-commerce-migrations.mjs";
 import { createSqliteCoinCommerceStore } from "../services/platform/coin-commerce-store.mjs";
 import { buildSourceValidationTestEnvironment } from "../../scripts/source-validation-test-runner.mjs";
-import { createRuntimeState } from "../state.mjs";
+import { createTrafficCollectorRuntimeState } from "../../scripts/lib/traffic-collector-runtime.mjs";
 
 const NOW = "2026-07-23T12:34:56.000Z";
 const NOW_DATE = new Date(NOW);
@@ -711,7 +711,7 @@ const bindingDigest = (credentialRef) => `sha256:${credentialRef}`;
 
 function bindingFixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "gccgw-v04-diagnostics-"));
-  const state = createRuntimeState({
+  const state = createTrafficCollectorRuntimeState({
     rootDir: ROOT,
     env: {
       ...buildSourceValidationTestEnvironment({}, { repositoryRoot: fileURLToPath(ROOT) }),
@@ -727,7 +727,6 @@ function bindingFixture(t) {
     edgeRuntimeAdapter: {
       applyCredentialReconciliation() { throw new Error("test must not mutate runtime"); }
     },
-    autoStartHttpProxy: false
   });
   t.after(async () => {
     await state.close();

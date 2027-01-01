@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { buildSourceValidationTestEnvironment } from "../../scripts/source-validation-test-runner.mjs";
-import { createRuntimeState } from "../state.mjs";
+import { createTrafficCollectorRuntimeState } from "../../scripts/lib/traffic-collector-runtime.mjs";
 
 const ROOT = new URL("../../", import.meta.url);
 const NOW = "2026-09-23T00:00:00.000Z";
@@ -24,7 +24,7 @@ const credential = (channel, credentialRef = derivedRef(channel)) => ({
 
 function fixture(t, channel, { bindingChannel = VLESS, currentCredentials = [] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gccgw-binding-authority-"));
-  const state = createRuntimeState({
+  const state = createTrafficCollectorRuntimeState({
     rootDir: ROOT,
     env: {
       ...buildSourceValidationTestEnvironment({}, { repositoryRoot: fileURLToPath(ROOT) }),

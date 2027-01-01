@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runTrafficUsageRecoveryPreflight } from "./lib/traffic-usage-recovery-preflight.mjs";
 import { loadTrafficVlessRecoveryScope, writeTrafficVlessRecoveryStatus } from "./lib/traffic-vless-recovery-scope.mjs";
-import { createRuntimeState } from "../server/state.mjs";
+import { createTrafficCollectorRuntimeState } from "./lib/traffic-collector-runtime.mjs";
 import { sanitizeTrafficCollectorState } from "../server/services/platform/traffic-collector-state.mjs";
 import {
   aggregateUnresolvedReasonCounts,
@@ -213,7 +213,7 @@ export async function runTrafficUsageCollectOnce({
   env = process.env,
   stdout = process.stdout,
   stderr = process.stderr,
-  runtimeStateFactory = createRuntimeState,
+  runtimeStateFactory = createTrafficCollectorRuntimeState,
   nowFn = () => new Date(),
   recoveryScopeLoader = loadTrafficVlessRecoveryScope,
   recoveryStatusWriter = writeTrafficVlessRecoveryStatus

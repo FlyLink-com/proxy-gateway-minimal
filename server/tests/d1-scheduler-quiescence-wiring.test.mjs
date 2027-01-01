@@ -332,7 +332,7 @@ test("P-2 coordinator with scheduler wiring holds the live references and report
 test("P-2 coordinator wiring allows null references for jobs not created in this process", (t) => {
   const db = wiringDb(t);
   // Rotation coordinator is null when no data-pack material escrow is in
-  // place (state.mjs creates it only then); referrals are absent when
+  // place (the legacy composition root created it only then); referrals are absent when
   // referrals are disabled. Null means "not created", not an error.
   const scheduler = fakeScheduler();
   scheduler.rotationCoordinator = null;

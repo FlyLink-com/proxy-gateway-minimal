@@ -1562,7 +1562,6 @@ const PROJECT_ARCHITECTURE_LAYERS = [
     layer: "storage",
     purpose: "Persist runtime and control-plane facts.",
     modules: [
-      "server/state.mjs",
       "server/services/platform/subscription-control-db.mjs",
       "server/services/subscriptions/repository.mjs",
       "config/*.json"

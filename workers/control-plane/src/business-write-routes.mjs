@@ -418,7 +418,8 @@ export async function handleSchedulerTick(request, env, options) {
 
 
 // XSD payment config from env (names only; values are non-secret
-// config mirroring BWH state.mjs assembly). Payment method must
+// config mirroring the legacy BWH runtime assembly, now
+// scripts/lib/traffic-collector-runtime.mjs). Payment method must
 // match BWH PLATFORM_XSD_PAYMENT_METHOD; never guessed. Absent
 // method leaves synthetic rehearsal labelled synthetic_fixture.
 function xsdPaymentConfig(env, requestedMethod = null) {
