@@ -49,10 +49,10 @@ document_metadata:
 
 `.github/workflows/control-plane-worker.yml` 的 `paths` 触发清单已列齐
 上表 5 个 Worker 直接依赖（render / tier / node-registry /
-clash-subscription / order-credential-issuer）；email-masking 提取后由
-`shared/domain/**` 覆盖，原 server 路径条目已移除（shim 不被 Worker
-引用）。计量 Agent 的 9 个依赖不套用 Worker 工作流（由 Agent 打包与
-采集回归覆盖）。
+clash-subscription / order-credential-issuer）；email-masking 提取后，
+新实现路径由 `shared/domain/**` 覆盖，原 server 路径条目作为 shim
+路径条目保留至 shim 删除。计量 Agent 的 9 个依赖不套用 Worker
+工作流（由 Agent 打包与采集回归覆盖）。
 
 防回归约定：新增跨目录依赖（Worker/Agent import `server/**`）时，必须
 同步更新本清单与工作流 `paths`；归档或移动 `server/` 任何目录前，先对照
