@@ -87,7 +87,7 @@ import { createXrayVlessUsageCollector }
 import {
   createFileMihomoConnectionDeltaStateStore,
   createMihomoConnectionDeltaUsageReader,
-} from "../server/services/edge/mihomo-connection-delta-usage-reader.mjs";
+} from "../shared/edge-node/mihomo-connection-delta-usage-reader.mjs";
 import { createXrayStatsCliUsageSnapshotReader }
   from "../server/services/edge/xray-stats-cli-usage-reader.mjs";
 import { meteringWorkerRecorderFromEnv }
