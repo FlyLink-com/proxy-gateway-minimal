@@ -301,6 +301,8 @@ export async function handleAdminOpsAlerts(request, env, options, actor) {
         // latency = real paid orders, entry->callback.
         const { paymentProbeHealth, callbackLatencyStats } =
           await import("./payment-probe.mjs");
+        const { paymentCircuitHealth } =
+          await import("./payment-circuit.mjs");
         return jsonResponse(200, {
           schemaVersion: "admin-payment-health/v1",
           generatedAt: now,
@@ -310,6 +312,10 @@ export async function handleAdminOpsAlerts(request, env, options, actor) {
             configured:
               env.PAYMENT_PROBE_WRITE_PRODUCTION_ENABLED === "true",
           }),
+          // Fourth caliber, never merged into the three above:
+          // whether the user side has actually cut the channel
+          // off (circuit open) vs merely detecting a fault.
+          circuits: await paymentCircuitHealth(env.CONTROL_DB),
           callbackLatency: await callbackLatencyStats(
             env.CONTROL_DB, now),
         });

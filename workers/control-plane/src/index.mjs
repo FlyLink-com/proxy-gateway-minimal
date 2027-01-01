@@ -480,7 +480,7 @@ async function handleFetch(request, env) {
       if (pathname === "/v1/me/checkout/cancel") return await handleCancelCheckout(request, env);
       if (pathname === "/v1/internal/checkout/scheduler/tick") return await handleSchedulerTick(request, env);
       if (pathname === CERT_PROBE_PATH) return await handleCertificateProbeWriteBack(request, env);
-      if (pathname === "/v1/recharge/offers") return handleRechargeOffers(request, env);
+      if (pathname === "/v1/recharge/offers") return await handleRechargeOffers(request, env);
       const aggregatePayMatch = /^\/pay\/recharge\/([^/]+)$/.exec(pathname);
       if (aggregatePayMatch) return await handleAggregatePay(request, env, safeDecodeRef(aggregatePayMatch[1]));
       if (pathname === "/v1/me/checkout/refund") return await handleRefundCheckout(request, env);
