@@ -196,6 +196,10 @@ const ROUTES = [
   [/^\/api\/write\/v1\/admin\/platform\/nodes\/[^\/]+\/rate-policy$/, "money", []],
   [/^\/api\/read\/v1\/internal\/node\/rate-policy\/desired$/, "money", []],
   [/^\/api\/write\/v1\/internal\/node\/rate-policy\/receipt$/, "money", []],
+  // Certificate probe write-back (2026-12-31): exact POST path to
+  // the money handler; its whitelist + secret-header rule decide.
+  // Worker fails closed until OPS_CERT_PROBE_SECRET is configured.
+  [/^\/api\/write\/v1\/internal\/ops\/certificate\-expiry$/, "money", []],
 ];
 
 const notFound = () => Response.json(
