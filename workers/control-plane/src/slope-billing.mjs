@@ -13,13 +13,31 @@
 //      account ids, or the explicit "*" for everyone); accounts
 //      outside the allowlist keep getting shadow rows so the
 //      comparison report stays complete during gray rollout.
-//   3. Enforce never bills on a fabricated, frozen, red-band or
-//      stale multiplier: without a fresh green/yellow reconciled
-//      control row for the node it degrades to shadow (at the
-//      1.20 anchor with multiplier_source='anchor_fallback' when
-//      no row exists, else at the held control value for the
-//      comparison report). 超红/冻结/过期只记影子、先告警，
-//      绝不按问题系数扣用户。
+//   3. Enforce never bills the CORRECTION layer on a fabricated,
+//      frozen, red-band or stale multiplier. Layer split
+//      (2027-01-01, Yi ruling "基础倍率是不能停的"; migration
+//      0051): the multiplier decomposes into the base layer
+//      (anchor 1.20, constant) and the correction layer
+//      (control - anchor). The base layer ALWAYS truly bills
+//      under enforce, in every state. The correction layer
+//      follows the judgement band: fresh green/yellow bills it
+//      in full; red/frozen pauses its accrual -- the sample's
+//      ledger row stays kind='enforce' with extra_bytes equal
+//      to the base extra only, and the correction extra is
+//      recorded in correction_extra_bytes with
+//      correction_state='shadow'. Stale green/yellow rows and
+//      insufficient_sample still degrade the whole sample to
+//      shadow (no fresh measurement, nothing bills), as does a
+//      missing control row (anchor shadow,
+//      multiplier_source='anchor_fallback'). When a later
+//      reconciliation lands back in green/yellow, the
+//      correction layer resumes billing automatically -- the
+//      gate is the latest row's status, nothing is latched.
+//      No catch-up: base bytes skipped while a freeze predates
+//      this split are never backfilled or reversed into the
+//      ledger; the split starts clean from its deploy day.
+//      超红/冻结只暂停修正层、先告警，基础层照常入账；
+//      过期/无测量仍整单影子，绝不按问题系数扣用户。
 //   4. Rollback: mode=off returns new samples to 1.0 at once.
 //      Already-enforced extra bytes stay counted for their cycle
 //      (不追溯) unless reversal rows cancel them (冲正, signed
@@ -118,11 +136,52 @@ export function computeSlopeBilling({
   };
 }
 
+// Layer split of one sample's billed bytes. The base layer is
+// the anchor applied to the same raw bytes (per-direction
+// rounding identical to computeSlopeBilling, so base + correction
+// always recomposes the full billed total exactly); the
+// correction layer is the remainder above the anchor. A control
+// at or below the anchor has no positive correction layer: the
+// whole extra attributes to the base side and correctionExtra
+// is 0 (never negative). Returns null on the same garbage
+// inputs computeSlopeBilling rejects.
+export function computeSlopeBillingSplit({
+  rawUploadBytes, rawDownloadBytes, multiplier,
+} = {}) {
+  const full = computeSlopeBilling({
+    rawUploadBytes, rawDownloadBytes, multiplier,
+  });
+  if (!full) return null;
+  if (full.multiplier <= COST_MULTIPLIER_TARGET) {
+    return { full, base: full, baseExtraBytes: full.extraBytes,
+      correctionExtraBytes: 0 };
+  }
+  const base = computeSlopeBilling({
+    rawUploadBytes, rawDownloadBytes,
+    multiplier: COST_MULTIPLIER_TARGET,
+  });
+  return {
+    full, base,
+    baseExtraBytes: base.extraBytes,
+    correctionExtraBytes: full.extraBytes - base.extraBytes,
+  };
+}
+
+// Correction-layer gate: red/frozen control rows pause the
+// correction layer (base still bills under enforce). Age does
+// not gate this path -- the base layer is the constant anchor
+// and does not depend on the row's freshness; a held frozen
+// value must not stop the base layer either.
+export function slopeControlCorrectionPaused(control) {
+  return control?.status === "red" || control?.status === "frozen";
+}
+
 // Enforce freshness: reconciliation lands daily, so the latest
 // row is normally yesterday (Beijing). One missed tick (age 2)
-// still bills; older, future-dated, frozen or red-band rows are
-// shadow-only (invariant 3). Age is Beijing-day arithmetic
-// against the sample's observed time, not wall-clock luck.
+// still bills the correction layer; older or future-dated rows
+// are shadow-only for the correction layer (invariant 3). Age
+// is Beijing-day arithmetic against the sample's observed time,
+// not wall-clock luck.
 export const SLOPE_CONTROL_MAX_AGE_DAYS = 2;
 const beijingDayMs = (iso) => {
   const ms = Date.parse(iso);
@@ -184,8 +243,16 @@ export async function currentControlMultiplier(db, atIso) {
 }
 
 // Decide the ledger row for one metered sample, or null when
-// slope billing is off. Enforce without a fresh green/yellow
-// control value degrades to shadow (invariant 3).
+// slope billing is off. Layer semantics (invariant 3):
+//   fresh green/yellow + enforce-eligible -> kind='enforce',
+//     extra = base + correction (both truly bill);
+//   red/frozen + enforce-eligible -> kind='enforce', extra =
+//     base only, correction recorded as shadow (0051 columns);
+//   anything else -> kind='shadow' at the held control value
+//     (or the anchor when no control row exists).
+// Pre-0051 (split columns absent) the red/frozen path falls
+// back to the legacy whole-sample shadow, so the deploy window
+// behaves exactly as before until the migration lands.
 export async function planSlopeLedgerRow(db, config, {
   sampleId, accountId, entitlementId, channelRef,
   rawUploadBytes, rawDownloadBytes, cycleStartedAt, observedAt,
@@ -194,26 +261,49 @@ export async function planSlopeLedgerRow(db, config, {
   const nodeRef = nodeRefForChannel(channelRef);
   const control = await latestControlMultiplier(db, nodeRef, observedAt);
   const wantsEnforce = slopeEnforceApplies(config, accountId);
-  const kind = wantsEnforce && control?.enforceable
-    ? "enforce" : "shadow";
   const multiplier = control?.multiplier ?? COST_MULTIPLIER_TARGET;
-  const computed = computeSlopeBilling({
+  const split = computeSlopeBillingSplit({
     rawUploadBytes, rawDownloadBytes, multiplier,
   });
-  if (!computed) return null;
-  return {
+  if (!split) return null;
+  const layerSplit = await slopeLedgerLayerSplitSupported(db);
+  const planned = {
     id: `slope_${String(sampleId).replace(/^usage_/, "")}`,
     sampleId,
     accountId,
     entitlementId,
     channelRef: channelRef ?? null,
     nodeRef,
-    kind,
-    ...computed,
     multiplierSource: control ? "control" : "anchor_fallback",
     cycleStartedAt: cycleStartedAt ?? null,
     observedAt,
+    layerSplit,
+    baseExtraBytes: split.baseExtraBytes,
+    correctionExtraBytes: split.correctionExtraBytes,
+    correctionState: split.correctionExtraBytes !== 0
+      ? "shadow" : "none",
   };
+  if (wantsEnforce && control?.enforceable) {
+    return {
+      ...planned, kind: "enforce", ...split.full,
+      correctionState: split.correctionExtraBytes !== 0
+        ? "enforced" : "none",
+    };
+  }
+  if (wantsEnforce && layerSplit
+      && slopeControlCorrectionPaused(control)) {
+    // Red/frozen: the base layer keeps billing (extra_bytes is
+    // the base extra only, so quota counts exactly that); the
+    // correction extra rides along as recorded shadow.
+    return {
+      ...planned, kind: "enforce", ...split.full,
+      billedUploadBytes: split.base.billedUploadBytes,
+      billedDownloadBytes: split.base.billedDownloadBytes,
+      billedTotalBytes: split.base.billedTotalBytes,
+      extraBytes: split.baseExtraBytes,
+    };
+  }
+  return { ...planned, kind: "shadow", ...split.full };
 }
 
 export const SLOPE_LEDGER_INSERT_SQL =
@@ -231,6 +321,31 @@ export function slopeLedgerInsertArgs(row, createdAt) {
     row.channelRef, row.nodeRef, row.kind, row.rawUploadBytes,
     row.rawDownloadBytes, row.rawTotalBytes, row.multiplier,
     row.multiplierSource, row.billedTotalBytes, row.extraBytes,
+    row.cycleStartedAt, row.observedAt, createdAt,
+  ];
+}
+
+// Layer-split insert (migration 0051 columns). Used only when
+// slopeLedgerLayerSplitSupported() probed the columns present;
+// the legacy insert above stays for the pre-0051 window.
+export const SLOPE_LEDGER_INSERT_SQL_V2 =
+  `INSERT INTO platform_slope_billing_ledger(id,sample_id,account_id,
+     entitlement_id,channel_ref,node_ref,kind,raw_upload_bytes,
+     raw_download_bytes,raw_total_bytes,multiplier,multiplier_source,
+     billed_total_bytes,extra_bytes,base_extra_bytes,
+     correction_extra_bytes,correction_state,cycle_started_at,
+     observed_at,reversal_of,reason,created_at)
+   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?)
+   ON CONFLICT(sample_id) WHERE sample_id IS NOT NULL DO NOTHING`;
+
+export function slopeLedgerInsertArgsV2(row, createdAt) {
+  return [
+    row.id, row.sampleId, row.accountId, row.entitlementId,
+    row.channelRef, row.nodeRef, row.kind, row.rawUploadBytes,
+    row.rawDownloadBytes, row.rawTotalBytes, row.multiplier,
+    row.multiplierSource, row.billedTotalBytes, row.extraBytes,
+    row.baseExtraBytes ?? 0, row.correctionExtraBytes ?? 0,
+    row.correctionState ?? "none",
     row.cycleStartedAt, row.observedAt, createdAt,
   ];
 }
@@ -260,6 +375,34 @@ export async function slopeLedgerTableExists(db) {
 export function resetSlopeLedgerTableCache() {
   ledgerTableKnown = false;
   ledgerTableCheckedAt = 0;
+  layerSplitKnown = false;
+  layerSplitCheckedAt = 0;
+}
+
+// Layer-split column probe (migration 0051), same caching
+// pattern as the table probe: positive forever, negative for
+// 60s so a Worker deployed before 0051 self-heals once the
+// migration lands. While unsupported, planning falls back to
+// the legacy whole-row behaviour (invariant 5).
+let layerSplitKnown = false;
+let layerSplitCheckedAt = 0;
+export async function slopeLedgerLayerSplitSupported(db) {
+  if (!db) return false;
+  if (layerSplitKnown) return true;
+  const now = Date.now();
+  if (now - layerSplitCheckedAt < 60_000) return false;
+  layerSplitCheckedAt = now;
+  try {
+    const row = await db.prepare(
+      `SELECT sql FROM sqlite_master
+        WHERE type='table' AND name='platform_slope_billing_ledger'`,
+    ).first();
+    layerSplitKnown = Boolean(
+      row?.sql && row.sql.includes("correction_state"));
+  } catch {
+    layerSplitKnown = false;
+  }
+  return layerSplitKnown;
 }
 
 // Enforced extra bytes counting against one entitlement's
@@ -320,23 +463,56 @@ export async function reverseSlopeBillingRows(db, {
     ).bind(entitlementId, cycleStartedAt, cycleStartedAt).all())
       .results ?? [];
   }
+  const splitSupported = await slopeLedgerLayerSplitSupported(db);
   let written = 0;
   for (const row of rows) {
     const reversalId = `slope_rev_${row.id.replace(/^slope_/, "")}`;
-    const result = await db.prepare(
-      `INSERT INTO platform_slope_billing_ledger(id,sample_id,
-         account_id,entitlement_id,channel_ref,node_ref,kind,
-         raw_upload_bytes,raw_download_bytes,raw_total_bytes,
-         multiplier,multiplier_source,billed_total_bytes,extra_bytes,
-         cycle_started_at,observed_at,reversal_of,reason,created_at)
-       VALUES(?,NULL,?,?,?,?, 'reversal',0,0,0,?,?,0,?,?,?,?,?,?)
-       ON CONFLICT(id) DO NOTHING`,
-    ).bind(
-      reversalId, row.account_id, row.entitlement_id, row.channel_ref,
-      row.node_ref, row.multiplier, row.multiplier_source,
-      -Number(row.extra_bytes || 0), row.cycle_started_at,
-      row.observed_at, row.id, String(reason).slice(0, 200), now,
-    ).run();
+    let result;
+    if (splitSupported) {
+      // Layer-faithful reversal: the base extra always nets
+      // back; the correction extra nets back only when it was
+      // really billed (correction_state='enforced') -- a
+      // shadowed correction was never charged, so reversing it
+      // would fabricate a credit. Pre-0051 rows carry the
+      // default 0/'none' attribution and reverse on extra_bytes
+      // alone, exactly as before.
+      const correctionEnforced = row.correction_state === "enforced";
+      result = await db.prepare(
+        `INSERT INTO platform_slope_billing_ledger(id,sample_id,
+           account_id,entitlement_id,channel_ref,node_ref,kind,
+           raw_upload_bytes,raw_download_bytes,raw_total_bytes,
+           multiplier,multiplier_source,billed_total_bytes,extra_bytes,
+           base_extra_bytes,correction_extra_bytes,correction_state,
+           cycle_started_at,observed_at,reversal_of,reason,created_at)
+         VALUES(?,NULL,?,?,?,?, 'reversal',0,0,0,?,?,0,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO NOTHING`,
+      ).bind(
+        reversalId, row.account_id, row.entitlement_id, row.channel_ref,
+        row.node_ref, row.multiplier, row.multiplier_source,
+        -Number(row.extra_bytes || 0),
+        -Number(row.base_extra_bytes || 0),
+        correctionEnforced
+          ? -Number(row.correction_extra_bytes || 0) : 0,
+        row.correction_state ?? "none",
+        row.cycle_started_at, row.observed_at, row.id,
+        String(reason).slice(0, 200), now,
+      ).run();
+    } else {
+      result = await db.prepare(
+        `INSERT INTO platform_slope_billing_ledger(id,sample_id,
+           account_id,entitlement_id,channel_ref,node_ref,kind,
+           raw_upload_bytes,raw_download_bytes,raw_total_bytes,
+           multiplier,multiplier_source,billed_total_bytes,extra_bytes,
+           cycle_started_at,observed_at,reversal_of,reason,created_at)
+         VALUES(?,NULL,?,?,?,?, 'reversal',0,0,0,?,?,0,?,?,?,?,?,?)
+         ON CONFLICT(id) DO NOTHING`,
+      ).bind(
+        reversalId, row.account_id, row.entitlement_id, row.channel_ref,
+        row.node_ref, row.multiplier, row.multiplier_source,
+        -Number(row.extra_bytes || 0), row.cycle_started_at,
+        row.observed_at, row.id, String(reason).slice(0, 200), now,
+      ).run();
+    }
     written += Number(result?.meta?.changes ?? 0);
   }
   return written;
@@ -347,21 +523,53 @@ export async function reverseSlopeBillingRows(db, {
 // plainly that deduction is still 1.0, so publishing the number
 // early for transparency never reads as already-charging.
 export function slopeBillingDisclosure({
-  config, multiplier, multiplierEnforceable = true, accountId,
+  config, multiplier, multiplierEnforceable = true,
+  controlStatus = null, accountId,
 } = {}) {
   const hasMultiplier = multiplier !== null && multiplier !== undefined
     && Number.isFinite(Number(multiplier));
-  // No fresh green/yellow control value -> billing degrades to
-  // shadow, so disclosure must not claim the coefficient is in
-  // effect (frozen/red/stale rows included).
+  // No fresh green/yellow control value -> the correction
+  // layer does not bill, so disclosure must not claim the full
+  // coefficient is in effect.
   const applies = slopeEnforceApplies(config, accountId)
     && hasMultiplier && multiplierEnforceable === true;
+  // Red/frozen (layer split, 2027-01-01): the full coefficient
+  // is paused, but the base layer at the anchor keeps billing
+  // for enforce-eligible accounts -- disclosure says exactly
+  // that instead of the old blanket "not in effect / x1.00".
+  const baseApplies = !applies
+    && slopeEnforceApplies(config, accountId) && hasMultiplier
+    && (controlStatus === "red" || controlStatus === "frozen");
   const shown = hasMultiplier
     ? quantizeSlopeMultiplier(multiplier) : COST_MULTIPLIER_TARGET;
   const coef = formatSlopeMultiplier(shown);
+  const anchor = formatSlopeMultiplier(COST_MULTIPLIER_TARGET);
+  if (baseApplies) {
+    return {
+      billing_multiplier: shown,
+      billing_multiplier_applies: false,
+      billing_multiplier_base_applies: true,
+      billing_multiplier_mode: config?.mode ?? "off",
+      billing_multiplier_label_zh:
+        `流量系数 ×${coef}（修正已冻结，基础 ×${anchor} 生效中）`,
+      billing_multiplier_label_en:
+        `Traffic coefficient ×${coef} (correction frozen; base ×${anchor} in effect)`,
+      billing_multiplier_notice_zh:
+        `当前套餐流量按基础系数 ×${anchor} 计入额度；控制系数 `
+        + `×${coef} 高于基础的部分（修正层）已冻结、暂不加计，`
+        + "待对账回到黄档以内后自动恢复。已计入的流量不追溯重算。",
+      billing_multiplier_notice_en:
+        `Plan traffic currently counts at the base coefficient `
+        + `×${anchor}; the part of the control coefficient ×${coef} `
+        + "above the base (the correction layer) is frozen and not "
+        + "accrued until reconciliation returns to the yellow band "
+        + "or better. Already-counted traffic is never recalculated.",
+    };
+  }
   return {
     billing_multiplier: shown,
     billing_multiplier_applies: applies,
+    billing_multiplier_base_applies: false,
     billing_multiplier_mode: config?.mode ?? "off",
     billing_multiplier_label_zh: applies
       ? `流量系数 ×${coef}`
@@ -402,14 +610,27 @@ export async function slopeBillingReport(db, {
     mode: config.mode,
     allowlist_size: config.allowlist?.size ?? 0,
     status: "not_collected",
+    // Layer split (0051): false pre-migration, when the split
+    // fields below are null rather than measured.
+    layer_split: false,
     days: [],
     totals: null,
   };
   if (!db) return base;
   let rows;
+  let layerSplit = false;
   try {
+    layerSplit = await slopeLedgerLayerSplitSupported(db);
     const since = new Date(
       Date.parse(generatedAt) - days * 86_400_000).toISOString();
+    const splitColumns = layerSplit
+      ? `, COALESCE(SUM(base_extra_bytes),0) AS base_extra_bytes,
+         COALESCE(SUM(correction_extra_bytes),0)
+           AS correction_extra_bytes,
+         COALESCE(SUM(CASE WHEN correction_state='shadow'
+           THEN correction_extra_bytes ELSE 0 END),0)
+           AS correction_shadow_bytes`
+      : "";
     rows = (await db.prepare(
       `SELECT date(observed_at, '+8 hours') AS beijing_day, kind,
               COUNT(*) AS samples,
@@ -418,6 +639,7 @@ export async function slopeBillingReport(db, {
               COALESCE(SUM(billed_total_bytes),0) AS billed_bytes,
               COALESCE(SUM(extra_bytes),0) AS extra_bytes,
               AVG(multiplier) AS avg_multiplier
+              ${splitColumns}
          FROM platform_slope_billing_ledger
         WHERE observed_at >= ?
         GROUP BY beijing_day, kind
@@ -439,6 +661,16 @@ export async function slopeBillingReport(db, {
     extra_ratio: Number(row.raw_bytes) > 0
       ? Number(row.extra_bytes) / Number(row.raw_bytes) : null,
     avg_multiplier: row.avg_multiplier ?? null,
+    // Layer attribution (0051): base extra really billed /
+    // counted, correction extra split into billed vs shadowed.
+    // The red/frozen-period correction lives ONLY in
+    // correction_shadow_gb -- it is not part of extra_gb and
+    // never enters the enforced cumulative gap D.
+    base_extra_gb: layerSplit ? gb(row.base_extra_bytes) : null,
+    correction_extra_gb: layerSplit
+      ? gb(row.correction_extra_bytes) : null,
+    correction_shadow_gb: layerSplit
+      ? gb(row.correction_shadow_bytes) : null,
   }));
   const totals = { shadow: null, enforce: null, reversal: null };
   for (const kind of Object.keys(totals)) {
@@ -452,10 +684,19 @@ export async function slopeBillingReport(db, {
       billed_gb: subset.reduce((s, r) => s + r.billed_gb, 0),
       extra_gb: extraGb,
       extra_ratio: rawGb > 0 ? extraGb / rawGb : null,
+      base_extra_gb: layerSplit
+        ? subset.reduce((s, r) => s + r.base_extra_gb, 0) : null,
+      correction_extra_gb: layerSplit
+        ? subset.reduce((s, r) => s + r.correction_extra_gb, 0)
+        : null,
+      correction_shadow_gb: layerSplit
+        ? subset.reduce((s, r) => s + r.correction_shadow_gb, 0)
+        : null,
     };
   }
   return {
     ...base,
+    layer_split: layerSplit,
     status: dayRows.length ? "collected" : "empty",
     days: dayRows,
     totals,

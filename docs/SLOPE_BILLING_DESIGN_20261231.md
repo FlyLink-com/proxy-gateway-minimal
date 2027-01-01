@@ -6,7 +6,7 @@ document_metadata:
   lifecycle: active
   authority_scope: slope_billing_design
   superseded_by: null
-  last_verified_at: 2026-12-31
+  last_verified_at: 2027-01-01
   production_authority: false
 ```
 
@@ -132,3 +132,52 @@ enforce 差额推过限额即 quota_exhausted，shadow 不停供。
 相邻：cost-multiplier + business-subscription-metering
 21/21，metering-health + ops-alerts 38/38，
 business-read-routes 14/14。
+
+## 修订（2027-01-01）：基础/修正拆分——基础倍率永不停
+
+Yi 定案（2027-01-01）：「基础倍率是不能停的」。生产 frozen
+存量状态暴露了原不变量 3 的问题：整单降级影子把基础层
+（锚 1.20）也停了。本修订把入账倍率拆成两层，逐字执行
+Yi 定法：
+
+- **基础层 = 锚 1.20**：enforce 下恒定真入账，任何状态
+  （绿/黄/红/frozen）都不冻结；
+- **修正层 = 控制倍率 − 锚**（当前 +0.028）：随判定走。
+  绿：全量真入账，控制按既有斜率规则调整；黄：全量真
+  入账，但控制律修正只许向锚收敛、不许扩大（cost-
+  multiplier.mjs 黄档方向钳制）；红/frozen：修正层暂停
+  加计、转 shadow 记账，基础层继续真入账；新对账回到
+  黄档以内，修正层自动恢复加计（门控在最新对账行状态，
+  不锁存）。
+
+账本（migration 0051）：`platform_slope_billing_ledger`
+加三列 `base_extra_bytes` / `correction_extra_bytes` /
+`correction_state`（enforced/shadow/none）。拆分行仍是
+一行/样本：kind='enforce'、`extra_bytes` 只含基础差额
+（额度口径不变，enforcedExtraBytes 无需改），修正差额
+记在 correction_extra_bytes 且 correction_state='shadow'，
+**不进 extra_bytes、不进累计差额 D**——红档期修正差额
+不入 D（对账表 D 的累计行为按现行保持：frozen 日不累计，
+本修订不动控制律积分）。基础差额是真入账差额，正常计入
+enforce 累计。历史行不回改：0051 前的行三列默认
+0/0/'none'，归属为未拆分历史。
+
+**不追补**：本修订上线前冻结期被停掉的基础部分不追补、
+不冲正，账本不产生任何追补行；从上线日起算干净。上线时
+生产仍是 frozen（2026-12-31 对账观测 1.4649、控制
+1.2277）：上线后 frozen 状态下新样本立即按基础层真入账、
+修正层继续影子，直到新对账判档变化——此迁移有定向测试
+覆盖。
+
+模式语义不变：off/shadow 行为零变化（shadow 行照旧记
+全量 would-be，仅多记拆分归属列）；本修订只改 enforce 下
+red/frozen 的行为。过期（stale）绿/黄行与
+insufficient_sample 仍整单影子（无新鲜测量，基础层所依
+据的对账行本身不可信时不入账——与 red/frozen 的区别是
+red/frozen 是新鲜对账的判定结论，stale 是测量缺失）。
+
+部署顺序：D1 bookmark → 应用 0051 → 部署 Worker →
+Admin 前端（倍率卡文案：冻结时显示「基础入账中 · 修正
+已冻结」）。回滚：promote 上一版 Worker 即恢复旧口径
+（拆分行 extra_bytes 只有基础差额，旧版 quota 读取仍
+正确；0051 三列留置无害）。Admin 仓独立 PR 同步文案。
