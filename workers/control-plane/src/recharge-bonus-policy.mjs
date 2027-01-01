@@ -9,7 +9,7 @@
 //      10 -> 0, 30 -> 3, 50 -> 5, 100 -> 15, 200 -> 40,
 //      300 -> 60 Coins);
 //   2. an Admin policy override: the latest version row per
-//      offer in platform_recharge_bonus_policy (migration 0053,
+//      offer in platform_recharge_bonus_policy (migration 0055,
 //      versioned append-only, modelled on
 //      platform_referral_policies / publishReferralPolicyIsolated).
 // Effective value = policy override ?? env default ?? 0. The
@@ -67,7 +67,7 @@ export function effectiveBonusCoinUnits(envDefault, policyOverride) {
 
 // Latest policy override per offer, as a Map<offerRef, units>.
 // Fail-open by design (payment-circuit read precedent): any
-// storage problem -- including a pre-0053 database without the
+// storage problem -- including a pre-0055 database without the
 // policy table -- yields an empty map and the catalog / order
 // paths fall back to env defaults instead of failing closed.
 export async function loadRechargeBonusOverrides(db) {

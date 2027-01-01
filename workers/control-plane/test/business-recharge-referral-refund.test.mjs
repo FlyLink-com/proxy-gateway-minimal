@@ -440,7 +440,7 @@ test("production recharge create: injected catalog + XSD entry, replay no re-cal
   assert.equal(order.status, "entry_ready");
   assert.equal(order.adapterKey, "xsd_v1");
   assert.equal(order.nextAction.url, "https://www.xsd8866.com/pay/synthetic-1");
-  // 0053: 18 fields -- the 17-field contract plus the pinned
+  // 0055: 18 fields -- the 17-field contract plus the pinned
   // bonus snapshot expectedBonusCoinUnits (0 with the switch off).
   assert.equal(Object.keys(order).length, 18);
   assert.equal(order.expectedBonusCoinUnits, 0);

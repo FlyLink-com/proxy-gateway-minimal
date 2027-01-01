@@ -18,7 +18,7 @@ import { expireGiftcardBonusLots } from "../src/giftcard-fulfillment.mjs";
 
 globalThis.crypto ??= webcrypto;
 
-// Recharge bonus ladder (0053): projection + master switch,
+// Recharge bonus ladder (0055): projection + master switch,
 // Admin policy override, order snapshot, split crediting
 // (paid + bonus in one epoch-fenced batch), replay idempotency,
 // 90-day bonus lot expiry sweep. Synthetic fixture D1 only.

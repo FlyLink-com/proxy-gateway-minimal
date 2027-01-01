@@ -2,9 +2,11 @@
 -- buying a recharge offer also grants bonus_coins on top of the
 -- paid_coins the user paid for.
 --
--- Numbering: 0052 is the latest migration on master
--- (0052_payment_circuit.sql); open Drafts were re-checked at
--- authoring time and none occupies 0053.
+-- Numbering: authored as 0053 when 0052 was the latest on
+-- master; renumbered to 0055 before merge because #1285 took
+-- 0053 (cost_multiplier_override) and #1286 took 0054
+-- (slope_correction_shadow_verification) while this branch
+-- was in flight. No statement below depends on the number.
 --
 -- Ladder (Coins, env catalog defaults in
 -- RECHARGE_OFFER_CATALOG_JSON `bonusCoinUnits` per offer):
@@ -35,15 +37,15 @@
 --
 -- Master switch: Worker env RECHARGE_BONUS_ENABLED ("true" =
 -- on; absent / anything else = off). Off is byte-equivalent to
--- pre-0053 behaviour (no bonusCoinUnits key in the catalog
+-- pre-0055 behaviour (no bonusCoinUnits key in the catalog
 -- projection, snapshot 0, no bonus credit segment). The Admin
 -- policy read/write surface is NOT behind the switch.
 --
 -- Deploy order (production, separately approved): D1
--- bookmark -> apply 0053 -> deploy Worker. New code references
+-- bookmark -> apply 0055 -> deploy Worker. New code references
 -- the new columns unconditionally at order creation, so the
 -- migration must land BEFORE the Worker deploy; there is no
--- pre-0053 degradation path for the write side (catalog reads
+-- pre-0055 degradation path for the write side (catalog reads
 -- degrade fail-open on a missing policy table, mirroring the
 -- payment-circuit read).
 -- Rollback: revert the Worker; the added columns / table are

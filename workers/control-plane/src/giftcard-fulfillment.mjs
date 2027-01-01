@@ -597,7 +597,7 @@ export async function claimAndProcessGiftcardRedemption({
 // untouched (the checkout release path expires held bonus
 // itself). Bounded per tick.
 //
-// Scope (0053): originally giftcard_coins_grant only. The sweep
+// Scope (0055): originally giftcard_coins_grant only. The sweep
 // is now generic over bonus_coins lots of EVERY source -- the
 // recharge bonus (recharge_bonus_grant, 90-day lots) would
 // otherwise never be booked expired while the wallet balance

@@ -97,7 +97,7 @@ function quoteDigest(offer, gateMode) {
     paidCoinUnits: offer.paid_coin_units,
     // The bonus snapshot is part of the quote: changing the
     // ladder must change the digest, or the snapshot has no
-    // integrity anchor (0053).
+    // integrity anchor (0055).
     bonusCoinUnits: offer.bonus_coin_units ?? 0,
     amountMinor: offer.amount_minor,
     currency: offer.currency, currencyExponent: 2,
@@ -168,7 +168,7 @@ function orderProjection(row, nextAction = null) {
     orderRef: row.payment_order_ref, offerRef: row.offer_ref,
     quoteVersion: Number(row.quote_version),
     expectedPaidCoinUnits: Number(row.expected_paid_coin_units),
-    // 0053: the pinned bonus snapshot rides the order projection
+    // 0055: the pinned bonus snapshot rides the order projection
     // (17 -> 18 fields; the Portal client accepts both shapes,
     // historical rows without the column read as 0).
     expectedBonusCoinUnits: Number(row.expected_bonus_coin_units ?? 0),
@@ -314,7 +314,7 @@ export async function createRechargeOrderIsolated({
         || typeof createEntry !== "function") {
       reject("payment_config_invalid");
     }
-    // Snapshot the effective bonus at creation time (0053): the
+    // Snapshot the effective bonus at creation time (0055): the
     // catalog offer handed in by the route already carries the
     // resolved ladder value (Admin policy ?? env default) when
     // the master switch is on, and no bonusCoinUnits key at all
@@ -550,7 +550,7 @@ export async function acceptRechargeCallbackIsolated({
       order.expected_paid_coin_units, keys.readJson],
     at,
   });
-  // Recharge bonus segment (0053): when the order snapshot pins
+  // Recharge bonus segment (0055): when the order snapshot pins
   // a bonus, credit bonus_coins in the SAME epoch-fenced batch,
   // immediately after the paid credit. Version chaining is the
   // load-bearing detail: the paid credit's statements move the

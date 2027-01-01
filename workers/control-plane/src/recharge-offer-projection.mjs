@@ -24,7 +24,7 @@ export function projectRechargeOffers(rawCatalog, options = {}) {
   const excluded = options.excludedChannels instanceof Set
     ? options.excludedChannels
     : new Set(options.excludedChannels ?? []);
-  // Recharge bonus ladder (0053): only when the caller resolved
+  // Recharge bonus ladder (0055): only when the caller resolved
   // the master switch ON does the projection carry
   // bonusCoinUnits at all. The Portal client parses offers with
   // an exact key set, so with the switch off the key must be
@@ -111,7 +111,7 @@ export async function handleRechargeOffers(request, env) {
     );
   }
   // Fail-open reads inside loadRechargeOffers: any circuit /
-  // policy storage problem (including pre-0052 / pre-0053
+  // policy storage problem (including pre-0052 / pre-0055
   // deploys) degrades to the pre-existing behaviour and the
   // catalog answers exactly as before.
   const offers = await loadRechargeOffers(env);

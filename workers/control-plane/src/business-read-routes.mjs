@@ -541,8 +541,8 @@ function projectRechargeRow(r) {
     orderRef: r.payment_order_ref, offerRef: r.offer_ref,
     quoteVersion: num(r.quote_version),
     expectedPaidCoinUnits: num(r.expected_paid_coin_units),
-    // 0053: pinned bonus snapshot (17 -> 18 fields; the Portal
-    // client accepts both shapes, pre-0053 rows read as 0).
+    // 0055: pinned bonus snapshot (17 -> 18 fields; the Portal
+    // client accepts both shapes, pre-0055 rows read as 0).
     expectedBonusCoinUnits: r.expected_bonus_coin_units == null
       ? 0 : num(r.expected_bonus_coin_units),
     amountMinor: num(r.amount_minor), currency: r.currency,
