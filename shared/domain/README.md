@@ -31,4 +31,5 @@ constants are unchanged by the move.
 - `subscription/` — Clash rendering, node registry/validation,
   third-party subscription render/tier/country, display name, expiry
   notice, distribution routing
-- `security/` — portal TOTP verifier, D1 T2 security primitives
+- `security/` — portal TOTP verifier, D1 T2 security primitives,
+  email masking (display-only masked email identifiers)
