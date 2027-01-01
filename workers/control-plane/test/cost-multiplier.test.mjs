@@ -70,6 +70,66 @@ test("slope limit, clamp, bands and freeze", () => {
   assert.equal(small.multiplierStatus, "frozen");
 });
 
+test("yellow band: correction may converge, never expand (2027-01-01)", () => {
+  // Smoothed 1.26 -> deviation 0.06 = yellow in all three cases.
+  const base = {
+    userBytes: 100 * GB, exitBytes: 126 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 126 * GB,
+  };
+  // Expansion blocked: control 1.21 would rise to 1.23 under
+  // the plain law; yellow holds it at the previous control.
+  const expand = costMultiplierStep({
+    ...base, previousControl: 1.21, previousGapBytes: 0,
+  });
+  assert.equal(expand.multiplierStatus, "yellow");
+  assert.ok(Math.abs(expand.costMultiplierControl - 1.21) < 0.001,
+    `yellow expansion must hold, got ${expand.costMultiplierControl}`);
+  // Convergence allowed: control 1.25 falls toward the anchor.
+  const converge = costMultiplierStep({
+    ...base, previousControl: 1.25, previousGapBytes: 0,
+  });
+  assert.equal(converge.multiplierStatus, "yellow");
+  assert.ok(Math.abs(converge.costMultiplierControl - 1.24) < 0.001,
+    `yellow convergence must pass, got ${converge.costMultiplierControl}`);
+  assert.ok(converge.costMultiplierControl < 1.25);
+  // Below-anchor side mirrors: control 1.15 may rise toward
+  // the anchor but not past yesterday's distance on the far
+  // side; a downward push in yellow holds at the previous value.
+  const below = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 114 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 114 * GB,
+    previousControl: 1.15, previousGapBytes: 0,
+  });
+  assert.equal(below.multiplierStatus, "yellow");
+  assert.ok(below.costMultiplierControl >= 1.15
+    && below.costMultiplierControl <= 1.20,
+    `yellow below-anchor must stay in [prev, anchor], got ${
+      below.costMultiplierControl}`);
+  // Below-anchor EXPANSION is blocked too (discriminating:
+  // without the yellow clamp this lands on 1.17, widening
+  // |correction| from 0.02 to 0.03; with it, held at 1.18).
+  const belowExpand = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 114 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 114 * GB,
+    previousControl: 1.18, previousGapBytes: 0,
+  });
+  assert.equal(belowExpand.multiplierStatus, "yellow");
+  assert.ok(Math.abs(belowExpand.costMultiplierControl - 1.18) < 0.001,
+    `yellow below-anchor expansion must hold, got ${
+      belowExpand.costMultiplierControl}`);
+});
+
+test("green band: correction still expands under slope limits", () => {
+  const r = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 122 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 122 * GB,
+    previousControl: 1.21, previousGapBytes: 2 * GB,
+  });
+  assert.equal(r.multiplierStatus, "green");
+  assert.ok(Math.abs(r.costMultiplierControl - 1.23) < 0.001,
+    `green expansion expected, got ${r.costMultiplierControl}`);
+});
+
 async function applyMigration(db, name) {
   const sql = await readFile(
     new URL("../migrations/" + name, import.meta.url), "utf8");

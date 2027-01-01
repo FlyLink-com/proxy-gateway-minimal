@@ -8,9 +8,11 @@ import { webcrypto } from "node:crypto";
 import { Miniflare } from "miniflare";
 import { splitMigrationStatements } from "./helpers.mjs";
 import {
-  computeSlopeBilling, resolveSlopeBillingConfig,
+  computeSlopeBilling, computeSlopeBillingSplit,
+  resolveSlopeBillingConfig,
   reverseSlopeBillingRows, slopeBillingDisclosure,
-  slopeBillingReport, slopeEnforceApplies,
+  slopeBillingReport, slopeControlCorrectionPaused,
+  slopeEnforceApplies,
   resetSlopeLedgerTableCache,
 } from "../src/slope-billing.mjs";
 import {
@@ -105,7 +107,7 @@ async function applyMigration(db, name) {
   await db.batch(splitMigrationStatements(sql).map((s) => db.prepare(s)));
 }
 
-async function fixture(t, { ledger = true, control = true,
+async function fixture(t, { ledger = true, split = true, control = true,
   controlStatus = "yellow", controlAgeDays = 1 } = {}) {
   resetSlopeLedgerTableCache();
   const mf = new Miniflare({
@@ -181,6 +183,9 @@ async function fixture(t, { ledger = true, control = true,
   await applyMigration(db, "0043_metering_health.sql");
   await applyMigration(db, "0045_cost_multiplier.sql");
   if (ledger) await applyMigration(db, "0047_slope_billing_shadow.sql");
+  if (ledger && split) {
+    await applyMigration(db, "0051_slope_billing_layer_split.sql");
+  }
   if (control) {
     await db.prepare(
       `INSERT INTO platform_metering_daily_reconciliation
@@ -287,23 +292,265 @@ test("off and pre-0047 write no ledger and meter normally",
     assert.equal(report.status, "not_collected");
   });
 
-test("enforce degrades to shadow on frozen/red/stale control",
+test("enforce still degrades to shadow on stale control",
   async (t) => {
-    for (const opts of [
-      { controlStatus: "frozen" },
-      { controlStatus: "red" },
-      { controlAgeDays: 5 },
-    ]) {
-      const { db, now, meter } = await fixture(t, opts);
+    // Stale green/yellow: measurement missing, nothing bills --
+    // unlike red/frozen, which are fresh reconciliation verdicts.
+    const { db, now, meter } = await fixture(t, { controlAgeDays: 5 });
+    const r = await meter("a", now - 3600_000, 100, 200,
+      cfg("enforce", "acct-a"));
+    assert.equal(r.slopeBilling.kind, "shadow");
+    assert.equal(r.slopeExtraBytes, 0);
+    assert.equal(r.usedBytes, 300);
+    const row = await db.prepare(
+      "SELECT kind FROM platform_slope_billing_ledger").first();
+    assert.equal(row.kind, "shadow");
+  });
+
+test("split math: base at anchor, correction is the remainder",
+  () => {
+    const s = computeSlopeBillingSplit({
+      rawUploadBytes: 100, rawDownloadBytes: 200, multiplier: 1.233,
+    });
+    assert.equal(s.full.extraBytes, 70);
+    assert.equal(s.baseExtraBytes, 60);
+    assert.equal(s.correctionExtraBytes, 10);
+    assert.equal(
+      s.base.billedTotalBytes + s.correctionExtraBytes,
+      s.full.billedTotalBytes);
+    // At/below the anchor there is no correction layer.
+    const at = computeSlopeBillingSplit({
+      rawUploadBytes: 100, rawDownloadBytes: 200, multiplier: 1.20,
+    });
+    assert.equal(at.correctionExtraBytes, 0);
+    assert.equal(at.baseExtraBytes, at.full.extraBytes);
+    const below = computeSlopeBillingSplit({
+      rawUploadBytes: 100, rawDownloadBytes: 200, multiplier: 1.10,
+    });
+    assert.equal(below.correctionExtraBytes, 0);
+    assert.equal(computeSlopeBillingSplit({
+      rawUploadBytes: 1, rawDownloadBytes: 1, multiplier: 9,
+    }), null);
+    assert.equal(slopeControlCorrectionPaused({ status: "red" }), true);
+    assert.equal(slopeControlCorrectionPaused({ status: "frozen" }), true);
+    assert.equal(slopeControlCorrectionPaused({ status: "yellow" }), false);
+    assert.equal(slopeControlCorrectionPaused(null), false);
+  });
+
+test("frozen/red: base layer bills, correction recorded shadow",
+  async (t) => {
+    for (const controlStatus of ["frozen", "red"]) {
+      const { db, now, meter } = await fixture(t, { controlStatus });
       const r = await meter("a", now - 3600_000, 100, 200,
         cfg("enforce", "acct-a"));
-      assert.equal(r.slopeBilling.kind, "shadow", JSON.stringify(opts));
-      assert.equal(r.slopeExtraBytes, 0);
-      assert.equal(r.usedBytes, 300);
+      // kind stays enforce; only the base extra (x1.20) counts.
+      assert.equal(r.slopeBilling.kind, "enforce", controlStatus);
+      assert.equal(r.slopeBilling.multiplier, 1.233);
+      assert.equal(r.slopeBilling.extraBytes, 60);
+      assert.equal(r.slopeExtraBytes, 60);
+      assert.equal(r.usedBytes, 360);
       const row = await db.prepare(
-        "SELECT kind FROM platform_slope_billing_ledger").first();
-      assert.equal(row.kind, "shadow");
+        "SELECT * FROM platform_slope_billing_ledger").first();
+      assert.equal(row.kind, "enforce");
+      assert.equal(row.extra_bytes, 60);
+      assert.equal(row.billed_total_bytes, 360);
+      assert.equal(row.base_extra_bytes, 60);
+      assert.equal(row.correction_extra_bytes, 10);
+      assert.equal(row.correction_state, "shadow");
+      // A non-allowlisted account still gets a pure shadow row.
+      const b = await meter("b", now - 3600_000, 100, 200,
+        cfg("enforce", "acct-a"));
+      assert.equal(b.slopeBilling.kind, "shadow");
+      assert.equal(b.usedBytes, 300);
     }
+  });
+
+test("frozen stock state at deploy: base resumes, no catch-up rows",
+  async (t) => {
+    // Production shape on deploy day: control row frozen at
+    // 1.233 with historical shadow rows from the freeze window.
+    const { db, now, meter } = await fixture(t,
+      { controlStatus: "frozen" });
+    await db.prepare(
+      `INSERT INTO platform_slope_billing_ledger
+         (id, sample_id, account_id, entitlement_id, channel_ref,
+          node_ref, kind, raw_upload_bytes, raw_download_bytes,
+          raw_total_bytes, multiplier, multiplier_source,
+          billed_total_bytes, extra_bytes, cycle_started_at,
+          observed_at, created_at)
+       VALUES ('slope_hist', 'usage_hist', 'acct-a', 'ent-a', ?,
+               'node-vultr-jp-01', 'shadow', 100, 200, 300, 1.233,
+               'control', 370, 70, ?, ?, ?)`,
+    ).bind(CHANNEL, iso(now - 10 * DAY), iso(now - 3600_000),
+      iso(now - 3600_000)).run();
+    const r = await meter("a", now - 1800_000, 100, 200,
+      cfg("enforce", "acct-a"));
+    assert.equal(r.slopeBilling.kind, "enforce");
+    assert.equal(r.slopeExtraBytes, 60);
+    // Exactly one new row (the new sample); the historical
+    // shadow row is untouched and nothing backfills the base
+    // bytes the freeze skipped (不追补).
+    const rows = (await db.prepare(
+      `SELECT id, kind, extra_bytes FROM platform_slope_billing_ledger
+        ORDER BY id`).all()).results;
+    assert.equal(rows.length, 2);
+    const hist = rows.find((x) => x.id === "slope_hist");
+    assert.equal(hist.kind, "shadow");
+    assert.equal(hist.extra_bytes, 70);
+  });
+
+test("correction resumes automatically when reconciliation recovers",
+  async (t) => {
+    const { db, now, meter } = await fixture(t,
+      { controlStatus: "frozen" });
+    const frozen = await meter("a", now - 3600_000, 100, 200,
+      cfg("enforce", "acct-a"));
+    assert.equal(frozen.slopeExtraBytes, 60);
+    // A newer reconciliation day lands back in yellow.
+    await db.prepare(
+      `INSERT INTO platform_metering_daily_reconciliation
+         (beijing_day, node_ref, cost_multiplier_observed,
+          cost_multiplier_target, cost_multiplier_control,
+          cumulative_gap_bytes, gap_delta_bytes, multiplier_status,
+          created_at, updated_at)
+       VALUES (?, 'node-vultr-jp-01', 1.26, 1.20, 1.233,
+               0, 0, 'yellow', ?, ?)`,
+    ).bind(beijingDay(now), iso(now), iso(now)).run();
+    const recovered = await meter("a", now - 1800_000, 100, 200,
+      cfg("enforce", "acct-a"));
+    assert.equal(recovered.slopeBilling.kind, "enforce");
+    // Per-sample extra is the full 70 again (base 60 + correction
+    // 10); the cycle-cumulative slope extra is 60 + 70.
+    assert.equal(recovered.slopeBilling.extraBytes, 70);
+    assert.equal(recovered.slopeExtraBytes, 130);
+    const row = await db.prepare(
+      `SELECT correction_state FROM platform_slope_billing_ledger
+        ORDER BY observed_at DESC LIMIT 1`).first();
+    assert.equal(row.correction_state, "enforced");
+  });
+
+test("pre-0051 ledger keeps legacy frozen behaviour", async (t) => {
+  const { db, now, meter } = await fixture(t,
+    { controlStatus: "frozen", split: false });
+  const r = await meter("a", now - 3600_000, 100, 200,
+    cfg("enforce", "acct-a"));
+  assert.equal(r.slopeBilling.kind, "shadow");
+  assert.equal(r.usedBytes, 300);
+  // Report marks the split as not collected (null, not invented).
+  const report = await slopeBillingReport(db, {
+    config: cfg("enforce", "acct-a"), generatedAt: iso(now),
+  });
+  assert.equal(report.layer_split, false);
+  assert.equal(report.totals.shadow.base_extra_gb, null);
+  assert.equal(report.days[0].correction_shadow_gb, null);
+});
+
+test("green/yellow enforce fills split columns, semantics unchanged",
+  async (t) => {
+    const { db, now, meter } = await fixture(t);
+    const r = await meter("a", now - 3600_000, 100, 200,
+      cfg("enforce", "acct-a"));
+    assert.equal(r.slopeBilling.kind, "enforce");
+    assert.equal(r.slopeExtraBytes, 70);
+    const row = await db.prepare(
+      "SELECT * FROM platform_slope_billing_ledger").first();
+    assert.equal(row.extra_bytes, 70);
+    assert.equal(row.base_extra_bytes, 60);
+    assert.equal(row.correction_extra_bytes, 10);
+    assert.equal(row.correction_state, "enforced");
+    // Shadow mode: same would-be totals, split attribution only.
+    const s = await meter("b", now - 3600_000, 100, 200, cfg("shadow"));
+    assert.equal(s.slopeBilling.kind, "shadow");
+    assert.equal(s.usedBytes, 300);
+    const srow = await db.prepare(
+      `SELECT * FROM platform_slope_billing_ledger
+        WHERE account_id='acct-b'`).first();
+    assert.equal(srow.billed_total_bytes, 370);
+    assert.equal(srow.base_extra_bytes, 60);
+    assert.equal(srow.correction_extra_bytes, 10);
+    assert.equal(srow.correction_state, "shadow");
+  });
+
+test("reversal of a split row reverses base only, not shadowed correction",
+  async (t) => {
+    const { db, now, meter } = await fixture(t,
+      { controlStatus: "frozen" });
+    await meter("a", now - 3600_000, 100, 200, cfg("enforce", "acct-a"));
+    const written = await reverseSlopeBillingRows(db, {
+      entitlementId: "ent-a", reason: "split rollback test",
+    });
+    assert.equal(written, 1);
+    const rows = (await db.prepare(
+      `SELECT kind, extra_bytes, base_extra_bytes,
+              correction_extra_bytes, correction_state
+         FROM platform_slope_billing_ledger ORDER BY kind`).all())
+      .results;
+    assert.deepEqual(rows.map((x) => [
+      x.kind, x.extra_bytes, x.base_extra_bytes,
+      x.correction_extra_bytes, x.correction_state,
+    ]), [
+      ["enforce", 60, 60, 10, "shadow"],
+      ["reversal", -60, -60, 0, "shadow"],
+    ]);
+    const r = await meter("a", now - 1800_000, 10, 10, cfg("off"));
+    assert.equal(r.slopeExtraBytes, 0);
+  });
+
+test("report exposes layer split; shadowed correction stays out of enforce extra",
+  async (t) => {
+    const { db, now, meter } = await fixture(t,
+      { controlStatus: "frozen" });
+    await meter("a", now - 3600_000, 100_000_000, 200_000_000,
+      cfg("enforce", "acct-a"));
+    const report = await slopeBillingReport(db, {
+      config: cfg("enforce", "acct-a"), generatedAt: iso(now),
+    });
+    assert.equal(report.layer_split, true);
+    // extra counts the base layer only (60MB of 300MB at x1.20);
+    // the 9.9MB correction extra is shadow-only and stays out.
+    assert.equal(report.totals.enforce.extra_gb, 0.06);
+    assert.equal(report.totals.enforce.base_extra_gb, 0.06);
+    assert.ok(Math.abs(
+      report.totals.enforce.correction_shadow_gb - 0.0099) < 1e-9);
+    assert.equal(report.totals.enforce.correction_extra_gb,
+      report.totals.enforce.correction_shadow_gb);
+  });
+
+test("disclosure: frozen says base in effect, correction paused",
+  () => {
+    const config = resolveSlopeBillingConfig({
+      SLOPE_BILLING_MODE: "enforce", SLOPE_BILLING_ALLOWLIST: "acct-a",
+    });
+    const frozen = slopeBillingDisclosure({
+      config, multiplier: 1.233, multiplierEnforceable: false,
+      controlStatus: "frozen", accountId: "acct-a",
+    });
+    assert.equal(frozen.billing_multiplier_applies, false);
+    assert.equal(frozen.billing_multiplier_base_applies, true);
+    assert.match(frozen.billing_multiplier_label_zh, /基础 ×1\.20 生效中/);
+    assert.match(frozen.billing_multiplier_notice_zh, /不追溯/);
+    // Without the status the legacy blanket wording stays.
+    const legacy = slopeBillingDisclosure({
+      config, multiplier: 1.233, multiplierEnforceable: false,
+      accountId: "acct-a",
+    });
+    assert.equal(legacy.billing_multiplier_base_applies, false);
+    assert.match(legacy.billing_multiplier_label_zh, /未生效/);
+    // Non-allowlisted accounts never claim the base either.
+    const outsider = slopeBillingDisclosure({
+      config, multiplier: 1.233, multiplierEnforceable: false,
+      controlStatus: "frozen", accountId: "acct-z",
+    });
+    assert.equal(outsider.billing_multiplier_base_applies, false);
+    // Control at/below the anchor has no correction layer to
+    // freeze; billing runs at the control itself, so the
+    // "base x1.20 in effect" wording must not fire.
+    const belowAnchor = slopeBillingDisclosure({
+      config, multiplier: 1.10, multiplierEnforceable: false,
+      controlStatus: "frozen", accountId: "acct-a",
+    });
+    assert.equal(belowAnchor.billing_multiplier_base_applies, false);
+    assert.match(belowAnchor.billing_multiplier_label_zh, /未生效/);
   });
 
 test("reversal cancels enforced extra, idempotent, original kept",
@@ -322,10 +569,19 @@ test("reversal cancels enforced extra, idempotent, original kept",
     assert.equal(r.slopeExtraBytes, 0);
     assert.equal(r.usedBytes, 320);
     const rows = (await db.prepare(
-      `SELECT kind, extra_bytes FROM platform_slope_billing_ledger
+      `SELECT kind, extra_bytes, base_extra_bytes,
+              correction_extra_bytes, correction_state
+         FROM platform_slope_billing_ledger
         ORDER BY kind`).all()).results;
-    assert.deepEqual(rows.map((x) => [x.kind, x.extra_bytes]),
-      [["enforce", 70], ["reversal", -70]]);
+    // Full-enforce reversal negates BOTH layers (the correction
+    // was really billed, state='enforced').
+    assert.deepEqual(rows.map((x) => [
+      x.kind, x.extra_bytes, x.base_extra_bytes,
+      x.correction_extra_bytes, x.correction_state,
+    ]), [
+      ["enforce", 70, 60, 10, "enforced"],
+      ["reversal", -70, -60, -10, "enforced"],
+    ]);
   });
 
 test("report compares shadow vs actual with extra ratio", async (t) => {
