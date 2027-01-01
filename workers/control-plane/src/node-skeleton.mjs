@@ -41,7 +41,7 @@ import { randomBase64Url, sha256Hex } from "./digests.mjs";
 import { createPortalTotpSecretProtector } from
   "../../../shared/domain/security/portal-totp-verifier.mjs";
 import { edgeCredentialRefForOrderChannel } from
-  "../../../server/services/edge/order-credential-issuer.mjs";
+  "../../../shared/domain/credential/order-credential-issuer.mjs";
 import { syncNodeDegradedAlerts } from "./ops-alert-evaluators.mjs";
 import { hasOpsAlertPhase1Columns } from "./ops-alerts.mjs";
 

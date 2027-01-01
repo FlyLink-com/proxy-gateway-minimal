@@ -39,7 +39,7 @@
 // the elapsed injected-clock time, so a fake sleep must advance the
 // injected clock by at least the floor. The purge-CLI runner and the
 // referral-CLI process check are injectable for the same reason; their
-// defaults run the real `scripts/platform-lead-retention.mjs` CLI and
+// defaults run the real `ops/lead-retention/platform-lead-retention.mjs` CLI and
 // the real `ps`.
 
 import { execFile, spawn } from "node:child_process";
@@ -147,7 +147,7 @@ const INFLIGHT_POLL_TIMEOUT_MS = 60000;
 const WELCOME_SETTLE_POLL_INTERVAL_MS = 1000;
 const PURGE_CLI_TIMEOUT_MS = 60000;
 const PS_TIMEOUT_MS = 30000;
-const PURGE_CLI_SCRIPT = "scripts/platform-lead-retention.mjs";
+const PURGE_CLI_SCRIPT = "ops/lead-retention/platform-lead-retention.mjs";
 const REFERRAL_POLICY_CLI_NAME = "platform-portal-referral-policy";
 
 export class FreezeExecutorError extends Error {

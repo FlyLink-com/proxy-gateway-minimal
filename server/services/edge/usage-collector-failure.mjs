@@ -1,45 +1,11 @@
-const STATUS_BY_SOURCE_ERROR_CODE = Object.freeze({
-  validation_error: "validation_error",
-  xray_stats_query_failed: "collector_error",
-  controller_error: "collector_error",
-  controller_unauthorized: "collector_error",
-  controller_forbidden: "collector_error",
-  runtime_fetch_failed: "collector_error",
-  traffic_stats_unauthorized: "collector_error",
-  traffic_stats_forbidden: "collector_error",
-  auth_error: "collector_error",
-  authentication_failed: "collector_error",
-  runtime_down: "collector_error"
-});
-
-function sourceErrorCode(error) {
-  const code = String(error?.code ?? "").trim().toLowerCase();
-  return Object.hasOwn(STATUS_BY_SOURCE_ERROR_CODE, code) ? code : "";
-}
-
-export function safeUsageCollectorFailure({
-  error,
-  sourceRef,
-  channelRef,
-  target,
-  nextAction,
-  accountingMode
-} = {}) {
-  const code = sourceErrorCode(error);
-  if (!code) return null;
-
-  return {
-    ok: false,
-    status: STATUS_BY_SOURCE_ERROR_CODE[code],
-    sourceRef,
-    channelRef,
-    ...(accountingMode ? { accountingMode } : {}),
-    observations: [],
-    blockers: [{ code, target }],
-    nextAction,
-    safety: {
-      noRawRuntimePayload: true,
-      noSecretMaterialReturned: true
-    }
-  };
-}
+// Legacy entry point (cleanup batch 8, group C1 extraction).
+//
+// The implementation moved verbatim to
+// `shared/edge-node/usage-collector-failure.mjs`. This shim only
+// forwards for the server-side collectors that have not moved yet
+// (they import it as ./usage-collector-failure.mjs) and can be
+// deleted once they import the shared module (or are retired).
+// Do not add logic here.
+export {
+  safeUsageCollectorFailure,
+} from "../../../shared/edge-node/usage-collector-failure.mjs";

@@ -49,8 +49,6 @@ const NODE_SCRIPT_COMMAND_ENTRIES = [
   ["platform issue-portal-initial-account", "scripts/platform-issue-portal-initial-account.mjs", "platform", "A", "execution-gated", "Issue an initial portal account after approval", ["docs/USER_PORTAL_PRODUCTION_AUTH_PLAN.md", "docs/USER_PORTAL_AUTH_BOUNDARY.md", "docs/SUBSCRIPTION_CONTROL_DATABASE.md"]],
   ["platform resource-package", "scripts/platform-resource-package.mjs", "platform", "B", "package", "Build operator delivery package", ["docs/RESOURCE_PACKAGE_CLI.md", "docs/OPERATOR_CLI_PLATFORM_BOUNDARY.md"]],
   ["platform revoke-access", "scripts/platform-revoke-access.mjs", "platform", "A", "dry-run-only", "Plan access revocation"],
-  ["platform access-inventory-summary", "scripts/access-model-inventory-summary.mjs", "platform", "C", "summary", "Summarize access model inventory"],
-  ["platform clean-edge-readiness-summary", "scripts/clean-edge-readiness-summary.mjs", "platform", "C", "gate-preview", "Summarize clean edge readiness"],
   ["node image-readiness-summary", "scripts/node-image-provisioning-readiness-summary.mjs", "node", "C", "gate-preview", "Summarize clean node image readiness", ["docs/NODE_IMAGE_PROVISIONING_RUNBOOK.md"]],
   ["node image-first-boot-packet", "scripts/node-image-first-boot-packet.mjs", "node", "C", "gate-preview", "Summarize clean node image first-boot packet", ["docs/NODE_IMAGE_PROVISIONING_RUNBOOK.md"]],
   ["subscription form", "scripts/platform-provisioning-form.mjs", "subscription", "B", "preview", "Convert operator facts into issuance input", undefined, { surface: "operator", aliasOf: "gccgw platform provisioning-form" }],
@@ -1431,12 +1429,12 @@ export function buildBackupPlan({ format = "text" } = {}) {
     purpose: "Describe subscription SQLite backup and restore command boundaries without copying, reading, or printing database contents.",
     commands: [
       {
-        command: "scripts/backup-subscriptions.sh",
+        command: "ops/backup/backup-subscriptions.sh",
         riskTier: "A when executed against production state",
         boundary: "Creates a SQLite backup on the approved host only; never copy raw database or backup contents into git, chat, docs, or terminal output."
       },
       {
-        command: "scripts/restore-subscriptions.sh <verified-backup.sqlite>",
+        command: "ops/backup/restore-subscriptions.sh <verified-backup.sqlite>",
         riskTier: "A",
         boundary: "Stops and starts the service and replaces SQLite state; requires separate exact approval, fresh backup, integrity checks, and rollback plan."
       }
@@ -1469,12 +1467,12 @@ export function buildBackupPreflightReport({
     backupScript: {
       ok: files.backupScript === true,
       required: true,
-      path: "scripts/backup-subscriptions.sh"
+      path: "ops/backup/backup-subscriptions.sh"
     },
     restoreScript: {
       ok: files.restoreScript === true,
       required: restoreMode,
-      path: "scripts/restore-subscriptions.sh"
+      path: "ops/backup/restore-subscriptions.sh"
     },
     bash: {
       ok: commands.bash === true,
