@@ -2435,7 +2435,9 @@ export function createRuntimeState(options = {}) {
               validationRetryDelayMs: env.EDGE_XRAY_LISTENER_VALIDATION_RETRY_DELAY_MS
             },
             resolveCredentialMaterial: (credentialRef) => edgeCredentialMaterialStore.resolveCredentialMaterial(credentialRef),
-            commandRunner: options.edgeRuntimeCommandRunner
+            commandRunner: options.edgeRuntimeCommandRunner,
+            hotloadEnabled: !["0", "false", "no", "off", "disabled"].includes(
+              (optionalEnvText(env.EDGE_XRAY_HOTLOAD_ENABLED) || "").toLowerCase())
           })
         };
       }

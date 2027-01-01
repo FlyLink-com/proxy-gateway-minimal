@@ -17,3 +17,19 @@ directory are unchanged.
 - `server/`, `agent/`, `scripts/` and `bin/` MAY import from here; that is
   the supported direction (Node runtimes only).
 - No barrel/index re-export layer: consumers import concrete files.
+
+## VLESS credential hotload
+
+`xray-vless-reality-runtime-adapter.mjs` hot-applies client-only changes
+(add / revoke / rotate) through Xray HandlerService `AlterInbound`
+(`xray-handler-grpc-client.mjs`, zero-dependency h2c protobuf client,
+loopback only) instead of restarting Xray, so per-user traffic counters
+and live connections survive new subscription links. Order is: write
+candidate, config-test, backup, persist active config, then hot
+add/remove; a marker (`xray-hotload-state.json` in the backup dir,
+config digest + process ref) proves runtime state on later passes.
+Structural changes (listener, Reality keys, API services) and any
+hotload failure fall back to restart, preceded by a `statsquery`
+counter snapshot (`pre-restart-stats.*.txt`, mode 0600) in the backup
+dir. Enabled when a loopback stats/API server is configured;
+`EDGE_XRAY_HOTLOAD_ENABLED=0` disables hotload (restart path only).

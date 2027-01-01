@@ -355,8 +355,9 @@ export async function evaluateMeteringHealth({
   }
 
   // 2) Gap trace: ONE aggregated P2 per channel (collector) per
-  // Beijing day, keyed by the event's own Beijing day. The 24h
-  // lookback keeps it desired for a day; keying by event day
+  // Beijing day, keyed by the event's own Beijing day. The 6h
+  // lookback keeps it desired for hours, not a full day (the gap
+  // rows stay in the trace table and reconciliation); keying by event day
   // (not evaluation day) means crossing midnight does not
   // re-fire it as a new alert. A collector restart resets every
   // credential counter in the same batch: those rows aggregate
@@ -385,7 +386,7 @@ export async function evaluateMeteringHealth({
         WHERE created_at >= ?
           AND event_kind <> 'cursor_initialized'
         GROUP BY channel_ref, beijing_day`,
-    ).bind(new Date(at.getTime() - 24 * 3600_000).toISOString()).all()
+    ).bind(new Date(at.getTime() - 6 * 3600_000).toISOString()).all()
       .then((r) => r.results)) ?? [];
     for (const row of gapRows) {
       const nodeRef = Object.entries(NODE_TRAFFIC_NODE_CHANNELS)
