@@ -300,12 +300,21 @@ test("gap alert keyed by event day across midnight", async (t) => {
       (k) => k.startsWith("metering_gap")),
     [`metering_gap:${HY2}:2026-12-30`]);
   }
-  const later = await evaluateMeteringHealth({ db, now: NOW });
-  assert.deepEqual(later.desired.filter(
-    (k) => k.startsWith("metering_gap")), []);
+  // Before the lookback expires the two cross-midnight evaluations
+  // produced exactly ONE open alert row (same event-day key, no
+  // duplicate under the new day).
   const gapAlerts = (await openAlerts(db))
     .filter((a) => a.kind === "metering_gap");
   assert.equal(gapAlerts.length, 1);
+  // At 15:00 the 6h lookback has passed: the gap is no longer
+  // desired and reconcile auto-resolves the open alert, so the
+  // open count is 0 (not 1) after this evaluation.
+  const later = await evaluateMeteringHealth({ db, now: NOW });
+  assert.deepEqual(later.desired.filter(
+    (k) => k.startsWith("metering_gap")), []);
+  const openAfterLater = (await openAlerts(db))
+    .filter((a) => a.kind === "metering_gap");
+  assert.equal(openAfterLater.length, 0);
 });
 
 test("reconciliation backfills missing days after a stall", async (t) => {
