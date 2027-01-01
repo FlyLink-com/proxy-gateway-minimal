@@ -579,6 +579,41 @@ export function resolveRelayCostMultiplierRoute(pathname, search = "") {
   });
 }
 
+// Cost multiplier operator override writes (2027-01-01, 0053):
+// create + revoke, kind "ops_alert_write" so only the
+// Authorization header forwards, exactly like the ops-alert ack
+// these writes mirror. No query string. The Worker re-checks
+// ops.write/node.write, fresh MFA and the ADMIN write gate
+// itself; the whitelist alone enables nothing.
+const COST_MULTIPLIER_OVERRIDE_CREATE_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/metering\/cost-multiplier\/overrides$/;
+const COST_MULTIPLIER_OVERRIDE_REVOKE_PATH =
+  /^\/api\/write\/v1\/admin\/platform\/metering\/cost-multiplier\/overrides\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/revoke$/;
+
+export function resolveRelayCostMultiplierOverrideRoute(
+  pathname, search = "",
+) {
+  if (search === "" && pathname.includes("?")) {
+    const qIndex = pathname.indexOf("?");
+    search = pathname.slice(qIndex);
+    pathname = pathname.slice(0, qIndex);
+  }
+  if (search !== "") return null;
+  if (COST_MULTIPLIER_OVERRIDE_CREATE_PATH.test(pathname)) {
+    return Object.freeze({
+      workerPath:
+        "/api/admin/platform/metering/cost-multiplier/overrides",
+      kind: "ops_alert_write", method: "POST",
+    });
+  }
+  const revoke = COST_MULTIPLIER_OVERRIDE_REVOKE_PATH.exec(pathname);
+  if (!revoke) return null;
+  return Object.freeze({
+    workerPath: `/api/admin/platform/metering/cost-multiplier/overrides/${revoke[1]}/revoke`,
+    kind: "ops_alert_write", method: "POST",
+  });
+}
+
 // Admin user soft-disable/enable (2026-12-30): independent kind
 // "user_admin_write". Admin entries rewrite
 // /api/write/v1/admin/platform/user-monitor/accounts/... onto the
@@ -919,6 +954,9 @@ export function resolveRelayMoneyRoute(pathname, search = "") {
   if (opsAlert) return opsAlert;
   const costMultiplier = resolveRelayCostMultiplierRoute(pathname, search);
   if (costMultiplier) return costMultiplier;
+  const costMultiplierOverride =
+    resolveRelayCostMultiplierOverrideRoute(pathname, search);
+  if (costMultiplierOverride) return costMultiplierOverride;
   const userAdmin = resolveRelayUserAdminRoute(pathname, search);
   if (userAdmin) return userAdmin;
   const notification = resolveRelayNotificationRoute(pathname, search);
