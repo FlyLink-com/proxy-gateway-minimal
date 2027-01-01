@@ -192,6 +192,7 @@ const ROUTES = [
   [/^\/api\/write\/v1\/admin\/platform\/user-monitor\/accounts\/(?:batch-disable|batch-enable)$/, "money", []],
   [/^\/api\/write\/v1\/admin\/platform\/user-monitor\/accounts\/[^\/]+\/(?:disable|enable)$/, "money", []],
   [/^\/api\/read\/v1\/admin\/platform\/metering\/cost-multiplier$/, "money", []],
+  [/^\/api\/read\/v1\/admin\/platform\/node-traffic$/, "money", []],
   [/^\/api\/read\/v1\/admin\/platform\/nodes\/[^\/]+\/rate-policy$/, "money", []],
   [/^\/api\/write\/v1\/admin\/platform\/nodes\/[^\/]+\/rate-policy$/, "money", []],
   [/^\/api\/read\/v1\/internal\/node\/rate-policy\/desired$/, "money", []],

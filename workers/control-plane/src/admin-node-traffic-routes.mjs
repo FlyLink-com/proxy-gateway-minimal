@@ -2,12 +2,12 @@
 //
 // Per-node provider-quota usage / NIC totals / collector heartbeat
 // freshness / firing ops alerts, schema admin-node-traffic/v1.
-// Byte sums are TEXT (64-bit safe). This is the backend data layer
-// for a future Admin node-management card; no Admin frontend is
-// changed here, and the usage-ledger v1 contract is untouched.
-// Auth is the shared Admin session (requireAdmin in the dispatcher
-// before READ_ROUTES); missing node-traffic tables fail closed 503
-// via the dispatcher's AdminRouteError handling, never empty data.
+// Byte sums are TEXT (64-bit safe). The usage-ledger v1 contract
+// is untouched. Auth: shared Admin session in the dispatcher,
+// then the node.read/ops.read gate in admin-node-routes.mjs
+// (plain admins without a grant get 403); missing node-traffic
+// tables fail closed 503, never empty data. Relay entry:
+// GET /api/read/v1/admin/platform/node-traffic (read-only).
 
 import { fail, jsonResponse } from "./admin-backend-shared.mjs";
 import { nodeTrafficAdminProjection }

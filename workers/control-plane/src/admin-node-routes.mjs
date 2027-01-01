@@ -17,11 +17,21 @@
 //   POST /api/admin/platform/nodes/:nodeRef/backfill
 //   POST /api/admin/platform/nodes/:nodeRef/backfill/run
 //   PUT  /api/admin/platform/node-version-targets/:component
+//   GET  /api/admin/platform/node-traffic  per-node quota/NIC/
+//        collector-heartbeat projection (admin-node-traffic/v1)
 //
 // Authorization, three layers, all fail closed:
 // - Admin session (dispatcher: authenticateAdmin) for everything;
 // - node.read / node.write capability (node-capabilities.mjs) --
-//   plain admins without a grant get nothing, not even the list;
+//   plain admins without a grant get nothing, not even the list.
+//   Reads additionally accept ops.read (ops-capabilities.mjs):
+//   the operator's ops_role=super_admin (seeded for the alert
+//   center) reads the node page without seeding
+//   node_role=super_admin, which would also grant node.write
+//   (registration / install-token / per-node key issuance).
+//   ops.read never satisfies a write; writes stay node.write
+//   only. This mirrors the ops-alert/cost-multiplier cross-read
+//   precedent (ops.read OR node.read) in the other direction;
 // - writes additionally require fresh MFA (auth_time within 15 min,
 //   same window as money writes) and the business write gate
 //   (ADMIN_WRITE_PRODUCTION_ENABLED in production, default closed),
@@ -30,8 +40,9 @@
 // key) appear only in the issuing response, never in lists/detail.
 
 import {
-  bareError, jsonResponse, nowIso, readJsonBody,
+  AdminRouteError, bareError, jsonResponse, nowIso, readJsonBody,
 } from "./admin-backend-shared.mjs";
+import { nodeTrafficSummary } from "./admin-node-traffic-routes.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
 import {
@@ -47,8 +58,12 @@ import {
 import {
   RatePolicyError, getRatePolicy, putRatePolicy,
 } from "./node-rate-policy.mjs";
+import {
+  OPS_READ, hasOpsCapability, resolveOpsCapabilities,
+} from "./ops-capabilities.mjs";
 
 const ROOT = "/api/admin/platform/nodes";
+const TRAFFIC_ROOT = "/api/admin/platform/node-traffic";
 const TARGETS_ROOT = "/api/admin/platform/node-version-targets";
 const MFA_MAX_AGE_MS = 15 * 60_000;
 
@@ -69,6 +84,7 @@ export async function handleAdminNodes(request, env, options, actor) {
   const url = new URL(request.url);
   const { pathname } = url;
   const isOurs = pathname === ROOT || pathname.startsWith(`${ROOT}/`)
+    || pathname === TRAFFIC_ROOT
     || pathname.startsWith(`${TARGETS_ROOT}/`);
   if (!isOurs) return null;
   try {
@@ -80,14 +96,33 @@ export async function handleAdminNodes(request, env, options, actor) {
       return bareError(503, "node_capability_source_unavailable");
     }
     const write = request.method !== "GET";
-    if (!hasNodeCapability(capabilities, write ? NODE_WRITE : NODE_READ)) {
-      return bareError(403, "node_capability_forbidden");
+    if (write) {
+      // ops.read/ops.write never satisfy a node write.
+      if (!hasNodeCapability(capabilities, NODE_WRITE)) {
+        return bareError(403, "node_capability_forbidden");
+      }
+    } else if (!hasNodeCapability(capabilities, NODE_READ)) {
+      let opsCapabilities;
+      try {
+        opsCapabilities = await resolveOpsCapabilities(
+          env.CONTROL_DB, actor.accountRef);
+      } catch {
+        return bareError(503, "node_capability_source_unavailable");
+      }
+      if (!hasOpsCapability(opsCapabilities, OPS_READ)) {
+        return bareError(403, "node_capability_forbidden");
+      }
     }
     if ([...url.searchParams.keys()].length !== 0) {
       return bareError(400, "invalid_query");
     }
     const now = nowIso(options);
     if (!write) {
+      if (pathname === TRAFFIC_ROOT) {
+        return await nodeTrafficSummary(env.CONTROL_DB, url, {
+          ...options, env, now,
+        });
+      }
       if (pathname === ROOT) {
         return jsonResponse(200, await listNodesHealth({
           db: env.CONTROL_DB, env, now,
@@ -212,6 +247,9 @@ export async function handleAdminNodes(request, env, options, actor) {
         return bareError(404, "not_found");
     }
   } catch (error) {
+    if (error instanceof AdminRouteError) {
+      return bareError(error.status, error.code);
+    }
     if (error instanceof RatePolicyError) {
       return bareError(error.status, error.code);
     }

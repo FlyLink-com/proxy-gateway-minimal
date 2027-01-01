@@ -377,6 +377,12 @@ const NODE_ADMIN_TARGET_PATH =
   /^\/api\/write\/v1\/admin\/platform\/node-version-targets\/(agent|protocol|sync|metering)$/;
 const NODE_ADMIN_READ_PATH =
   /^\/api\/read\/v1\/admin\/platform\/nodes(?:\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127}))?$/;
+// Node-traffic read (2026-12-31 node page heartbeat/traffic/version):
+// one exact GET entry, no query, same node_admin_read kind (only
+// Authorization forwards). The Worker re-checks node.read/ops.read
+// itself; no write counterpart exists or is added here.
+const NODE_TRAFFIC_READ_PATH =
+  /^\/api\/read\/v1\/admin\/platform\/node-traffic$/;
 const NODE_AGENT_WRITE_PATH =
   /^\/api\/write\/v1\/internal\/node\/(enroll|receipts|backfill\/run)$/;
 const NODE_AGENT_READ_PATH = /^\/api\/read\/v1\/internal\/node\/config$/;
@@ -421,6 +427,12 @@ export function resolveRelayNodeRoute(pathname, search = "") {
         ? `/api/admin/platform/nodes/${adminWrite[1]}/${adminWrite[2]}`
         : "/api/admin/platform/nodes",
       kind: "node_admin_write", method: "POST",
+    });
+  }
+  if (NODE_TRAFFIC_READ_PATH.test(pathname)) {
+    return Object.freeze({
+      workerPath: "/api/admin/platform/node-traffic",
+      kind: "node_admin_read", method: "GET",
     });
   }
   const adminRead = NODE_ADMIN_READ_PATH.exec(pathname);
