@@ -74,6 +74,7 @@ export type PortalRechargeClientErrorCode =
   | "payment_recharge_order_not_found"
   | "payment_recharge_request_invalid"
   | "payment_recharge_unavailable"
+  | "payment_recharge_channel_unavailable"
   | "payment_recharge_request_failed";
 
 export class PortalRechargeClientError extends Error {
@@ -154,9 +155,14 @@ function paymentMethod(value: unknown): PortalRechargePaymentMethod {
 
 function paymentMethods(value: unknown): readonly PortalRechargePaymentMethod[] {
   const values = exactArray(value).map(paymentMethod);
+  // An empty list is a valid projection, not a malformed one:
+  // when every channel of a denomination is circuit-open, the
+  // Worker keeps the offer listed with paymentMethods: [] as
+  // its "temporarily unavailable" expression. Rejecting it here
+  // would fail the whole catalog parse and hide denominations
+  // that are still payable through another channel.
   if (
-    values.length === 0
-    || values.some((method, index) => values.indexOf(method) !== index)
+    values.some((method, index) => values.indexOf(method) !== index)
     || values.some((method, index) => (
       PAYMENT_METHODS.indexOf(method) <= (index === 0 ? -1 : PAYMENT_METHODS.indexOf(values[index - 1]))
     ))
@@ -404,6 +410,16 @@ function endpoint(baseUrl: string, path: string) {
   return `${baseUrl.replace(/\/+$/u, "")}${path}`;
 }
 
+// Worker circuit-breaker refusal (payment-circuit
+// CIRCUIT_OPEN_ERROR_CODE): the create was rejected BEFORE any
+// order existed, so the failure is definite -- unlike a lost
+// response, whose result is unknown and must be recovered with
+// the same idempotency key. The BFF passes Worker write
+// responses through unnormalized on this path, so the code
+// arrives intact; only this exact code is promoted, every other
+// error body keeps the generic mapping below.
+const CHANNEL_UNAVAILABLE_ERROR_CODE = "payment_channel_temporarily_unavailable";
+
 async function request<T>(
   fetchFn: typeof fetch,
   url: string,
@@ -421,6 +437,16 @@ async function request<T>(
     }
     if (response.status === 404) {
       throw new PortalRechargeClientError("payment_recharge_unavailable", true);
+    }
+    const errorBody: unknown = await response.json().catch(() => null);
+    const errorCode = errorBody && typeof errorBody === "object"
+      && "error" in errorBody
+      && errorBody.error && typeof errorBody.error === "object"
+      && "code" in errorBody.error
+      ? (errorBody.error as { code?: unknown }).code
+      : null;
+    if (errorCode === CHANNEL_UNAVAILABLE_ERROR_CODE) {
+      throw new PortalRechargeClientError("payment_recharge_channel_unavailable", false);
     }
     throw new PortalRechargeClientError(
       "payment_recharge_request_failed",

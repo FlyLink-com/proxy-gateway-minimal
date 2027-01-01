@@ -42,7 +42,7 @@ export type PortalRechargeModel = {
   offersState: PortalRechargeOffersState;
   activeOrder: PortalRechargeOrder | null;
   busy: boolean;
-  error: "unavailable" | "failed" | "delayed" | "create_unknown" | "entry_expired" | null;
+  error: "unavailable" | "failed" | "delayed" | "create_unknown" | "entry_expired" | "channel_unavailable" | null;
   unresolvedCreateOfferRef?: string | null;
   retryCreateOrder?: () => Promise<void>;
   openDialog: () => void;
@@ -649,6 +649,18 @@ export function usePortalRecharge({
         createIntentRef.current = null;
         setUnresolvedCreateOfferRef(null);
         applyFailure(caught);
+      } else if (caught instanceof PortalRechargeClientError
+        && caught.code === "payment_recharge_channel_unavailable") {
+        // The Worker refused the create BEFORE any order
+        // existed (channel circuit open): the result is
+        // definite, not unknown. Clear the intent so the user
+        // returns to the catalog and can pick another
+        // denomination/channel with a fresh key, instead of
+        // being wedged into same-key recovery for an order
+        // that was never created.
+        createIntentRef.current = null;
+        setUnresolvedCreateOfferRef(null);
+        setError("channel_unavailable");
       } else {
         setUnresolvedCreateOfferRef(intent.offerRef);
         setError("create_unknown");
