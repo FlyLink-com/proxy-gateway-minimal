@@ -16,6 +16,11 @@
 // (chart order), observed/target/control mirroring the node's
 // cost_multiplier_* fields for that day. A not_collected node
 // carries days: [] -- no fabricated series.
+// Each node also carries `override` (the active operator
+// override, 0053; null when none) and `override_history` (the
+// node's latest 5 override events) so the Admin multiplier page
+// can show "人工覆盖中" with operator/reason/expiry instead of a
+// bare yellow. Pre-0053 both degrade to null / [].
 // multiplier_status is green|yellow|red|frozen|
 // insufficient_sample (first/half-covered day, judgement
 // frozen, neutral) for a measured
@@ -50,6 +55,10 @@
 import { bareError, jsonResponse, nowIso }
   from "./admin-backend-shared.mjs";
 import { COST_MULTIPLIER_TARGET } from "./cost-multiplier.mjs";
+import {
+  OVERRIDE_HISTORY_LIMIT, findActiveOverride, listOverrideEvents,
+  overrideProjection,
+} from "./cost-multiplier-override.mjs";
 import { NODE_TRAFFIC_NODE_CHANNELS }
   from "./commerce/node-traffic-metering-isolated.mjs";
 import {
@@ -84,7 +93,25 @@ function notCollectedNode(nodeRef) {
     window_days: null,
     updated_at: null,
     days: [],
+    override: null,
+    override_history: [],
   };
+}
+
+// Operator override fields (0053): the node's active override
+// (full snake-case projection) plus its latest override events.
+// Isolated failure, same contract as the days series: pre-0053
+// schema or a broken override query degrades to null / [] and
+// never blanks the measured node values above it.
+async function costMultiplierOverrideFields(db, nodeRef, atIso) {
+  try {
+    const active = await findActiveOverride(db, nodeRef, atIso);
+    return {
+      override: active ? overrideProjection(active, atIso) : null,
+      override_history: await listOverrideEvents(
+        db, nodeRef, OVERRIDE_HISTORY_LIMIT),
+    };
+  } catch { return { override: null, override_history: [] }; }
 }
 
 // Latest multiplier days, oldest first for the curve. Isolated
@@ -111,7 +138,9 @@ async function costMultiplierDays(db, nodeRef) {
   } catch { return []; }
 }
 
-async function costMultiplierNode(db, nodeRef) {
+async function costMultiplierNode(db, nodeRef, atIso) {
+  const overrideFields = await costMultiplierOverrideFields(
+    db, nodeRef, atIso);
   let row = null;
   let windowDays = null;
   try {
@@ -141,10 +170,10 @@ async function costMultiplierNode(db, nodeRef) {
     // Pre-0045 columns / pre-0043 table: not_collected, never a
     // fabricated measurement and never a 503 that would blank
     // the whole panel during the deploy-order window.
-    return notCollectedNode(nodeRef);
+    return { ...notCollectedNode(nodeRef), ...overrideFields };
   }
   if (!row || !MEASURED_STATUSES.has(row.multiplier_status)) {
-    return notCollectedNode(nodeRef);
+    return { ...notCollectedNode(nodeRef), ...overrideFields };
   }
   const label = nodeDisplayName(nodeRef);
   return {
@@ -162,6 +191,7 @@ async function costMultiplierNode(db, nodeRef) {
     window_days: windowDays,
     updated_at: row.updated_at ?? null,
     days: await costMultiplierDays(db, nodeRef),
+    ...overrideFields,
   };
 }
 
@@ -194,7 +224,7 @@ export async function costMultiplierProjection(db, generatedAt) {
     } catch { /* pre-0043: static node list only */ }
     const nodes = [];
     for (const nodeRef of nodeRefs) {
-      nodes.push(await costMultiplierNode(db, nodeRef));
+      nodes.push(await costMultiplierNode(db, nodeRef, at));
     }
     return {
       schemaVersion: "admin-cost-multiplier/v1",

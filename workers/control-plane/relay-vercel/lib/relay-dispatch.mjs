@@ -186,12 +186,15 @@ const ROUTES = [
   // Pending whitelist routes already merged in the Worker and in
   // lib/relay-money-entry.mjs, blocked only by the function cap:
   // admin user soft-disable/enable (#1226), dynamic cost
-  // multiplier read (#1228), node rate policy (phase A/B). The
+  // multiplier read (#1228), node rate policy (phase A/B), cost
+  // multiplier operator override writes (0053). The
   // Worker re-checks role, fresh MFA and its own gates; the relay
   // whitelist alone enables nothing.
   [/^\/api\/write\/v1\/admin\/platform\/user-monitor\/accounts\/(?:batch-disable|batch-enable)$/, "money", []],
   [/^\/api\/write\/v1\/admin\/platform\/user-monitor\/accounts\/[^\/]+\/(?:disable|enable)$/, "money", []],
   [/^\/api\/read\/v1\/admin\/platform\/metering\/cost-multiplier$/, "money", []],
+  [/^\/api\/write\/v1\/admin\/platform\/metering\/cost-multiplier\/overrides$/, "money", []],
+  [/^\/api\/write\/v1\/admin\/platform\/metering\/cost-multiplier\/overrides\/[^\/]+\/revoke$/, "money", ["id"]],
   [/^\/api\/read\/v1\/admin\/platform\/nodes\/[^\/]+\/rate-policy$/, "money", []],
   [/^\/api\/write\/v1\/admin\/platform\/nodes\/[^\/]+\/rate-policy$/, "money", []],
   [/^\/api\/read\/v1\/internal\/node\/rate-policy\/desired$/, "money", []],
