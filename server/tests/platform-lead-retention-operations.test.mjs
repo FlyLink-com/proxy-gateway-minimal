@@ -34,7 +34,7 @@ const EMPTY_PRIVACY_CUTOFF = "2026-10-14T00:00:00.000Z";
 const EMPTY_PRUNE_AT = "2026-10-13T22:00:00.000Z";
 const REPOSITORY_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const RETENTION_CLI = fileURLToPath(
-  new URL("../../scripts/platform-lead-retention.mjs", import.meta.url)
+  new URL("../../ops/lead-retention/platform-lead-retention.mjs", import.meta.url)
 );
 
 function manifestInput(overrides = {}) {

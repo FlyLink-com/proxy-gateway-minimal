@@ -2,8 +2,8 @@
 
 // Phase-one third-party subscription refresh gate.
 //
-//   node scripts/platform-third-party-subscription-refresh.mjs
-//   node scripts/platform-third-party-subscription-refresh.mjs --apply
+//   node ops/subscription-refresh/platform-third-party-subscription-refresh.mjs
+//   node ops/subscription-refresh/platform-third-party-subscription-refresh.mjs --apply
 //
 // Without --apply this is a dry run. It reads local source summaries and does
 // not fetch. Inline YAML sources are reported as skipped_inline and are not
@@ -15,7 +15,7 @@
 // the store are read, and before DNS or fetch. No environment flag bypasses
 // this. Last-good rows stay untouched because the database is not opened.
 //
-// Exit codes follow scripts/platform-lead-retention.mjs:
+// Exit codes follow ops/lead-retention/platform-lead-retention.mjs:
 //   0  disabled, or planned (dry-run)
 //   20 blocked: dry-run missing or invalid db path, missing or invalid secret,
 //      schema absent, or store unavailable; or --apply remote_refresh_disabled
@@ -37,8 +37,8 @@
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createPortalTotpSecretProtector } from "../shared/domain/security/portal-totp-verifier.mjs";
-import { createSqliteThirdPartySubscriptionStore } from "../server/services/platform/third-party-subscription-store.mjs";
+import { createPortalTotpSecretProtector } from "../../shared/domain/security/portal-totp-verifier.mjs";
+import { createSqliteThirdPartySubscriptionStore } from "../../server/services/platform/third-party-subscription-store.mjs";
 
 export const DEFAULT_REFRESH_MIN_INTERVAL_SECONDS = 18000;
 

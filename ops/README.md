@@ -168,7 +168,7 @@ Create a SQLite backup:
 ```bash
 cd /opt/proxy-gateway-minimal
 SUBSCRIPTION_DB_PATH=/opt/proxy-gateway-minimal/.proxy-gateway/subscriptions.sqlite \
-  scripts/backup-subscriptions.sh
+  ops/backup/backup-subscriptions.sh
 ```
 
 Restore from a backup:
@@ -176,7 +176,7 @@ Restore from a backup:
 ```bash
 cd /opt/proxy-gateway-minimal
 SUBSCRIPTION_DB_PATH=/opt/proxy-gateway-minimal/.proxy-gateway/subscriptions.sqlite \
-  scripts/restore-subscriptions.sh /path/to/subscriptions-backup.sqlite
+  ops/backup/restore-subscriptions.sh /path/to/subscriptions-backup.sqlite
 ```
 
 Restore stops `proxy-gateway-console.service`, saves the current database beside
@@ -208,10 +208,10 @@ backup creation.
 ```bash
 cd /opt/proxy-gateway-minimal-candidate/current
 
-node scripts/platform-lead-retention.mjs purge
-node scripts/platform-lead-retention.mjs backup \
+node ops/lead-retention/platform-lead-retention.mjs purge
+node ops/lead-retention/platform-lead-retention.mjs backup \
   --backup-dir /opt/proxy-gateway-minimal-candidate/state/lead-aware-control-backups
-node scripts/platform-lead-retention.mjs prune \
+node ops/lead-retention/platform-lead-retention.mjs prune \
   --backup-dir /opt/proxy-gateway-minimal-candidate/state/lead-aware-control-backups
 ```
 
@@ -243,7 +243,7 @@ preserve this order:
    owner, and mode.
 3. Preserve the current control database under its independently approved
    retention policy, then install the verified backup.
-4. Run `scripts/platform-lead-retention.mjs purge --apply` against the restored
+4. Run `ops/lead-retention/platform-lead-retention.mjs purge --apply` against the restored
    database.
 5. Verify zero expired Leads and SQLite `quick_check=ok`.
 6. Start the application service and perform protected, aggregate-only health
