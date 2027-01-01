@@ -459,7 +459,6 @@ describe("Portal recharge client", () => {
     })).resolves.toEqual([offer]);
 
     for (const paymentMethods of [
-      [],
       ["alipay", "alipay"],
       ["wechat_pay", "alipay"],
       ["xsd_v1"],
@@ -479,6 +478,73 @@ describe("Portal recharge client", () => {
     await expect(createPortalRechargeClient({ fetchFn: arbitraryFieldFetch }).listOffers({
       sessionRef: "session_recharge_1",
     })).rejects.toMatchObject({ code: "payment_recharge_request_failed" });
+  });
+
+  test("parses a catalog where one denomination has no payment methods left", async () => {
+    // Every channel of the second denomination is circuit-open:
+    // the Worker keeps it listed with paymentMethods: [] as its
+    // "temporarily unavailable" expression. The empty list must
+    // not fail the whole catalog parse -- the first
+    // denomination is still payable and must be returned.
+    const payable = {
+      ...OFFER,
+      currency: "CNY",
+      paymentMethods: ["alipay", "wechat_pay"],
+    };
+    const unavailable = {
+      ...OFFER,
+      offerRef: "coins_10",
+      paidCoinUnits: 10,
+      currency: "CNY",
+      paymentMethods: [],
+    };
+    const fetchFn = vi.fn(async () => new Response(
+      JSON.stringify({ offers: [payable, unavailable] }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ));
+
+    await expect(createPortalRechargeClient({ fetchFn }).listOffers({
+      sessionRef: "session_recharge_1",
+    })).resolves.toEqual([payable, unavailable]);
+  });
+
+  test("surfaces a circuit refusal as a definite channel-unavailable failure", async () => {
+    const fetchFn = vi.fn(async () => new Response(
+      JSON.stringify({
+        error: {
+          code: "payment_channel_temporarily_unavailable",
+          message: "该支付渠道暂时不可用，请使用另一支付渠道。",
+        },
+      }),
+      { status: 503, headers: { "Content-Type": "application/json" } },
+    ));
+
+    await expect(createPortalRechargeClient({ fetchFn }).createOrder({
+      sessionRef: "session_recharge_1",
+      offerRef: "coins_30",
+      idempotencyKey: "create_circuit_open_1",
+    })).rejects.toMatchObject({
+      code: "payment_recharge_channel_unavailable",
+      retryable: false,
+    });
+  });
+
+  test("keeps other 503 create failures generic and retryable", async () => {
+    const fetchFn = vi.fn(async () => new Response(
+      JSON.stringify({
+        error: { code: "payment_config_invalid", message: "not configured" },
+      }),
+      { status: 503, headers: { "Content-Type": "application/json" } },
+    ));
+
+    await expect(createPortalRechargeClient({ fetchFn }).createOrder({
+      sessionRef: "session_recharge_1",
+      offerRef: "coins_30",
+      idempotencyKey: "create_other_503_1",
+    })).rejects.toMatchObject({
+      code: "payment_recharge_request_failed",
+      retryable: true,
+    });
   });
 
   test("keeps historical orders readable when an unknown adapter has no payment handoff", async () => {
