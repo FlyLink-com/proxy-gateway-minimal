@@ -57,6 +57,8 @@ import { handleAdminNodes } from "./admin-node-routes.mjs";
 import { handleAdminOpsAlerts } from "./admin-ops-alert-routes.mjs";
 import { handleAdminCostMultiplier }
   from "./admin-cost-multiplier-routes.mjs";
+import { handleAdminCostMultiplierOverrides }
+  from "./admin-cost-multiplier-override-routes.mjs";
 import { handleAdminSlopeBilling }
   from "./admin-slope-billing-routes.mjs";
 import { handleAdminUserAccounts } from "./admin-user-account-routes.mjs";
@@ -2228,6 +2230,14 @@ export async function handleAdminBackend(request, env, options) {
       request, env, options, session.actor,
     );
     if (costMultiplier) return costMultiplier;
+    // Cost multiplier operator override writes (0053): create /
+    // revoke. Capability + fresh-MFA + write gate live inside
+    // the handler; mounting enables nothing by itself.
+    const costMultiplierOverrides =
+      await handleAdminCostMultiplierOverrides(
+        request, env, options, session.actor,
+      );
+    if (costMultiplierOverrides) return costMultiplierOverrides;
     // Slope-billing shadow comparison read. ops.read/node.read
     // gate lives inside the handler; also rides ops health.
     const slopeBilling = await handleAdminSlopeBilling(
