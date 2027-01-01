@@ -8,7 +8,7 @@ const EXPECTED_CANONICAL_SHA256 = "a6183ec26b92debd486ee1ce43532f37f62acf77cef68
 const EXPECTED_SCANNER_SHA256 = "c3ed625964b61ff43dc91ad688e04c4459220aa4094c2b6e3d76795decf9d010";
 const CONTROLLER_URL = new URL("../../scripts/control-plane-foundation-toolchain-inventory.mjs", import.meta.url);
 const CANONICAL_URL = new URL("../services/deployment/canonical-json.mjs", import.meta.url);
-const SCANNER_URL = new URL("../services/deployment/strict-json-scan.mjs", import.meta.url);
+const SCANNER_URL = new URL("../../shared/edge-node/strict-json-scan.mjs", import.meta.url);
 
 function sha256Hex(value) {
   return createHash("sha256").update(value).digest("hex");
