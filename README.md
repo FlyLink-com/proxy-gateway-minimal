@@ -37,13 +37,13 @@ FlyLink（飞连VPN）订阅控制面：Cloudflare Worker + D1 + relay，管账�
 | `agent/` | 节点侧 Agent：凭据同步、计量采集、配速 |
 | `ops/` | 运维脚本与节点接入材料（jp-node、node-metering、certificates 等） |
 | `scripts/` | 仓库级工具脚本（治理检查、发布门、平台命令实现） |
-| `server/` | BWH 时代旧 Node 服务，**已冻结**、不再可启动；其中 12 个文件仍被生产引用（见下） |
+| `server/` | BWH 时代旧 Node 服务，**已冻结**、不再可启动；其中 9 个文件仍被生产引用（见下） |
 | `admin/` | 分仓前的 Admin / portal / 官网历史前端本体，**已冻结**，现行前端在分仓 |
 | `docs/` | 现行架构、契约与 runbook（历史文档已出仓，见文档索引） |
 | `bin/`、`tools/` | gccgw CLI 与专项工具 |
 | `contracts/`、`schemas/` | 接口契约与数据结构定义 |
 
-> **生产实际运行面**：控制面 Worker + 节点 Agent + `server/` 里仍被引用的 12 个文件。保护清单（逐文件、带引用方）见 [docs/PROTECTED_LEGACY_DEPENDENCIES.md](docs/PROTECTED_LEGACY_DEPENDENCIES.md)，动 `server/` 前必查。
+> **生产实际运行面**：控制面 Worker + 节点 Agent + `server/` 里仍被引用的 9 个文件。保护清单（逐文件、带引用方）见 [docs/PROTECTED_LEGACY_DEPENDENCIES.md](docs/PROTECTED_LEGACY_DEPENDENCIES.md)，动 `server/` 前必查。
 
 ## 快速开始
 
@@ -70,7 +70,7 @@ cd workers/control-plane && npm test    # Worker 测试（本地 Miniflare，合
 ## 治理红线
 
 - 生产写权只在 D1（Worker），同一范围只许一个写入端，不切回旧 Node / SQLite。
-- `server/` 保护文件（12 个）移动或删除前，先对照保护清单并单独评审。
+- `server/` 保护文件（9 个）移动或删除前，先对照保护清单并单独评审。
 - 合并、标 Ready、部署、生产切换须 Yi 明确点头；合并 ≠ 部署 ≠ 验收。
 - 密钥、token、订阅链接不进仓库、不进日志，只存受控凭据库。
 - 本仓只写现状；历史阶段记录已迁归档仓，不回写 README。
