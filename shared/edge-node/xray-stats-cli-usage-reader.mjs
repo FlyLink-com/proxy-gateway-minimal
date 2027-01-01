@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { parseXrayStatsCliProtobufUserCounters } from "./xray-recovery-counter-parser.mjs";
-import { assertNoDuplicateObjectKeys } from "../../server/services/deployment/strict-json-scan.mjs";
+import { assertNoDuplicateObjectKeys } from "./strict-json-scan.mjs";
 
 const SAFE_REF_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
