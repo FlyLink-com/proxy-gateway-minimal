@@ -1,8 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 
 const provisioningFormModule = await import("../services/platform/provisioning-form.mjs").catch(() => ({}));
@@ -21,17 +17,6 @@ function baseForm(overrides = {}) {
     note: "preproduction-canary",
     ...overrides
   };
-}
-
-function withTempJson(payload, fn) {
-  const tempDir = mkdtempSync(join(tmpdir(), "platform-provisioning-form-"));
-  try {
-    const payloadPath = join(tempDir, "form.json");
-    writeFileSync(payloadPath, JSON.stringify(payload, null, 2));
-    return fn(payloadPath);
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
 }
 
 test("platform provisioning form helper is exported", () => {
@@ -107,22 +92,6 @@ test("platform provisioning form ignores client-submitted execution controls", (
   assert.equal(result.form.handoffDelivery, "operator_visible_once");
 });
 
-test("platform provisioning form CLI prints safe JSON", () => {
-  withTempJson(baseForm(), (payloadPath) => {
-    const stdout = execFileSync(process.execPath, ["scripts/platform-provisioning-form.mjs", payloadPath], {
-      cwd: new URL("../../", import.meta.url),
-      encoding: "utf8"
-    });
-
-    const result = JSON.parse(stdout);
-    assert.equal(result.mode, "platform-provisioning-form");
-    assert.equal(result.status, "ready_for_cli_dry_run");
-    assert.match(result.customerRef, /^cust_[a-f0-9]{16}$/);
-    assert.equal(result.issuanceInput.nodeId, "channel-lab-b-tuic");
-    assert.equal(result.safety.noSubscriptionUrl, true);
-    assert.doesNotMatch(
-      stdout,
-      /owner@sensitive|Customer Alpha|private-referral|token=|https?:\/\//i
-    );
-  });
-});
+// Cleanup batch 10-4 removed the "platform provisioning form CLI prints
+// safe JSON" test together with scripts/platform-provisioning-form.mjs;
+// the service-level cases above stay (the form builder module remains).
