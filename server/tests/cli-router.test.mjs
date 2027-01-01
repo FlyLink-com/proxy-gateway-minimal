@@ -61,13 +61,10 @@ test("gccgw CLI help exposes normalized command groups", () => {
   const help = buildCliHelp();
 
   assert.match(help, /gccgw project check/);
-  assert.match(help, /gccgw project export --json/);
-  assert.match(help, /gccgw project drift --input <project-export\.json> --json/);
   assert.match(help, /gccgw architecture/);
   assert.match(help, /gccgw docs command/);
   assert.match(help, /gccgw self check/);
   assert.match(help, /gccgw install plan/);
-  assert.match(help, /gccgw platform issue-subscription/);
   assert.doesNotMatch(help, /proxy-gateway/);
 });
 
@@ -79,23 +76,21 @@ test("gccgw CLI resolves project checks to the project-state checker", () => {
   });
 });
 
-test("gccgw CLI resolves read-only Project export and drift commands", () => {
-  assert.deepEqual(resolveCliCommand(["project", "export", "--json"]), {
-    kind: "node-script",
-    script: "scripts/project-export.mjs",
-    args: ["--json"]
-  });
-  assert.deepEqual(resolveCliCommand([
-    "project",
-    "drift",
-    "--input",
-    "project-export.json",
-    "--json"
-  ]), {
-    kind: "node-script",
-    script: "scripts/project-drift.mjs",
-    args: ["--input", "project-export.json", "--json"]
-  });
+test("gccgw CLI no longer resolves the removed Project export, drift, and handoff-brief commands", () => {
+  // Cleanup batch 10-4 removed the D-class project scripts; their
+  // commands must stay unregistered instead of resolving to dead files.
+  assert.throws(
+    () => resolveCliCommand(["project", "export", "--json"]),
+    /Unknown gccgw command: project export --json/
+  );
+  assert.throws(
+    () => resolveCliCommand(["project", "drift", "--input", "project-export.json", "--json"]),
+    /Unknown gccgw command: project drift/
+  );
+  assert.throws(
+    () => resolveCliCommand(["project", "handoff-brief"]),
+    /Unknown gccgw command: project handoff-brief/
+  );
 });
 
 test("gccgw CLI resolves node image readiness summaries to the safe gate preview script", () => {
@@ -199,7 +194,7 @@ test("gccgw CLI resolves install and service commands without mutating by defaul
   });
 });
 
-test("gccgw CLI exposes business facade commands for node, subscription, backup, and release", () => {
+test("gccgw CLI exposes business facade commands for node, backup, and release", () => {
   const commands = listCliCommands();
   const commandNames = commands.map((entry) => entry.command);
 
@@ -217,17 +212,13 @@ test("gccgw CLI exposes business facade commands for node, subscription, backup,
   assert.ok(commandNames.includes("gccgw node preflight"));
   assert.ok(commandNames.includes("gccgw node bootstrap"));
   assert.ok(commandNames.includes("gccgw node status"));
-  assert.ok(commandNames.includes("gccgw subscription form"));
-  assert.ok(commandNames.includes("gccgw subscription issue"));
-  assert.ok(commandNames.includes("gccgw subscription portal-entry"));
-  assert.ok(commandNames.includes("gccgw subscription revoke"));
   assert.ok(commandNames.includes("gccgw backup plan"));
   assert.ok(commandNames.includes("gccgw backup preflight"));
   assert.ok(commandNames.includes("gccgw backup restore-preflight"));
   assert.ok(commandNames.includes("gccgw release plan"));
   assert.ok(commandNames.includes("gccgw release status"));
 
-  const riskA = commands.filter((entry) => entry.command === "gccgw node bootstrap" || entry.command === "gccgw subscription issue" || entry.command === "gccgw subscription portal-entry");
+  const riskA = commands.filter((entry) => entry.command === "gccgw node bootstrap");
   assert.ok(riskA.every((entry) => entry.riskTier === "A" && entry.approvalPrompt));
 });
 
@@ -528,7 +519,7 @@ test("gccgw edge credentials reconciliation commands stay redacted and gated", a
   assert.equal(approvedApply.redacted, true);
 });
 
-test("gccgw CLI resolves node and subscription facade commands to existing safe handlers", () => {
+test("gccgw CLI resolves node facade commands to existing safe handlers", () => {
   assert.deepEqual(resolveCliCommand(["node", "inspect", "--config", "config/proxy-servers.json", "--json"]), {
     kind: "node-inspect",
     configPath: "config/proxy-servers.json",
@@ -584,30 +575,6 @@ test("gccgw CLI resolves node and subscription facade commands to existing safe 
   assert.deepEqual(resolveCliCommand(["node", "status", "--json"]), {
     kind: "service-status",
     format: "json"
-  });
-  assert.deepEqual(resolveCliCommand(["subscription", "form", "facts.json"]), {
-    kind: "node-script",
-    script: "scripts/platform-provisioning-form.mjs",
-    commandName: "gccgw subscription form",
-    args: ["facts.json"]
-  });
-  assert.deepEqual(resolveCliCommand(["subscription", "issue", "--dry-run", "input.json"]), {
-    kind: "node-script",
-    script: "scripts/platform-issue-subscription.mjs",
-    commandName: "gccgw subscription issue",
-    args: ["--dry-run", "input.json"]
-  });
-  assert.deepEqual(resolveCliCommand(["subscription", "portal-entry", "--dry-run", "input.json"]), {
-    kind: "node-script",
-    script: "scripts/platform-issue-portal-entry.mjs",
-    commandName: "gccgw subscription portal-entry",
-    args: ["--dry-run", "input.json"]
-  });
-  assert.deepEqual(resolveCliCommand(["subscription", "revoke", "tenant-ref", "--dry-run"]), {
-    kind: "node-script",
-    script: "scripts/platform-revoke-access.mjs",
-    commandName: "gccgw subscription revoke",
-    args: ["tenant-ref", "--dry-run"]
   });
 });
 
@@ -1631,15 +1598,14 @@ test("gccgw CLI resolves package apply behind Risk A gate", async () => {
   });
 });
 
-test("gccgw subscription and node aliases use their own Risk A approval labels", async () => {
+test("gccgw node alias uses its own Risk A approval label", async () => {
   const approvals = [];
   const calls = [];
   const exitCode = await runProxyGatewayCli([
-    "subscription",
-    "issue",
+    "node",
+    "bootstrap",
     "--execute-production-mutation",
-    "--dry-run",
-    "input.json"
+    "--dry-run"
   ], {
     confirmRiskAExecution: async (approval) => {
       approvals.push(approval);
@@ -1655,10 +1621,10 @@ test("gccgw subscription and node aliases use their own Risk A approval labels",
   });
 
   assert.equal(exitCode, 0);
-  assert.equal(approvals[0].command, "gccgw subscription issue");
+  assert.equal(approvals[0].command, "gccgw node bootstrap");
   assert.deepEqual(calls, [{
-    script: "scripts/platform-issue-subscription.mjs",
-    args: ["--execute-production-mutation", "--dry-run", "input.json"]
+    script: "scripts/gccgw-install-bootstrap.mjs",
+    args: ["--execute-production-mutation", "--dry-run"]
   }]);
 });
 
@@ -1813,9 +1779,9 @@ test("gccgw CLI resolves docs navigation commands as read-only project commands"
 });
 
 test("gccgw CLI resolves command-scoped help before dispatching scripts", async () => {
-  assert.deepEqual(resolveCliCommand(["platform", "issue-subscription", "--help"]), {
+  assert.deepEqual(resolveCliCommand(["install", "bootstrap", "--help"]), {
     kind: "command-help",
-    query: "platform issue-subscription"
+    query: "install bootstrap"
   });
   assert.deepEqual(resolveCliCommand(["install", "plan", "--help"]), {
     kind: "command-help",
@@ -1823,7 +1789,7 @@ test("gccgw CLI resolves command-scoped help before dispatching scripts", async 
   });
 
   let stdout = "";
-  const exitCode = await runProxyGatewayCli(["platform", "issue-subscription", "--help"], {
+  const exitCode = await runProxyGatewayCli(["install", "bootstrap", "--help"], {
     runNodeScript: async () => {
       throw new Error("node script must not run for command-scoped help");
     },
@@ -1841,7 +1807,7 @@ test("gccgw CLI resolves command-scoped help before dispatching scripts", async 
 
   assert.equal(exitCode, 0);
   assert.match(stdout, /Risk: A/);
-  assert.match(stdout, /gccgw platform issue-subscription/);
+  assert.match(stdout, /gccgw install bootstrap/);
   assert.match(stdout, /Docs:/);
 });
 
@@ -1887,45 +1853,6 @@ test("gccgw CLI exposes a structured command map for editor surfaces", async () 
   assert.ok(names.includes("gccgw node image-first-boot-packet"));
   assert.ok(names.includes("gccgw service status"));
   assert.ok(names.includes("gccgw project verify"));
-  assert.ok(names.includes("gccgw project export"));
-  assert.ok(names.includes("gccgw project drift"));
-  assert.ok(names.includes("gccgw platform issue-subscription"));
-  assert.ok(names.includes("gccgw platform issue-portal-initial-account"));
-
-  const projectExport = commands.find((command) => command.command === "gccgw project export");
-  assert.equal(projectExport.domain, "project");
-  assert.equal(projectExport.riskTier, "C");
-  assert.equal(projectExport.mode, "read-only");
-  assert.equal(projectExport.approvalPrompt, undefined);
-
-  const projectDrift = commands.find((command) => command.command === "gccgw project drift");
-  assert.equal(projectDrift.domain, "project");
-  assert.equal(projectDrift.riskTier, "C");
-  assert.equal(projectDrift.mode, "report");
-  assert.equal(projectDrift.approvalPrompt, undefined);
-
-  const issueSubscription = commands.find((command) => command.command === "gccgw platform issue-subscription");
-  assert.equal(issueSubscription.domain, "platform");
-  assert.equal(issueSubscription.riskTier, "A");
-  assert.equal(issueSubscription.mode, "execution-gated");
-  assert.equal(issueSubscription.approvalPrompt, "required for --execute-production-mutation");
-  assert.ok(issueSubscription.sourceDocs.includes("docs/CLI_PRODUCTION_PROVISIONING_SOP.md"));
-  assert.ok(issueSubscription.sourceDocs.includes("docs/SUBSCRIPTION_CONTROL_DATABASE.md"));
-
-  const issueInitialAccount = commands.find((command) => command.command === "gccgw platform issue-portal-initial-account");
-  assert.equal(issueInitialAccount.domain, "platform");
-  assert.equal(issueInitialAccount.riskTier, "A");
-  assert.equal(issueInitialAccount.mode, "execution-gated");
-  assert.equal(issueInitialAccount.approvalPrompt, "required for --execute-production-mutation");
-  assert.ok(issueInitialAccount.sourceDocs.includes("docs/USER_PORTAL_PRODUCTION_AUTH_PLAN.md"));
-  assert.ok(issueInitialAccount.sourceDocs.includes("docs/SUBSCRIPTION_CONTROL_DATABASE.md"));
-
-  const revokeAccess = commands.find((command) => command.command === "gccgw platform revoke-access");
-  assert.equal(revokeAccess.riskTier, "A");
-  assert.equal(revokeAccess.mode, "dry-run-only");
-  assert.equal(revokeAccess.approvalPrompt, undefined);
-
-
 
   const selfCheck = commands.find((command) => command.command === "gccgw self check");
   assert.equal(selfCheck.domain, "env");
@@ -1994,14 +1921,10 @@ test("gccgw CLI exposes a capability registry grouped by operator workflow", asy
   assert.equal(registry.redacted, true);
   assert.ok(capabilityIds.includes("install"));
   assert.ok(capabilityIds.includes("node"));
-  assert.ok(capabilityIds.includes("subscription"));
-
-  const subscription = registry.capabilities.find((capability) => capability.id === "subscription");
-  assert.equal(subscription.highestRiskTier, "A");
-  assert.ok(subscription.modes.includes("execution-gated"));
-  assert.ok(subscription.sourceDocs.includes("docs/CLI_PRODUCTION_PROVISIONING_SOP.md"));
-  assert.ok(subscription.commands.some((command) => command.command === "gccgw subscription issue"));
-  assert.ok(subscription.commands.some((command) => command.command === "gccgw platform issue-subscription"));
+  // Cleanup batch 10-4 removed every subscription-domain command, so
+  // the subscription capability group has no commands left and the
+  // registry filters it out instead of advertising an empty workflow.
+  assert.ok(!capabilityIds.includes("subscription"));
   assert.doesNotMatch(JSON.stringify(registry), /subscriptionUrl|token|secret|password/i);
 
   assert.deepEqual(resolveCliCommand(["capabilities"]), {
@@ -2037,33 +1960,33 @@ test("gccgw CLI exposes a capability registry grouped by operator workflow", asy
 test("gccgw CLI exposes source docs by command and domain for project navigation", async () => {
   const commandDocs = buildCliDocsMap({
     mode: "command",
-    query: "platform issue-subscription",
+    query: "install bootstrap",
     format: "json"
   });
   assert.equal(commandDocs.type, "gccgw_docs_map");
   assert.equal(commandDocs.mode, "command");
   assert.equal(commandDocs.commands.length, 1);
-  assert.equal(commandDocs.commands[0].command, "gccgw platform issue-subscription");
-  assert.ok(commandDocs.documents.some((doc) => doc.path === "docs/CLI_PRODUCTION_PROVISIONING_SOP.md"));
-  assert.ok(commandDocs.documents.some((doc) => doc.path === "docs/SUBSCRIPTION_CONTROL_DATABASE.md"));
+  assert.equal(commandDocs.commands[0].command, "gccgw install bootstrap");
+  assert.ok(commandDocs.documents.some((doc) => doc.path === "ops/README.md"));
+  assert.ok(commandDocs.documents.some((doc) => doc.path === "ops/edge-node/README.md"));
   assert.doesNotMatch(JSON.stringify(commandDocs), /subscriptionUrl|token|secret|password/i);
 
-  const platformDocs = buildCliDocsMap({
+  const nodeDocs = buildCliDocsMap({
     mode: "domain",
-    query: "platform",
+    query: "node",
     format: "json"
   });
-  assert.equal(platformDocs.mode, "domain");
-  assert.ok(platformDocs.commands.length > 1);
-  assert.ok(platformDocs.documents.some((doc) => doc.path === "docs/OPERATOR_CLI_PLATFORM_BOUNDARY.md"));
+  assert.equal(nodeDocs.mode, "domain");
+  assert.ok(nodeDocs.commands.length > 1);
+  assert.ok(nodeDocs.documents.some((doc) => doc.path === "docs/NODE_IMAGE_PROVISIONING_RUNBOOK.md"));
 
   const text = buildCliDocsMap({ mode: "list" });
   assert.match(text, /gccgw docs map/);
   assert.match(text, /docs\/PROJECT_CONTEXT\.md/);
-  assert.match(text, /gccgw platform issue-subscription/);
+  assert.match(text, /gccgw install bootstrap/);
 
   let stdout = "";
-  const exitCode = await runProxyGatewayCli(["docs", "command", "platform", "issue-subscription", "--json"], {
+  const exitCode = await runProxyGatewayCli(["docs", "command", "install", "bootstrap", "--json"], {
     runNodeScript: async () => {
       throw new Error("node script must not run for docs map");
     },
@@ -2082,7 +2005,7 @@ test("gccgw CLI exposes source docs by command and domain for project navigation
   assert.equal(exitCode, 0);
   const parsed = JSON.parse(stdout);
   assert.equal(parsed.type, "gccgw_docs_map");
-  assert.equal(parsed.commands[0].command, "gccgw platform issue-subscription");
+  assert.equal(parsed.commands[0].command, "gccgw install bootstrap");
 });
 
 test("gccgw CLI exposes a flattened architecture map for project editor surfaces", async () => {
@@ -2101,13 +2024,13 @@ test("gccgw CLI exposes a flattened architecture map for project editor surfaces
     gateLayer.modules.filter((module) => module.startsWith("project-state/")),
     ["project-state/current.json", "project-state/tasks.json", "project-state/lanes.json"]
   );
-  assert.ok(architecture.flows.some((flow) => flow.name === "Controlled subscription issuance"));
+  assert.ok(architecture.flows.some((flow) => flow.name === "User portal access"));
   assert.doesNotMatch(JSON.stringify(architecture), /subscriptionUrl|token|secret|password/i);
 
   const text = buildCliArchitectureMap();
   assert.match(text, /gccgw architecture map/);
   assert.match(text, /adapter/);
-  assert.match(text, /executeSubscriptionIssuance/);
+  assert.match(text, /User portal access/);
 
   let stdout = "";
   const exitCode = await runProxyGatewayCli(["architecture", "--json"], {
@@ -2216,26 +2139,27 @@ test("gccgw network status redacts raw proxy targets", () => {
   assert.doesNotMatch(JSON.stringify(redacted), /sensitive|secret|user:pass|proxy\.pac|raw target/i);
 });
 
-test("gccgw CLI keeps execution-gated platform commands behind the existing scripts", () => {
+test("gccgw CLI keeps execution-gated bootstrap commands behind the existing scripts", () => {
   assert.deepEqual(resolveCliCommand([
-    "platform",
-    "issue-subscription",
-    "--dry-run",
-    "input.json"
+    "install",
+    "bootstrap",
+    "--execute-production-mutation",
+    "--apply"
   ]), {
     kind: "node-script",
-    script: "scripts/platform-issue-subscription.mjs",
-    args: ["--dry-run", "input.json"]
+    script: "scripts/gccgw-install-bootstrap.mjs",
+    args: ["--execute-production-mutation", "--apply"]
   });
   assert.deepEqual(resolveCliCommand([
-    "platform",
-    "issue-portal-initial-account",
-    "--dry-run",
-    "input.json"
+    "node",
+    "bootstrap",
+    "--execute-production-mutation",
+    "--apply"
   ]), {
     kind: "node-script",
-    script: "scripts/platform-issue-portal-initial-account.mjs",
-    args: ["--dry-run", "input.json"]
+    script: "scripts/gccgw-install-bootstrap.mjs",
+    commandName: "gccgw node bootstrap",
+    args: ["--execute-production-mutation", "--apply"]
   });
 });
 
@@ -2243,13 +2167,13 @@ test("gccgw CLI blocks A-tier execution when approval prompt is rejected", async
   let nodeScriptCalled = false;
   let stderr = "";
   const exitCode = await runProxyGatewayCli([
-    "platform",
-    "issue-subscription",
+    "install",
+    "bootstrap",
     "--execute-production-mutation",
-    "input.json"
+    "--apply"
   ], {
     confirmRiskAExecution: async (approval) => {
-      assert.equal(approval.command, "gccgw platform issue-subscription");
+      assert.equal(approval.command, "gccgw install bootstrap");
       assert.equal(approval.riskTier, "A");
       assert.equal(approval.mode, "execution-gated");
       return false;
@@ -2273,10 +2197,10 @@ test("gccgw CLI blocks A-tier execution when approval prompt is rejected", async
 test("gccgw CLI runs A-tier execution only after approval prompt accepts", async () => {
   const calls = [];
   const exitCode = await runProxyGatewayCli([
-    "platform",
-    "issue-portal-entry",
+    "node",
+    "bootstrap",
     "--execute-production-mutation",
-    "input.json"
+    "--apply"
   ], {
     confirmRiskAExecution: async (approval) => {
       calls.push(["prompt", approval.command, approval.riskTier, approval.mode]);
@@ -2293,18 +2217,17 @@ test("gccgw CLI runs A-tier execution only after approval prompt accepts", async
 
   assert.equal(exitCode, 0);
   assert.deepEqual(calls, [
-    ["prompt", "gccgw platform issue-portal-entry", "A", "execution-gated"],
-    ["node-script", "scripts/platform-issue-portal-entry.mjs", ["--execute-production-mutation", "input.json"]]
+    ["prompt", "gccgw node bootstrap", "A", "execution-gated"],
+    ["node-script", "scripts/gccgw-install-bootstrap.mjs", ["--execute-production-mutation", "--apply"]]
   ]);
 });
 
 test("gccgw CLI does not prompt for A-tier dry-run paths", async () => {
   const calls = [];
   const exitCode = await runProxyGatewayCli([
-    "platform",
-    "issue-subscription",
-    "--dry-run",
-    "input.json"
+    "install",
+    "bootstrap",
+    "--dry-run"
   ], {
     confirmRiskAExecution: async () => {
       throw new Error("approval prompt must not run for dry-run");
@@ -2320,37 +2243,16 @@ test("gccgw CLI does not prompt for A-tier dry-run paths", async () => {
 
   assert.equal(exitCode, 0);
   assert.deepEqual(calls, [{
-    script: "scripts/platform-issue-subscription.mjs",
-    args: ["--dry-run", "input.json"]
+    script: "scripts/gccgw-install-bootstrap.mjs",
+    args: ["--dry-run"]
   }]);
 });
 
-test("gccgw CLI does not prompt for dry-run-only A-tier commands", async () => {
-  const calls = [];
-  const exitCode = await runProxyGatewayCli([
-    "platform",
-    "revoke-access",
-    "tenant-a",
-    "--execute-production-mutation"
-  ], {
-    confirmRiskAExecution: async () => {
-      throw new Error("approval prompt must not run for dry-run-only commands");
-    },
-    runNodeScript: async (script, args) => {
-      calls.push({ script, args });
-      return 1;
-    },
-    startServer: async () => 0,
-    writeStdout: () => {},
-    writeStderr: () => {}
-  });
-
-  assert.equal(exitCode, 1);
-  assert.deepEqual(calls, [{
-    script: "scripts/platform-revoke-access.mjs",
-    args: ["tenant-a", "--execute-production-mutation"]
-  }]);
-});
+// Cleanup batch 10-4 also removed the "gccgw CLI does not prompt for
+// dry-run-only A-tier commands" test: its only vehicle was
+// platform revoke-access, the registry's last dry-run-only entry.
+// Approval prompts are now derived solely for Risk A execution-gated
+// commands, so the no-prompt-for-dry-run-only property is structural.
 
 test("gccgw CLI runs package-script commands through the package adapter", async () => {
   const calls = [];
@@ -2375,7 +2277,7 @@ test("gccgw CLI runs package-script commands through the package adapter", async
 
 test("gccgw CLI runs through injected adapters without mutating runtime state", async () => {
   const calls = [];
-  const exitCode = await runProxyGatewayCli(["platform", "revoke-access", "tenant_ref", "--dry-run"], {
+  const exitCode = await runProxyGatewayCli(["node", "image-readiness-summary", "safe-input.json"], {
     runNodeScript: async (script, args) => {
       calls.push({ script, args });
       return 0;
@@ -2389,8 +2291,8 @@ test("gccgw CLI runs through injected adapters without mutating runtime state", 
 
   assert.equal(exitCode, 0);
   assert.deepEqual(calls, [{
-    script: "scripts/platform-revoke-access.mjs",
-    args: ["tenant_ref", "--dry-run"]
+    script: "scripts/node-image-provisioning-readiness-summary.mjs",
+    args: ["safe-input.json"]
   }]);
 });
 

@@ -1,7 +1,81 @@
+import { lstatSync, readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
-import { readRecoveryJson, recoveryAbsolutePath, recoveryReject, assertRecoveryDirectory, writeRecoveryJson } from "./traffic-recovery-protected-files.mjs";
+import { readRecoveryJson, recoveryAbsolutePath, recoveryDigest, recoveryReject, assertRecoveryDirectory, writeRecoveryJson } from "./traffic-recovery-protected-files.mjs";
 import { admitTrafficVlessBaseline, inspectTrafficVlessBaseline } from "./traffic-vless-recovery-baseline.mjs";
-import { readBaselineEnvelope, readAppliedBaselineReceipt, validateRecoveryChannels, validateVlessRecoveryRequest } from "../traffic-vless-recovery.mjs";
+
+// The request/envelope validators below were relocated verbatim from
+// scripts/traffic-vless-recovery.mjs when that CLI entry was removed
+// (cleanup batch 10-4). The scope loader is their only remaining
+// consumer; the prepare/apply/verify CLI itself is retired.
+const CHANNELS = ["channel-vultr-a-vless-reality-tcp", "channel-sgp-a-vless-reality-tcp"];
+function exactKeys(object, keys) {
+  if (!object || typeof object !== "object" || Array.isArray(object) || Object.keys(object).some((key) => !keys.includes(key))) recoveryReject();
+}
+export function validateRecoveryChannels(channelRefs) {
+  if (!Array.isArray(channelRefs) || !channelRefs.length || channelRefs.length > 2
+    || new Set(channelRefs).size !== channelRefs.length || channelRefs.some((ref) => !CHANNELS.includes(ref))) recoveryReject();
+  return [...channelRefs].sort();
+}
+function pinSource(source) {
+  exactKeys(source, ["channelRef", "xrayBinary", "binarySha256", "statsServer"]);
+  validateRecoveryChannels([source.channelRef]);
+  recoveryAbsolutePath(source.xrayBinary);
+  if (!/^[a-f0-9]{64}$/.test(source.binarySha256)) recoveryReject();
+  if (typeof source.statsServer !== "string" || !/^(127\.0\.0\.1|\[::1\]):[1-9][0-9]{0,4}$/.test(source.statsServer)) recoveryReject();
+  if (Number(source.statsServer.slice(source.statsServer.lastIndexOf(":") + 1)) > 65535) recoveryReject();
+  let path = source.xrayBinary;
+  for (;;) {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink() || (path === source.xrayBinary ? !stat.isFile() || stat.nlink !== 1 : !stat.isDirectory())) recoveryReject();
+    if (process.platform !== "win32" && ((stat.uid !== 0 && stat.uid !== process.getuid()) || ((stat.mode & 0o022) && !(stat.mode & 0o1000)))) recoveryReject();
+    const parent = dirname(path);
+    if (parent === path) break;
+    path = parent;
+  }
+  const before = lstatSync(source.xrayBinary);
+  if (recoveryDigest(readFileSync(source.xrayBinary)) !== source.binarySha256) recoveryReject();
+  const after = lstatSync(source.xrayBinary);
+  if (before.dev !== after.dev || before.ino !== after.ino || before.mtimeMs !== after.mtimeMs || before.size !== after.size) recoveryReject();
+}
+function validateRequestVersion(request) {
+  exactKeys(request, ["schemaVersion", "dbPath", "channelRefs", "sources", "validForSeconds",
+    ...([2, 3].includes(request?.schemaVersion) ? ["retentionPolicy"] : []), ...(request?.schemaVersion === 3 ? ["initializationPolicy"] : [])]);
+  if (![1, 2, 3].includes(request.schemaVersion)) recoveryReject();
+  if ([2, 3].includes(request.schemaVersion) && request.retentionPolicy !== "preserve-ineligible") recoveryReject();
+  if (request.schemaVersion === 3 && request.initializationPolicy !== "verified-legacy-fresh-cursors") recoveryReject();
+}
+export function validateVlessRecoveryRequest(request) {
+  validateRequestVersion(request);
+  recoveryAbsolutePath(request.dbPath);
+  const channels = validateRecoveryChannels(request.channelRefs);
+  if (!Array.isArray(request.sources) || request.sources.length !== channels.length
+    || JSON.stringify(request.sources.map((s) => s.channelRef).sort()) !== JSON.stringify(channels)
+    || new Set(request.sources.map((s) => s.statsServer)).size !== channels.length) recoveryReject();
+  if (!Number.isInteger(request.validForSeconds) || request.validForSeconds < 1 || request.validForSeconds > 300) recoveryReject();
+  request.sources.forEach(pinSource);
+  return request;
+}
+export function readBaselineEnvelope(planFile, expectedSha256) {
+  if (!/^[a-f0-9]{64}$/.test(expectedSha256)) recoveryReject();
+  const read = readRecoveryJson(planFile);
+  if (read.sha256 !== expectedSha256) recoveryReject();
+  const envelope = read.value;
+  exactKeys(envelope, ["schemaVersion", "type", "request", "requestSha256", "privatePlan"]);
+  validateRequestVersion(envelope.request);
+  if (envelope.schemaVersion !== envelope.request.schemaVersion || envelope.privatePlan?.version !== envelope.schemaVersion
+    || envelope.privatePlan.retentionPolicy !== envelope.request.retentionPolicy
+    || envelope.privatePlan.initializationPolicy !== envelope.request.initializationPolicy
+    || envelope.type !== "traffic_vless_baseline_plan" || !/^[a-f0-9]{64}$/.test(envelope.privatePlan?.planDigest)) recoveryReject();
+  recoveryAbsolutePath(envelope.request?.dbPath);
+  if (JSON.stringify(validateRecoveryChannels(envelope.request.channelRefs)) !== JSON.stringify(validateRecoveryChannels(envelope.privatePlan.channelRefs))) recoveryReject();
+  return envelope;
+}
+export function readAppliedBaselineReceipt(planFile, planFileSha256, planDigest) {
+  const receipt = readRecoveryJson(`${planFile}.receipt.json`).value;
+  if (receipt.type !== "traffic_vless_baseline_receipt" || receipt.status !== "baseline_verified"
+    || receipt.planFileSha256 !== planFileSha256 || receipt.planDigest !== planDigest) recoveryReject();
+  return receipt;
+}
 
 function keys(value, allowed) {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some((key) => !allowed.includes(key))) recoveryReject();
