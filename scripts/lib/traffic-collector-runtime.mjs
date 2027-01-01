@@ -1096,6 +1096,22 @@ export function createTrafficCollectorRuntimeState(options = {}) {
     if (ownsSubscriptionStore) subscriptionStore?.close?.();
     throw error;
   }
+  if (portalSubscriptionLinkResetEnabled) {
+    try {
+      // Readiness check only: schema installation requires an explicit migration.
+      if (typeof platformControlStore.getPortalSubscriptionLinkResetStore !== "function") {
+        throw new Error("Subscription link reset storage is unavailable");
+      }
+      platformControlStore.getPortalSubscriptionLinkResetStore({ nowFn: options.userPortalNowFn });
+    } catch {
+      for (const [owned, store] of [[ownsControlStore, platformControlStore], [ownsSubscriptionStore, subscriptionStore]]) {
+        if (owned) { try { store?.close(); } catch { /* Preserve the prerequisite error. */ } }
+      }
+      throw Object.assign(new Error("Subscription link reset requires its prepared schema"), {
+        code: "subscription_link_reset_schema_unavailable"
+      });
+    }
+  }
   const subscriptionCoreNowFn = dateNowFn(options.subscriptionNowFn || options.userPortalNowFn);
   let edgeCredentialMaterialStore = options.edgeCredentialMaterialStore || null;
   // Bound after the existing imported-source store is constructed. The core
