@@ -32,6 +32,13 @@ async function setup(t) {
     await f.db.batch(splitMigrationStatements(sql).map((s) => f.db.prepare(s)));
   }
   const now = new Date().toISOString();
+  // Anchor valid_from 40 days back so the current monthly cycle
+  // started ~10 days ago: observations stamped "minutes ago"
+  // always fall inside the cycle quotaView computes from the
+  // wall clock. Fixed calendar dates here are a time bomb --
+  // once the real month rolls over, stored cycle baselines land
+  // in the previous cycle and current-cycle usage reads 0.
+  const validFrom = new Date(Date.now() - 40 * 86_400_000).toISOString();
   const validUntil = new Date(Date.now() + 86_400_000).toISOString();
   await f.db.batch([
     f.db.prepare(`CREATE TABLE platform_entitlements (
@@ -43,8 +50,8 @@ async function setup(t) {
   ]);
   await f.db.batch([
     f.db.prepare(`INSERT INTO platform_entitlements VALUES
-      ('ent1','acct','data_pack','active','2026-01-01T00:00:00.000Z',?,1,1,1000,?,?)`)
-      .bind(validUntil, now, now),
+      ('ent1','acct','data_pack','active',?,?,1,1,1000,?,?)`)
+      .bind(validFrom, validUntil, now, now),
     f.db.prepare(`INSERT INTO platform_edge_registered_nodes VALUES
       ('node1','provider1','region1','edge','["chan1"]','image1','release1',
        'active','active','packet1',?,?,'{}')`).bind(now, now),
@@ -54,7 +61,7 @@ async function setup(t) {
     BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
     CONTROL_PLANE_WRITE_TOKEN: "synthetic-write-token",
   };
-  return { ...f, env };
+  return { ...f, env, validFrom };
 }
 
 function req(path, body, key) {
@@ -70,6 +77,11 @@ function req(path, body, key) {
   });
 }
 const count = async (db, sql) => (await db.prepare(sql).first()).n;
+// Observation stamps relative to the wall clock (see setup):
+// base is 10 minutes ago, offsets in minutes from there.
+const observedBase = () => Date.now() - 10 * 60_000;
+const atMin = (base, minutes) =>
+  new Date(base + minutes * 60_000).toISOString();
 const distributeBody = {
   accountId: "acct", entitlementId: "ent1", nodeRef: "node1",
   channelRef: "chan1", edgeCredentialRef: "cred1", materialDigest: DIGEST,
@@ -196,11 +208,12 @@ test("cumulative metering: init, delta, replay, stale, reset, quota", async (t) 
     return (await res.json()).metering;
   };
 
-  const init = await observe("2026-12-08T00:00:00.000Z", 100, 200, "metering-key-00001");
+  const baseAt = observedBase();
+  const init = await observe(atMin(baseAt, 0), 100, 200, "metering-key-00001");
   assert.equal(init.status, "cursor_initialized");
   assert.equal(init.usedBytes, 0);
 
-  const delta = await observe("2026-12-08T00:01:00.000Z", 150, 350, "metering-key-00002");
+  const delta = await observe(atMin(baseAt, 1), 150, 350, "metering-key-00002");
   assert.equal(delta.status, "calculated");
   assert.equal(delta.inserted, true);
   assert.equal(delta.usedBytes, 200);
@@ -208,22 +221,22 @@ test("cumulative metering: init, delta, replay, stale, reset, quota", async (t) 
   assert.equal(delta.exhausted, false);
 
   // Same cumulative again: no delta, rollup unchanged, no second sample.
-  const replay = await observe("2026-12-08T00:02:00.000Z", 150, 350, "metering-key-00003");
+  const replay = await observe(atMin(baseAt, 2), 150, 350, "metering-key-00003");
   assert.equal(replay.status, "no_delta");
   assert.equal(replay.usedBytes, 200);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 1);
 
-  const stale = await observe("2026-12-08T00:01:30.000Z", 999, 999, "metering-key-00004");
+  const stale = await observe(atMin(baseAt, 1.5), 999, 999, "metering-key-00004");
   assert.equal(stale.status, "stale_observation");
   assert.equal(stale.usedBytes, 200);
 
   // Counter reset: epoch advances, no sample; next delta counts from reset point.
-  const reset = await observe("2026-12-08T00:03:00.000Z", 10, 20, "metering-key-00005");
+  const reset = await observe(atMin(baseAt, 3), 10, 20, "metering-key-00005");
   assert.equal(reset.status, "counter_reset_detected");
   assert.equal(reset.cursorEpoch, 1);
   assert.equal(reset.usedBytes, 200);
 
-  const afterReset = await observe("2026-12-08T00:04:00.000Z", 410, 620, "metering-key-00006");
+  const afterReset = await observe(atMin(baseAt, 4), 410, 620, "metering-key-00006");
   assert.equal(afterReset.status, "calculated");
   assert.equal(afterReset.usedBytes, 1200);
   assert.equal(afterReset.remainingBytes, 0);
@@ -238,7 +251,7 @@ test("cumulative metering: init, delta, replay, stale, reset, quota", async (t) 
   // Wrong account binding fails closed.
   const denied = await handleMeteringCumulative(
     req("/v1/internal/metering/cumulative", {
-      ...base, accountId: "other", observedAt: "2026-12-08T00:05:00.000Z",
+      ...base, accountId: "other", observedAt: atMin(baseAt, 5),
       cumulativeUploadBytes: 500, cumulativeDownloadBytes: 700,
     }, "metering-key-00007"), env);
   assert.equal(denied.status, 403);
@@ -286,6 +299,7 @@ test("usage samples prune at 45 days by default; rollup/cursor survive", async (
 test("production metering gate: flag default closed, rollup-derived scope, quota enforcement, prune", async (t) => {
   const { db, env } = await setup(t);
   const now = new Date().toISOString();
+  const baseAt = observedBase();
   // Migrated production state: rollup + cursor equal, samples not
   // migrated, no issuance/material rows, no synthetic marker.
   await db.batch([
@@ -293,7 +307,7 @@ test("production metering gate: flag default closed, rollup-derived scope, quota
       ('cred1','acct','ent1','req1','chan1',400,500,900,?,?)`).bind(now, now),
     db.prepare(`INSERT INTO platform_usage_counter_cursors VALUES
       ('source1','chan1','cred1',400,500,?,0,?)`)
-      .bind("2026-12-08T00:00:00.000Z", now),
+      .bind(atMin(baseAt, 0), now),
     db.prepare("DELETE FROM checkout_candidate_marker"),
   ]);
   const prodEnv = {
@@ -305,7 +319,7 @@ test("production metering gate: flag default closed, rollup-derived scope, quota
   const body = {
     sourceRef: "source1", channelRef: "chan1", edgeCredentialRef: "cred1",
     accountId: "acct", entitlementId: "ent1", requestId: "req1",
-    observedAt: "2026-12-08T00:01:00.000Z",
+    observedAt: atMin(baseAt, 1),
     cumulativeUploadBytes: 450, cumulativeDownloadBytes: 560,
   };
   // Domain switch default closed even with money gate open.
@@ -329,7 +343,7 @@ test("production metering gate: flag default closed, rollup-derived scope, quota
   // Caller ids not matching the rollup scope fail closed.
   const denied = await handleMeteringCumulative(
     req("/v1/internal/metering/cumulative",
-      { ...body, accountId: "other", observedAt: "2026-12-08T00:02:00.000Z",
+      { ...body, accountId: "other", observedAt: atMin(baseAt, 2),
         cumulativeUploadBytes: 460, cumulativeDownloadBytes: 570 },
       "metering-prod-0003"), openEnv);
   assert.equal(denied.status, 403);
@@ -360,6 +374,7 @@ test("production metering gate: flag default closed, rollup-derived scope, quota
 test("production delta metering: sample+rollup once, replay idempotent, scope denied", async (t) => {
   const { db, env } = await setup(t);
   const now = new Date().toISOString();
+  const baseAt = observedBase();
   await db.batch([
     db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref,account_id,entitlement_id,request_id,channel_ref,upload_bytes,download_bytes,total_bytes,last_observed_at,updated_at) VALUES
       ('cred1','acct','ent1','req1','chan1',400,500,900,?,?)`).bind(now, now),
@@ -375,9 +390,9 @@ test("production delta metering: sample+rollup once, replay idempotent, scope de
   const body = {
     sourceRef: "hysteria2_traffic_stats", channelRef: "chan1",
     edgeCredentialRef: "cred1", accountId: "acct", entitlementId: "ent1",
-    requestId: "req1", observedAt: "2026-12-09T00:01:00.000Z",
-    intervalStartedAt: "2026-12-09T00:00:00.000Z",
-    intervalEndedAt: "2026-12-09T00:01:00.000Z",
+    requestId: "req1", observedAt: atMin(baseAt, 1),
+    intervalStartedAt: atMin(baseAt, 0),
+    intervalEndedAt: atMin(baseAt, 1),
     uploadBytes: 100, downloadBytes: 200,
   };
   const res = await handleMeteringDelta(
@@ -394,15 +409,16 @@ test("production delta metering: sample+rollup once, replay idempotent, scope de
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 1);
   const denied = await handleMeteringDelta(
     req("/v1/internal/metering/delta",
-      { ...body, accountId: "other", observedAt: "2026-12-09T00:02:00.000Z" },
+      { ...body, accountId: "other", observedAt: atMin(baseAt, 2) },
       "metering-delta-0003"), openEnv);
   assert.equal(denied.status, 403);
   assert.equal(await count(db, "SELECT count(*) AS n FROM platform_usage_samples"), 1);
 });
 
 test("quota enforcement aggregates all channel rollups of the entitlement", async (t) => {
-  const { db, env } = await setup(t);
+  const { db, env, validFrom } = await setup(t);
   const now = new Date().toISOString();
+  const baseAt = observedBase();
   // Lifetime-cycle plan so stored cycle start is the validity start.
   // Two channels each under the 1000-byte limit, summing over it;
   // a legacy row with huge historical cumulative and no baseline
@@ -410,13 +426,13 @@ test("quota enforcement aggregates all channel rollups of the entitlement", asyn
   await db.batch([
     db.prepare("UPDATE platform_entitlements SET plan='admin_generated_link' WHERE id='ent1'"),
     db.prepare(`INSERT INTO platform_usage_rollups(edge_credential_ref,account_id,entitlement_id,request_id,channel_ref,upload_bytes,download_bytes,total_bytes,last_observed_at,updated_at,cycle_started_at,cycle_baseline_upload_bytes,cycle_baseline_download_bytes,cycle_baseline_total_bytes) VALUES
-      ('cred1','acct','ent1','req1','chan1',200,400,600,?,?,'2026-01-01T00:00:00.000Z',0,0,0),
-      ('cred2','acct','ent1','req1','chan2',100,400,500,?,?,'2026-01-01T00:00:00.000Z',0,0,0),
+      ('cred1','acct','ent1','req1','chan1',200,400,600,?,?,?,0,0,0),
+      ('cred2','acct','ent1','req1','chan2',100,400,500,?,?,?,0,0,0),
       ('credLegacy','acct','ent1','req1','chan3',500000,500000,1000000,?, ?,NULL,0,0,0)`)
-      .bind(now, now, now, now, now, now),
+      .bind(now, now, validFrom, now, now, validFrom, now, now),
     db.prepare(`INSERT INTO platform_usage_counter_cursors VALUES
       ('source1','chan1','cred1',200,400,?,0,?)`)
-      .bind("2026-12-08T00:00:00.000Z", now),
+      .bind(atMin(baseAt, 0), now),
     db.prepare("DELETE FROM checkout_candidate_marker"),
   ]);
   const openEnv = {
@@ -430,7 +446,7 @@ test("quota enforcement aggregates all channel rollups of the entitlement", asyn
     req("/v1/internal/metering/cumulative", {
       sourceRef: "source1", channelRef: "chan1", edgeCredentialRef: "cred1",
       accountId: "acct", entitlementId: "ent1", requestId: "req1",
-      observedAt: "2026-12-08T00:01:00.000Z",
+      observedAt: atMin(baseAt, 1),
       cumulativeUploadBytes: 205, cumulativeDownloadBytes: 405,
     }, "metering-agg-00001"), openEnv);
   assert.equal(res.status, 200, await res.clone().text());
