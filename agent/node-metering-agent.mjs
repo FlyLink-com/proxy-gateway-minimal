@@ -79,7 +79,7 @@ import {
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHysteria2UsageCollector }
-  from "../server/services/edge/hysteria2-usage-collector.mjs";
+  from "../shared/edge-node/hysteria2-usage-collector.mjs";
 import { createMihomoTuicUsageCollector }
   from "../server/services/edge/mihomo-tuic-usage-collector.mjs";
 import { createXrayVlessUsageCollector }
