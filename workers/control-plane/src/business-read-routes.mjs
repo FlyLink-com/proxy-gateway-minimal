@@ -374,6 +374,7 @@ export async function handleCatalogOffers(request, env, options) {
         config: slopeConfig,
         multiplier: slopeControl?.multiplier ?? null,
         multiplierEnforceable: slopeControl?.enforceable ?? false,
+        controlStatus: slopeControl?.status ?? null,
         accountId: auth?.account?.id ?? null,
       }),
     });
@@ -910,6 +911,7 @@ export async function handleMyUsage(request, env, options) {
         config: slopeConfig,
         multiplier: slopeControl?.multiplier ?? null,
         multiplierEnforceable: slopeControl?.enforceable ?? false,
+        controlStatus: slopeControl?.status ?? null,
         accountId: auth.account.id,
       }),
       quotas: quotas.map((r) => ({
