@@ -48,8 +48,10 @@ import {
   usageCycleForBinding,
 } from "../../../../shared/domain/billing/usage-billing-cycle.mjs";
 import {
-  SLOPE_LEDGER_INSERT_SQL, enforcedExtraBytes, planSlopeLedgerRow,
-  slopeLedgerInsertArgs, slopeLedgerTableExists,
+  SLOPE_LEDGER_INSERT_SQL, SLOPE_LEDGER_INSERT_SQL_V2,
+  enforcedExtraBytes, planSlopeLedgerRow,
+  slopeLedgerInsertArgs, slopeLedgerInsertArgsV2,
+  slopeLedgerTableExists,
 } from "../slope-billing.mjs";
 import { log } from "../structured-log.mjs";
 
@@ -843,8 +845,14 @@ async function slopeLedgerStatement(db, slopeBilling, sample, s, at) {
   if (!await slopeLedgerTableExists(db)) return null;
   const row = await planSlopeLedgerRow(db, slopeBilling, sample);
   if (!row) return null;
+  // Layer-split rows (0051 columns probed present) carry the
+  // base/correction attribution; legacy rows keep the pre-0051
+  // insert so the deploy window behaves exactly as before.
+  const statement = row.layerSplit
+    ? s(SLOPE_LEDGER_INSERT_SQL_V2, ...slopeLedgerInsertArgsV2(row, at))
+    : s(SLOPE_LEDGER_INSERT_SQL, ...slopeLedgerInsertArgs(row, at));
   return {
-    statement: s(SLOPE_LEDGER_INSERT_SQL, ...slopeLedgerInsertArgs(row, at)),
+    statement,
     kind: row.kind, multiplier: row.multiplier,
     extraBytes: row.extraBytes,
   };
