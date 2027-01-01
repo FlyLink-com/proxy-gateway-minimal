@@ -33,7 +33,7 @@ import {
   generateClashSubscription,
   subscriptionSummary,
 } from "../../../server/services/clash-subscription.mjs";
-import { createNodeRegistry } from "../../../server/services/subscriptions/node-registry.mjs";
+import { createNodeRegistry } from "../../../shared/domain/subscription/node-registry.mjs";
 import {
   generateSubscriptionExpiryNotice,
   generateSubscriptionQuotaExhaustedNotice,
