@@ -70,7 +70,10 @@ export const CIRCUIT_OPEN_ERROR_MESSAGE =
 // already-computed signals; this function is the whole state
 // machine, so the tick and the tests share one definition.
 //   state: 'open' | 'closed' (absent row reads as closed)
-//   probeFiring: probe verdict firing (never true when stale)
+//   probeFiring: probe verdict firing, ALREADY stale-guarded
+//     by the caller (a stale verdict's firing flag is raw
+//     consecutive-failure math and must never reach this
+//     function unguarded -- stale evidence opens nothing)
 //   gatewayFiring: an open payment_gateway alert covers it
 //   newProbeOks: consecutive valid probe oks after opened_at
 export function decideCircuitTransition({
@@ -272,9 +275,19 @@ export async function updatePaymentCircuits({
     const current = states[channel];
     const openedAtMs = current?.opened_at
       ? Date.parse(current.opened_at) : NaN;
+    // Stale guard (review P1): probeChannelVerdict.firing is
+    // pure consecutive-failure math and stays true on old
+    // evidence; a verdict whose newest valid sample is stale
+    // (>48h) is NOT a measured failure and must never open a
+    // circuit -- its closing source is the same broken probe
+    // chain, so a stale-opened circuit could never close.
+    // Gateway firing is a separate direct signal and is not
+    // stale-guarded.
+    const probeFiring = probeVerdicts[channel]?.firing === true
+      && probeVerdicts[channel]?.stale !== true;
     const decision = decideCircuitTransition({
       state: current?.state ?? "closed",
-      probeFiring: probeVerdicts[channel]?.firing === true,
+      probeFiring,
       gatewayFiring: gatewayFiring.has(channel),
       newProbeOks: current?.state === "open"
         ? probeConsecutiveOksAfter(probeRows[channel] ?? [], openedAtMs)
@@ -287,7 +300,8 @@ export async function updatePaymentCircuits({
       sourceKind: decision.sourceKind,
       at,
       detail: {
-        probeFiring: probeVerdicts[channel]?.firing === true,
+        probeFiring,
+        probeStale: probeVerdicts[channel]?.stale === true,
         gatewayFiring: gatewayFiring.has(channel),
         ...(decision.action === "close" ? {
           openedAt: current.opened_at,

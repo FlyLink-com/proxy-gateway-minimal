@@ -294,6 +294,56 @@ test("stale probe evidence never opens a circuit (fail-open)", async (t) => {
   assert.equal((await openAlerts(db, "payment_circuit")).length, 0);
 });
 
+test("stale FAIL evidence never opens a circuit either (review P1)", async (t) => {
+  const db = await setup(t);
+  // Two failed slots from >48h ago: the raw verdict still
+  // reports firing (consecutive-failure math) but the evidence
+  // is stale -- opening on it would be unrecoverable, because
+  // the closing source is the same dead probe chain.
+  for (const [i, at] of [0, 30].entries()) {
+    await db.prepare(
+      `INSERT INTO platform_payment_probes
+         (probe_ref, channel, amount_minor, outcome, diag_shape,
+          slot_key, planned_at, attempted_at, completed_at,
+          created_at)
+       VALUES (?, 'wechat_pay', 3000, 'fail', 'diag-old',
+               ?, ?, ?, ?, ?)`,
+    ).bind(`probe_stale_${i}`, `wechat_pay:stale${i}`,
+      iso(T0 - 49 * 3600_000 + at * MIN),
+      iso(T0 - 49 * 3600_000 + at * MIN),
+      iso(T0 - 49 * 3600_000 + at * MIN),
+      iso(T0 - 49 * 3600_000 + at * MIN)).run();
+  }
+  const { evaluatePaymentProbeAlerts } =
+    await import("../src/payment-probe.mjs");
+  const { verdicts } = await evaluatePaymentProbeAlerts({
+    db, now: new Date(T0),
+  });
+  // Precondition: raw verdict really is firing AND stale.
+  assert.equal(verdicts.wechat_pay.firing, true);
+  assert.equal(verdicts.wechat_pay.stale, true);
+  const r = await updatePaymentCircuits({
+    db, now: new Date(T0), probeVerdicts: verdicts,
+  });
+  assert.deepEqual(r.transitions, []);
+  assert.equal(await circuitRow(db, "wechat_pay"), null);
+  // But the same stale channel still opens on direct gateway
+  // evidence (gateway is not stale-guarded).
+  await db.prepare(
+    `INSERT INTO platform_ops_alerts
+       (id, alert_key, kind, subject_ref, severity, state,
+        first_fired_at, payload_json)
+     VALUES ('a9', 'payment_gateway:wechat_pay', 'payment_gateway',
+             'payment:wechat_pay', 'P1', 'firing', ?, '{}')`,
+  ).bind(iso(T0)).run();
+  const r2 = await updatePaymentCircuits({
+    db, now: new Date(T0 + MIN), probeVerdicts: verdicts,
+  });
+  assert.deepEqual(r2.transitions, [
+    { channel: "wechat_pay", action: "open", sourceKind: "payment_gateway" },
+  ]);
+});
+
 test("both channels open merge into one P1 circuit alert", async (t) => {
   const db = await setup(t);
   await runPaymentProbeTick({ db, now: T0, createEntry: failBoth });
