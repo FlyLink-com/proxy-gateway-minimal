@@ -45,6 +45,9 @@ on:
       - "server/services/platform/third-party-subscription-render.mjs"
       - "server/services/platform/third-party-subscription-tier.mjs"
       - "server/services/subscriptions/node-registry.mjs"
+      # email-masking moved to shared/domain/security/ (cleanup batch 8;
+      # covered by the shared/domain/** entry below). The legacy shim
+      # path entry below stays listed until the shim itself is deleted.
       - "server/services/platform/email-masking.mjs"
       # Protected legacy dependencies (docs/PROTECTED_LEGACY_DEPENDENCIES.md):
       # two more direct Worker imports of server modules; a server-only

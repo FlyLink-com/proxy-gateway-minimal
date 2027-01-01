@@ -28,7 +28,7 @@ import { createPortalTotpSecretProtector } from
 import { edgeCredentialRefForOrderChannel } from
   "../../../server/services/edge/order-credential-issuer.mjs";
 import { EMAIL_DISPLAY_FALLBACK, maskEmail } from
-  "../../../server/services/platform/email-masking.mjs";
+  "../../../shared/domain/security/email-masking.mjs";
 import { displayCycleUsageFromRollup, usageCycleForBinding } from
   "../../../shared/domain/billing/usage-billing-cycle.mjs";
 import {
