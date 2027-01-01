@@ -39,23 +39,8 @@ const DOMAIN_SOURCE_DOCS = {
 
 const NODE_SCRIPT_COMMAND_ENTRIES = [
   ["project check", "scripts/check-project-state.mjs", "project", "C", "read-only", "Validate project-state and repository safety markers"],
-  ["project export", "scripts/project-export.mjs", "project", "C", "read-only", "Export a redacted live GitHub Projects v2 projection", ["docs/GITHUB_ISSUE_PR_WORKFLOW.md", "docs/PROJECT_CONTROL_PLANE.md"]],
-  ["project drift", "scripts/project-drift.mjs", "project", "C", "report", "Report deterministic drift within the evidence collected by a Project export", ["docs/GITHUB_ISSUE_PR_WORKFLOW.md", "docs/PROJECT_CONTROL_PLANE.md"]],
-  ["project handoff-brief", "scripts/project-handoff-brief.mjs", "project", "C", "report", "Generate a dated compatibility handoff scaffold that requires a fresh native Issue/PR read", ["docs/PROJECT_CONTEXT.md"]],
-  ["platform controlled-open", "scripts/platform-controlled-open.mjs", "platform", "B", "dry-run", "Build controlled-open delivery plan"],
-  ["platform provisioning-form", "scripts/platform-provisioning-form.mjs", "platform", "B", "preview", "Convert operator facts into issuance input"],
-  ["platform issue-subscription", "scripts/platform-issue-subscription.mjs", "platform", "A", "execution-gated", "Issue a controlled subscription after approval", ["docs/CLI_PRODUCTION_PROVISIONING_SOP.md", "docs/SUBSCRIPTION_CONTROL_DATABASE.md", "docs/OPERATOR_CLI_PLATFORM_BOUNDARY.md"]],
-  ["platform issue-portal-entry", "scripts/platform-issue-portal-entry.mjs", "platform", "A", "execution-gated", "Issue a dynamic portal entry after approval", ["docs/USER_PORTAL_AUTH_BOUNDARY.md", "docs/CLI_PRODUCTION_PROVISIONING_SOP.md", "docs/SUBSCRIPTION_CONTROL_DATABASE.md"]],
-  ["platform issue-portal-initial-account", "scripts/platform-issue-portal-initial-account.mjs", "platform", "A", "execution-gated", "Issue an initial portal account after approval", ["docs/USER_PORTAL_PRODUCTION_AUTH_PLAN.md", "docs/USER_PORTAL_AUTH_BOUNDARY.md", "docs/SUBSCRIPTION_CONTROL_DATABASE.md"]],
-  ["platform resource-package", "scripts/platform-resource-package.mjs", "platform", "B", "package", "Build operator delivery package", ["docs/RESOURCE_PACKAGE_CLI.md", "docs/OPERATOR_CLI_PLATFORM_BOUNDARY.md"]],
-  ["platform revoke-access", "scripts/platform-revoke-access.mjs", "platform", "A", "dry-run-only", "Plan access revocation"],
   ["node image-readiness-summary", "scripts/node-image-provisioning-readiness-summary.mjs", "node", "C", "gate-preview", "Summarize clean node image readiness", ["docs/NODE_IMAGE_PROVISIONING_RUNBOOK.md"]],
   ["node image-first-boot-packet", "scripts/node-image-first-boot-packet.mjs", "node", "C", "gate-preview", "Summarize clean node image first-boot packet", ["docs/NODE_IMAGE_PROVISIONING_RUNBOOK.md"]],
-  ["subscription form", "scripts/platform-provisioning-form.mjs", "subscription", "B", "preview", "Convert operator facts into issuance input", undefined, { surface: "operator", aliasOf: "gccgw platform provisioning-form" }],
-  ["subscription issue", "scripts/platform-issue-subscription.mjs", "subscription", "A", "execution-gated", "Issue a controlled subscription after approval", undefined, { surface: "operator", aliasOf: "gccgw platform issue-subscription" }],
-  ["subscription portal-entry", "scripts/platform-issue-portal-entry.mjs", "subscription", "A", "execution-gated", "Issue a dynamic portal entry after approval", undefined, { surface: "operator", aliasOf: "gccgw platform issue-portal-entry" }],
-  ["subscription portal-initial-account", "scripts/platform-issue-portal-initial-account.mjs", "subscription", "A", "execution-gated", "Issue an initial portal account after approval", undefined, { surface: "operator", aliasOf: "gccgw platform issue-portal-initial-account" }],
-  ["subscription revoke", "scripts/platform-revoke-access.mjs", "subscription", "A", "dry-run-only", "Plan access revocation", undefined, { surface: "operator", aliasOf: "gccgw platform revoke-access" }],
   ["install bootstrap", "scripts/gccgw-install-bootstrap.mjs", "install", "A", "execution-gated", "Apply reviewed edge-node bootstrap materials on a server", ["ops/README.md", "ops/edge-node/README.md"]],
   ["node bootstrap", "scripts/gccgw-install-bootstrap.mjs", "node", "A", "execution-gated", "Apply reviewed edge-node bootstrap materials on a server", undefined, { surface: "operator", aliasOf: "gccgw install bootstrap" }]
 ];
@@ -211,16 +196,7 @@ const CAPABILITY_GROUPS = [
     id: "subscription",
     title: "Subscription Factory",
     purpose: "Prepare, issue, hand off, and revoke controlled subscription and portal-entry materials.",
-    domains: ["subscription"],
-    commands: [
-      "gccgw platform controlled-open",
-      "gccgw platform provisioning-form",
-      "gccgw platform issue-subscription",
-      "gccgw platform issue-portal-entry",
-      "gccgw platform issue-portal-initial-account",
-      "gccgw platform resource-package",
-      "gccgw platform revoke-access"
-    ]
+    domains: ["subscription"]
   },
   {
     id: "config",
@@ -1619,18 +1595,6 @@ const PROJECT_ARCHITECTURE_LAYERS = [
 
 const PROJECT_ARCHITECTURE_FLOWS = [
   {
-    name: "Controlled subscription issuance",
-    path: [
-      "gccgw platform issue-subscription",
-      "scripts/platform-issue-subscription.mjs",
-      "executeSubscriptionIssuance(...)",
-      "subscription-control DB + runtime subscription store",
-      "0600 handoff file + safe summary"
-    ],
-    riskTier: "A",
-    boundary: "Execution-gated; no raw subscription material in stdout or git."
-  },
-  {
     name: "User portal access",
     path: [
       "portal entry / session",
@@ -1910,9 +1874,6 @@ Usage:
   gccgw self check
   gccgw service status [--json]
   gccgw project check
-  gccgw project export --json
-  gccgw project drift --input <project-export.json> --json
-  gccgw project handoff-brief [--focus <text>] [--json] [--dry-run]
   gccgw project verify [--with-admin]
   gccgw env check
   gccgw ops network-status
@@ -1934,7 +1895,7 @@ Common commands:
   gccgw config list
   gccgw config show local
   gccgw config validate --profile vultr-japan-prod
-  gccgw docs command platform issue-subscription
+  gccgw docs command project check
   gccgw docs domain platform
   gccgw install configure --dry-run --domain https://sub.example.com --install-dir /opt/gccgw --management-source 203.0.113.10/32 --json
   gccgw install plan
@@ -1958,8 +1919,6 @@ Common commands:
   gccgw self check
   gccgw service status --json
   gccgw project check
-  gccgw project export --json
-  gccgw project drift --input project-export.json --json
   gccgw project verify --with-admin
   gccgw env check
   gccgw ops network-status
@@ -1970,16 +1929,6 @@ Common commands:
   gccgw backup plan
   gccgw backup preflight --json
   gccgw backup restore-preflight --json
-  gccgw subscription form <input.json>
-  gccgw subscription issue [--dry-run] <input.json>
-  gccgw subscription portal-entry [--dry-run] <input.json>
-  gccgw subscription portal-initial-account [--dry-run] <input.json>
-  gccgw subscription revoke <tenant-ref> --dry-run
-  gccgw platform provisioning-form <input.json>
-  gccgw platform issue-subscription [--dry-run] <input.json>
-  gccgw platform issue-portal-entry [--dry-run] <input.json>
-  gccgw platform issue-portal-initial-account [--dry-run] <input.json>
-  gccgw platform revoke-access <tenant-ref> --dry-run
 
 Risk A execution prompt:
   Any A-tier command carrying --execute-production-mutation requires an
