@@ -48,7 +48,7 @@ import {
   THIRD_PARTY_NAME_INDEX,
   THIRD_PARTY_NAME_RESERVATIONS,
   thirdPartyDisplayNameBase,
-} from "../../../server/services/platform/third-party-subscription-render.mjs";
+} from "../../../shared/domain/subscription/third-party-subscription-render.mjs";
 import { resolveThirdPartyPlanIdFromBinding } from "../../../shared/domain/subscription/third-party-subscription-tier.mjs";
 import {
   displayCycleUsageFromRollup, usageCycleFiltersForBinding,

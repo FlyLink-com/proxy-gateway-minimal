@@ -43,7 +43,7 @@ import { createPortalTotpSecretProtector } from
   "../../../shared/domain/security/portal-totp-verifier.mjs";
 import {
   decorateThirdPartyServers, safeThirdPartyDisplayLabel,
-} from "../../../server/services/platform/third-party-subscription-render.mjs";
+} from "../../../shared/domain/subscription/third-party-subscription-render.mjs";
 import {
   applyThirdPartyCountryFlag, isThirdPartyCountryCode,
 } from "../../../shared/domain/subscription/third-party-node-country.mjs";
