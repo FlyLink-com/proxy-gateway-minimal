@@ -49,11 +49,12 @@
 //     cannot be excluded and count like real ones -- stated
 //     here and in the PR rather than silently assumed away.
 //     Day bucketing is by order created_at in Beijing time.
-//   * latency / packet loss: no collector exists. Heartbeat
-//     tables record liveness timestamps only, no RTT or loss
-//     samples anywhere in the schema, so latency_ms_avg and
-//     packet_loss_rate are always null with latency_samples 0
-//     until a real collector is built. Nothing is estimated.
+//   * latency / packet loss: platform_node_latency_samples
+//     (0051, external TCP-handshake probe). latency_ms_avg is
+//     success-weighted across rounds; packet_loss_rate is the
+//     handshake failure rate (failures/attempts) -- TCP caliber,
+//     not ICMP loss, labeled as such. No sample that day =
+//     null with latency_samples 0, never a fabricated 0.
 //
 // Degrade contract, same as the sibling projections: this
 // function never throws. Each source is isolated -- a missing
@@ -153,6 +154,27 @@ async function fillPayment(db, byDay, window) {
   }
 }
 
+async function fillLatency(db, byDay, window) {
+  const { results } = await db.prepare(
+    `SELECT date(sampled_at, '+8 hours') AS beijing_day,
+            SUM(attempts) AS attempts, SUM(failures) AS failures,
+            SUM(latency_ms_avg * successes) AS weighted_ms,
+            SUM(CASE WHEN latency_ms_avg IS NOT NULL
+                     THEN successes ELSE 0 END) AS latency_n
+       FROM platform_node_latency_samples
+      WHERE sampled_at >= ? AND sampled_at < ?
+      GROUP BY beijing_day`,
+  ).bind(window.startIso, window.endIso).all();
+  for (const row of results ?? []) {
+    const day = byDay.get(row.beijing_day);
+    if (!day || !row.attempts) continue;
+    day.latency_samples = Number(row.attempts);
+    day.packet_loss_rate = Number(row.failures) / Number(row.attempts);
+    day.latency_ms_avg = row.latency_n > 0
+      ? Number(row.weighted_ms) / Number(row.latency_n) : null;
+  }
+}
+
 // Never throws (see header): a broken source degrades only its
 // own fields, the 30-day skeleton always comes back whole.
 export async function opsTrendsProjection(db, generatedAt) {
@@ -175,6 +197,13 @@ export async function opsTrendsProjection(db, generatedAt) {
       day.payment_attempts = 0;
       day.payment_successes = 0;
       day.payment_success_rate = null;
+    }
+  }
+  try { await fillLatency(db, byDay, window); } catch {
+    for (const day of byDay.values()) {
+      day.latency_ms_avg = null;
+      day.packet_loss_rate = null;
+      day.latency_samples = 0;
     }
   }
   return {

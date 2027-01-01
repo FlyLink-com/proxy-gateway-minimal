@@ -567,6 +567,11 @@ export async function evaluateOpsAlertsTick({
   await run("certificate", () => evaluateCertificateExpiryAlerts({
     db, env, now: at, fetchFn,
   }));
+  await run("node_latency", async () => {
+    const { evaluateNodeLatencyAlerts } = await import(
+      "./ops-latency.mjs");
+    return evaluateNodeLatencyAlerts({ db, env, now: at, fetchFn });
+  });
   await run("p2_digest", () => sendP2DigestIfDue({
     db, env, now: at, fetchFn,
   }));

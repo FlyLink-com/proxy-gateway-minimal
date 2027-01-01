@@ -62,6 +62,8 @@ export const OPS_ALERT_KINDS = Object.freeze([
   "metering_sample_stale",
   "metering_gap",
   "metering_reconciliation",
+  "node_latency",
+  "node_latency_collection",
 ]);
 const KIND_SET = new Set(OPS_ALERT_KINDS);
 export const OPS_ALERT_SEVERITIES = Object.freeze(["P0", "P1", "P2", "P3"]);
@@ -108,6 +110,7 @@ export const DELIVERY_MAX_ATTEMPTS = 3;
 //     still null).
 export const DEFAULT_OBSERVE_KINDS = Object.freeze([
   "certificate_expiry", "certificate_collection",
+  "node_latency", "node_latency_collection",
 ]);
 export function resolveObserveKinds(env = {}) {
   const raw = env?.OPS_ALERT_OBSERVE_KINDS;
@@ -315,6 +318,8 @@ const KIND_LABELS = Object.freeze({
   metering_sample_stale: "计量",
   metering_gap: "计量",
   metering_reconciliation: "计量对账",
+  node_latency: "节点延迟",
+  node_latency_collection: "延迟采集",
 });
 const CHANNEL_LABELS = Object.freeze({
   wechat_pay: "微信", alipay: "支付宝",
@@ -516,6 +521,21 @@ export function formatOpsAlertText(alert, env = {}) {
       : `【${severity} 证书采集】证书到期采集不完整`
         + `${parts.length ? `（${parts.join("；")}）` : ""}，`
         + "证书灯显示未知，请检查外部证书探针。");
+  } else if (alert.kind === "node_latency") {
+    const rate = payload.failureRate != null
+      ? `${(payload.failureRate * 100).toFixed(1)}%` : "?";
+    lines.push(resolved
+      ? `【${severity} 节点延迟】${node}延迟与握手失败率已恢复正常。`
+      : `【${severity} 节点延迟】${node}近 15 分钟握手失败率 ${rate}`
+        + `${payload.latencyMsP95 != null ? `，P95 延迟约 ${Math.round(payload.latencyMsP95)}ms` : ""}`
+        + "，请检查节点线路（TCP 握手口径，非 ICMP 丢包）。");
+  } else if (alert.kind === "node_latency_collection") {
+    lines.push(resolved
+      ? `【${severity} 延迟采集】${node}延迟采集已恢复。`
+      : `【${severity} 延迟采集】${node}延迟探针`
+        + (payload.reason === "never_reported"
+          ? "从未上报，请检查外部延迟探针。"
+          : `已超过 ${payload.staleThresholdMinutes ?? 30} 分钟没有上报，请检查外部延迟探针。`));
   } else if (alert.kind === "evaluator_stall") {
     lines.push(resolved
       ? `【${severity} 告警系统】告警评估器曾停摆，现已恢复评估。`
