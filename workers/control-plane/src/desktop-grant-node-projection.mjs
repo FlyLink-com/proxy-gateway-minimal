@@ -44,7 +44,7 @@
 import { generateClashProxyProvider } from "../../../server/services/clash-subscription.mjs";
 import { createNodeRegistry } from "../../../server/services/subscriptions/node-registry.mjs";
 import { createPortalTotpSecretProtector } from "../../../shared/domain/security/portal-totp-verifier.mjs";
-import { resolveThirdPartyPlanIdFromBinding } from "../../../server/services/platform/third-party-subscription-tier.mjs";
+import { resolveThirdPartyPlanIdFromBinding } from "../../../shared/domain/subscription/third-party-subscription-tier.mjs";
 import { proxyDisplayName } from "../../../shared/domain/subscription/proxy-display-name.mjs";
 import { decorateThirdPartyServers, nameOwnServers } from "../../../server/services/platform/third-party-subscription-render.mjs";
 import {

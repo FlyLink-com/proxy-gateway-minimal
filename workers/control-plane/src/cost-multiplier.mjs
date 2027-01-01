@@ -45,6 +45,15 @@
 // accumulates. Anomalous days freeze m_ctl and likewise pause
 // integral accumulation so dirty data cannot drag the
 // multiplier.
+//
+// Yellow band (deviation 0.03-0.08, Yi ruling 2027-01-01):
+// the correction layer (m_ctl - m*) may only converge toward
+// the anchor, never expand -- the applied control is clamped
+// into the segment between the previous control and the
+// anchor. Green days adjust freely under the slope limits;
+// red/frozen handling lives in the billing layer split
+// (slope-billing.mjs): the base layer at the anchor always
+// bills under enforce, only the correction layer pauses.
 
 export const COST_MULTIPLIER_TARGET = 1.20;
 export const COST_MULTIPLIER_KP = 0.5;
@@ -203,6 +212,20 @@ export function costMultiplierStep({
     // direction; the law re-evaluates on yesterday's D.
     cumulativeGapBytes = prevGap;
     result = evaluate(cumulativeGapBytes);
+  }
+  if (multiplierStatus === "yellow") {
+    // Yellow band (Yi ruling 2027-01-01): billing continues in
+    // full, but the correction layer may only converge toward
+    // the anchor, never expand. The applied control is clamped
+    // into the segment between yesterday's control and the
+    // anchor, so |control - target| can shrink or hold but
+    // never grow on a yellow day. The raw suggestion still
+    // enters the median history unconstrained -- only the
+    // applied value is direction-limited.
+    const converged = prevControl >= target
+      ? clamp(result.control, target, prevControl)
+      : clamp(result.control, prevControl, target);
+    result = { ...result, control: converged };
   }
   return {
     costMultiplierObserved: observed,
