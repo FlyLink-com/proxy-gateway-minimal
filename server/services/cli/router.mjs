@@ -49,8 +49,6 @@ const NODE_SCRIPT_COMMAND_ENTRIES = [
   ["platform issue-portal-initial-account", "scripts/platform-issue-portal-initial-account.mjs", "platform", "A", "execution-gated", "Issue an initial portal account after approval", ["docs/USER_PORTAL_PRODUCTION_AUTH_PLAN.md", "docs/USER_PORTAL_AUTH_BOUNDARY.md", "docs/SUBSCRIPTION_CONTROL_DATABASE.md"]],
   ["platform resource-package", "scripts/platform-resource-package.mjs", "platform", "B", "package", "Build operator delivery package", ["docs/RESOURCE_PACKAGE_CLI.md", "docs/OPERATOR_CLI_PLATFORM_BOUNDARY.md"]],
   ["platform revoke-access", "scripts/platform-revoke-access.mjs", "platform", "A", "dry-run-only", "Plan access revocation"],
-  ["platform access-inventory-summary", "scripts/access-model-inventory-summary.mjs", "platform", "C", "summary", "Summarize access model inventory"],
-  ["platform clean-edge-readiness-summary", "scripts/clean-edge-readiness-summary.mjs", "platform", "C", "gate-preview", "Summarize clean edge readiness"],
   ["node image-readiness-summary", "scripts/node-image-provisioning-readiness-summary.mjs", "node", "C", "gate-preview", "Summarize clean node image readiness", ["docs/NODE_IMAGE_PROVISIONING_RUNBOOK.md"]],
   ["node image-first-boot-packet", "scripts/node-image-first-boot-packet.mjs", "node", "C", "gate-preview", "Summarize clean node image first-boot packet", ["docs/NODE_IMAGE_PROVISIONING_RUNBOOK.md"]],
   ["subscription form", "scripts/platform-provisioning-form.mjs", "subscription", "B", "preview", "Convert operator facts into issuance input", undefined, { surface: "operator", aliasOf: "gccgw platform provisioning-form" }],
