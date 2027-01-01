@@ -41,8 +41,12 @@ import { log } from "./structured-log.mjs";
 import { NODE_TRAFFIC_NODE_CHANNELS }
   from "./commerce/node-traffic-metering-isolated.mjs";
 import {
-  COST_MULTIPLIER_TARGET, costMultiplierStep,
+  COST_MULTIPLIER_TARGET, convergeControlToAnchor, costMultiplierStep,
 } from "./cost-multiplier.mjs";
+import { verifySlopeCorrectionShadow } from "./slope-billing.mjs";
+import {
+  backfillExpiredOverrideEvents, findActiveOverride,
+} from "./cost-multiplier-override.mjs";
 
 export const SAMPLE_STALE_MS = 30 * 60_000;
 export const HEARTBEAT_FRESH_MS = 15 * 60_000;
@@ -171,7 +175,9 @@ async function meteringHealthTables(db) {
     const { results } = await db.prepare(
       `SELECT name FROM sqlite_master WHERE type='table'
         AND name IN ('platform_metering_gap_events',
-                     'platform_metering_daily_reconciliation')`).all();
+                     'platform_metering_daily_reconciliation',
+                     'platform_cost_multiplier_overrides',
+                     'platform_cost_multiplier_override_events')`).all();
     names = new Set((results ?? []).map((r) => r.name));
   } catch (error) {
     log("warn", "metering_health_table_probe_failed", {
@@ -179,7 +185,7 @@ async function meteringHealthTables(db) {
     });
     return {
       gap: false, reconciliation: false, multiplier: false,
-      coverage: false,
+      coverage: false, overrides: false,
     };
   }
   // Multiplier column probe is isolated: its failure disables only
@@ -223,6 +229,11 @@ async function meteringHealthTables(db) {
     reconciliation: names.has("platform_metering_daily_reconciliation"),
     multiplier,
     coverage,
+    // Operator override (0053): both tables or neither. Absent
+    // (pre-0053 deploy window) the evaluator behaves exactly as
+    // before -- overrides are an input, never a requirement.
+    overrides: names.has("platform_cost_multiplier_overrides")
+      && names.has("platform_cost_multiplier_override_events"),
   };
 }
 
@@ -484,6 +495,27 @@ export async function evaluateMeteringHealth({
             .filter(Number.isFinite).reverse();
         }
       }
+      // Operator override (0053): loaded once per node per tick.
+      // Expiry events backfill first (exactly one per override,
+      // NOT EXISTS-guarded), then the active override -- if any --
+      // is honoured by every day recomputed in this tick. A
+      // broken override source degrades to "no override" with a
+      // warn log: the deterministic judgement must never depend
+      // on the override tables being readable.
+      let activeOverride = null;
+      if (tables.overrides) {
+        try {
+          await backfillExpiredOverrideEvents(
+            db, nodeRef, at.toISOString());
+          activeOverride = await findActiveOverride(
+            db, nodeRef, at.toISOString());
+        } catch (error) {
+          activeOverride = null;
+          log("warn", "metering_multiplier_override_unavailable", {
+            subjectRef: "evaluator:metering_health", errorShape: error,
+          });
+        }
+      }
       for (const win of windows) {
         if (!tables.multiplier
             && win.offset < -2 && existing.has(win.beijingDay)) continue;
@@ -538,6 +570,7 @@ export async function evaluateMeteringHealth({
         // smoothing window: a partial first day must not skew
         // the smoothed ratio of the full days after it.
         let multiplier = null;
+        let dayOverrideId = null;
         if (tables.multiplier) {
           if (coverage.sufficient) {
             multiplierState.windowUserBytes += userBytes;
@@ -554,6 +587,27 @@ export async function evaluateMeteringHealth({
             ).bind(...channels, win.beijingDay).first().catch(() => null);
             gapDay = Number(gapRow?.n ?? 0) > 0;
           }
+          // Operator override (0053): while one is active for
+          // this node, the EXTERNAL freeze input (gap day /
+          // non-ok verdict) is exempted -- the step runs with
+          // frozen=false. The step's internal sanity guards
+          // (minimum volume, observed band) and the
+          // insufficient-sample freeze are NOT exempted: an
+          // override asserts the freeze is dirty data, it cannot
+          // manufacture a measurement out of no data. A red
+          // result under an active override is capped at yellow
+          // with the same convergence formula the step applies
+          // to natural yellow days, so the correction layer can
+          // only converge toward the anchor, never expand, and
+          // never wash green. The override id is recorded on
+          // the day only when the exemption actually fed the
+          // step (sufficient coverage + a freeze input to
+          // exempt); on insufficient days the operative freeze
+          // is the unexempted coverage one, so no id is claimed.
+          const rawFrozen = gapDay || verdict !== "ok";
+          const exempted = Boolean(activeOverride)
+            && coverage.sufficient && rawFrozen;
+          dayOverrideId = exempted ? activeOverride.id : null;
           multiplier = costMultiplierStep({
             userBytes, exitBytes: Number(nic?.tx ?? 0),
             windowUserBytes: multiplierState.windowUserBytes,
@@ -561,9 +615,44 @@ export async function evaluateMeteringHealth({
             previousControl: multiplierState.control,
             previousGapBytes: multiplierState.gapBytes,
             previousSuggestions: multiplierState.suggestions,
-            frozen: gapDay || verdict !== "ok",
+            frozen: exempted ? false : rawFrozen,
             insufficientSample: !coverage.sufficient,
           });
+          if (activeOverride && multiplier.multiplierStatus === "red") {
+            multiplier = {
+              ...multiplier,
+              costMultiplierControl: convergeControlToAnchor(
+                multiplier.costMultiplierControl,
+                multiplierState.control,
+                multiplier.costMultiplierTarget),
+              multiplierStatus: "yellow",
+            };
+          }
+          // Strict cap (Yi ruling 2027-01-01, review follow-up):
+          // a day the override ACTUALLY fed (override id claimed)
+          // may not land green either. The exemption removed a
+          // freeze input; it did not certify the day's
+          // observation, and green would book the correction
+          // layer in full on an operator's say-so. Cap at yellow
+          // with the same convergence formula, so the correction
+          // layer can only converge on such a day. Days the
+          // override did not touch keep the law's own verdict,
+          // green included.
+          if (dayOverrideId && multiplier.multiplierStatus === "green") {
+            multiplier = {
+              ...multiplier,
+              costMultiplierControl: convergeControlToAnchor(
+                multiplier.costMultiplierControl,
+                multiplierState.control,
+                multiplier.costMultiplierTarget),
+              multiplierStatus: "yellow",
+            };
+          }
+          if (dayOverrideId) {
+            multiplier = {
+              ...multiplier, costMultiplierOverrideId: dayOverrideId,
+            };
+          }
           multiplierState.control = multiplier.costMultiplierControl;
           multiplierState.gapBytes = multiplier.cumulativeGapBytes;
           if (Number.isFinite(multiplier.costMultiplierSuggested)) {
@@ -601,9 +690,11 @@ export async function evaluateMeteringHealth({
                   verdict, created_at, updated_at,
                   cost_multiplier_observed, cost_multiplier_target,
                   cost_multiplier_control, cumulative_gap_bytes,
-                  gap_delta_bytes, multiplier_status,
+                  gap_delta_bytes, multiplier_status${tables.overrides
+                    ? ", cost_multiplier_override_id" : ""},
                   coverage_nic_sample_rows, coverage_span_minutes)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${tables.overrides
+                    ? ", ?" : ""}, ?, ?)
                ON CONFLICT(beijing_day, node_ref) DO UPDATE SET
                  user_upload_bytes = excluded.user_upload_bytes,
                  user_download_bytes = excluded.user_download_bytes,
@@ -622,13 +713,17 @@ export async function evaluateMeteringHealth({
                    excluded.cost_multiplier_control,
                  cumulative_gap_bytes = excluded.cumulative_gap_bytes,
                  gap_delta_bytes = excluded.gap_delta_bytes,
-                 multiplier_status = excluded.multiplier_status,
+                 multiplier_status = excluded.multiplier_status,${tables.overrides
+                   ? `
+                 cost_multiplier_override_id =
+                   excluded.cost_multiplier_override_id,` : ""}
                  coverage_nic_sample_rows =
                    excluded.coverage_nic_sample_rows,
                  coverage_span_minutes =
                    excluded.coverage_span_minutes`,
-            ).bind(...multiplierValues, coverage.sampleRows,
-              coverage.spanMinutes)]);
+            ).bind(...multiplierValues,
+              ...(tables.overrides ? [dayOverrideId] : []),
+              coverage.sampleRows, coverage.spanMinutes)]);
           } else {
             await db.batch([db.prepare(
               `INSERT INTO platform_metering_daily_reconciliation
@@ -638,8 +733,10 @@ export async function evaluateMeteringHealth({
                   verdict, created_at, updated_at,
                   cost_multiplier_observed, cost_multiplier_target,
                   cost_multiplier_control, cumulative_gap_bytes,
-                  gap_delta_bytes, multiplier_status)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  gap_delta_bytes, multiplier_status${tables.overrides
+                    ? ", cost_multiplier_override_id" : ""})
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${tables.overrides
+                    ? ", ?" : ""})
                ON CONFLICT(beijing_day, node_ref) DO UPDATE SET
                  user_upload_bytes = excluded.user_upload_bytes,
                  user_download_bytes = excluded.user_download_bytes,
@@ -658,8 +755,12 @@ export async function evaluateMeteringHealth({
                    excluded.cost_multiplier_control,
                  cumulative_gap_bytes = excluded.cumulative_gap_bytes,
                  gap_delta_bytes = excluded.gap_delta_bytes,
-                 multiplier_status = excluded.multiplier_status`,
-            ).bind(...multiplierValues)]);
+                 multiplier_status = excluded.multiplier_status${tables.overrides
+                   ? `,
+                 cost_multiplier_override_id =
+                   excluded.cost_multiplier_override_id` : ""}`,
+            ).bind(...multiplierValues,
+              ...(tables.overrides ? [dayOverrideId] : []))]);
           }
         } else {
           await db.batch([db.prepare(
@@ -680,6 +781,29 @@ export async function evaluateMeteringHealth({
                verdict = excluded.verdict,
                updated_at = excluded.updated_at`,
           ).bind(...baseValues)]);
+        }
+        // Frozen correction shadow verification (0054): a day
+        // this tick judged sound (green/yellow -- sufficient
+        // coverage, no freeze input, in-band observation) has
+        // been reconciled, so any unverified frozen correction
+        // shadow recorded under its Beijing day flips to
+        // verified and enters the difference report's verified
+        // shadow aggregate. Best-effort: the helper self-probes
+        // the 0054 column, and a failure only logs -- the
+        // day's judgement never depends on the ledger.
+        if (multiplier
+            && (multiplier.multiplierStatus === "green"
+              || multiplier.multiplierStatus === "yellow")) {
+          try {
+            await verifySlopeCorrectionShadow(db, {
+              nodeRef, beijingDay: win.beijingDay,
+            });
+          } catch (error) {
+            log("warn", "slope_correction_verify_failed", {
+              subjectRef: "evaluator:metering_health",
+              errorShape: error,
+            });
+          }
         }
         reconciliations.push({
           nodeRef, beijingDay: win.beijingDay, verdict, ratio,

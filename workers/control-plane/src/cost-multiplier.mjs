@@ -84,6 +84,25 @@ export const COST_MULTIPLIER_MIN_USER_BYTES = 10_000_000;
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
+// Yellow-band convergence clamp (Yi ruling 2027-01-01): the
+// applied control is clamped into the segment between the
+// previous control and the anchor, so |control - target| can
+// shrink or hold but never grow. Extracted as a pure function
+// because the operator-override cap in metering-health.mjs must
+// apply the EXACT same formula when it caps a red result at
+// yellow -- one formula, one home, no copied second version.
+export function convergeControlToAnchor(
+  control, previousControl, target = COST_MULTIPLIER_TARGET,
+) {
+  const value = Number(control);
+  const prev = Number.isFinite(Number(previousControl))
+    ? Number(previousControl) : target;
+  if (!Number.isFinite(value)) return prev;
+  return prev >= target
+    ? clamp(value, target, prev)
+    : clamp(value, prev, target);
+}
+
 function median(values) {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
@@ -222,10 +241,10 @@ export function costMultiplierStep({
     // never grow on a yellow day. The raw suggestion still
     // enters the median history unconstrained -- only the
     // applied value is direction-limited.
-    const converged = prevControl >= target
-      ? clamp(result.control, target, prevControl)
-      : clamp(result.control, prevControl, target);
-    result = { ...result, control: converged };
+    result = {
+      ...result,
+      control: convergeControlToAnchor(result.control, prevControl, target),
+    };
   }
   return {
     costMultiplierObserved: observed,

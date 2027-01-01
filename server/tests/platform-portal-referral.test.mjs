@@ -27,7 +27,6 @@ import {
   rewardUnits,
   policySnapshot,
 } from "../services/platform/portal-referral-contract.mjs";
-import { runPortalReferralPolicyCli } from "../../scripts/platform-portal-referral-policy.mjs";
 import { runPortalReferralSchemaCli } from "../../scripts/platform-portal-referral-schema.mjs";
 import { createPortalReferralService } from "../services/platform/portal-referral-service.mjs";
 import {
@@ -1192,61 +1191,11 @@ test("schema CLI dry-run reads committed WAL data and schema without changing th
   assert.equal(validatePortalReferralSchema(f.db), false);
 });
 
-test("policy CLI requires reviewed canonical digest before publication and exposes no file error details", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "referral-policy-"));
-  const dbPath = join(dir, "state.sqlite"),
-    f = fixture(t, { path: dbPath, publish: false });
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const policyPath = join(dir, "policy.json");
-  writeFileSync(
-    policyPath,
-    JSON.stringify({ ...POLICY, effectiveAt: "2099-01-01T00:00:00.000Z" }),
-  );
-  const validation = runPortalReferralPolicyCli([
-    "--mode",
-    "validate",
-    "--policy-path",
-    policyPath,
-  ]);
-  assert.equal(validation.exitCode, 0);
-  const args = [
-    "--mode",
-    "publish",
-    "--policy-path",
-    policyPath,
-    "--db-path",
-    dbPath,
-  ];
-  assert.equal(
-    runPortalReferralPolicyCli(args).output.reason,
-    "referral_policy_confirmation_required",
-  );
-  assert.equal(
-    f.db.prepare("select count(*) n from platform_referral_policies").get().n,
-    0,
-  );
-  assert.equal(
-    runPortalReferralPolicyCli([
-      ...args,
-      "--confirm-policy-digest",
-      validation.output.policyDigest,
-    ]).exitCode,
-    0,
-  );
-  assert.equal(
-    f.db.prepare("select count(*) n from platform_referral_policies").get().n,
-    1,
-  );
-  assert.deepEqual(
-    runPortalReferralPolicyCli([
-      "--mode",
-      "validate",
-      "--policy-path",
-      join(dir, "missing.json"),
-    ]).output,
-    { ok: false, reason: "referral_policy_unavailable" },
-  );
-});
+// Cleanup batch 10-4 removed the "policy CLI requires reviewed
+// canonical digest" test together with
+// scripts/platform-portal-referral-policy.mjs; policy publication
+// behavior stays covered at the service layer by the cases above and
+// below (portal-referral-service).
 
 test("simultaneous independent writers issue one stable code and one reward", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "referral-concurrent-"));

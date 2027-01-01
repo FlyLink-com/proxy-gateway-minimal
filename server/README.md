@@ -8,7 +8,7 @@
 > 第 6 批（2026-12-31）已删旧入口：`routes/`、`middleware/`（保留
 > `admin-public-login.mjs`，`state.mjs` 仍引用）、`app/index/start.mjs` 与
 > 根 `index.mjs`；旧 Node 服务不再可启动（Yi 确认不回滚）。`state.mjs`
-> 暂留：CLI `platform issue-subscription` 与计量采集脚本仍引用，待后续批次。
+> 暂留：计量采集脚本仍引用，待后续批次（签发 CLI 群已于第 10 批 10-4 删除）。
 
 This file is a responsibility and navigation entry point. It does not establish
 global, release, deployment, runtime, or production authority.
