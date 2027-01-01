@@ -5337,7 +5337,8 @@ test("createRuntimeState wires env-gated Xray VLESS Reality host adapter for edg
     // test, pre-restart stats snapshot, then restart + verify.
     assert.deepEqual(commandCalls.map((call) => call[0]),
       ["systemctl", "ss", "systemctl", "xray", "xray", "systemctl", "systemctl", "ss"]);
-    assert.equal(commandCalls[0][1], "show");
+    assert.equal(commandCalls[0][1], "is-active");
+    assert.equal(commandCalls[2][1], "show");
     assert.deepEqual(commandCalls[3].slice(1, 3), ["run", "-test"]);
     assert.deepEqual(commandCalls[4].slice(1, 3), ["api", "statsquery"]);
     assert.equal(commandCalls[5][1], "restart");
