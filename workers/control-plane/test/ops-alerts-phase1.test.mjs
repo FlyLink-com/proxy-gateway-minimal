@@ -1325,3 +1325,269 @@ test("certificate evaluator: fire, escalate, renew, health",
       `SELECT * FROM platform_certificate_expiry`).first();
     assert.equal(stored.domain, "portal.example.test");
   });
+
+// FlinkBoard batch 1B (2027-01-01): server-side open-alert query.
+// The banner/list must filter to unclosed rows BEFORE truncating,
+// sort open rows P0->P3 / first-fired asc / id asc, and report the
+// full filtered total so a truncated page can never hide the
+// highest-severity alert or understate the count.
+async function adminApiSetup(t) {
+  const f = await fixture(t);
+  const db = f.db;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS platform_entitlements (
+    id TEXT PRIMARY KEY, account_id TEXT, status TEXT, plan TEXT,
+    traffic_limit_bytes INTEGER, valid_from TEXT, valid_until TEXT)`).run();
+  await db.prepare(`CREATE TABLE IF NOT EXISTS checkout_fixture_legacy_mode (
+    account_id TEXT, entitlement_id TEXT, mode TEXT,
+    version INTEGER, purchase_allowed INTEGER)`).run();
+  await applyMigration(db, "0036_node_traffic_metering_slice.sql");
+  await applyMigration(db, "0040_ops_alerts_phase1.sql");
+  await db.batch([
+    `CREATE TABLE platform_payment_orders (
+       payment_order_ref TEXT PRIMARY KEY, account_id TEXT,
+       payment_method TEXT, status TEXT, provider_order_ref TEXT,
+       created_at TEXT, updated_at TEXT)`,
+    `CREATE TABLE platform_node_skeleton (
+       node_ref TEXT PRIMARY KEY, state TEXT)`,
+    `CREATE TABLE platform_subscription_activations (
+       id TEXT PRIMARY KEY, state TEXT, activated_at TEXT)`,
+    `CREATE TABLE platform_desktop_sessions (
+       id TEXT PRIMARY KEY, created_at_ms INTEGER)`,
+  ].map((sql) => db.prepare(sql)));
+  try {
+    await db.prepare(
+      "ALTER TABLE platform_accounts ADD COLUMN metadata_json TEXT").run();
+  } catch { /* exists */ }
+  await db.prepare(
+    "UPDATE platform_accounts SET metadata_json = ? WHERE id = 'acct'")
+    .bind(JSON.stringify({ ops_role: "super_admin" })).run();
+  const env = {
+    CONTROL_DB: db, BUSINESS_WRITE_ISOLATION_MODE: "synthetic_only",
+  };
+  const actor = {
+    subject: "admin-1", accountRef: "acct",
+    authTime: Math.floor(T0 / 1000) - 60,
+  };
+  const get = (path, now = T0 + 10 * 60_000) => handleAdminOpsAlerts(
+    new Request(`https://worker.test${path}`), env, { now }, actor);
+  const insert = (row) => db.prepare(`INSERT INTO platform_ops_alerts
+    (id, alert_key, kind, subject_ref, severity, state, first_fired_at,
+     resolved_at, delivery_state, payload_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'sent', ?)`).bind(
+    row.id, row.alertKey ?? `${row.kind}:${row.id}`, row.kind,
+    row.subjectRef ?? "node-vultr-jp-01", row.severity, row.state,
+    iso(row.firstFiredAt), row.resolvedAt ? iso(row.resolvedAt) : null,
+    JSON.stringify(row.payload ?? {}));
+  return { db, get, insert };
+}
+
+test("1B summary: early P0 survives 200 resolved, then 200 open P2", async (t) => {
+  const { db, get, insert } = await adminApiSetup(t);
+  const rows = [insert({
+    id: "early-p0", kind: "collector_stall", severity: "P0",
+    state: "firing", firstFiredAt: T0,
+  })];
+  for (let i = 0; i < 200; i += 1) {
+    rows.push(insert({
+      id: `bulk-${String(i).padStart(3, "0")}`,
+      kind: "metering_gap", severity: "P2", state: "resolved",
+      firstFiredAt: T0 + (i + 1) * 60_000,
+      resolvedAt: T0 + (i + 2) * 60_000,
+    }));
+  }
+  await db.batch(rows);
+
+  // Banner counts only the unclosed P0; resolved history cannot
+  // bury it, and the full-scope counts ride alongside the detail.
+  let banner = await (await get(
+    "/api/admin/platform/ops-alerts/banner")).json();
+  assert.equal(banner.redCount, 1);
+  assert.equal(banner.yellowCount, 0);
+  assert.equal(banner.p3Count, 0);
+  assert.equal(banner.openCount, 1);
+  assert.equal(banner.highestSeverity, "P0");
+  assert.deepEqual(banner.severityCounts,
+    { P0: 1, P1: 0, P2: 0, P3: 0 });
+  assert.equal(banner.detailTotal, 1);
+  assert.equal(banner.detailHasMore, false);
+  assert.equal(banner.alerts[0].id, "early-p0");
+
+  let list = await (await get(
+    "/api/admin/platform/ops-alerts?state=open&limit=200")).json();
+  assert.equal(list.total, 1);
+  assert.equal(list.hasMore, false);
+  assert.equal(list.limit, 200);
+  assert.equal(list.alerts[0].id, "early-p0");
+
+  // History stays newest-first and reports its own full total:
+  // this is exactly the view that used to bury the early P0.
+  list = await (await get(
+    "/api/admin/platform/ops-alerts?state=all&limit=200")).json();
+  assert.equal(list.total, 201);
+  assert.equal(list.hasMore, true);
+  assert.equal(list.alerts.length, 200);
+  assert.equal(list.alerts[0].id, "bulk-199");
+
+  // Flip the 200 to unclosed P2 (half acked: open = firing+acked).
+  await db.prepare(`UPDATE platform_ops_alerts
+    SET state = CASE WHEN CAST(substr(id, 6) AS INTEGER) % 2 = 0
+      THEN 'acked' ELSE 'firing' END, resolved_at = NULL
+    WHERE id LIKE 'bulk-%'`).run();
+  banner = await (await get(
+    "/api/admin/platform/ops-alerts/banner")).json();
+  assert.equal(banner.redCount + banner.yellowCount, 201);
+  assert.equal(banner.yellowCount, 200);
+  assert.equal(banner.openCount, 201);
+  assert.equal(banner.highestSeverity, "P0");
+  assert.deepEqual(banner.severityCounts,
+    { P0: 1, P1: 0, P2: 200, P3: 0 });
+  // Detail truncates at 20, totals do not.
+  assert.equal(banner.alerts.length, 20);
+  assert.equal(banner.detailTotal, 201);
+  assert.equal(banner.detailHasMore, true);
+  assert.equal(banner.alerts[0].id, "early-p0");
+
+  list = await (await get(
+    "/api/admin/platform/ops-alerts?state=open&limit=200")).json();
+  assert.equal(list.total, 201);
+  assert.equal(list.hasMore, true);
+  assert.equal(list.alerts.length, 200);
+  assert.equal(list.alerts[0].id, "early-p0");
+  assert.equal(list.alerts[1].id, "bulk-000");
+  // Same filter scope for total even at limit=1, and kind narrows it.
+  list = await (await get(
+    "/api/admin/platform/ops-alerts?state=open&limit=1")).json();
+  assert.equal(list.total, 201);
+  assert.equal(list.hasMore, true);
+  assert.equal(list.alerts[0].id, "early-p0");
+  list = await (await get(
+    "/api/admin/platform/ops-alerts?state=open&kind=metering_gap&limit=200"))
+    .json();
+  assert.equal(list.total, 200);
+  assert.equal(list.hasMore, false);
+
+  // P3 and delivery failure are counted separately, never folded
+  // into the P0-P2 card number or the 20-row detail.
+  await insert({
+    id: "p3-note", kind: "node_quota", severity: "P3",
+    state: "firing", firstFiredAt: T0 - 60_000,
+    payload: { deliveryFailed: true },
+  }).run();
+  banner = await (await get(
+    "/api/admin/platform/ops-alerts/banner")).json();
+  assert.equal(banner.redCount + banner.yellowCount, 201);
+  assert.equal(banner.p3Count, 1);
+  assert.equal(banner.openCount, 202);
+  assert.equal(banner.severityCounts.P3, 1);
+  assert.equal(banner.deliveryFailedCount, 1);
+  assert.equal(typeof banner.evaluatorStale, "boolean");
+  assert.ok(banner.alerts.every((a) => a.severity !== "P3"));
+  list = await (await get(
+    "/api/admin/platform/ops-alerts?state=open&limit=200")).json();
+  assert.equal(list.total, 202);
+  assert.equal(list.alerts[0].id, "early-p0");
+});
+
+test("1B open sort: severity, first-fired asc, id asc tiebreak", async (t) => {
+  const { db, get, insert } = await adminApiSetup(t);
+  await db.batch([
+    insert({ id: "p3-first", kind: "node_quota", severity: "P3",
+      state: "firing", firstFiredAt: T0 }),
+    insert({ id: "p2-early", kind: "metering_gap", severity: "P2",
+      state: "acked", firstFiredAt: T0 + 60_000 }),
+    insert({ id: "p1-b", kind: "collector_stall", severity: "P1",
+      state: "firing", firstFiredAt: T0 + 120_000 }),
+    insert({ id: "p1-a", kind: "collector_stall", severity: "P1",
+      state: "firing", firstFiredAt: T0 + 120_000 }),
+    insert({ id: "p0-late", kind: "collector_stall", severity: "P0",
+      state: "firing", firstFiredAt: T0 + 180_000 }),
+  ]);
+  const list = await (await get(
+    "/api/admin/platform/ops-alerts?state=open&limit=200")).json();
+  assert.deepEqual(list.alerts.map((a) => a.id),
+    ["p0-late", "p1-a", "p1-b", "p2-early", "p3-first"]);
+  assert.equal(list.total, 5);
+  assert.equal(list.hasMore, false);
+  const banner = await (await get(
+    "/api/admin/platform/ops-alerts/banner")).json();
+  assert.equal(banner.highestSeverity, "P0");
+  assert.equal(banner.alerts[0].id, "p0-late");
+});
+
+test("1B metering detail: payload fields, duration basis, unknowns stay null", async (t) => {
+  const { db, get, insert } = await adminApiSetup(t);
+  await db.batch([
+    insert({
+      id: "gap-day1", kind: "metering_gap", severity: "P2",
+      state: "firing", firstFiredAt: T0,
+      payload: {
+        channelRef: "vless-reality", beijingDay: "2026-12-29",
+        maxGapMinutes: 2, affectedCredentials: 7,
+        waivedUploadBytes: 111, waivedDownloadBytes: null,
+        waivedUnknownEvents: 1,
+      },
+    }),
+    insert({
+      id: "gap-day2", kind: "metering_gap", severity: "P2",
+      state: "firing", firstFiredAt: T0 + 86_400_000,
+      payload: {
+        channelRef: "vless-reality", beijingDay: "2026-12-30",
+        maxGapMinutes: null, affectedCredentials: 3,
+        waivedUploadBytes: null, waivedDownloadBytes: null,
+        waivedUnknownEvents: 2,
+      },
+    }),
+    insert({
+      id: "gap-done", kind: "metering_gap", severity: "P2",
+      state: "resolved", firstFiredAt: T0,
+      resolvedAt: T0 + 3_600_000,
+      payload: { channelRef: "vless-reality", beijingDay: "2026-12-28" },
+    }),
+  ]);
+  // Cross-day same-channel rows are both kept, oldest first.
+  const now = T0 + 16.5 * 3_600_000;
+  const list = await (await get(
+    "/api/admin/platform/ops-alerts?state=open&kind=metering_gap&limit=200",
+    now)).json();
+  assert.deepEqual(list.alerts.map((a) => a.id), ["gap-day1", "gap-day2"]);
+  const [day1, day2] = list.alerts;
+  assert.equal(day1.payload.beijingDay, "2026-12-29");
+  assert.equal(day1.payload.channelRef, "vless-reality");
+  assert.equal(day1.payload.maxGapMinutes, 2);
+  assert.equal(day1.payload.affectedCredentials, 7);
+  assert.equal(day1.payload.waivedUploadBytes, 111);
+  // Unknown waived bytes / gap stay null, never a fabricated 0 and
+  // never the open duration substituted for the longest gap.
+  assert.equal(day1.payload.waivedDownloadBytes, null);
+  assert.equal(day2.payload.maxGapMinutes, null);
+  assert.equal(day2.payload.waivedUploadBytes, null);
+  // durationMs on an open alert is time since first fired, which
+  // is a different number from payload.maxGapMinutes.
+  assert.equal(day1.durationMs, 16.5 * 3_600_000);
+  assert.equal(day1.durationBasis, "since_first_fired");
+  const done = await (await get(
+    "/api/admin/platform/ops-alerts?state=resolved&kind=metering_gap",
+    now)).json();
+  assert.equal(done.alerts[0].durationMs, 3_600_000);
+  assert.equal(done.alerts[0].durationBasis, "first_fired_to_resolved");
+  assert.equal(done.total, 1);
+  assert.equal(done.hasMore, false);
+});
+
+test("1B relay whitelist: state/limit pass, total is not a query param", () => {
+  assert.equal(resolveRelayOpsAlertRoute(
+    "/api/read/v1/admin/platform/ops-alerts",
+    "?state=open&limit=200").workerPath,
+  "/api/admin/platform/ops-alerts?state=open&limit=200");
+  assert.equal(resolveRelayOpsAlertRoute(
+    "/api/read/v1/admin/platform/ops-alerts",
+    "?state=open&subject=node-vultr-jp-01&limit=200").workerPath,
+  "/api/admin/platform/ops-alerts?state=open&subject=node-vultr-jp-01&limit=200");
+  // total/hasMore are response fields; a client sending them as
+  // query params is outside the whitelist and rejected, not
+  // silently swallowed.
+  assert.equal(resolveRelayOpsAlertRoute(
+    "/api/read/v1/admin/platform/ops-alerts", "?state=open&total=1"), null);
+  assert.equal(resolveRelayOpsAlertRoute(
+    "/api/read/v1/admin/platform/ops-alerts", "?state=open&limit=201"), null);
+});
