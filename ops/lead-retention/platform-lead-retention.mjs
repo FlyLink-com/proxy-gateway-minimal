@@ -6,7 +6,7 @@ import {
   runLeadPrune,
   runLeadPurge,
   serializeLeadRetentionCommandResult
-} from "../server/services/platform/lead-retention-operations.mjs";
+} from "../../server/services/platform/lead-retention-operations.mjs";
 import { isAbsolute } from "node:path";
 
 const COMMANDS = new Set(["purge", "backup", "prune"]);
