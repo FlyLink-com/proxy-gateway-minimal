@@ -3,12 +3,32 @@
 // health lights) consumes these in its own repo.
 //
 //   GET  /api/admin/platform/ops-alerts
-//        ?state=firing|acked|resolved|open&kind=&subject=&limit=
+//        ?state=firing|acked|resolved|open|all&kind=&subject=&limit=
 //        list incl. resolved history (type/subject/state/started/
-//        duration/notify count/delivery state/ack)
+//        duration/notify count/delivery state/ack). Unclosed views
+//        (open=firing+acked, and firing/acked alone) filter first,
+//        then sort P0->P3, first-fired asc, id asc, then truncate
+//        to limit, so resolved history or newer low-severity rows
+//        can never bury an early P0. History views (resolved/all)
+//        stay newest-first. Every list response carries `total`
+//        (full count under the same state/kind/subject filter,
+//        before truncation), `hasMore` (total > returned rows)
+//        and the applied `limit`; total/hasMore are response
+//        fields, not query parameters.
 //   GET  /api/admin/platform/ops-alerts/banner
-//        global banner data: P0/P1 red, P2 yellow, delivery-failed
-//        flag, evaluator staleness (self-monitoring surface)
+//        global banner data over ALL unclosed (firing+acked) rows:
+//        P0/P1 redCount, P2 yellowCount, P3 p3Count (listed separately,
+//        never in the P0-P2 card number), severityCounts
+//        {P0,P1,P2,P3}, highestSeverity (null when none open),
+//        openCount, delivery-failed count, evaluator staleness.
+//        `alerts` detail is the P0-P2 rows in the same priority
+//        order truncated to 20; detailTotal/detailHasMore carry
+//        the untruncated P0-P2 scope so the detail length is
+//        never mistaken for the total, and severityCounts let a
+//        hidden-banner identity notice an upgrade beyond row 20.
+//        `level` keeps its legacy meaning (red/yellow/none from
+//        red/yellow/evaluator only); P3-only or delivery-failed-
+//        only states surface through the separate counts.
 //   GET  /api/admin/platform/ops-alerts/health
 //        five lights (payment channels/node/metering/subscription/
 //        login), same source as the alerts; also carries
@@ -102,7 +122,18 @@ export function alertProjection(row, nowMs) {
     ackedBy: row.acked_by ?? null,
     ackedAt: row.acked_at ?? null,
     resolvedAt: row.resolved_at ?? null,
+    // durationMs is wall-clock alert age: since first fired for
+    // an unclosed alert, first-fired -> resolved for a closed
+    // one (durationBasis says which). It is NOT a metering gap:
+    // metering_gap payload.maxGapMinutes is the longest single
+    // sample gap and stays null when unknown; the two numbers
+    // must never be substituted for each other. Metering detail
+    // fields ride in payload (beijingDay, channelRef,
+    // maxGapMinutes, affectedCredentials, waivedUploadBytes,
+    // waivedDownloadBytes; null = unknown, never a fabricated 0).
     durationMs: Math.max(0, endMs - Date.parse(row.first_fired_at)),
+    durationBasis: row.resolved_at
+      ? "first_fired_to_resolved" : "since_first_fired",
     payload,
   };
 }
@@ -130,14 +161,32 @@ async function listAlerts(db, url, nowMs) {
   else if (state !== "all") { where.push("state = ?"); binds.push(state); }
   if (kind) { where.push("kind = ?"); binds.push(kind); }
   if (subject) { where.push("subject_ref = ?"); binds.push(subject); }
+  const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  const limit = Number(limitRaw);
+  // Unclosed views are a priority queue, not a timeline: filter
+  // first, then P0->P3 / first-fired asc / id asc, then truncate.
+  // History views (resolved/all) keep newest-first.
+  const orderSql = state === "resolved" || state === "all"
+    ? "first_fired_at DESC, id DESC"
+    : `CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1
+         WHEN 'P2' THEN 2 WHEN 'P3' THEN 3 ELSE 4 END,
+       first_fired_at ASC, id ASC`;
+  const countRow = await db.prepare(
+    `SELECT COUNT(*) AS n FROM platform_ops_alerts ${whereSql}`,
+  ).bind(...binds).first();
+  const total = Number(countRow?.n ?? 0);
   const { results } = await db.prepare(
     `SELECT * FROM platform_ops_alerts
-      ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-      ORDER BY first_fired_at DESC LIMIT ?`,
-  ).bind(...binds, Number(limitRaw)).all();
+      ${whereSql}
+      ORDER BY ${orderSql} LIMIT ?`,
+  ).bind(...binds, limit).all();
+  const alerts = (results ?? []).map((row) => alertProjection(row, nowMs));
   return jsonResponse(200, {
     schemaVersion: "admin-ops-alerts/v1",
-    alerts: (results ?? []).map((row) => alertProjection(row, nowMs)),
+    alerts,
+    total,
+    hasMore: total > alerts.length,
+    limit,
   });
 }
 
@@ -147,15 +196,27 @@ async function banner(db, now, env) {
     `SELECT * FROM platform_ops_alerts
       WHERE state IN ('firing', 'acked')
       ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1
-        WHEN 'P2' THEN 2 ELSE 3 END, first_fired_at`,
+        WHEN 'P2' THEN 2 WHEN 'P3' THEN 3 ELSE 4 END,
+        first_fired_at ASC, id ASC`,
   ).all();
   const open = (results ?? []).map((row) => alertProjection(row, nowMs));
   const red = open.filter((a) => a.severity === "P0" || a.severity === "P1");
   const yellow = open.filter((a) => a.severity === "P2");
+  const p3 = open.filter((a) => a.severity === "P3");
+  const severityCounts = {
+    P0: open.filter((a) => a.severity === "P0").length,
+    P1: open.filter((a) => a.severity === "P1").length,
+    P2: yellow.length,
+    P3: p3.length,
+  };
+  // Rows are already priority-sorted, so the first row is the
+  // highest severity present (P3 included; null when none open).
+  const highestSeverity = open.length > 0 ? open[0].severity : null;
   const deliveryFailed = open.filter((a) => a.deliveryFailed);
   const health = await opsHealthProjection(db, { now, env });
   const evaluatorStale = health.evaluator.state === "stale"
     || health.evaluator.state === "error";
+  const detail = [...red, ...yellow];
   return jsonResponse(200, {
     schemaVersion: "admin-ops-banner/v1",
     generatedAt: now,
@@ -163,11 +224,18 @@ async function banner(db, now, env) {
       : yellow.length > 0 ? "yellow" : "none",
     redCount: red.length,
     yellowCount: yellow.length,
+    p3Count: p3.length,
+    severityCounts,
+    highestSeverity,
+    openCount: open.length,
     deliveryFailedCount: deliveryFailed.length,
     deliveryFailedLabel: deliveryFailed.length > 0
       ? "告警送达失败" : null,
     evaluator: health.evaluator,
-    alerts: [...red, ...yellow].slice(0, 20),
+    evaluatorStale,
+    alerts: detail.slice(0, 20),
+    detailTotal: detail.length,
+    detailHasMore: detail.length > 20,
   });
 }
 
