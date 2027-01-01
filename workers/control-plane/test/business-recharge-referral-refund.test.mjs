@@ -512,6 +512,149 @@ test("production recharge recovery: failed XSD entry leaves created, same-key re
     "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 1);
 });
 
+// Circuit breaker vs idempotent replay (#1255 P1s): a
+// committed order whose response was lost must still replay
+// while its channel is circuit-open -- the replay is a pure
+// read and never touches the channel. A new create on the
+// open channel is refused 503 with zero writes, and a
+// same-key request with a different shape keeps its definite
+// 409 instead of being masked by the circuit 503.
+const CIRCUIT_TABLE_DDL = `CREATE TABLE platform_payment_circuit_state (
+  channel TEXT PRIMARY KEY CHECK (channel IN ('wechat_pay', 'alipay')),
+  state TEXT NOT NULL CHECK (state IN ('open', 'closed')),
+  opened_at TEXT,
+  opened_source_kind TEXT CHECK (opened_source_kind IS NULL
+    OR opened_source_kind IN ('payment_probe', 'payment_gateway')),
+  closed_at TEXT,
+  close_source TEXT,
+  updated_at TEXT NOT NULL)`;
+
+async function openAlipayCircuit(db) {
+  const now = new Date().toISOString();
+  await db.prepare(
+    `INSERT INTO platform_payment_circuit_state
+       (channel, state, opened_at, opened_source_kind, updated_at)
+     VALUES ('alipay', 'open', ?, 'payment_probe', ?)`)
+    .bind(now, now).run();
+}
+
+test("production recharge create: circuit open replays committed order, refuses new create", async (t) => {
+  const { env, db } = await setup(t);
+  await db.prepare("DELETE FROM checkout_candidate_marker").run();
+  await db.prepare(CIRCUIT_TABLE_DDL).run();
+  const prod = { ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
+    RECHARGE_OFFER_CATALOG_JSON: JSON.stringify([
+      { offerRef: "coins_10", coinUnits: 100, currency: "CNY", amountMinor: 1000, provider: "xsd" },
+      { offerRef: "coins_30", coinUnits: 300, currency: "CNY", amountMinor: 3000, provider: "xsd" }]),
+    XSD_MERCHANT_ID: "synthetic-merchant-1",
+    XSD_CALLBACK_SECRET: "synthetic-xsd-secret-0001",
+    XSD_PAYMENT_METHOD: "alipay",
+    XSD_NOTIFY_URL: "https://agent-control.example.test/api/callback/v1/recharge/xsd",
+    XSD_RETURN_URL: "https://portal.example.test/wallet",
+  };
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return new Response(JSON.stringify({ code: "200", error: "ok",
+      datas: { code_url: "https://www.xsd8866.com/pay/synthetic-circuit" } }),
+      { headers: { "content-type": "application/json" } });
+  };
+  const created = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-circuit-001"),
+    prod, { ...options, fetchImpl });
+  assert.equal(created.status, 201);
+  const order = (await created.json()).recharge.order;
+  assert.equal(order.status, "entry_ready");
+  assert.equal(calls, 1);
+  // The alipay circuit opens AFTER the order committed.
+  await openAlipayCircuit(db);
+  // Same-key replay: pure read of the stored order -- no 503,
+  // no new provider call.
+  const replay = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-circuit-001"),
+    prod, { ...options, fetchImpl });
+  assert.equal(replay.status, 201);
+  assert.equal(replay.headers.get("idempotency-replayed"), "true");
+  assert.equal((await replay.json()).recharge.order.orderRef, order.orderRef);
+  assert.equal(calls, 1);
+  // A new create on the open channel is refused before any
+  // order row exists.
+  const refused = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-circuit-002"),
+    prod, { ...options, fetchImpl });
+  assert.equal(refused.status, 503);
+  assert.equal((await refused.json()).error.code,
+    "payment_channel_temporarily_unavailable");
+  assert.equal(calls, 1);
+  assert.equal((await db.prepare(
+    "SELECT count(*) AS n FROM platform_payment_orders").first()).n, 1);
+  // Same key, different request shape: the definite 409 wins
+  // over the circuit 503.
+  const reused = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_30" }, "recharge-circuit-001"),
+    prod, { ...options, fetchImpl });
+  assert.equal(reused.status, 409);
+  assert.equal((await reused.json()).error.code, "idempotency_key_reused");
+});
+
+test("production recharge create: circuit open still refuses recovery that needs a provider entry", async (t) => {
+  const { env, db } = await setup(t);
+  await db.prepare("DELETE FROM checkout_candidate_marker").run();
+  await db.prepare(CIRCUIT_TABLE_DDL).run();
+  const prod = { ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
+    RECHARGE_OFFER_CATALOG_JSON: JSON.stringify([
+      { offerRef: "coins_10", coinUnits: 10, currency: "CNY", amountMinor: 1000, provider: "xsd" }]),
+    XSD_MERCHANT_ID: "synthetic-merchant-1",
+    XSD_CALLBACK_SECRET: "synthetic-xsd-secret-0001",
+    XSD_PAYMENT_METHOD: "alipay",
+    XSD_NOTIFY_URL: "https://agent-control.example.test/api/callback/v1/recharge/xsd",
+    XSD_RETURN_URL: "https://portal.example.test/wallet",
+  };
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response(JSON.stringify({ code: "500", error: "synthetic provider failure", datas: {} }),
+        { headers: { "content-type": "application/json" } });
+    }
+    return new Response(JSON.stringify({ code: "200", error: "ok",
+      datas: { code_url: "https://www.xsd8866.com/pay/synthetic-circuit-recovery" } }),
+      { headers: { "content-type": "application/json" } });
+  };
+  const first = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-circuit-recovery"),
+    prod, { ...options, fetchImpl });
+  assert.notEqual(first.status, 201);
+  assert.equal((await db.prepare(
+    "SELECT status FROM platform_payment_orders").first()).status, "created");
+  await openAlipayCircuit(db);
+  // This replay would re-request the provider entry, so the
+  // circuit refusal still applies and no entry call is made.
+  const refused = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-circuit-recovery"),
+    prod, { ...options, fetchImpl });
+  assert.equal(refused.status, 503);
+  assert.equal((await refused.json()).error.code,
+    "payment_channel_temporarily_unavailable");
+  assert.equal(calls, 1);
+  // Circuit closes: the same-key recovery proceeds as before.
+  const now = new Date().toISOString();
+  await db.prepare(
+    `UPDATE platform_payment_circuit_state
+     SET state='closed', closed_at=?, close_source='probe_recovered'
+     WHERE channel='alipay'`).bind(now).run();
+  const recovered = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-circuit-recovery"),
+    prod, { ...options, fetchImpl });
+  assert.equal(recovered.status, 201);
+  assert.equal(calls, 2);
+  assert.equal((await recovered.json()).recharge.order.status, "entry_ready");
+});
+
 // Recovery retry must use a fresh suffixed provider ref (XSD
 // answers a same-mch_order_no retry with 重复订单 and no entry),
 // the FIRST failure diag must survive later retry failures, and

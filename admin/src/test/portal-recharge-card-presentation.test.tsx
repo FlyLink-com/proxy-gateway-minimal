@@ -72,6 +72,40 @@ describe.each(["zh", "en"] as const)("%s recharge card presentation", (locale) =
     expect(model.continueOrderPayment).not.toHaveBeenCalled();
   });
 
+  test("renders a denomination with no payment methods as temporarily unavailable, not payable", () => {
+    const model = readyModel(1);
+    model.offers = [
+      ...model.offers,
+      {
+        offerRef: "presentation_offer_unavailable",
+        quoteVersion: 1,
+        paidCoinUnits: 10,
+        amountMinor: 1000,
+        currency: "CNY",
+        currencyExponent: 2,
+        paymentMethods: [],
+      },
+    ];
+    render(createElement(PortalRechargeDialog, { locale, model }));
+
+    const list = screen.getByRole("list", {
+      name: zh ? "Coins 充值档位" : "Coins recharge denominations",
+    });
+    const cards = within(list).getAllByRole("listitem");
+    expect(cards).toHaveLength(2);
+    const unavailableButton = within(cards[1]).getByRole("button", {
+      name: zh ? "暂不可用" : "Temporarily unavailable",
+    });
+    expect(unavailableButton).toBeDisabled();
+    fireEvent.click(unavailableButton);
+    expect(model.createOrder).not.toHaveBeenCalled();
+    // The payable denomination next to it is unaffected.
+    const payableButton = within(cards[0]).getByRole("button");
+    expect(payableButton).toBeEnabled();
+    fireEvent.click(payableButton);
+    expect(model.createOrder).toHaveBeenCalledExactlyOnceWith("presentation_offer_1");
+  });
+
   test("keeps every offer and close control disabled during order creation", () => {
     const model = readyModel(3, true);
     render(createElement(PortalRechargeDialog, { locale, model }));

@@ -69,6 +69,12 @@ export function PortalRechargeOffers({ locale, model, compact = false, onChoose 
       {model.offers.map((offer, index) => {
         const amount = formatPortalRechargeAmount(offer);
         const paymentMethods = portalRechargeEffectivePaymentMethods(offer);
+        // Every channel circuit-open (or filtered) leaves the
+        // offer listed with no usable method: present it as
+        // temporarily unavailable instead of offering a create
+        // that can only be refused.
+        const unavailable = paymentMethods.length === 0;
+        const unavailableLabel = zh ? "暂不可用" : "Temporarily unavailable";
         const alipayOnly = paymentMethods.length === 1 && paymentMethods[0] === "alipay";
         const actionLabel = alipayOnly ? zh ? "支付宝支付" : "Pay with Alipay"
           : zh ? "创建订单并支付" : "Create order and pay";
@@ -94,11 +100,12 @@ export function PortalRechargeOffers({ locale, model, compact = false, onChoose 
               ) : null}
             </div>
             <button aria-busy={model.busy ? "true" : undefined}
-              aria-label={model.busy ? creatingOrderLabel : paymentLabel}
+              aria-label={model.busy ? creatingOrderLabel : unavailable ? unavailableLabel : paymentLabel}
               className={alipayOnly ? "portal-recharge-pay-button portal-recharge-pay-button--alipay" : "portal-recharge-pay-button"}
-              type="button" disabled={model.busy} onClick={() => void onChoose(offer.offerRef)}>
+              type="button" disabled={model.busy || unavailable} onClick={() => void onChoose(offer.offerRef)}>
               {alipayOnly && !model.busy ? <img alt="" aria-hidden="true" src={portalAssetPath("payment-alipay-icon.png")} /> : null}
               {model.busy ? zh ? "正在创建订单…" : "Creating order…"
+                : unavailable ? unavailableLabel
                 : actionLabel}
             </button>
           </li>

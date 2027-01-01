@@ -288,6 +288,39 @@ describe("Portal recharge interaction recovery through the real HTTP client", ()
     expect(ui.paymentRedirect).not.toHaveBeenCalled();
   });
 
+  test("a circuit refusal is definite: intent cleared, catalog stays, next create uses a fresh key", async () => {
+    const server = fixture(async (order, attempt) => {
+      if (attempt === 1) {
+        return json({
+          error: {
+            code: "payment_channel_temporarily_unavailable",
+            message: "该支付渠道暂时不可用，请使用另一支付渠道。",
+          },
+        }, 503);
+      }
+      return json({ recharge: { order } }, 201);
+    });
+    const ui = await mount(server.client);
+    await act(async () => { await ui.model().createOrder(OFFER.offerRef); });
+    // Not an unknown result: no same-key recovery wedge, the
+    // catalog stays visible and the user is told to use the
+    // other channel.
+    expect(ui.model().error).toBe("channel_unavailable");
+    expect(ui.model().unresolvedCreateOfferRef).toBeNull();
+    expect(ui.model().activeOrder).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "That payment channel is temporarily unavailable. Please use another payment channel.");
+    expect(screen.getByRole("list", { name: "Coins recharge denominations" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check this recharge attempt" })).toBeNull();
+    // The next create is a fresh intent with a fresh key and
+    // succeeds once the channel is back.
+    await act(async () => { await ui.model().createOrder(OFFER.offerRef); });
+    expect(server.attempts).toHaveLength(2);
+    expect(server.attempts[1].idempotencyKey).not.toBe(server.attempts[0].idempotencyKey);
+    expect(ui.model().error).toBeNull();
+    expect(ui.model().activeOrder?.status).toBe("entry_ready");
+  });
+
   test("closing and reopening an unknown attempt keeps its original key and offers explicit recovery", async () => {
     const server = fixture(async (order, attempt) => {
       if (attempt === 1) throw new TypeError("Synthetic lost response");

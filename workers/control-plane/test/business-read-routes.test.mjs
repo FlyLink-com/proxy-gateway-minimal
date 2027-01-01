@@ -493,6 +493,7 @@ test("catalog and commerce orders carry the full Portal contract", async () => {
   ]);
   assert.equal(catalog.offers[0].delivery.kind, "subscription_plan");
   const orders = await (await handleMyCommerceOrders(request(jwt()), env, options)).json();
+  assert.deepEqual(Object.keys(orders), ["orders", "nextCursor"]);
   assert.equal(orders.nextCursor, null);
   assert.deepEqual(Object.keys(orders.orders[0]).sort(), [
     "allocation", "amountUnits", "cancelUntil", "createdAt", "fulfillment",
@@ -538,7 +539,7 @@ test("captured order without a delivery command reads pending, never not_request
   assert.deepEqual(held.order.fulfillment, { status: "not_requested", safeCode: null });
 });
 
-test("commerce orders list skips unparseable legacy rows, counts skipped", async () => {
+test("commerce orders list skips unparseable legacy rows, response keys stay exactly orders+nextCursor", async () => {
   resetCognitoJwksCacheForTests();
   const good = syncRows.platform_coin_commerce_orders[0];
   const rows = {
@@ -558,11 +559,16 @@ test("commerce orders list skips unparseable legacy rows, counts skipped", async
   const body = await res.json();
   assert.equal(body.orders.length, 1);
   assert.equal(body.orders[0].orderRef, "ord-1");
-  assert.equal(body.skipped, 3);
-  // All-good page reports skipped 0, shape unchanged otherwise.
+  // The skipped-row count is log-only. The mobile client's
+  // orderPageProjection accepts exactly {orders, nextCursor}; #1221's
+  // additive top-level `skipped` field failed the whole page closed
+  // for every signed-in mobile user. Pin the exact key set, with and
+  // without bad rows on the page.
+  assert.deepEqual(Object.keys(body), ["orders", "nextCursor"]);
+  assert.ok(!("skipped" in body));
   const clean = await (await handleMyCommerceOrders(
     request(jwt()), envWith(syncDb(syncRows)), options)).json();
-  assert.equal(clean.skipped, 0);
+  assert.deepEqual(Object.keys(clean), ["orders", "nextCursor"]);
   assert.equal(clean.orders.length, 1);
 });
 
@@ -652,7 +658,7 @@ test("plan-switch order carries planSwitch so amount above base parses", async (
   };
   const body = await (await handleMyCommerceOrders(
     request(jwt()), envWith(syncDb(rows)), options)).json();
-  assert.equal(body.skipped, 0);
+  assert.deepEqual(Object.keys(body), ["orders", "nextCursor"]);
   assert.deepEqual(body.orders[0].planSwitch, {
     kind: "upgrade_inplace", creditUnits: 0, chargeUnits: 35,
     effectiveAt: null, cancelsPendingDowngrade: false,

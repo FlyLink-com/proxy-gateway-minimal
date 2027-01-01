@@ -478,8 +478,30 @@ export async function handleCreateRechargeOrder(request, env, options) {
       const openCircuits = await circuitOpenChannels(env.CONTROL_DB);
       if (openCircuits.has(
         xsdPaymentConfig(env, gate.optionalValue).paymentMethod)) {
-        return jsonError(503, CIRCUIT_OPEN_ERROR_CODE,
-          CIRCUIT_OPEN_ERROR_MESSAGE);
+        // Idempotent replay is probed BEFORE the circuit
+        // refusal: when the first create committed but its
+        // response was lost, the same-key retry only re-reads
+        // the stored order and never touches the channel, so
+        // refusing it would wedge recovery on a healthy order.
+        // Only a create that would write a new order -- or
+        // re-request a provider entry for a stuck 'created'
+        // order -- is refused here. A reused key with a
+        // different request shape keeps the 409 the isolated
+        // create would raise (the probe rejects it the same
+        // way and domainError maps it).
+        const { findRechargeOrderReplay } = await import(
+          "./commerce/recharge-referral-refund-isolated.mjs");
+        const replay = await findRechargeOrderReplay({
+          db: env.CONTROL_DB, accountId: gate.accountId,
+          offerRef: gate.value, idempotencyKey: gate.idempotencyKey,
+          receiptCodec: moneyReceiptCodecFromEnv(env),
+          paymentConfig: xsdPaymentConfig(env, gate.optionalValue),
+          gateMode: gate.gateMode,
+        });
+        if (replay.kind !== "replay") {
+          return jsonError(503, CIRCUIT_OPEN_ERROR_CODE,
+            CIRCUIT_OPEN_ERROR_MESSAGE);
+        }
       }
     }
     const { createRechargeOrderIsolated } = await import(

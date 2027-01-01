@@ -294,6 +294,60 @@ async function obtainEntryAndMarkReady({
 // (BWH coordinator semantics: created -> entry_ready with a create
 // receipt; entry URL is returned transiently, D1 stores only
 // next_action_type/expires). Amounts never come from the body.
+// Shared same-key lookup for the create path and its replay
+// probes. Returns the stored order row (or null), the digest
+// keys and the request-digest matcher, so a probe can never
+// drift from the semantics of the create it guards.
+async function lookupRechargeOrderByKey({
+  db, accountId, offerRef, idempotencyKey, receiptCodec, pay,
+}) {
+  const requestDigest = digest("create_recharge_order",
+    accountId + "\0" + offerRef + "\0" + pay.paymentMethod);
+  // Pre-wechat orders digested without the method; accept that
+  // legacy digest on replay so an in-flight key survives deploy.
+  const legacyRequestDigest = digest("create_recharge_order", accountId + "\0" + offerRef);
+  const digestMatches = (value) => value === requestDigest
+    || (pay.paymentMethod === "alipay" && value === legacyRequestDigest);
+  const keys = await digestKeys(receiptCodec, "paymentOrder",
+    "portal:" + accountId, idempotencyKey, "create_recharge_order_key");
+  const existing = await db.prepare(
+    `SELECT * FROM platform_payment_orders WHERE account_id=?
+       AND create_idempotency_key_digest IN (SELECT value FROM json_each(?))`)
+    .bind(accountId, keys.readJson).first();
+  return { existing, digestMatches, keys, requestDigest };
+}
+
+// Read-only replay probe for channel gates (payment circuit):
+// classifies what a same-key retry would do inside
+// createRechargeOrderIsolated WITHOUT performing it.
+//   kind "replay": an order exists and replaying it is a pure
+//     read (no provider entry call, no write) -- gates must
+//     let it through, so a committed order survives a lost
+//     response even while its channel is circuit-open.
+//   kind "needs_entry": an order exists but is still 'created'
+//     and unexpired, so replay would re-request the provider
+//     entry -- gates still apply.
+//   kind "none": no order for this key; a create would write.
+// A stored order whose request digest does not match rejects
+// idempotency_key_reused, exactly as the create path does.
+export async function findRechargeOrderReplay({
+  db, accountId, offerRef, idempotencyKey,
+  receiptCodec = null, paymentConfig: config = null, gateMode = "synthetic",
+}) {
+  if (typeof idempotencyKey !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey)) {
+    reject("invalid_idempotency_key");
+  }
+  const pay = paymentConfig(config, gateMode);
+  const { existing, digestMatches } = await lookupRechargeOrderByKey({
+    db, accountId, offerRef, idempotencyKey, receiptCodec, pay,
+  });
+  if (!existing) return { kind: "none" };
+  if (!digestMatches(existing.create_request_digest)) reject("idempotency_key_reused");
+  const needsEntry = gateMode === "production" && existing.status === "created"
+    && Date.parse(existing.expires_at) > Date.now();
+  return { kind: needsEntry ? "needs_entry" : "replay", status: existing.status };
+}
+
 export async function createRechargeOrderIsolated({
   db, epoch, accountId, offerRef, idempotencyKey, identity = null, gateMode = "synthetic",
   receiptCodec = null, paymentConfig: config = null,
@@ -333,19 +387,9 @@ export async function createRechargeOrderIsolated({
     offer = { ...offer, bonus_coin_units: 0 };
   }
   const pay = paymentConfig(config, gateMode);
-  const requestDigest = digest("create_recharge_order",
-    accountId + "\0" + offerRef + "\0" + pay.paymentMethod);
-  // Pre-wechat orders digested without the method; accept that
-  // legacy digest on replay so an in-flight key survives deploy.
-  const legacyRequestDigest = digest("create_recharge_order", accountId + "\0" + offerRef);
-  const digestMatches = (value) => value === requestDigest
-    || (pay.paymentMethod === "alipay" && value === legacyRequestDigest);
-  const keys = await digestKeys(receiptCodec, "paymentOrder",
-    "portal:" + accountId, idempotencyKey, "create_recharge_order_key");
-  const existing = await db.prepare(
-    `SELECT * FROM platform_payment_orders WHERE account_id=?
-       AND create_idempotency_key_digest IN (SELECT value FROM json_each(?))`)
-    .bind(accountId, keys.readJson).first();
+  const { existing, digestMatches, keys, requestDigest } = await lookupRechargeOrderByKey({
+    db, accountId, offerRef, idempotencyKey, receiptCodec, pay,
+  });
   if (existing) {
     if (!digestMatches(existing.create_request_digest)) reject("idempotency_key_reused");
     // Same-key recovery of an order whose first provider entry call
