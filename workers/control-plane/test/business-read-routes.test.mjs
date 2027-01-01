@@ -501,6 +501,22 @@ test("catalog and commerce orders carry the full Portal contract", async () => {
   assert.deepEqual(orders.orders[0].fulfillment, { status: "delivered", safeCode: null });
 });
 
+test("catalog responses keep the exact top-level shape the Portal parser requires", async () => {
+  // Portal offerListWrapper is exactObject(input, ["offers"]) and the
+  // detail wrapper is exactObject(input, ["offer"]): any additive
+  // top-level field fails the whole catalog closed in the client
+  // (commerce_request_failed) and both shops — marketplace and
+  // gift-card mall, which share listOffers — render nothing. #1236's
+  // slopeBilling disclosure rode the list response and did exactly
+  // that (2026-12-31 hotfix). Pin both top-level key sets.
+  resetCognitoJwksCacheForTests();
+  const env = envWith(syncDb(syncRows));
+  const catalog = await (await handleCatalogOffers(request(jwt()), env, options)).json();
+  assert.deepEqual(Object.keys(catalog), ["offers"]);
+  const detail = await (await handleCatalogOffer(request(jwt()), env, options, "offer-1")).json();
+  assert.deepEqual(Object.keys(detail), ["offer"]);
+});
+
 test("captured order without a delivery command reads pending, never not_requested", async () => {
   resetCognitoJwksCacheForTests();
   const base = syncRows.platform_coin_commerce_orders[0];

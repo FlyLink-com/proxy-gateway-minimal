@@ -351,7 +351,7 @@ function projectOfferRow(r) {
 }
 
 export async function handleCatalogOffers(request, env, options) {
-  return readRoute(request, env, options, async (auth) => {
+  return readRoute(request, env, options, async () => {
     if (!hasNoQuery(request)) return jsonError(400, "invalid_query", "query is invalid");
     const { results } = await env.CONTROL_DB
       .prepare(
@@ -363,21 +363,14 @@ export async function handleCatalogOffers(request, env, options) {
                               AND v2.status = 'published')
           ORDER BY offer_ref LIMIT 100`,
       ).bind().all();
-    // Slope-billing disclosure rides beside the offers (top-level
-    // additive; the strict offer parser is untouched). 套餐页明示
-    // 系数与生效状态, shadow/off 明说当前 ×1.00.
-    const slopeConfig = resolveSlopeBillingConfig(env);
-    const slopeControl = await currentControlMultiplier(env.CONTROL_DB);
-    return jsonResponse(200, {
-      offers: results.map(projectOfferRow),
-      slopeBilling: slopeBillingDisclosure({
-        config: slopeConfig,
-        multiplier: slopeControl?.multiplier ?? null,
-        multiplierEnforceable: slopeControl?.enforceable ?? false,
-        controlStatus: slopeControl?.status ?? null,
-        accountId: auth?.account?.id ?? null,
-      }),
-    });
+    // The Portal offer-list parser is exact-shape: the top level must
+    // be exactly { offers }. Any additive top-level field fails the
+    // whole catalog closed in the client (commerce_request_failed) —
+    // the marketplace and the gift-card mall both read through
+    // listOffers. #1236's slopeBilling disclosure rode here and took
+    // both shops down (2026-12-31 hotfix); slope disclosure must
+    // never ride this response again.
+    return jsonResponse(200, { offers: results.map(projectOfferRow) });
   });
 }
 
