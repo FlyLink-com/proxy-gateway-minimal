@@ -105,6 +105,18 @@ test("yellow band: correction may converge, never expand (2027-01-01)", () => {
     && below.costMultiplierControl <= 1.20,
     `yellow below-anchor must stay in [prev, anchor], got ${
       below.costMultiplierControl}`);
+  // Below-anchor EXPANSION is blocked too (discriminating:
+  // without the yellow clamp this lands on 1.17, widening
+  // |correction| from 0.02 to 0.03; with it, held at 1.18).
+  const belowExpand = costMultiplierStep({
+    userBytes: 100 * GB, exitBytes: 114 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 114 * GB,
+    previousControl: 1.18, previousGapBytes: 0,
+  });
+  assert.equal(belowExpand.multiplierStatus, "yellow");
+  assert.ok(Math.abs(belowExpand.costMultiplierControl - 1.18) < 0.001,
+    `yellow below-anchor expansion must hold, got ${
+      belowExpand.costMultiplierControl}`);
 });
 
 test("green band: correction still expands under slope limits", () => {

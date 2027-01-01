@@ -436,6 +436,13 @@ test("pre-0051 ledger keeps legacy frozen behaviour", async (t) => {
     cfg("enforce", "acct-a"));
   assert.equal(r.slopeBilling.kind, "shadow");
   assert.equal(r.usedBytes, 300);
+  // Report marks the split as not collected (null, not invented).
+  const report = await slopeBillingReport(db, {
+    config: cfg("enforce", "acct-a"), generatedAt: iso(now),
+  });
+  assert.equal(report.layer_split, false);
+  assert.equal(report.totals.shadow.base_extra_gb, null);
+  assert.equal(report.days[0].correction_shadow_gb, null);
 });
 
 test("green/yellow enforce fills split columns, semantics unchanged",
@@ -535,6 +542,15 @@ test("disclosure: frozen says base in effect, correction paused",
       controlStatus: "frozen", accountId: "acct-z",
     });
     assert.equal(outsider.billing_multiplier_base_applies, false);
+    // Control at/below the anchor has no correction layer to
+    // freeze; billing runs at the control itself, so the
+    // "base x1.20 in effect" wording must not fire.
+    const belowAnchor = slopeBillingDisclosure({
+      config, multiplier: 1.10, multiplierEnforceable: false,
+      controlStatus: "frozen", accountId: "acct-a",
+    });
+    assert.equal(belowAnchor.billing_multiplier_base_applies, false);
+    assert.match(belowAnchor.billing_multiplier_label_zh, /未生效/);
   });
 
 test("reversal cancels enforced extra, idempotent, original kept",
@@ -553,10 +569,19 @@ test("reversal cancels enforced extra, idempotent, original kept",
     assert.equal(r.slopeExtraBytes, 0);
     assert.equal(r.usedBytes, 320);
     const rows = (await db.prepare(
-      `SELECT kind, extra_bytes FROM platform_slope_billing_ledger
+      `SELECT kind, extra_bytes, base_extra_bytes,
+              correction_extra_bytes, correction_state
+         FROM platform_slope_billing_ledger
         ORDER BY kind`).all()).results;
-    assert.deepEqual(rows.map((x) => [x.kind, x.extra_bytes]),
-      [["enforce", 70], ["reversal", -70]]);
+    // Full-enforce reversal negates BOTH layers (the correction
+    // was really billed, state='enforced').
+    assert.deepEqual(rows.map((x) => [
+      x.kind, x.extra_bytes, x.base_extra_bytes,
+      x.correction_extra_bytes, x.correction_state,
+    ]), [
+      ["enforce", 70, 60, 10, "enforced"],
+      ["reversal", -70, -60, -10, "enforced"],
+    ]);
   });
 
 test("report compares shadow vs actual with extra ratio", async (t) => {

@@ -294,7 +294,14 @@ export async function planSlopeLedgerRow(db, config, {
       && slopeControlCorrectionPaused(control)) {
     // Red/frozen: the base layer keeps billing (extra_bytes is
     // the base extra only, so quota counts exactly that); the
-    // correction extra rides along as recorded shadow.
+    // correction extra rides along as recorded shadow. Audit
+    // note: `multiplier` on such a split row records the held
+    // CONTROL value, not the effective billed coefficient --
+    // billed_total_bytes is base-layer only, so for split rows
+    // billed != raw x multiplier by design; the effective
+    // coefficient is the anchor, and correction_state says
+    // where the rest went. Report avg_multiplier on frozen
+    // days therefore still shows the control value.
     return {
       ...planned, kind: "enforce", ...split.full,
       billedUploadBytes: split.base.billedUploadBytes,
@@ -537,8 +544,13 @@ export function slopeBillingDisclosure({
   // is paused, but the base layer at the anchor keeps billing
   // for enforce-eligible accounts -- disclosure says exactly
   // that instead of the old blanket "not in effect / x1.00".
+  // Only when the control sits above the anchor is there a
+  // correction layer to freeze; at/below the anchor a paused
+  // row bills at the control itself, and claiming "base x1.20
+  // in effect" would overstate the actual deduction.
   const baseApplies = !applies
     && slopeEnforceApplies(config, accountId) && hasMultiplier
+    && Number(multiplier) > COST_MULTIPLIER_TARGET
     && (controlStatus === "red" || controlStatus === "frozen");
   const shown = hasMultiplier
     ? quantizeSlopeMultiplier(multiplier) : COST_MULTIPLIER_TARGET;

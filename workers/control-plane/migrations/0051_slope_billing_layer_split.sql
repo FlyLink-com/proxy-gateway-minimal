@@ -29,8 +29,11 @@
 -- reversal; the split starts clean from the deploy day).
 -- Code degrades pre-0051 (columns absent -> legacy whole-row
 -- behaviour, frozen/red degrade to shadow exactly as before),
--- so deploy order stays bookmark -> migration -> Worker, with
--- either order safe during the window.
+-- so the LEDGER behaves identically whichever side of the
+-- deploy order a sample lands on. Deploy order still matters
+-- for copy: the disclosure's frozen wording (base layer in
+-- effect) is only true once these columns exist, so the
+-- prescribed order stays bookmark -> migration -> Worker.
 
 ALTER TABLE platform_slope_billing_ledger
   ADD COLUMN base_extra_bytes INTEGER NOT NULL DEFAULT 0;
