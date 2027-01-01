@@ -67,6 +67,9 @@ import {
   recordRenderOutcome,
   recordSubscriptionRenderHeartbeatDetailed,
 } from "./ops-health-signals.mjs";
+import { applyProtocolHealthFilter } from
+  "./node-protocol-health-filter.mjs";
+import { log } from "./structured-log.mjs";
 
 const sha256Hex = (value) => createHash("sha256").update(String(value), "utf8").digest("hex");
 
@@ -764,10 +767,47 @@ async function renderForTenantInner(request, env, tenant, kind, rawArtifact) {
   if (!composed) {
     return jsonError(503, "subscription_runtime_unavailable", "subscription runtime is unavailable");
   }
-  const scoped = {
+  let scoped = {
     ...composed,
     servers: filterServersBySupply(composed.servers, supply),
   };
+  // Batch 0 light linkage: a JP protocol whose collector heartbeat
+  // is proven stale (>15 min, collector_stall caliber) is not
+  // handed out in this render; a fresh heartbeat restores it on
+  // the next pull (stateless read-time derivation, no persisted
+  // removal state). Missing/unreadable heartbeat evidence never
+  // removes anything (fail-open). The supply-zero guard inside the
+  // filter keeps a link from being emptied by a removal. Trace is
+  // the structured log lines below, keyed by the same
+  // nodeRef+collectorKey as the collector_stall alert
+  // (stall:<nodeRef>:<collectorKey>) so an alert and the render
+  // removals it caused can be correlated after the fact.
+  // Retirement: delete this block with node-protocol-health-filter
+  // when D1 skeleton rendering goes live (see that module header).
+  const health = await applyProtocolHealthFilter({
+    db: env.CONTROL_DB, servers: scoped.servers,
+  });
+  if (!health.readOk) {
+    log("warn", "subscription_render_protocol_health_read_failed", {
+      subjectRef: "node-vultr-jp-01",
+      errorShape: "heartbeat_read_failed_fail_open",
+    });
+  } else if (health.guarded) {
+    log("warn", "subscription_render_protocol_removal_guarded", {
+      subjectRef: "node-vultr-jp-01",
+      errorShape: "supply_zero_guard",
+      removedCount: health.removed.length,
+      protocols: [...new Set(health.removed.map((t) => t.collectorKey))].join(","),
+    });
+  } else if (health.removed.length > 0) {
+    scoped = { ...scoped, servers: health.servers };
+    log("warn", "subscription_render_protocol_removed_stale", {
+      subjectRef: "node-vultr-jp-01",
+      removedCount: health.removed.length,
+      protocols: [...new Set(health.removed.map((t) => t.collectorKey))].join(","),
+      channels: health.removed.map((t) => t.server.name).join(","),
+    });
+  }
   // Ads-only (infoSlot) does not count as a node: fail before any
   // first-pull activation is consumed.
   if (!scoped.servers.some((server) => !server.infoSlot)) {
