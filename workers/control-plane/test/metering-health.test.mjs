@@ -290,14 +290,19 @@ test("gap alert keyed by event day across midnight", async (t) => {
      VALUES (?, 'test', ?, 'counter_reset_detected', ?, ?, 60, ?)`,
   ).bind(`gap${seq}`, HY2, "2026-12-30T14:30:00.000Z",
     "2026-12-30T15:30:00.000Z", "2026-12-30T15:30:00.000Z").run();
-  // Evaluated Beijing 2026-12-31 00:30 and again 15:00: same key,
-  // no duplicate under the new day.
-  for (const now of [new Date("2026-12-30T16:30:00.000Z"), NOW]) {
+  // Evaluated Beijing 2026-12-31 00:30 and again 04:30 (inside the
+  // 6h lookback): same key, no duplicate under the new day. By 15:00
+  // the lookback has passed and the alert auto-resolves.
+  for (const now of [new Date("2026-12-30T16:30:00.000Z"),
+    new Date("2026-12-30T20:30:00.000Z")]) {
     const result = await evaluateMeteringHealth({ db, now });
     assert.deepEqual(result.desired.filter(
       (k) => k.startsWith("metering_gap")),
     [`metering_gap:${HY2}:2026-12-30`]);
   }
+  const later = await evaluateMeteringHealth({ db, now: NOW });
+  assert.deepEqual(later.desired.filter(
+    (k) => k.startsWith("metering_gap")), []);
   const gapAlerts = (await openAlerts(db))
     .filter((a) => a.kind === "metering_gap");
   assert.equal(gapAlerts.length, 1);
