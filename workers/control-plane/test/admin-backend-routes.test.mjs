@@ -435,6 +435,81 @@ test("user monitor accounts q search, source filter, masked email", async (t) =>
   assert.equal(ledgerNoRange.status, 400);
 });
 
+test("user monitor subscriptionName for issued accounts without email", async (t) => {
+  const { mf, db, call } = await setup();
+  t.after(() => mf.dispose());
+  const account = (id, createdAt, metadata) => db.prepare(
+    "INSERT INTO platform_accounts VALUES (?, ?, 'active', ?, ?, ?)",
+  ).bind(id, id, createdAt, createdAt, JSON.stringify(metadata));
+  const request = (id, accountId, status, createdAt) => db.prepare(
+    `INSERT INTO platform_issuance_requests
+       (id, account_id, entitlement_id, approval_ref, status, quantity,
+        node_id, purpose, requested_by_ref, created_at, updated_at)
+     VALUES (?, ?, 'ent-x', 'appr-x', ?, 1, 'n1', 'admin_link', 'admin', ?, ?)`,
+  ).bind(id, accountId, status, createdAt, createdAt);
+  const link = (id, requestId, createdAt) => db.prepare(
+    `INSERT INTO platform_issued_subscription_links
+       (id, request_id, tenant_ref, artifact_ref, status, created_at, updated_at)
+     VALUES (?, ?, 'tenant-sub', 'art-x', 'active', ?, ?)`,
+  ).bind(id, requestId, createdAt, createdAt);
+  await db.batch([
+    db.prepare(
+      `INSERT INTO subscription_tenants
+         (id, display_name, status, expires_at, node_id, credential_mode,
+          token_hash, token_prefix, created_at, updated_at)
+       VALUES ('tenant-sub', '生产验证-自有供给', 'active',
+         '2027-01-01T00:00:00.000Z', 'n1', 'shared-node', 'hx', 'px',
+         '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`),
+    account("acct-subname", "2026-12-09T15:00:00.000Z",
+      { source: "admin_generated_link" }),
+    account("acct-issued-planned", "2026-12-09T16:00:00.000Z",
+      { source: "platform-issue-subscription" }),
+    request("req-sub", "acct-subname", "issued", "2026-12-09T15:30:00.000Z"),
+    link("link-sub", "req-sub", "2026-12-09T15:30:00.000Z"),
+    request("req-planned", "acct-issued-planned", "planned",
+      "2026-12-09T16:30:00.000Z"),
+    // Same tenant linked from accounts that must NOT expose the
+    // name: a self-service account with an email, and an
+    // other-source account without one (source gate).
+    request("req-acct1", "acct-1", "issued", "2026-12-09T17:00:00.000Z"),
+    link("link-acct1", "req-acct1", "2026-12-09T17:00:00.000Z"),
+    request("req-acct2", "acct-2", "issued", "2026-12-09T17:30:00.000Z"),
+    link("link-acct2", "req-acct2", "2026-12-09T17:30:00.000Z"),
+  ]);
+  const base = "/api/admin/platform/user-monitor/accounts";
+  const directory = await call(`${base}?limit=100`);
+  assert.equal(directory.status, 200, JSON.stringify(directory.body));
+  const byId = new Map(directory.body.items.map((item) => [item.id, item]));
+
+  const named = byId.get("acct-subname");
+  assert.equal(named.email, null);
+  assert.equal(named.source, "admin_generated");
+  assert.equal(named.subscriptionName, "生产验证-自有供给");
+
+  const planned = byId.get("acct-issued-planned");
+  assert.equal(planned.email, null);
+  assert.equal(planned.source, "system_issuance");
+  assert.ok(!("subscriptionName" in planned));
+
+  const withEmail = byId.get("acct-1");
+  assert.ok(withEmail.email);
+  assert.ok(!("subscriptionName" in withEmail));
+
+  const otherSource = byId.get("acct-2");
+  assert.equal(otherSource.email, null);
+  assert.equal(otherSource.source, "other");
+  assert.ok(!("subscriptionName" in otherSource));
+
+  // Detail drawer follows the same rule.
+  const detail = await call(`${base}/acct-subname/detail`);
+  assert.equal(detail.status, 200, JSON.stringify(detail.body));
+  assert.equal(detail.body.account.email, null);
+  assert.equal(detail.body.account.subscriptionName, "生产验证-自有供给");
+  const detailPlanned = await call(`${base}/acct-issued-planned/detail`);
+  assert.equal(detailPlanned.status, 200, JSON.stringify(detailPlanned.body));
+  assert.ok(!("subscriptionName" in detailPlanned.body.account));
+});
+
 test("user commerce orders, ledger, share users, settlement", async (t) => {
   const { mf, call } = await setup();
   t.after(() => mf.dispose());

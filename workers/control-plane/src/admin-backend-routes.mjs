@@ -943,6 +943,36 @@ async function withActivationFallback(run) {
   }
 }
 
+// Issued-subscription display names for directory/detail rows
+// that carry no email: the name is the tenant label the admin
+// typed at issuance time, reached through the same issuance
+// request -> link -> tenant join the subscription-link list uses.
+// Latest request/link wins per account. Ids are chunked at 90:
+// D1 caps bound parameters at 100 per statement and a full
+// directory page can carry 100 ids (R1).
+async function issuedSubscriptionNames(db, accountIds) {
+  const names = new Map();
+  for (let i = 0; i < accountIds.length; i += 90) {
+    const chunk = accountIds.slice(i, i + 90);
+    const placeholders = chunk.map(() => "?").join(",");
+    const rows = await all(db, `
+    SELECT q.account_id AS account_id, t.display_name AS display_name
+      FROM platform_issuance_requests q
+      JOIN platform_issued_subscription_links l ON l.request_id = q.id
+      JOIN subscription_tenants t ON t.id = l.tenant_ref
+     WHERE q.account_id IN (${placeholders})
+       AND t.display_name IS NOT NULL AND t.display_name <> ''
+     ORDER BY q.created_at DESC, l.created_at DESC, l.id DESC`, ...chunk);
+    for (const row of rows) {
+      if (!names.has(row.account_id)) {
+        const name = textOrNull(row.display_name);
+        if (name) names.set(row.account_id, name);
+      }
+    }
+  }
+  return names;
+}
+
 // Server-side batch summary for one directory page: two grouped
 // queries for the whole page, never one request per row. Usage
 // state distinguishes not collected / measured zero / measured;
@@ -1162,6 +1192,22 @@ async function userMonitorAccounts(db, url, options) {
       summary: summaries.get(row.id),
     };
   });
+  // Issued accounts (admin-generated / system-issuance) without
+  // an email expose the admin-typed subscription name so the
+  // directory can label the row; the field stays absent when no
+  // name is found, keeping the frontend no-email fallback.
+  const nameLookupIds = page
+    .filter((row, index) => items[index].email === null
+      && (row.account_source === "admin_generated"
+        || row.account_source === "system_issuance"))
+    .map((row) => row.id);
+  if (nameLookupIds.length) {
+    const issuedNames = await issuedSubscriptionNames(db, nameLookupIds);
+    items.forEach((item, index) => {
+      const name = issuedNames.get(page[index].id);
+      if (name) item.subscriptionName = name;
+    });
+  }
   const last = items[items.length - 1];
   return jsonResponse(200, envelope(options, {
     view: view ?? "all",
@@ -1429,6 +1475,17 @@ async function userMonitorAccountDetail(db, url, options, accountId) {
 
   const accountUsable = account.status === "active";
   const entitlementUsableNow = usableCount > 0;
+  const accountEmail = storedMasked ?? registrationEmail(metadata)
+    ?? maskedEmailOrNull(account.owner_ref);
+  // Same directory rule: an issued account without an email
+  // exposes its admin-typed subscription name; absent otherwise.
+  let subscriptionName = null;
+  if (accountEmail === null
+      && (account.account_source === "admin_generated"
+        || account.account_source === "system_issuance")) {
+    subscriptionName = (await issuedSubscriptionNames(db, [id])).get(id)
+      ?? null;
+  }
   return jsonResponse(200, envelope(options, {
     account: {
       id: sourceRef(account.id),
@@ -1440,8 +1497,8 @@ async function userMonitorAccountDetail(db, url, options, accountId) {
       view: accountViewOf(account.account_source),
       pendingSourceVerification:
         pendingSourceVerification(account.account_source, metadata),
-      email: storedMasked ?? registrationEmail(metadata)
-        ?? maskedEmailOrNull(account.owner_ref),
+      email: accountEmail,
+      ...(subscriptionName ? { subscriptionName } : {}),
     },
     usability: {
       accountUsable,
