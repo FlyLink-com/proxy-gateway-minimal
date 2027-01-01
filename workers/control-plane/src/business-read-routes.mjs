@@ -482,8 +482,15 @@ export async function handleMyCommerceOrders(request, env, options) {
     // Per-row tolerance: one legacy order whose snapshot shape no
     // longer parses must not 503 the whole list (it froze both the
     // owned-data-packs list and the order history). Bad rows are
-    // skipped and counted; the log carries only the failure class,
-    // never snapshot contents or account identifiers.
+    // skipped and counted in the log only; the log carries only the
+    // failure class, never snapshot contents or account identifiers.
+    // The count must NOT ride the response: the top-level key set is
+    // contractual — the mobile client's orderPageProjection accepts
+    // exactly {orders, nextCursor} and rejects the whole page on any
+    // extra key (#1221's additive `skipped` field broke the mobile
+    // order history for every signed-in user from 2026-12-31 until
+    // this fix; the desktop Portal accepts both shapes, so dropping
+    // the field is safe there). Keep the keys exactly these two.
     const orders = [];
     let skipped = 0;
     for (const row of page) {
@@ -497,9 +504,14 @@ export async function handleMyCommerceOrders(request, env, options) {
         }));
       }
     }
+    if (skipped > 0) {
+      console.warn("commerce_order_projection_skipped_summary", JSON.stringify({
+        skipped,
+        returned: orders.length,
+      }));
+    }
     return jsonResponse(200, {
       orders,
-      skipped,
       nextCursor: results.length > limit && last
         ? { afterCreatedAt: last.created_at, afterOrderRef: last.order_ref }
         : null,
