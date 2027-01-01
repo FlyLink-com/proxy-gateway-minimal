@@ -454,8 +454,8 @@ async function runBackupPreflight(command) {
     mode: command.mode,
     platform: process.platform,
     files: {
-      backupScript: existsSync(resolve(rootDir, "scripts/backup-subscriptions.sh")),
-      restoreScript: existsSync(resolve(rootDir, "scripts/restore-subscriptions.sh"))
+      backupScript: existsSync(resolve(rootDir, "ops/backup/backup-subscriptions.sh")),
+      restoreScript: existsSync(resolve(rootDir, "ops/backup/restore-subscriptions.sh"))
     },
     commands: {
       bash: commandAvailable("bash"),
