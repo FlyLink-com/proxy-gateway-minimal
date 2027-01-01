@@ -12,7 +12,8 @@ constants are unchanged by the move.
 - No `node:fs`, `node:net`, `node:http`, no `process.env`, no DB drivers,
   no `fetch`.
 - `node:crypto` and `Buffer` are allowed in the files that already used
-  them (commerce digests, TOTP verifier, subscription tier). This is an
+  them (commerce digests, TOTP verifier, subscription tier,
+  credential issuer). This is an
   explicit runtime contract: any Worker bundling these files must run
   with the `nodejs_compat` compatibility flag (declared in
   `workers/control-plane/wrangler.control-plane.jsonc`). Production
