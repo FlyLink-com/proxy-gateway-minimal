@@ -187,8 +187,8 @@ export async function handleAggregatePay(request, env, orderRef, options) {
     const { xsdCreateEntryFromEnv } = await import("./xsd-create-client.mjs");
     const createEntry = xsdCreateEntryFromEnv(env, options?.fetchImpl ?? fetch);
     if (!createEntry) return fail(503, "支付暂不可用，请稍后重试。");
-    const { projectRechargeOffers } = await import("./recharge-offer-projection.mjs");
-    const catalogOffer = projectRechargeOffers(env.RECHARGE_OFFER_CATALOG_JSON)
+    const { loadRechargeOffers } = await import("./recharge-offer-projection.mjs");
+    const catalogOffer = (await loadRechargeOffers(env))
       ?.find((offer) => offer.offerRef === order.offer_ref) ?? null;
     if (!catalogOffer) return fail(503, "支付暂不可用，请稍后重试。");
     const { createRechargeOrderIsolated } = await import(

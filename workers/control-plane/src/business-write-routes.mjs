@@ -442,9 +442,14 @@ export async function handleCreateRechargeOrder(request, env, options) {
     let catalogOffer = null;
     let createEntry = null;
     if (gate.gateMode === "production") {
-      const { projectRechargeOffers } = await import("./recharge-offer-projection.mjs");
+      const { loadRechargeOffers } = await import("./recharge-offer-projection.mjs");
       const { xsdCreateEntryFromEnv } = await import("./xsd-create-client.mjs");
-      catalogOffer = projectRechargeOffers(env.RECHARGE_OFFER_CATALOG_JSON)
+      // loadRechargeOffers resolves the bonus ladder too: with
+      // RECHARGE_BONUS_ENABLED on, catalogOffer.bonusCoinUnits is
+      // the effective value (Admin policy ?? env default) that
+      // order creation pins into the snapshot; with the switch
+      // off the key is absent and the snapshot pins 0.
+      catalogOffer = (await loadRechargeOffers(env))
         ?.find((offer) => offer.offerRef === gate.value) ?? null;
       createEntry = xsdCreateEntryFromEnv(env, options?.fetchImpl ?? fetch);
       if (!catalogOffer || !createEntry || !xsdPaymentConfig(env, gate.optionalValue)) {

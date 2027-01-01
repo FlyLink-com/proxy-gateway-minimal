@@ -35,6 +35,10 @@ import {
   paymentCreditedNotification,
   referralRewardNotification,
 } from "../notification-events.mjs";
+import {
+  RECHARGE_BONUS_SOURCE_TYPE, RECHARGE_BONUS_VALIDITY_DAYS,
+  isValidBonusCoinUnits,
+} from "../recharge-bonus-policy.mjs";
 
 const digest = (kind, value) => createHmac("sha256", "isolated fixtures only: not a migration key")
   .update(kind + "\0" + value).digest("hex");
@@ -90,7 +94,12 @@ function paymentConfig(config, gateMode) {
 function quoteDigest(offer, gateMode) {
   return sha256(JSON.stringify({
     offerRef: offer.offer_ref, quoteVersion: 1,
-    paidCoinUnits: offer.paid_coin_units, amountMinor: offer.amount_minor,
+    paidCoinUnits: offer.paid_coin_units,
+    // The bonus snapshot is part of the quote: changing the
+    // ladder must change the digest, or the snapshot has no
+    // integrity anchor (0053).
+    bonusCoinUnits: offer.bonus_coin_units ?? 0,
+    amountMinor: offer.amount_minor,
     currency: offer.currency, currencyExponent: 2,
     environment: gateMode === "production" ? "production" : "sandbox",
   }));
@@ -159,6 +168,10 @@ function orderProjection(row, nextAction = null) {
     orderRef: row.payment_order_ref, offerRef: row.offer_ref,
     quoteVersion: Number(row.quote_version),
     expectedPaidCoinUnits: Number(row.expected_paid_coin_units),
+    // 0053: the pinned bonus snapshot rides the order projection
+    // (17 -> 18 fields; the Portal client accepts both shapes,
+    // historical rows without the column read as 0).
+    expectedBonusCoinUnits: Number(row.expected_bonus_coin_units ?? 0),
     amountMinor: Number(row.amount_minor), currency: row.currency,
     currencyExponent: Number(row.currency_exponent),
     adapterKey: row.adapter_key, paymentMethod: row.payment_method,
@@ -296,11 +309,20 @@ export async function createRechargeOrderIsolated({
         || !Number.isSafeInteger(catalogOffer.coinUnits) || catalogOffer.coinUnits <= 0
         || !Number.isSafeInteger(catalogOffer.amountMinor) || catalogOffer.amountMinor <= 0
         || catalogOffer.currency !== "CNY" || catalogOffer.provider !== "xsd"
+        || (catalogOffer.bonusCoinUnits !== undefined
+          && !isValidBonusCoinUnits(catalogOffer.bonusCoinUnits))
         || typeof createEntry !== "function") {
       reject("payment_config_invalid");
     }
+    // Snapshot the effective bonus at creation time (0053): the
+    // catalog offer handed in by the route already carries the
+    // resolved ladder value (Admin policy ?? env default) when
+    // the master switch is on, and no bonusCoinUnits key at all
+    // when it is off -- either way the pinned value below is the
+    // only value crediting will ever read.
     offer = { offer_ref: catalogOffer.offerRef,
       paid_coin_units: catalogOffer.coinUnits,
+      bonus_coin_units: catalogOffer.bonusCoinUnits ?? 0,
       amount_minor: catalogOffer.amountMinor, currency: "CNY" };
   } else {
     offer = await db.prepare(
@@ -308,6 +330,7 @@ export async function createRechargeOrderIsolated({
       .bind(offerRef).first().catch(() => null);
     if (!offer) reject("offer_unavailable");
     if (offer.currency !== "CNY") reject("offer_unavailable");
+    offer = { ...offer, bonus_coin_units: 0 };
   }
   const pay = paymentConfig(config, gateMode);
   const requestDigest = digest("create_recharge_order",
@@ -351,19 +374,20 @@ export async function createRechargeOrderIsolated({
     await f.batch([
       s(`INSERT INTO platform_payment_orders(payment_order_ref,account_id,offer_ref,
         create_idempotency_key_digest,create_request_digest,quote_version,
-        expected_paid_coin_units,amount_minor,currency,currency_exponent,
+        expected_paid_coin_units,expected_bonus_coin_units,amount_minor,currency,currency_exponent,
         quote_digest,adapter_key,payment_method,merchant_binding_ref,status,
-        latest_receipt_ref,wallet_operation_ref,wallet_lot_ref,provider_order_ref,
+        latest_receipt_ref,wallet_operation_ref,wallet_lot_ref,
+        bonus_wallet_operation_ref,bonus_wallet_lot_ref,provider_order_ref,
         expires_at,created_at,updated_at)
-        SELECT ?,?,?,?,?,1,?,?,?,2,?,?,?,?,CASE WHEN ${markerGuard(gateMode)}
+        SELECT ?,?,?,?,?,1,?,?,?,?,2,?,?,?,?,CASE WHEN ${markerGuard(gateMode)}
         AND EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')
         AND (${ident.sql})
         ${gateMode === "production" ? "" : `AND EXISTS(SELECT 1 FROM checkout_fixture_recharge_offers
           WHERE offer_ref=? AND status='published'
             AND paid_coin_units=? AND amount_minor=? AND currency=?)`}
-        THEN 'created' ELSE NULL END,NULL,NULL,NULL,NULL,?,?,?`,
+        THEN 'created' ELSE NULL END,NULL,NULL,NULL,NULL,NULL,NULL,?,?,?`,
         paymentOrderRef, accountId, offerRef, keys.write, requestDigest,
-        offer.paid_coin_units, offer.amount_minor, offer.currency,
+        offer.paid_coin_units, offer.bonus_coin_units, offer.amount_minor, offer.currency,
         quoteDigest(offer, gateMode), pay.adapterKey, pay.paymentMethod,
         pay.merchantBindingRef,
         accountId, ...ident.args,
@@ -526,10 +550,56 @@ export async function acceptRechargeCallbackIsolated({
       order.expected_paid_coin_units, keys.readJson],
     at,
   });
+  // Recharge bonus segment (0053): when the order snapshot pins
+  // a bonus, credit bonus_coins in the SAME epoch-fenced batch,
+  // immediately after the paid credit. Version chaining is the
+  // load-bearing detail: the paid credit's statements move the
+  // wallet version V -> V+1, so the bonus credit MUST be built
+  // against version V+1 (its receipt guard, ledger versions and
+  // wallet UPDATE all key off it); building it against V would
+  // fail its guard inside the batch and roll back the paid
+  // credit too. bonus = 0 skips the segment entirely, keeping
+  // the batch byte-equivalent to the pre-ladder shape.
+  // Idempotency rides the existing layers: the receipt dedupe
+  // above returns replays before any batch is assembled, the
+  // shared guard re-checks it in-batch, and the credit-origin
+  // UNIQUE(wallet, coin_type, source_type, source_ref) separates
+  // the bonus origin (settlementRef + ":bonus") from the paid
+  // one. The bonus refs land on the order row in the credited
+  // UPDATE below (bonus_wallet_operation_ref / _lot_ref).
+  const bonusUnits = Number(order.expected_bonus_coin_units ?? 0);
+  const bonusCredit = bonusUnits > 0
+    ? new WalletRepository(db).buildCreditStatements({
+        wallet: { ...wallet, version: wallet.version + 1 },
+        coinType: "bonus_coins", amountUnits: bonusUnits,
+        availability: "available", sourceType: RECHARGE_BONUS_SOURCE_TYPE,
+        sourceRef: settlementRef + ":bonus",
+        sourceDigest: digest("credit_origin", settlementRef + ":bonus"),
+        expiresAt: new Date(Date.parse(at)
+          + RECHARGE_BONUS_VALIDITY_DAYS * 86_400_000).toISOString(),
+        actorScope: verifiedBy === "xsd" ? "payment:xsd" : "payment:synthetic",
+        operationType: "credit_coins",
+        idempotencyDigest: digest("credit_coins", settlementRef + ":bonus"),
+        requestDigest: digest("credit_request", settlementRef + ":bonus"),
+        actorType: "commerce_system",
+        actorRef: verifiedBy === "xsd" ? "xsd_callback" : "synthetic_callback",
+        guardSql: `${markerGuard(gateMode)} AND (EXISTS(SELECT 1 FROM platform_payment_orders
+          WHERE payment_order_ref=? AND status IN ('created','entry_ready','pending','payment_verified')
+            AND amount_minor=? AND currency=? AND expected_paid_coin_units=?)
+          AND NOT EXISTS(SELECT 1 FROM platform_payment_receipts
+            WHERE event_dedupe_key_digest IN (SELECT value FROM json_each(?))))`,
+        guardArgs: [paymentOrderRef, amountMinor, currency,
+          order.expected_paid_coin_units, keys.readJson],
+        at,
+      })
+    : null;
   const receiptRef = ref("payreceipt");
   try {
     await f.batch([
       ...credit.statements.map(({ sql, args }) => s(sql, ...args)),
+      ...(bonusCredit
+        ? bonusCredit.statements.map(({ sql, args }) => s(sql, ...args))
+        : []),
       s(`INSERT INTO platform_payment_receipts(receipt_ref,payment_order_ref,
         attempt_ref,provider_request_ref,receipt_type,canonical_state,
         charge_certainty,provider_order_ref,provider_capture_ref,
@@ -554,14 +624,28 @@ export async function acceptRechargeCallbackIsolated({
       s(`UPDATE platform_payment_orders SET status='payment_verified',updated_at=?
         WHERE payment_order_ref=? AND status IN ('entry_ready','pending')`,
         at, paymentOrderRef),
-      s(`UPDATE platform_payment_orders SET status='credited',latest_receipt_ref=?,
-        wallet_operation_ref=?,wallet_lot_ref=?,
-        provider_order_ref=CASE WHEN provider_order_ref IS NULL
-          OR provider_order_ref LIKE 'diag-%' THEN ?
-          ELSE provider_order_ref END,updated_at=?
-        WHERE payment_order_ref=?`,
-        receiptRef, credit.operationRef, credit.lotRef,
-        fact.providerOrderRef, at, paymentOrderRef),
+      // With a bonus segment the credited UPDATE also fills the
+      // bonus refs; without one it is the pre-ladder statement
+      // verbatim (bonus refs stay NULL, batch byte-equivalent).
+      ...(bonusCredit
+        ? [s(`UPDATE platform_payment_orders SET status='credited',latest_receipt_ref=?,
+            wallet_operation_ref=?,wallet_lot_ref=?,
+            bonus_wallet_operation_ref=?,bonus_wallet_lot_ref=?,
+            provider_order_ref=CASE WHEN provider_order_ref IS NULL
+              OR provider_order_ref LIKE 'diag-%' THEN ?
+              ELSE provider_order_ref END,updated_at=?
+            WHERE payment_order_ref=?`,
+            receiptRef, credit.operationRef, credit.lotRef,
+            bonusCredit.operationRef, bonusCredit.lotRef,
+            fact.providerOrderRef, at, paymentOrderRef)]
+        : [s(`UPDATE platform_payment_orders SET status='credited',latest_receipt_ref=?,
+            wallet_operation_ref=?,wallet_lot_ref=?,
+            provider_order_ref=CASE WHEN provider_order_ref IS NULL
+              OR provider_order_ref LIKE 'diag-%' THEN ?
+              ELSE provider_order_ref END,updated_at=?
+            WHERE payment_order_ref=?`,
+            receiptRef, credit.operationRef, credit.lotRef,
+            fact.providerOrderRef, at, paymentOrderRef)]),
       // Payment-credited notification in the same epoch-fenced
       // batch, gated on the order having reached 'credited'
       // earlier in this batch; dedup by order ref makes callback
@@ -600,7 +684,9 @@ export async function acceptRechargeCallbackIsolated({
     }
     reject("recharge_callback_not_accepted");
   }
-  return { paymentOrderRef, status: "credited", lotRef: credit.lotRef, replayed: false };
+  return { paymentOrderRef, status: "credited", lotRef: credit.lotRef,
+    ...(bonusCredit ? { bonusLotRef: bonusCredit.lotRef } : {}),
+    replayed: false };
 }
 
 // First-recharge referral accrual: pending reward lot to the

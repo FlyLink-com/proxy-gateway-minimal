@@ -777,6 +777,10 @@ export const RELAY_MONEY_ROUTES = Object.freeze({
     workerPath: "/v1/admin/user-commerce/reward-clawbacks",
     kind: "admin_write", method: "POST",
   }),
+  "/api/write/v1/admin/user-commerce/recharge-bonus-policy": Object.freeze({
+    workerPath: "/v1/admin/user-commerce/recharge-bonus-policy",
+    kind: "admin_write", method: "PUT",
+  }),
   "/api/write/v1/internal/metering/cumulative": Object.freeze({
     workerPath: "/v1/internal/metering/cumulative",
     kind: "metering_write", method: "POST",
