@@ -81,7 +81,7 @@ import { pathToFileURL } from "node:url";
 import { createHysteria2UsageCollector }
   from "../shared/edge-node/hysteria2-usage-collector.mjs";
 import { createMihomoTuicUsageCollector }
-  from "../server/services/edge/mihomo-tuic-usage-collector.mjs";
+  from "../shared/edge-node/mihomo-tuic-usage-collector.mjs";
 import { createXrayVlessUsageCollector }
   from "../shared/edge-node/xray-vless-usage-collector.mjs";
 import {
