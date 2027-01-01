@@ -18,6 +18,9 @@ import { serializeControlPlaneReleaseIdentity } from "../services/platform/contr
 const sha = value => createHash("sha256").update(value).digest("hex");
 const NOW = "2026-10-19T08:00:00.000Z";
 const BEFORE = "2026-10-19T07:59:00.000Z";
+// The identity-gate CLI reads bindings with the real wall clock, so the
+// fixture entitlement must stay valid relative to today, not a fixed date.
+const VALID_UNTIL = new Date(Date.now() + 2 * 365 * 24 * 60 * 60 * 1000).toISOString();
 const SOURCE = "a".repeat(40);
 const BOOT = "22222222-2222-4222-8222-222222222222";
 const APP = "proxy-gateway-candidate.service";
@@ -150,10 +153,10 @@ async function fixture(t) {
   people.forEach((person, index) => {
     const id = `private-account-${index}`, ent = `private-entitlement-${index}`, req = `private-request-${index}`, channel = channels[index].channelRef;
     store.createAccount({ id, ownerRef: `private-owner-${index}`, status: "active", createdAt: BEFORE, updatedAt: BEFORE });
-    store.createEntitlement({ id: ent, accountId: id, plan: "yearly", status: "active", validFrom: "2026-01-01T00:00:00.000Z", validUntil: "2027-01-01T00:00:00.000Z", trafficLimitBytes: 1000000, createdAt: BEFORE, updatedAt: BEFORE });
+    store.createEntitlement({ id: ent, accountId: id, plan: "yearly", status: "active", validFrom: "2026-01-01T00:00:00.000Z", validUntil: VALID_UNTIL, trafficLimitBytes: 1000000, createdAt: BEFORE, updatedAt: BEFORE });
     store.createIssuanceRequest({ id: req, accountId: id, entitlementId: ent, approvalRef: `private-approval-${index}`, status: "issued", quantity: 1, nodeId: channel, purpose: "portal_auto_issuance", requestedByRef: "synthetic", createdAt: BEFORE, updatedAt: BEFORE });
     store.linkIssuedSubscription({ id: `private-link-${index}`, requestId: req, tenantRef: `private-tenant-${index}`, artifactRef: `private-artifact-${index}`, status: "active", createdAt: BEFORE, updatedAt: BEFORE });
-    store.upsertPortalAccessRequest({ id: req, portalUserRef: id, plan: "yearly", clientTarget: "clash", durationDays: 365, quantity: 1, status: "delivered", nextAction: "user_can_use_access", noteProvided: false, priorTrialState: "not_applicable", submittedAt: BEFORE, updatedAt: BEFORE, validUntil: "2027-01-01T00:00:00.000Z", entitlementRef: ent, accessGrantRef: `private-grant-${index}`, tenantId: `private-tenant-${index}`, artifactId: `private-artifact-${index}`, edgeChannelRef: channel, edgeCredentialRef: person.credentialRef, edgeMaterialDigest: person.materialDigest });
+    store.upsertPortalAccessRequest({ id: req, portalUserRef: id, plan: "yearly", clientTarget: "clash", durationDays: 365, quantity: 1, status: "delivered", nextAction: "user_can_use_access", noteProvided: false, priorTrialState: "not_applicable", submittedAt: BEFORE, updatedAt: BEFORE, validUntil: VALID_UNTIL, entitlementRef: ent, accessGrantRef: `private-grant-${index}`, tenantId: `private-tenant-${index}`, artifactId: `private-artifact-${index}`, edgeChannelRef: channel, edgeCredentialRef: person.credentialRef, edgeMaterialDigest: person.materialDigest });
   });
   database.pragma("wal_checkpoint(TRUNCATE)"); database.close();
   const metering = { version: 1, meteringScope: LOCAL_METERING_SCOPE, activationId: "synthetic-activation", dbPath: DB, journalDirectory: JOURNAL, materialPath: MATERIAL,
