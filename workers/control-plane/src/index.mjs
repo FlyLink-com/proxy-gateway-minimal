@@ -70,6 +70,7 @@ import {
 import { handleRechargeOffers } from "./recharge-offer-projection.mjs";
 import { handleAggregatePay } from "./aggregate-pay.mjs";
 import { handleAdminRewardClawback, handleAdminSettlementRate } from "./admin-money-routes.mjs";
+import { handleAdminRechargeBonusPolicy } from "./admin-recharge-bonus-routes.mjs";
 import { handleCreateReferralLink, handleReferralTouch } from "./referral-entry-routes.mjs";
 import { handleRecordMyAdsConsent } from "./ads-consent-routes.mjs";
 import { handleDesktopGrant, isDesktopGrantPath } from "./desktop-grant-routes.mjs";
@@ -501,6 +502,7 @@ async function handleFetch(request, env) {
       if (referralTouchMatch) return await handleReferralTouch(request, env, safeDecodeRef(referralTouchMatch[1]));
       if (pathname === "/v1/admin/user-commerce/settlement-rate") return await handleAdminSettlementRate(request, env);
       if (pathname === "/v1/admin/user-commerce/reward-clawbacks") return await handleAdminRewardClawback(request, env);
+      if (pathname === "/v1/admin/user-commerce/recharge-bonus-policy") return await handleAdminRechargeBonusPolicy(request, env);
       if (pathname === "/v1/internal/subscription/distribute") return await handleSubscriptionDistribute(request, env);
       if (pathname === "/v1/internal/subscription/lease") return await handleSubscriptionLease(request, env);
       if (pathname === "/v1/internal/subscription/receipt") return await handleSubscriptionReceipt(request, env);

@@ -536,7 +536,7 @@ export async function handleMyCommerceOrder(request, env, options, orderRef) {
 }
 
 const RECHARGE_COLUMNS = `payment_order_ref, offer_ref, quote_version,
-  expected_paid_coin_units, amount_minor, currency, currency_exponent,
+  expected_paid_coin_units, expected_bonus_coin_units, amount_minor, currency, currency_exponent,
   adapter_key, payment_method, status, provider_order_ref,
   wallet_operation_ref, wallet_lot_ref, expires_at, created_at, updated_at`;
 // Full Portal recharge order contract: the client parses list/detail
@@ -553,6 +553,10 @@ function projectRechargeRow(r) {
     orderRef: r.payment_order_ref, offerRef: r.offer_ref,
     quoteVersion: num(r.quote_version),
     expectedPaidCoinUnits: num(r.expected_paid_coin_units),
+    // 0055: pinned bonus snapshot (17 -> 18 fields; the Portal
+    // client accepts both shapes, pre-0055 rows read as 0).
+    expectedBonusCoinUnits: r.expected_bonus_coin_units == null
+      ? 0 : num(r.expected_bonus_coin_units),
     amountMinor: num(r.amount_minor), currency: r.currency,
     currencyExponent: num(r.currency_exponent),
     adapterKey: r.adapter_key, paymentMethod: r.payment_method,

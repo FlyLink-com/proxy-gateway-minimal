@@ -387,7 +387,8 @@ test("identity-sync reads return bound-account projections, no subject leak", as
   // parser shares the create/capture projection); detail nests order.
   const expectedOrder = {
     orderRef: "pay-1", offerRef: "recharge-1", quoteVersion: 1,
-    expectedPaidCoinUnits: 100, amountMinor: 1000, currency: "CNY",
+    expectedPaidCoinUnits: 100, expectedBonusCoinUnits: 0,
+    amountMinor: 1000, currency: "CNY",
     currencyExponent: 2, adapterKey: "xsd_v1", paymentMethod: "alipay",
     status: "credited", providerOrderRef: "prov-1", nextAction: null,
     walletOperationRef: "wop-1", walletLotRef: "lot-1",

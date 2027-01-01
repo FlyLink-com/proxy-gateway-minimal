@@ -67,6 +67,8 @@ async function setup(t) {
         CHECK (length(create_request_digest)=64),
       quote_version INTEGER NOT NULL CHECK (quote_version>0),
       expected_paid_coin_units INTEGER NOT NULL CHECK (expected_paid_coin_units>0),
+      expected_bonus_coin_units INTEGER NOT NULL DEFAULT 0 CHECK (expected_bonus_coin_units>=0),
+      bonus_wallet_operation_ref TEXT, bonus_wallet_lot_ref TEXT,
       amount_minor INTEGER NOT NULL CHECK (amount_minor>0),
       currency TEXT NOT NULL CHECK (length(currency)=3 AND currency=upper(currency)),
       currency_exponent INTEGER NOT NULL CHECK (currency_exponent BETWEEN 0 AND 9),
@@ -438,7 +440,10 @@ test("production recharge create: injected catalog + XSD entry, replay no re-cal
   assert.equal(order.status, "entry_ready");
   assert.equal(order.adapterKey, "xsd_v1");
   assert.equal(order.nextAction.url, "https://www.xsd8866.com/pay/synthetic-1");
-  assert.equal(Object.keys(order).length, 17);
+  // 0055: 18 fields -- the 17-field contract plus the pinned
+  // bonus snapshot expectedBonusCoinUnits (0 with the switch off).
+  assert.equal(Object.keys(order).length, 18);
+  assert.equal(order.expectedBonusCoinUnits, 0);
   assert.match(seenBody, /channel=1917/);
   assert.match(seenBody, /amount=10\.00/);
   const receipt = await db.prepare(

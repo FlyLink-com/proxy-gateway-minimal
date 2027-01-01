@@ -591,18 +591,27 @@ export async function claimAndProcessGiftcardRedemption({
   return processGiftcardRedemption({ db, gate, redemption: claimed, nowMs: now, env });
 }
 
-// Expire giftcard bonus lots past expires_at: available ->
-// expired with a ledger entry and wallet version bump, one atomic
-// batch per lot under wallet-version + lot-snapshot CAS. Held
-// units are untouched (the checkout release path expires held
-// bonus itself). Bounded per tick.
+// Expire bonus lots past expires_at: available -> expired with
+// a ledger entry and wallet version bump, one atomic batch per
+// lot under wallet-version + lot-snapshot CAS. Held units are
+// untouched (the checkout release path expires held bonus
+// itself). Bounded per tick.
+//
+// Scope (0055): originally giftcard_coins_grant only. The sweep
+// is now generic over bonus_coins lots of EVERY source -- the
+// recharge bonus (recharge_bonus_grant, 90-day lots) would
+// otherwise never be booked expired while the wallet balance
+// read kept showing it as available ("visible but unspendable":
+// lot selection filters expired lots, the balance SUM does
+// not). The ledger entry carries the lot's own source_type, so
+// per-source accounting is unchanged for giftcard lots.
 export async function expireGiftcardBonusLots({ db, gate, nowMs, limit = 16 }) {
   const at = new Date(nowMs ?? Date.now()).toISOString();
   const { results } = await db.prepare(
     `SELECT l.lot_ref, l.wallet_ref, l.available_units, w.version AS wallet_version
        FROM platform_coin_lots l
        JOIN platform_coin_wallets w ON w.wallet_ref = l.wallet_ref
-      WHERE l.source_type='giftcard_coins_grant' AND l.coin_type='bonus_coins'
+      WHERE l.coin_type='bonus_coins'
         AND l.expires_at IS NOT NULL AND l.expires_at<=?
         AND l.available_units>0 AND w.status='active'
       ORDER BY l.expires_at ASC, l.lot_ref ASC LIMIT ?`,
@@ -655,7 +664,10 @@ export async function expireGiftcardBonusLots({ db, gate, nowMs, limit = 16 }) {
               previous_wallet_version,resulting_wallet_version,
               resulting_wallet_status,occurred_at)
             SELECT ?,?,?,?,'available_to_expired',?,NULL,NULL,
-              'giftcard_coins_grant',source_ref,'system','giftcard_expiry',?,?,'active',?
+              source_type,source_ref,'system',
+              CASE WHEN source_type='giftcard_coins_grant'
+                THEN 'giftcard_expiry' ELSE 'bonus_expiry' END,
+              ?,?,'active',?
               FROM platform_coin_lots WHERE lot_ref=?`,
         ).bind(
           randomRef("ledger"), operationRef, lot.wallet_ref, lot.lot_ref,
