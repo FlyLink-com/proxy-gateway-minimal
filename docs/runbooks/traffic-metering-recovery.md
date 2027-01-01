@@ -90,7 +90,7 @@ TDD 证据必须覆盖：
 node --test server/tests/traffic-usage-collect-once.test.mjs
 node --test server/tests/traffic-usage-recovery-preflight.test.mjs
 node --test server/tests/traffic-recovery-online-backup.test.mjs
-node --test server/tests/traffic-vless-recovery-baseline.test.mjs server/tests/traffic-vless-recovery-command.test.mjs server/tests/traffic-vless-recovery-integration.test.mjs server/tests/traffic-vless-recovery-scope-command.test.mjs server/tests/traffic-collector-scope.test.mjs
+node --test server/tests/traffic-vless-recovery-baseline.test.mjs server/tests/traffic-vless-recovery-scope-command.test.mjs server/tests/traffic-collector-scope.test.mjs
 node --test server/tests/runtime-usage-accounting.test.mjs server/tests/edge-runtime-usage-atomic-calculator.test.mjs server/tests/platform-usage-billing-cycle.test.mjs server/tests/platform-usage-quota-lifecycle-gate.test.mjs
 npm test
 git diff --check
@@ -300,6 +300,13 @@ privatePlan 必须版本和政策一致；v1/v2 不会自动放宽。scope 仍�
   变化都拒绝；只读 verify 不会补造状态。动态采集只写 T0 后新样本，已有账本、
   非选通道和保留游标不变。独立状态附带 initializationPolicy 和 retainedHistoryCount，
   不输出记录详情，仍不声称五通道或 quota 生命周期全部恢复。
+
+> **退役（2027-01-01，清理第 10 批 10-4）**：`scripts/traffic-vless-recovery.mjs`
+> 已删除，下列 prepare/apply/verify/reconcile 流程随之退役，仅作历史记录保留。
+> scope 校验函数（validateRecoveryChannels / validateVlessRecoveryRequest /
+> readBaselineEnvelope / readAppliedBaselineReceipt）已逐字迁入
+> `scripts/lib/traffic-vless-recovery-scope.mjs`，基线库
+> `scripts/lib/traffic-vless-recovery-baseline.mjs` 保留。
 
 ```bash
 "<已核验 Node 绝对路径>" "<candidate>/scripts/traffic-vless-recovery.mjs" prepare --request "<protected>/request.json" --plan "<protected>/plan.json"
@@ -591,7 +598,7 @@ privatePlan 摘要绕过。该次 Production Gate 因上述实际数据前提为
 本轮源码部署范围已超出第一阶段三个 scripts，最终 manifest 至少应逐项审查
 下列运行时依赖集合，并按真实 import/call chain 补齐已有依赖的兼容性证据：
 
-- `scripts/traffic-usage-collect-once.mjs`、`scripts/traffic-vless-recovery.mjs`。
+- `scripts/traffic-usage-collect-once.mjs`。
 - `scripts/lib/traffic-usage-recovery-preflight.mjs`、`scripts/lib/traffic-recovery-online-backup.mjs`、`scripts/lib/traffic-recovery-protected-files.mjs`、`scripts/lib/traffic-vless-recovery-baseline.mjs`、`scripts/lib/traffic-vless-recovery-scope.mjs`。
 - `server/state.mjs`、`server/services/platform/runtime-usage-accounting.mjs`。
 - `server/services/edge/xray-stats-cli-usage-reader.mjs`、`server/services/edge/xray-recovery-counter-parser.mjs`。
