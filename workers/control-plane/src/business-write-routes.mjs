@@ -459,6 +459,23 @@ export async function handleCreateRechargeOrder(request, env, options) {
         return jsonError(400, WECHAT_AMOUNT_NOT_SUPPORTED_CODE,
           WECHAT_AMOUNT_NOT_SUPPORTED_MESSAGE);
       }
+      // Circuit breaker (batch 0): a channel judged down by
+      // the probe / real-order signals is refused BEFORE any
+      // order row exists -- the user gets a readable "use the
+      // other channel" answer instead of a provider failure.
+      // The read fails open: a circuit storage problem never
+      // blocks a healthy channel. Distinct code/message from
+      // the amount rule above so users do not read it as
+      // their own amount mistake.
+      const { circuitOpenChannels, CIRCUIT_OPEN_ERROR_CODE,
+        CIRCUIT_OPEN_ERROR_MESSAGE } = await import(
+        "./payment-circuit.mjs");
+      const openCircuits = await circuitOpenChannels(env.CONTROL_DB);
+      if (openCircuits.has(
+        xsdPaymentConfig(env, gate.optionalValue).paymentMethod)) {
+        return jsonError(503, CIRCUIT_OPEN_ERROR_CODE,
+          CIRCUIT_OPEN_ERROR_MESSAGE);
+      }
     }
     const { createRechargeOrderIsolated } = await import(
       "./commerce/recharge-referral-refund-isolated.mjs");

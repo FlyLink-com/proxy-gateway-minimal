@@ -29,7 +29,7 @@ test("recharge offers fail closed without catalog", async () => {
     { offerRef: "r1", coinUnits: 100, currency: "CNY", amountMinor: 100, provider: "xsd", secret: "drop" },
   ]));
   assert.deepEqual(ok, [{ offerRef: "r1", coinUnits: 100, currency: "CNY", amountMinor: 100, provider: "xsd", quoteVersion: 1, paidCoinUnits: 100, currencyExponent: 2, paymentMethods: ["alipay"] }]);
-  const res = handleRechargeOffers(new Request("https://x/v1/recharge/offers"), {});
+  const res = await handleRechargeOffers(new Request("https://x/v1/recharge/offers"), {});
   assert.equal(res.status, 503);
 });
 
