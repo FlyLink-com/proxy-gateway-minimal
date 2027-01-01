@@ -26,7 +26,7 @@ import { classifyAuthorityBatchFailure } from "./writer-authority.mjs";
 import { createPortalTotpSecretProtector } from
   "../../../shared/domain/security/portal-totp-verifier.mjs";
 import { edgeCredentialRefForOrderChannel } from
-  "../../../server/services/edge/order-credential-issuer.mjs";
+  "../../../shared/domain/credential/order-credential-issuer.mjs";
 import { EMAIL_DISPLAY_FALLBACK, maskEmail } from
   "../../../shared/domain/security/email-masking.mjs";
 import { displayCycleUsageFromRollup, usageCycleForBinding } from

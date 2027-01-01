@@ -33,3 +33,5 @@ constants are unchanged by the move.
   notice, distribution routing
 - `security/` — portal TOTP verifier, D1 T2 security primitives,
   email masking (display-only masked email identifiers)
+- `credential/` — order edge credential issuer (credential refs and
+  issuer factory for subscription link / giftcard fulfillment)
