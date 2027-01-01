@@ -3,6 +3,7 @@ import { createHttpUserPortalClient } from "../features/user-portal/user-portal-
 import { isPortalCognitoLoginEnabled } from "../features/user-portal/portal-cognito-auth";
 import type { PortalSession } from "../features/user-portal/user-portal-types";
 
+const FUTURE_ISO = new Date(Date.now() + 365 * 24 * 3600_000).toISOString();
 const humanVerification = { challengeId: "synthetic", challengeAnswer: "synthetic", honeypot: "" } as never;
 
 function meResponse(status = 200) {
@@ -118,7 +119,7 @@ describe("portal cognito wiring (flag gated)", () => {
         session: {
           sessionRef: `portalctx_${"a".repeat(64)}`,
           transport: "cookie",
-          expiresAt: "2027-01-01T00:00:00.000Z",
+          expiresAt: FUTURE_ISO,
           issuedAt: "2026-12-08T00:00:00.000Z",
           userRef: "acct-synth-1",
           displayName: "a@example.com",
@@ -175,12 +176,12 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
     const { client, fetchFn, cognitoReadFetch } = flagOnClient({
       "/api/read/v1/me/entitlements": { entitlements: [{
         id: "ent-1", plan: "monthly_basic", status: "active",
-        validFrom: "2026-12-01T00:00:00.000Z", validUntil: "2027-01-01T00:00:00.000Z",
+        validFrom: "2026-12-01T00:00:00.000Z", validUntil: FUTURE_ISO,
         maxDevices: 3, trafficLimitBytes: 100 * 1024 ** 3,
         createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z",
       }, {
         id: "ent-2", plan: "monthly_plus", status: "active",
-        validFrom: "2026-12-01T00:00:00.000Z", validUntil: "2027-01-01T00:00:00.000Z",
+        validFrom: "2026-12-01T00:00:00.000Z", validUntil: FUTURE_ISO,
         maxDevices: 3, trafficLimitBytes: 0,
         createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z",
       }] },
@@ -198,8 +199,8 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
         status: "delivered", nextAction: "user_can_use_access",
         submittedAt: "2026-12-01T00:00:00.000Z",
         updatedAt: "2026-12-01T00:00:00.000Z",
-        expiresAt: "2027-01-01T00:00:00.000Z",
-        validUntil: "2027-01-01T00:00:00.000Z",
+        expiresAt: FUTURE_ISO,
+        validUntil: FUTURE_ISO,
         entitlementRef: "ent-1", accessGrantRef: "grant-1",
       }] },
       "/api/read/v1/me/wallet": {
@@ -321,8 +322,8 @@ describe("portal cognito business surface (flag on, no BWH)", () => {
         status: "delivered", nextAction: "user_can_use_access",
         submittedAt: "2026-12-01T00:00:00.000Z",
         updatedAt: "2026-12-01T00:00:00.000Z",
-        expiresAt: "2027-01-01T00:00:00.000Z",
-        validUntil: "2027-01-01T00:00:00.000Z",
+        expiresAt: FUTURE_ISO,
+        validUntil: FUTURE_ISO,
         entitlementRef: "ent-1", accessGrantRef: "grant-1",
         subscriptionUrl: "https://sub.example.test/sub/a/synthetic",
       } }),
