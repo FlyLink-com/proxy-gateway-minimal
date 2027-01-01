@@ -55,6 +55,7 @@ export const OPS_ALERT_KINDS = Object.freeze([
   "node_degraded",
   "payment_gateway",
   "payment_probe",
+  "payment_circuit",
   "certificate_expiry",
   "certificate_collection",
   "evaluator_stall",
@@ -108,6 +109,12 @@ export const DELIVERY_MAX_ATTEMPTS = 3;
 //     still null).
 export const DEFAULT_OBSERVE_KINDS = Object.freeze([
   "certificate_expiry", "certificate_collection",
+  // Batch 0 (2027-01-01): the circuit breaker ACTION is live
+  // from deploy, but its alert delivery starts in silent
+  // observe >= 7 days like every new kind. If production sets
+  // OPS_ALERT_OBSERVE_KINDS explicitly, payment_circuit must
+  // be added there for the observation to hold.
+  "payment_circuit",
 ]);
 export function resolveObserveKinds(env = {}) {
   const raw = env?.OPS_ALERT_OBSERVE_KINDS;
@@ -308,6 +315,7 @@ const KIND_LABELS = Object.freeze({
   node_degraded: "节点",
   payment_gateway: "支付",
   payment_probe: "支付探针",
+  payment_circuit: "支付熔断",
   certificate_expiry: "证书",
   certificate_collection: "证书采集",
   evaluator_stall: "告警系统",
@@ -396,6 +404,26 @@ export function formatOpsAlertText(alert, env = {}) {
         + `${payload.failureShapeText ? `（${payload.failureShapeText}）` : ""}，`
         + "真实用户充值可能受影响，请尽快处理。");
       lines.push("探针只出码不付款，不产生真实订单。");
+    }
+  } else if (alert.kind === "payment_circuit") {
+    // User-side circuit breaker state (batch 0): the channel
+    // has been removed from the recharge catalog and order
+    // creation refuses it; it reopens only on 2 consecutive
+    // new probe successes. Distinct from the fault alerts
+    // (payment_probe / payment_gateway) that triggered it.
+    const channels = Array.isArray(payload.channels)
+      ? payload.channels : [];
+    const names = channels.map((c) => CHANNEL_LABELS[c] ?? c).join("和");
+    if (resolved) {
+      lines.push(`【${severity} 支付熔断】${names}渠道熔断已解除，`
+        + "充值入口已恢复开放。");
+    } else if (channels.length > 1) {
+      lines.push(`【${severity} 支付熔断】微信和支付宝双渠道均已熔断，`
+        + "用户充值入口暂时不可用，恢复后自动解除。");
+    } else {
+      const other = channels[0] === "wechat_pay" ? "支付宝" : "微信";
+      lines.push(`【${severity} 支付熔断】${names}渠道已熔断，`
+        + `用户侧暂时不可用（可改用${other}），恢复后自动解除。`);
     }
   } else if (alert.kind === "collector_stall") {
     const collector = collectorDisplayName(payload.collectorKey);

@@ -62,7 +62,7 @@ import { handleAdminSlopeBilling }
 import { handleAdminUserAccounts } from "./admin-user-account-routes.mjs";
 import {
   EMAIL_DISPLAY_FALLBACK, maskEmail,
-} from "../../../server/services/platform/email-masking.mjs";
+} from "../../../shared/domain/security/email-masking.mjs";
 
 const DAY_MS = 86400000;
 const REF = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -749,7 +749,7 @@ async function userMonitorGrowth(db, url, options) {
 // rest of the same population growth counts as registeredCount
 // (all registered sources, Asia/Shanghai days), so
 // share + organic = registeredCount for any window. Emails leave
-// only masked (server email-masking口径: first two local chars +
+// only masked (shared email-masking口径: first two local chars +
 // ***@domain); a missing/invalid account email is null (the client
 // counts those as 未记录), a missing referrer email is the literal
 // 未记录邮箱 link label. When the bindings table is absent the

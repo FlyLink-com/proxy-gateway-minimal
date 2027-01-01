@@ -262,14 +262,10 @@ export async function runPaymentProbeOnce({
   };
 }
 
-// Pure per-channel verdict from newest-first probe rows.
-// Only ok/fail are valid samples; claimed (fresh = in flight,
-// stale = unknown), unknown and skipped neither count toward
-// consecutive failures nor reset them, and never prove
-// recovery. Duplicate slot_keys count once (newest wins) even
-// if legacy/manual rows somehow share a slot.
-export function probeChannelVerdict(rows, now = new Date()) {
-  const at = now instanceof Date ? now : new Date(now);
+// Newest-first rows with duplicate slot_keys collapsed
+// (newest wins), shared by the verdict and the circuit
+// breaker's recovery counter so both read one caliber.
+export function dedupeProbeRows(rows) {
   const seenSlots = new Set();
   const deduped = [];
   for (const row of rows ?? []) {
@@ -280,6 +276,38 @@ export function probeChannelVerdict(rows, now = new Date()) {
     }
     deduped.push(row);
   }
+  return deduped;
+}
+
+// Consecutive valid 'ok' samples collected strictly after
+// `sinceMs`, newest first, stopping at the first 'fail'.
+// This is the circuit breaker's ONLY closing evidence: real
+// orders stop while a circuit is open, so only fresh probe
+// successes can prove recovery. Samples at or before the
+// opening never count; a fail after opening resets the run.
+export function probeConsecutiveOksAfter(rows, sinceMs) {
+  const since = Number(sinceMs);
+  if (!Number.isFinite(since)) return 0;
+  let count = 0;
+  for (const row of dedupeProbeRows(rows)) {
+    if (row.outcome !== "ok" && row.outcome !== "fail") continue;
+    const sampleAt = Date.parse(row.completed_at ?? row.created_at);
+    if (!Number.isFinite(sampleAt) || sampleAt <= since) continue;
+    if (row.outcome !== "ok") break;
+    count += 1;
+  }
+  return count;
+}
+
+// Pure per-channel verdict from newest-first probe rows.
+// Only ok/fail are valid samples; claimed (fresh = in flight,
+// stale = unknown), unknown and skipped neither count toward
+// consecutive failures nor reset them, and never prove
+// recovery. Duplicate slot_keys count once (newest wins) even
+// if legacy/manual rows somehow share a slot.
+export function probeChannelVerdict(rows, now = new Date()) {
+  const at = now instanceof Date ? now : new Date(now);
+  const deduped = dedupeProbeRows(rows);
   const valid = deduped.filter(
     (r) => r.outcome === "ok" || r.outcome === "fail");
   let consecutiveFailures = 0;
@@ -554,7 +582,25 @@ export async function runPaymentProbeTick({
   const alerts = await evaluatePaymentProbeAlerts({
     db, env, now: at, fetchFn,
   });
-  return { attempts, alerts };
+  // Circuit breaker maintenance rides this tick (batch 0):
+  // same fresh verdicts, plus the open payment_gateway alerts
+  // as the second opening signal. Try-isolated: a circuit
+  // storage problem must never break probing or alerting.
+  let circuits = null;
+  try {
+    const { updatePaymentCircuits } = await import(
+      "./payment-circuit.mjs");
+    circuits = await updatePaymentCircuits({
+      db, env, now: at, probeVerdicts: alerts.verdicts, fetchFn,
+    });
+  } catch (error) {
+    log("warn", "payment_circuit_tick_failed", {
+      subjectRef: "payment_circuit",
+      errorCode: typeof error?.code === "string"
+        ? error.code : "unknown",
+    });
+  }
+  return { attempts, alerts, circuits };
 }
 
 // Probe health block for the payment-health API. Separate

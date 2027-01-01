@@ -107,7 +107,7 @@ import {
 } from "./admin-backend-shared.mjs";
 import {
   EMAIL_DISPLAY_FALLBACK, maskEmail,
-} from "../../../server/services/platform/email-masking.mjs";
+} from "../../../shared/domain/security/email-masking.mjs";
 
 const DAY_MS = 86400000;
 const MAX_RANGE_DAYS = 366;
