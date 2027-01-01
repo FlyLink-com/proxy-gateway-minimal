@@ -32,7 +32,7 @@ import {
   generateClashProxyProvider,
   generateClashSubscription,
   subscriptionSummary,
-} from "../../../server/services/clash-subscription.mjs";
+} from "../../../shared/domain/subscription/clash-subscription.mjs";
 import { createNodeRegistry } from "../../../shared/domain/subscription/node-registry.mjs";
 import {
   generateSubscriptionExpiryNotice,
