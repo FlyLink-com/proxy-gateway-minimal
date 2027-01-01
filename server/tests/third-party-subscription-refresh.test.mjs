@@ -14,11 +14,11 @@ import {
   applyThirdPartySubscriptionMigrations
 } from "../services/platform/third-party-subscription-migrations.mjs";
 import { createSqliteThirdPartySubscriptionStore } from "../services/platform/third-party-subscription-store.mjs";
-import { runThirdPartySubscriptionRefresh } from "../../scripts/platform-third-party-subscription-refresh.mjs";
+import { runThirdPartySubscriptionRefresh } from "../../ops/subscription-refresh/platform-third-party-subscription-refresh.mjs";
 
 const REPOSITORY_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const CLI_PATH = fileURLToPath(
-  new URL("../../scripts/platform-third-party-subscription-refresh.mjs", import.meta.url)
+  new URL("../../ops/subscription-refresh/platform-third-party-subscription-refresh.mjs", import.meta.url)
 );
 const SECRET_KEY = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 const SOURCE_URL = "https://example.invalid/third-party-source-secret-path";
@@ -590,7 +590,7 @@ test("systemd unit files and the npm script point at the refresh command", () =>
     "UMask=0077",
     "WorkingDirectory=/opt/proxy-gateway-minimal-candidate/current",
     "EnvironmentFile=/opt/proxy-gateway-minimal-candidate/.env",
-    "ExecStart=/usr/bin/node scripts/platform-third-party-subscription-refresh.mjs --apply",
+    "ExecStart=/usr/bin/node ops/subscription-refresh/platform-third-party-subscription-refresh.mjs --apply",
     "NoNewPrivileges=true",
     "PrivateTmp=true",
     "PrivateDevices=true",
@@ -627,7 +627,7 @@ test("systemd unit files and the npm script point at the refresh command", () =>
   const packageJson = JSON.parse(readFileSync(join(REPOSITORY_ROOT, "package.json"), "utf8"));
   assert.equal(
     packageJson.scripts["platform:third-party-subscription:refresh"],
-    "node scripts/platform-third-party-subscription-refresh.mjs"
+    "node ops/subscription-refresh/platform-third-party-subscription-refresh.mjs"
   );
   assert.equal(existsSync(CLI_PATH), true);
 });

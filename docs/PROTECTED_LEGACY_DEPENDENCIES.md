@@ -14,23 +14,24 @@ document_metadata:
 > （`workers/control-plane/`），Admin 前端在分仓 `flylink-admin`。
 > `server/` 是 BWH 时代旧 Node 服务，仓内 `admin/` 是分仓前的历史本体；
 > 两者**冻结新增功能**。本清单列出 `server/` 里仍被生产代码直接/间接
-> 引用的 12 个文件（原 15 个；`email-masking`、
-> `third-party-subscription-tier`、`third-party-subscription-render`
+> 引用的 9 个文件（原 15 个；`email-masking`、
+> `third-party-subscription-tier`、`third-party-subscription-render`、
+> `node-registry`、`clash-subscription`、`order-credential-issuer`
 > 已于清理第 8 批提取到 `shared/domain/` 并销项，见下）——归档
-> `server/` 前必须先处理这 12 个，否则会打断订阅渲染、凭据签发与
+> `server/` 前必须先处理这 9 个，否则会打断订阅渲染、凭据签发与
 > 节点计量采集。引用关系于 2027-01-01 在 master `454505a` 全仓
 > import 图重跑逐条核实（第 6、7 批及 services 清扫合并后）。
 
-## 一、控制面 Worker 直接引用（3 个，另 3 个已提取销项）
+## 一、控制面 Worker 直接引用（0 个，另 6 个已提取销项）
 
 | 保护路径 | 直接调用模块 | 工作流路径触发 | 本期处置 |
 |---|---|---|---|
-| `server/services/clash-subscription.mjs` | `workers/control-plane/src/desktop-grant-node-projection.mjs`、`workers/control-plane/src/subscription-runtime-routes.mjs` | 本 PR 补齐 | 保留，后续评估共享领域层 |
-| `server/services/edge/order-credential-issuer.mjs` | `workers/control-plane/src/admin-subscription-link-routes.mjs`、`workers/control-plane/src/giftcard-fulfillment.mjs`、`workers/control-plane/src/node-skeleton.mjs` | 本 PR 补齐 | 保护，单独审核身份与签发契约，禁止顺带迁移 |
+| ~~`server/services/clash-subscription.mjs`~~ | 已提取：实现迁至 `shared/domain/subscription/clash-subscription.mjs`（仅两条 shared import 路径前缀按新位置深度调整，渲染逻辑零改、输出逐字节比对一致），Worker 两处（desktop-grant-node-projection / subscription-runtime-routes）改引 shared；旧路径保留转发 shim 供 server 侧 clean-start-control-plane、workers 测试（node-skeleton）与 server 测试，待其退役后删除 | `shared/domain/**` 已覆盖；shim 路径条目保留至 shim 删除 | **已销项**（清理第 8 批群 A4，2027-01-01） |
+| ~~`server/services/edge/order-credential-issuer.mjs`~~ | 已提取（单独审核、签发契约测试全绿后迁移）：实现逐字迁至 `shared/domain/credential/order-credential-issuer.mjs`，Worker 三处（admin-subscription-link-routes / giftcard-fulfillment / node-skeleton）改引 shared；旧路径保留转发 shim 供 `ops/jp-node/backfill-jp-materials.mjs`（运维回填脚本）、`server/state.mjs` 与测试，待其退役后删除 | `shared/domain/**` 已覆盖；shim 路径条目保留至 shim 删除 | **已销项**（清理第 8 批群 B1，2027-01-01） |
 | ~~`server/services/platform/email-masking.mjs`~~ | 已提取：实现逐字迁至 `shared/domain/security/email-masking.mjs`，Worker 三处（admin-backend / admin-recharge-ledger / admin-subscription-link routes）改引 shared；旧路径保留转发 shim 供 server 侧 6 个 import 方与测试，待其退役后删除 | `shared/domain/**` 已覆盖；shim 路径条目保留至 shim 删除 | **已销项**（清理第 8 批首个提取，2027-01-01） |
 | ~~`server/services/platform/third-party-subscription-render.mjs`~~ | 已提取：实现逐字迁至 `shared/domain/subscription/third-party-subscription-render.mjs`，Worker 三处（admin-distribution / desktop-grant-node-projection / subscription-runtime-routes）改引 shared；旧路径保留转发 shim 供 server 侧 3 个 import 方（subscription-distribution-store / third-party-subscription-node-management / third-party-subscription-store）与测试，待其退役后删除 | `shared/domain/**` 已覆盖；shim 路径条目保留至 shim 删除 | **已销项**（清理第 8 批群 A2，2027-01-01） |
 | ~~`server/services/platform/third-party-subscription-tier.mjs`~~ | 已提取：实现逐字迁至 `shared/domain/subscription/third-party-subscription-tier.mjs`，Worker 两处（desktop-grant-node-projection / subscription-runtime-routes）改引 shared；旧路径保留转发 shim 供 server 侧 1 个 import 方（subscription-distribution-store；render 已随群 A2 直引 shared tier）与测试，待其退役后删除 | `shared/domain/**` 已覆盖；shim 路径条目保留至 shim 删除 | **已销项**（清理第 8 批群 A1，2027-01-01） |
-| `server/services/subscriptions/node-registry.mjs` | `workers/control-plane/src/admin-distribution-routes.mjs`、`workers/control-plane/src/desktop-grant-node-projection.mjs`、`workers/control-plane/src/subscription-runtime-routes.mjs` | 已列出 | 保留，后续评估共享领域层 |
+| ~~`server/services/subscriptions/node-registry.mjs`~~ | 已提取：实现逐字迁至 `shared/domain/subscription/node-registry.mjs`，Worker 三处（admin-distribution / desktop-grant-node-projection / subscription-runtime-routes）改引 shared；旧路径保留转发 shim 供 server 侧 4 个 import 方（cli/router / subscription-distribution-store / channel-policy / serializer）与测试，待其退役后删除 | `shared/domain/**` 已覆盖；shim 路径条目保留至 shim 删除 | **已销项**（清理第 8 批群 A3，2027-01-01） |
 
 ## 二、节点计量 Agent 引用（9 个，6 直接 + 3 间接）
 
@@ -49,9 +50,9 @@ document_metadata:
 ## 三、工作流路径说明
 
 `.github/workflows/control-plane-worker.yml` 的 `paths` 触发清单已列齐
-上表 3 个 Worker 直接依赖（node-registry /
-clash-subscription / order-credential-issuer）；email-masking、tier
-与 render 提取后，新实现路径由 `shared/domain/**` 覆盖，原 server
+上表 Worker 直接依赖已全部提取销项（email-masking、tier、
+render、node-registry、clash-subscription、order-credential-
+issuer 共 6 个）；新实现路径由 `shared/domain/**` 覆盖，原 server
 路径条目作为 shim 路径条目保留至 shim 删除。计量 Agent 的 9 个
 依赖不套用 Worker 工作流（由 Agent 打包与采集回归覆盖）。
 

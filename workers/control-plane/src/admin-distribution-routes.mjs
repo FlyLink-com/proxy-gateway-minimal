@@ -49,7 +49,7 @@ import {
 } from "../../../shared/domain/subscription/third-party-node-country.mjs";
 import { proxyDisplayName } from "../../../shared/domain/subscription/proxy-display-name.mjs";
 import { createNodeRegistry } from
-  "../../../server/services/subscriptions/node-registry.mjs";
+  "../../../shared/domain/subscription/node-registry.mjs";
 import { resolveOwnedServers } from "./node-skeleton.mjs";
 
 const PLANS = ["monthly_basic", "monthly_plus", "yearly"];

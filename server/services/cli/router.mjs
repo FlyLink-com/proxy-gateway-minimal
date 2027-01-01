@@ -1431,12 +1431,12 @@ export function buildBackupPlan({ format = "text" } = {}) {
     purpose: "Describe subscription SQLite backup and restore command boundaries without copying, reading, or printing database contents.",
     commands: [
       {
-        command: "scripts/backup-subscriptions.sh",
+        command: "ops/backup/backup-subscriptions.sh",
         riskTier: "A when executed against production state",
         boundary: "Creates a SQLite backup on the approved host only; never copy raw database or backup contents into git, chat, docs, or terminal output."
       },
       {
-        command: "scripts/restore-subscriptions.sh <verified-backup.sqlite>",
+        command: "ops/backup/restore-subscriptions.sh <verified-backup.sqlite>",
         riskTier: "A",
         boundary: "Stops and starts the service and replaces SQLite state; requires separate exact approval, fresh backup, integrity checks, and rollback plan."
       }
@@ -1469,12 +1469,12 @@ export function buildBackupPreflightReport({
     backupScript: {
       ok: files.backupScript === true,
       required: true,
-      path: "scripts/backup-subscriptions.sh"
+      path: "ops/backup/backup-subscriptions.sh"
     },
     restoreScript: {
       ok: files.restoreScript === true,
       required: restoreMode,
-      path: "scripts/restore-subscriptions.sh"
+      path: "ops/backup/restore-subscriptions.sh"
     },
     bash: {
       ok: commands.bash === true,
