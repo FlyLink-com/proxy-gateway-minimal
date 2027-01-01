@@ -337,8 +337,8 @@ test("split math: base at anchor, correction is the remainder",
     assert.equal(slopeControlCorrectionPaused(null), false);
   });
 
-test("frozen/red: base layer bills, correction recorded shadow",
-  async (t) => {
+test("frozen: base bills, correction shadow; red: base bills,"
+  + " no shadow at all", async (t) => {
     for (const controlStatus of ["frozen", "red"]) {
       const { db, now, meter } = await fixture(t, { controlStatus });
       const r = await meter("a", now - 3600_000, 100, 200,
@@ -355,8 +355,16 @@ test("frozen/red: base layer bills, correction recorded shadow",
       assert.equal(row.extra_bytes, 60);
       assert.equal(row.billed_total_bytes, 360);
       assert.equal(row.base_extra_bytes, 60);
-      assert.equal(row.correction_extra_bytes, 10);
-      assert.equal(row.correction_state, "shadow");
+      if (controlStatus === "frozen") {
+        assert.equal(row.correction_extra_bytes, 10);
+        assert.equal(row.correction_state, "shadow");
+      } else {
+        // Red (Yi ruling 2027-01-01): no correction shadow
+        // bytes are written at all; only the day's status
+        // event (the reconciliation row) remains.
+        assert.equal(row.correction_extra_bytes, 0);
+        assert.equal(row.correction_state, "none");
+      }
       // A non-allowlisted account still gets a pure shadow row.
       const b = await meter("b", now - 3600_000, 100, 200,
         cfg("enforce", "acct-a"));

@@ -25,7 +25,24 @@
 //      ledger row stays kind='enforce' with extra_bytes equal
 //      to the base extra only, and the correction extra is
 //      recorded in correction_extra_bytes with
-//      correction_state='shadow'. Stale green/yellow rows and
+//      correction_state='shadow'.
+//      Amendment (Yi ruling 2027-01-01 06:02-06:06 PST,
+//      migration 0054): RED days no longer record the
+//      correction shadow at all -- the observation is
+//      untrustworthy, so a shadow figure would be fabricated;
+//      the row writes correction_extra_bytes=0 /
+//      correction_state='none' and only the day's status event
+//      (the reconciliation row) remains. FROZEN days still
+//      record the correction shadow, but marked
+//      correction_verification='unverified': it stays out of
+//      the verified shadow aggregate in the difference report
+//      until reconciliation verifies the day (evaluator hook
+//      in metering-health.mjs, or verifySlopeCorrectionShadow
+//      for an operator), and a day that can never be verified
+//      is written off like red (voidSlopeCorrectionShadow:
+//      state 'void', bytes zeroed, row kept). Yellow books
+//      strictly by the control law -- the band is not a
+//      bypass. Stale green/yellow rows and
 //      insufficient_sample still degrade the whole sample to
 //      shadow (no fresh measurement, nothing bills), as does a
 //      missing control row (anchor shadow,
@@ -267,6 +284,8 @@ export async function planSlopeLedgerRow(db, config, {
   });
   if (!split) return null;
   const layerSplit = await slopeLedgerLayerSplitSupported(db);
+  const verificationSplit = layerSplit
+    && await slopeLedgerVerificationSupported(db);
   const planned = {
     id: `slope_${String(sampleId).replace(/^usage_/, "")}`,
     sampleId,
@@ -278,10 +297,15 @@ export async function planSlopeLedgerRow(db, config, {
     cycleStartedAt: cycleStartedAt ?? null,
     observedAt,
     layerSplit,
+    verificationSplit,
     baseExtraBytes: split.baseExtraBytes,
     correctionExtraBytes: split.correctionExtraBytes,
     correctionState: split.correctionExtraBytes !== 0
       ? "shadow" : "none",
+    // Only the frozen paused path below downgrades this to
+    // 'unverified' (0054); every other shadow record is a
+    // plain measurement and counts as verified.
+    correctionVerification: "verified",
   };
   if (wantsEnforce && control?.enforceable) {
     return {
@@ -293,21 +317,47 @@ export async function planSlopeLedgerRow(db, config, {
   if (wantsEnforce && layerSplit
       && slopeControlCorrectionPaused(control)) {
     // Red/frozen: the base layer keeps billing (extra_bytes is
-    // the base extra only, so quota counts exactly that); the
-    // correction extra rides along as recorded shadow. Audit
-    // note: `multiplier` on such a split row records the held
-    // CONTROL value, not the effective billed coefficient --
-    // billed_total_bytes is base-layer only, so for split rows
-    // billed != raw x multiplier by design; the effective
+    // the base extra only, so quota counts exactly that).
+    // Audit note: `multiplier` on such a split row records the
+    // held CONTROL value, not the effective billed coefficient
+    // -- billed_total_bytes is base-layer only, so for split
+    // rows billed != raw x multiplier by design; the effective
     // coefficient is the anchor, and correction_state says
     // where the rest went. Report avg_multiplier on frozen
     // days therefore still shows the control value.
+    if (control.status === "red") {
+      // Red (Yi ruling 2027-01-01): the correction extra is
+      // NOT recorded, not even as shadow -- a red day's
+      // observation is untrustworthy, so any shadow figure
+      // would be fabricated and would pollute the difference
+      // ledger. The row carries zero correction bytes and
+      // state 'none'; the only trace of the day is its status
+      // event (the reconciliation row: date, verdict inputs,
+      // observed value).
+      return {
+        ...planned, kind: "enforce", ...split.full,
+        billedUploadBytes: split.base.billedUploadBytes,
+        billedDownloadBytes: split.base.billedDownloadBytes,
+        billedTotalBytes: split.base.billedTotalBytes,
+        extraBytes: split.baseExtraBytes,
+        correctionExtraBytes: 0,
+        correctionState: "none",
+        correctionVerification: "verified",
+      };
+    }
+    // Frozen: the correction extra rides along as recorded
+    // shadow, marked UNVERIFIED (0054) -- it stays out of the
+    // verified shadow aggregate in the difference report until
+    // reconciliation verifies the day. Pre-0054 the column is
+    // absent and the row degrades to plain verified shadow,
+    // exactly the pre-ruling behaviour.
     return {
       ...planned, kind: "enforce", ...split.full,
       billedUploadBytes: split.base.billedUploadBytes,
       billedDownloadBytes: split.base.billedDownloadBytes,
       billedTotalBytes: split.base.billedTotalBytes,
       extraBytes: split.baseExtraBytes,
+      correctionVerification: "unverified",
     };
   }
   return { ...planned, kind: "shadow", ...split.full };
@@ -357,6 +407,33 @@ export function slopeLedgerInsertArgsV2(row, createdAt) {
   ];
 }
 
+// Verification insert (migration 0054 column). Used only when
+// slopeLedgerVerificationSupported() probed the column present;
+// the V2 insert above stays for the pre-0054 window, where a
+// frozen row's shadow degrades to plain verified shadow.
+export const SLOPE_LEDGER_INSERT_SQL_V3 =
+  `INSERT INTO platform_slope_billing_ledger(id,sample_id,account_id,
+     entitlement_id,channel_ref,node_ref,kind,raw_upload_bytes,
+     raw_download_bytes,raw_total_bytes,multiplier,multiplier_source,
+     billed_total_bytes,extra_bytes,base_extra_bytes,
+     correction_extra_bytes,correction_state,correction_verification,
+     cycle_started_at,observed_at,reversal_of,reason,created_at)
+   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?)
+   ON CONFLICT(sample_id) WHERE sample_id IS NOT NULL DO NOTHING`;
+
+export function slopeLedgerInsertArgsV3(row, createdAt) {
+  return [
+    row.id, row.sampleId, row.accountId, row.entitlementId,
+    row.channelRef, row.nodeRef, row.kind, row.rawUploadBytes,
+    row.rawDownloadBytes, row.rawTotalBytes, row.multiplier,
+    row.multiplierSource, row.billedTotalBytes, row.extraBytes,
+    row.baseExtraBytes ?? 0, row.correctionExtraBytes ?? 0,
+    row.correctionState ?? "none",
+    row.correctionVerification ?? "verified",
+    row.cycleStartedAt, row.observedAt, createdAt,
+  ];
+}
+
 // Table-existence probe with a small cache: positive forever
 // (migrations don't un-apply), negative for 60s so the deploy
 // window (Worker before 0047) self-heals without a restart.
@@ -384,6 +461,8 @@ export function resetSlopeLedgerTableCache() {
   ledgerTableCheckedAt = 0;
   layerSplitKnown = false;
   layerSplitCheckedAt = 0;
+  verificationKnown = false;
+  verificationCheckedAt = 0;
 }
 
 // Layer-split column probe (migration 0051), same caching
@@ -410,6 +489,33 @@ export async function slopeLedgerLayerSplitSupported(db) {
     layerSplitKnown = false;
   }
   return layerSplitKnown;
+}
+
+// Verification column probe (migration 0054), same caching
+// pattern: positive forever, negative for 60s so a Worker
+// deployed before 0054 self-heals once the migration lands.
+// While unsupported, frozen correction shadow degrades to
+// plain verified shadow (the pre-ruling behaviour) and the
+// report counts every shadow byte as verified, as before.
+let verificationKnown = false;
+let verificationCheckedAt = 0;
+export async function slopeLedgerVerificationSupported(db) {
+  if (!db) return false;
+  if (verificationKnown) return true;
+  const now = Date.now();
+  if (now - verificationCheckedAt < 60_000) return false;
+  verificationCheckedAt = now;
+  try {
+    const row = await db.prepare(
+      `SELECT sql FROM sqlite_master
+        WHERE type='table' AND name='platform_slope_billing_ledger'`,
+    ).first();
+    verificationKnown = Boolean(
+      row?.sql && row.sql.includes("correction_verification"));
+  } catch {
+    verificationKnown = false;
+  }
+  return verificationKnown;
 }
 
 // Enforced extra bytes counting against one entitlement's
@@ -471,6 +577,8 @@ export async function reverseSlopeBillingRows(db, {
       .results ?? [];
   }
   const splitSupported = await slopeLedgerLayerSplitSupported(db);
+  const verificationSupported = splitSupported
+    && await slopeLedgerVerificationSupported(db);
   let written = 0;
   for (const row of rows) {
     const reversalId = `slope_rev_${row.id.replace(/^slope_/, "")}`;
@@ -482,17 +590,29 @@ export async function reverseSlopeBillingRows(db, {
       // shadowed correction was never charged, so reversing it
       // would fabricate a credit. Pre-0051 rows carry the
       // default 0/'none' attribution and reverse on extra_bytes
-      // alone, exactly as before.
+      // alone, exactly as before. Post-0054 the reversal row
+      // also carries the original's correction_verification,
+      // so a reversed frozen day keeps its unverified marker
+      // (its correction bytes are 0 here either way).
       const correctionEnforced = row.correction_state === "enforced";
-      result = await db.prepare(
-        `INSERT INTO platform_slope_billing_ledger(id,sample_id,
-           account_id,entitlement_id,channel_ref,node_ref,kind,
-           raw_upload_bytes,raw_download_bytes,raw_total_bytes,
-           multiplier,multiplier_source,billed_total_bytes,extra_bytes,
-           base_extra_bytes,correction_extra_bytes,correction_state,
-           cycle_started_at,observed_at,reversal_of,reason,created_at)
-         VALUES(?,NULL,?,?,?,?, 'reversal',0,0,0,?,?,0,?,?,?,?,?,?,?,?,?)
-         ON CONFLICT(id) DO NOTHING`,
+      result = await db.prepare(verificationSupported
+        ? `INSERT INTO platform_slope_billing_ledger(id,sample_id,
+             account_id,entitlement_id,channel_ref,node_ref,kind,
+             raw_upload_bytes,raw_download_bytes,raw_total_bytes,
+             multiplier,multiplier_source,billed_total_bytes,extra_bytes,
+             base_extra_bytes,correction_extra_bytes,correction_state,
+             correction_verification,
+             cycle_started_at,observed_at,reversal_of,reason,created_at)
+           VALUES(?,NULL,?,?,?,?, 'reversal',0,0,0,?,?,0,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(id) DO NOTHING`
+        : `INSERT INTO platform_slope_billing_ledger(id,sample_id,
+             account_id,entitlement_id,channel_ref,node_ref,kind,
+             raw_upload_bytes,raw_download_bytes,raw_total_bytes,
+             multiplier,multiplier_source,billed_total_bytes,extra_bytes,
+             base_extra_bytes,correction_extra_bytes,correction_state,
+             cycle_started_at,observed_at,reversal_of,reason,created_at)
+           VALUES(?,NULL,?,?,?,?, 'reversal',0,0,0,?,?,0,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(id) DO NOTHING`,
       ).bind(
         reversalId, row.account_id, row.entitlement_id, row.channel_ref,
         row.node_ref, row.multiplier, row.multiplier_source,
@@ -501,6 +621,8 @@ export async function reverseSlopeBillingRows(db, {
         correctionEnforced
           ? -Number(row.correction_extra_bytes || 0) : 0,
         row.correction_state ?? "none",
+        ...(verificationSupported
+          ? [row.correction_verification ?? "verified"] : []),
         row.cycle_started_at, row.observed_at, row.id,
         String(reason).slice(0, 200), now,
       ).run();
@@ -523,6 +645,54 @@ export async function reverseSlopeBillingRows(db, {
     written += Number(result?.meta?.changes ?? 0);
   }
   return written;
+}
+
+// Frozen correction shadow lifecycle (0054, Yi ruling
+// 2027-01-01). Scope is one node + one Beijing ledger day
+// (date(observed_at, '+8 hours') -- the difference report's
+// day key). Callers are responsible for authorization, exactly
+// like reverseSlopeBillingRows: the metering evaluator calls
+// verify when a day's reconciliation lands green/yellow (the
+// day has been reconciled and judged sound), and void is an
+// operator decision for a day that can never be verified.
+// Both return the number of rows flipped; both are no-ops
+// pre-0054 (probe), so deploy order cannot strand shadow in
+// the wrong bucket.
+export async function verifySlopeCorrectionShadow(db, {
+  nodeRef, beijingDay,
+} = {}) {
+  if (!db || !nodeRef || !beijingDay) return 0;
+  if (!await slopeLedgerVerificationSupported(db)) return 0;
+  const result = await db.prepare(
+    `UPDATE platform_slope_billing_ledger
+        SET correction_verification = 'verified'
+      WHERE node_ref = ? AND date(observed_at, '+8 hours') = ?
+        AND correction_state = 'shadow'
+        AND correction_verification = 'unverified'`,
+  ).bind(nodeRef, beijingDay).run();
+  return Number(result?.meta?.changes ?? 0);
+}
+
+// Write off a frozen day's unverified correction shadow the
+// way a red day is treated: the shadow bytes are voided
+// (zeroed, so no reader can count them even if it ignores the
+// marker) and the row itself is kept -- only the day's status
+// event (its reconciliation row) and the base-layer billing
+// record remain.
+export async function voidSlopeCorrectionShadow(db, {
+  nodeRef, beijingDay,
+} = {}) {
+  if (!db || !nodeRef || !beijingDay) return 0;
+  if (!await slopeLedgerVerificationSupported(db)) return 0;
+  const result = await db.prepare(
+    `UPDATE platform_slope_billing_ledger
+        SET correction_verification = 'void',
+            correction_extra_bytes = 0
+      WHERE node_ref = ? AND date(observed_at, '+8 hours') = ?
+        AND correction_state = 'shadow'
+        AND correction_verification = 'unverified'`,
+  ).bind(nodeRef, beijingDay).run();
+  return Number(result?.meta?.changes ?? 0);
 }
 
 // User-visible disclosure (套餐页/用量页口径). The coefficient is
@@ -625,23 +795,45 @@ export async function slopeBillingReport(db, {
     // Layer split (0051): false pre-migration, when the split
     // fields below are null rather than measured.
     layer_split: false,
+    // Shadow verification (0054): false pre-migration, when
+    // every shadow byte counts as verified (the pre-ruling
+    // behaviour) and the unverified field below is null.
+    shadow_verification: false,
     days: [],
     totals: null,
   };
   if (!db) return base;
   let rows;
   let layerSplit = false;
+  let verificationSupported = false;
   try {
     layerSplit = await slopeLedgerLayerSplitSupported(db);
+    verificationSupported = layerSplit
+      && await slopeLedgerVerificationSupported(db);
     const since = new Date(
       Date.parse(generatedAt) - days * 86_400_000).toISOString();
+    // Post-0054 the shadow aggregate counts VERIFIED shadow
+    // only; unverified frozen shadow is summed separately and
+    // never enters it (Yi ruling 2027-01-01). Pre-0054 the
+    // legacy expression keeps every shadow byte in the
+    // aggregate, exactly as before the ruling.
+    const shadowColumns = verificationSupported
+      ? `COALESCE(SUM(CASE WHEN correction_state='shadow'
+           AND correction_verification='verified'
+           THEN correction_extra_bytes ELSE 0 END),0)
+           AS correction_shadow_bytes,
+         COALESCE(SUM(CASE WHEN correction_state='shadow'
+           AND correction_verification='unverified'
+           THEN correction_extra_bytes ELSE 0 END),0)
+           AS correction_shadow_unverified_bytes`
+      : `COALESCE(SUM(CASE WHEN correction_state='shadow'
+           THEN correction_extra_bytes ELSE 0 END),0)
+           AS correction_shadow_bytes`;
     const splitColumns = layerSplit
       ? `, COALESCE(SUM(base_extra_bytes),0) AS base_extra_bytes,
          COALESCE(SUM(correction_extra_bytes),0)
            AS correction_extra_bytes,
-         COALESCE(SUM(CASE WHEN correction_state='shadow'
-           THEN correction_extra_bytes ELSE 0 END),0)
-           AS correction_shadow_bytes`
+         ${shadowColumns}`
       : "";
     rows = (await db.prepare(
       `SELECT date(observed_at, '+8 hours') AS beijing_day, kind,
@@ -675,14 +867,20 @@ export async function slopeBillingReport(db, {
     avg_multiplier: row.avg_multiplier ?? null,
     // Layer attribution (0051): base extra really billed /
     // counted, correction extra split into billed vs shadowed.
-    // The red/frozen-period correction lives ONLY in
-    // correction_shadow_gb -- it is not part of extra_gb and
-    // never enters the enforced cumulative gap D.
+    // The frozen-period correction lives ONLY in the shadow
+    // fields -- it is not part of extra_gb and never enters
+    // the enforced cumulative gap D. Post-0054,
+    // correction_shadow_gb counts verified shadow only;
+    // unverified frozen shadow sits in
+    // correction_shadow_unverified_gb until reconciliation
+    // verifies the day, and red days record no shadow at all.
     base_extra_gb: layerSplit ? gb(row.base_extra_bytes) : null,
     correction_extra_gb: layerSplit
       ? gb(row.correction_extra_bytes) : null,
     correction_shadow_gb: layerSplit
       ? gb(row.correction_shadow_bytes) : null,
+    correction_shadow_unverified_gb: verificationSupported
+      ? gb(row.correction_shadow_unverified_bytes) : null,
   }));
   const totals = { shadow: null, enforce: null, reversal: null };
   for (const kind of Object.keys(totals)) {
@@ -704,11 +902,16 @@ export async function slopeBillingReport(db, {
       correction_shadow_gb: layerSplit
         ? subset.reduce((s, r) => s + r.correction_shadow_gb, 0)
         : null,
+      correction_shadow_unverified_gb: verificationSupported
+        ? subset.reduce(
+          (s, r) => s + r.correction_shadow_unverified_gb, 0)
+        : null,
     };
   }
   return {
     ...base,
     layer_split: layerSplit,
+    shadow_verification: verificationSupported,
     status: dayRows.length ? "collected" : "empty",
     days: dayRows,
     totals,

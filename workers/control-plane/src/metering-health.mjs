@@ -43,6 +43,7 @@ import { NODE_TRAFFIC_NODE_CHANNELS }
 import {
   COST_MULTIPLIER_TARGET, convergeControlToAnchor, costMultiplierStep,
 } from "./cost-multiplier.mjs";
+import { verifySlopeCorrectionShadow } from "./slope-billing.mjs";
 import {
   backfillExpiredOverrideEvents, findActiveOverride,
 } from "./cost-multiplier-override.mjs";
@@ -780,6 +781,29 @@ export async function evaluateMeteringHealth({
                verdict = excluded.verdict,
                updated_at = excluded.updated_at`,
           ).bind(...baseValues)]);
+        }
+        // Frozen correction shadow verification (0054): a day
+        // this tick judged sound (green/yellow -- sufficient
+        // coverage, no freeze input, in-band observation) has
+        // been reconciled, so any unverified frozen correction
+        // shadow recorded under its Beijing day flips to
+        // verified and enters the difference report's verified
+        // shadow aggregate. Best-effort: the helper self-probes
+        // the 0054 column, and a failure only logs -- the
+        // day's judgement never depends on the ledger.
+        if (multiplier
+            && (multiplier.multiplierStatus === "green"
+              || multiplier.multiplierStatus === "yellow")) {
+          try {
+            await verifySlopeCorrectionShadow(db, {
+              nodeRef, beijingDay: win.beijingDay,
+            });
+          } catch (error) {
+            log("warn", "slope_correction_verify_failed", {
+              subjectRef: "evaluator:metering_health",
+              errorShape: error,
+            });
+          }
         }
         reconciliations.push({
           nodeRef, beijingDay: win.beijingDay, verdict, ratio,

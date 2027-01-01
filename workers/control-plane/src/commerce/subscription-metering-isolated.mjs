@@ -49,8 +49,10 @@ import {
 } from "../../../../shared/domain/billing/usage-billing-cycle.mjs";
 import {
   SLOPE_LEDGER_INSERT_SQL, SLOPE_LEDGER_INSERT_SQL_V2,
+  SLOPE_LEDGER_INSERT_SQL_V3,
   enforcedExtraBytes, planSlopeLedgerRow,
   slopeLedgerInsertArgs, slopeLedgerInsertArgsV2,
+  slopeLedgerInsertArgsV3,
   slopeLedgerTableExists,
 } from "../slope-billing.mjs";
 import { log } from "../structured-log.mjs";
@@ -846,11 +848,16 @@ async function slopeLedgerStatement(db, slopeBilling, sample, s, at) {
   const row = await planSlopeLedgerRow(db, slopeBilling, sample);
   if (!row) return null;
   // Layer-split rows (0051 columns probed present) carry the
-  // base/correction attribution; legacy rows keep the pre-0051
-  // insert so the deploy window behaves exactly as before.
-  const statement = row.layerSplit
-    ? s(SLOPE_LEDGER_INSERT_SQL_V2, ...slopeLedgerInsertArgsV2(row, at))
-    : s(SLOPE_LEDGER_INSERT_SQL, ...slopeLedgerInsertArgs(row, at));
+  // base/correction attribution; verification rows (0054
+  // column probed present) additionally carry the frozen
+  // shadow's verification marker; legacy rows keep the
+  // pre-0051 insert so the deploy window behaves exactly as
+  // before at every step.
+  const statement = row.verificationSplit
+    ? s(SLOPE_LEDGER_INSERT_SQL_V3, ...slopeLedgerInsertArgsV3(row, at))
+    : row.layerSplit
+      ? s(SLOPE_LEDGER_INSERT_SQL_V2, ...slopeLedgerInsertArgsV2(row, at))
+      : s(SLOPE_LEDGER_INSERT_SQL, ...slopeLedgerInsertArgs(row, at));
   return {
     statement,
     kind: row.kind, multiplier: row.multiplier,
