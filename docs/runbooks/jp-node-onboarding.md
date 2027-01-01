@@ -46,15 +46,26 @@ BWH 计量采集 2026-12-23 起停摆、内部接口原为全局共享 token。
   JP 机尚未装 Node，装 22 LTS（满足 engines）；装后 `node --version`
   核对再落代码。
 - 代码落 `/opt/flylink-node`，拷贝清单是 sync+metering 的真实 import
-  闭包（照单拷贝即可启动，本地已按此清单组装干跑验证 import 不崩）：
-  - `agent/credential-material-sync.mjs`、`agent/node-metering-agent.mjs`
-  - `server/services/edge/`（三采集器 + mihomo delta reader +
-    xray stats reader + usage-collector-failure +
-    xray-recovery-counter-parser）
-  - `server/services/deployment/`（xray stats reader import 其
-    `strict-json-scan.mjs`，漏拷计量 agent 启动即 import 崩）
-  - `server/services/platform/metering-worker-client.mjs`
-  - `shared/` 不在闭包内，不要拷（sync 自包含、agent 不 import 它）。
+  闭包（照单拷贝即可启动，本地已按此清单组装干跑验证 import 不崩）。
+  第 8 批提取后，三采集器、两个 reader、失败封装、计数器解析与计量
+  客户端的实现已迁到 `shared/edge-node/`，agent 直接 import shared
+  实现；`server/services/` 下的同名文件只是给 server 侧用的转发
+  shim，不在节点闭包内，不要拷。清单与实际闭包的一致性由
+  `server/tests/jp-node-copy-manifest.test.mjs` 自动核对：代码新增或
+  移除 import、或清单漏改，该测试都会失败。
+  <!-- node-copy-manifest:start -->
+  - `agent/credential-material-sync.mjs`
+  - `agent/node-metering-agent.mjs`
+  - `shared/edge-node/hysteria2-usage-collector.mjs`
+  - `shared/edge-node/metering-worker-client.mjs`
+  - `shared/edge-node/mihomo-connection-delta-usage-reader.mjs`
+  - `shared/edge-node/mihomo-tuic-usage-collector.mjs`
+  - `shared/edge-node/strict-json-scan.mjs`
+  - `shared/edge-node/usage-collector-failure.mjs`
+  - `shared/edge-node/xray-recovery-counter-parser.mjs`
+  - `shared/edge-node/xray-stats-cli-usage-reader.mjs`
+  - `shared/edge-node/xray-vless-usage-collector.mjs`
+  <!-- node-copy-manifest:end -->
   env 文件 0600 root；`/etc/flylink-node/` 目录手工建（0700 root）。
 
 ## 1. 注册行
