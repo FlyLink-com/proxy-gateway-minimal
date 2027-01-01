@@ -454,7 +454,7 @@ test("U-F12 lead-retention purge CLI is blocked in FROZEN and deletes nothing", 
     freezeDbFile(dbPath);
     assert.equal(authorityOf(dbPath).phase, "FROZEN");
 
-    const error = runCliThrows("scripts/platform-lead-retention.mjs",
+    const error = runCliThrows("ops/lead-retention/platform-lead-retention.mjs",
       ["purge", "--apply"],
       { ...process.env, SUBSCRIPTION_CONTROL_DB_PATH: dbPath });
 
@@ -477,7 +477,7 @@ test("U-F12 lead-retention purge CLI succeeds while BWH_ACTIVE", () => {
     setup.close();
     assert.equal(authorityOf(dbPath).phase, "BWH_ACTIVE");
 
-    const stdout = runCli("scripts/platform-lead-retention.mjs",
+    const stdout = runCli("ops/lead-retention/platform-lead-retention.mjs",
       ["purge", "--apply"],
       { ...process.env, SUBSCRIPTION_CONTROL_DB_PATH: dbPath });
 

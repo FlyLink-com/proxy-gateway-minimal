@@ -32,8 +32,8 @@ import {
   generateClashProxyProvider,
   generateClashSubscription,
   subscriptionSummary,
-} from "../../../server/services/clash-subscription.mjs";
-import { createNodeRegistry } from "../../../server/services/subscriptions/node-registry.mjs";
+} from "../../../shared/domain/subscription/clash-subscription.mjs";
+import { createNodeRegistry } from "../../../shared/domain/subscription/node-registry.mjs";
 import {
   generateSubscriptionExpiryNotice,
   generateSubscriptionQuotaExhaustedNotice,
@@ -48,7 +48,7 @@ import {
   THIRD_PARTY_NAME_INDEX,
   THIRD_PARTY_NAME_RESERVATIONS,
   thirdPartyDisplayNameBase,
-} from "../../../server/services/platform/third-party-subscription-render.mjs";
+} from "../../../shared/domain/subscription/third-party-subscription-render.mjs";
 import { resolveThirdPartyPlanIdFromBinding } from "../../../shared/domain/subscription/third-party-subscription-tier.mjs";
 import {
   displayCycleUsageFromRollup, usageCycleFiltersForBinding,

@@ -42,7 +42,7 @@ import { SubscriptionRepository } from "./repositories/subscription-repository.m
 import { createPortalTotpSecretProtector } from
   "../../../shared/domain/security/portal-totp-verifier.mjs";
 import { edgeCredentialRefForOrderChannel } from
-  "../../../server/services/edge/order-credential-issuer.mjs";
+  "../../../shared/domain/credential/order-credential-issuer.mjs";
 
 export const GIFTCARD_WRITE_PRODUCTION_FLAG = "GIFT_CARD_WRITE_PRODUCTION_ENABLED";
 
