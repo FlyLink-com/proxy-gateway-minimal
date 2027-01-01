@@ -572,7 +572,10 @@ for (const [name, show, expectedStatus] of [
       if (expectedStatus === "applied") {
         assert.equal(receipt.mutation, true);
         assert.equal(calls.filter(([command, action]) => command === "systemctl" && action === "restart").length, 1);
-        assert.deepEqual(calls.filter(([command]) => command === "xray"), [["xray", "run", "-test", "-config", candidateConfigPath]]);
+        assert.deepEqual(calls.filter(([command]) => command === "xray"), [
+          ["xray", "run", "-test", "-config", candidateConfigPath],
+          ["xray", "api", "statsquery", "--server=127.0.0.1:10085"]
+        ]);
       } else {
         assert.equal(receipt.mutation, false);
         assert.equal(calls.some(([command, action]) => command === "systemctl" && action === "restart"), false);

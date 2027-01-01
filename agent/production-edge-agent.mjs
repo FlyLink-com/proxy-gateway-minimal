@@ -629,7 +629,9 @@ function createProductionRuntimeAdaptersFromEnvWithStore(env = process.env, mate
             validationAttempts: env.EDGE_XRAY_LISTENER_VALIDATION_ATTEMPTS,
             validationRetryDelayMs: env.EDGE_XRAY_LISTENER_VALIDATION_RETRY_DELAY_MS
           },
-          resolveCredentialMaterial
+          resolveCredentialMaterial,
+          hotloadEnabled: !["0", "false", "no", "off", "disabled"].includes(
+            optionalEnvText(env, "EDGE_XRAY_HOTLOAD_ENABLED").toLowerCase())
         })
       };
     } else if (channelRef.includes("hy2") || channelRef.includes("hysteria")) {

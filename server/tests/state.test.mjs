@@ -5332,7 +5332,16 @@ test("createRuntimeState wires env-gated Xray VLESS Reality host adapter for edg
 
     assert.equal(delivered.safety.noRuntimeMutation, false);
     assert.equal(delivered.safety.noProductionMutation, false);
-    assert.deepEqual(commandCalls.map((call) => call[0]), ["xray", "systemctl", "systemctl", "ss"]);
+    // Hotload-era sequence: loaded-config proof probes (show/listener/
+    // is-active; stub cannot prove, so it falls back), candidate config
+    // test, pre-restart stats snapshot, then restart + verify.
+    assert.deepEqual(commandCalls.map((call) => call[0]),
+      ["systemctl", "ss", "systemctl", "xray", "xray", "systemctl", "systemctl", "ss"]);
+    assert.equal(commandCalls[0][1], "is-active");
+    assert.equal(commandCalls[2][1], "show");
+    assert.deepEqual(commandCalls[3].slice(1, 3), ["run", "-test"]);
+    assert.deepEqual(commandCalls[4].slice(1, 3), ["api", "statsquery"]);
+    assert.equal(commandCalls[5][1], "restart");
     const activeConfig = JSON.parse(readFileSync(activeConfigPath, "utf8"));
     assert.equal(activeConfig.inbounds[0].protocol, "vless");
     assert.equal(activeConfig.inbounds[0].tag, "channel-vultr-a-vless-reality-tcp");

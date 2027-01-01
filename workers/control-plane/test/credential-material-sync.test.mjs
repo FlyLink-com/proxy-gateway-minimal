@@ -412,3 +412,416 @@ for (const { name, sync, hashField, keys, text, emptied } of emptySetCases) {
     });
   }
 }
+
+// ---- VLESS hotload port (credential-material-sync) ----------------
+import { createCipheriv, randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync }
+  from "node:fs";
+import http2 from "node:http2";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  applyXrayCredentialHotload, encodeXrayAlterInboundRequest,
+  planXrayCredentialHotload, runCredentialSync,
+} from "../../../agent/credential-material-sync.mjs";
+
+const HOT_UUID = {
+  a: "11111111-1111-4111-8111-111111111111",
+  a2: "33333333-3333-4333-8333-333333333333",
+  b: "22222222-2222-4222-8222-222222222222",
+};
+
+function xrayConfigText(clients, overrides = {}) {
+  return JSON.stringify({
+    api: { tag: "api", services: ["HandlerService", "LoggerService", "StatsService"] },
+    inbounds: [
+      { tag: "api", listen: "127.0.0.1", port: 10085, protocol: "dokodemo-door",
+        settings: { address: "127.0.0.1" } },
+      { tag: "jp-vless", listen: "0.0.0.0", port: 8443, protocol: "vless",
+        settings: { clients, decryption: "none" },
+        streamSettings: { network: "tcp", security: "reality" } },
+    ],
+    routing: { rules: [
+      { type: "field", inboundTag: ["api"], outboundTag: "api" },
+    ] },
+    ...overrides,
+  }, null, 2);
+}
+
+test("hotload planner: add/remove/rotate diff, tag+server from config", () => {
+  const current = xrayConfigText([
+    { id: HOT_UUID.a, email: "cred1", flow: "xtls-rprx-vision" },
+    { id: HOT_UUID.b, email: "stale1", flow: "xtls-rprx-vision" },
+  ]);
+  const desired = xrayConfigText([
+    { id: HOT_UUID.a2, email: "cred1", flow: "xtls-rprx-vision" },
+    { id: HOT_UUID.b, email: "cred2", flow: "xtls-rprx-vision" },
+  ]);
+  const plan = planXrayCredentialHotload(current, desired);
+  assert.equal(plan.eligible, true);
+  assert.equal(plan.server, "127.0.0.1:10085");
+  assert.equal(plan.tag, "jp-vless");
+  assert.deepEqual(plan.operations.map((op) => `${op.kind}:${op.email}`),
+    ["remove:cred1", "remove:stale1", "add:cred1", "add:cred2"]);
+});
+
+test("hotload planner refuses structure/api/shape doubts", () => {
+  const clients = [{ id: HOT_UUID.a, email: "cred1", flow: "xtls-rprx-vision" }];
+  const current = xrayConfigText(clients);
+  // Structure change (port) keeps server for the restart snapshot.
+  const moved = JSON.parse(xrayConfigText(clients));
+  moved.inbounds[1].port = 9443;
+  const structure = planXrayCredentialHotload(current, JSON.stringify(moved));
+  assert.equal(structure.eligible, false);
+  assert.equal(structure.reason, "structure_changed");
+  assert.equal(structure.server, "127.0.0.1:10085");
+  // No HandlerService in the running config.
+  const noApi = JSON.parse(current);
+  delete noApi.api;
+  assert.equal(planXrayCredentialHotload(JSON.stringify(noApi), current).reason,
+    "handler_service_absent");
+  // Non-loopback API inbound.
+  const exposed = JSON.parse(current);
+  exposed.inbounds[0].listen = "0.0.0.0";
+  assert.equal(planXrayCredentialHotload(JSON.stringify(exposed), current).reason,
+    "api_inbound_not_loopback");
+  // Unknown client field.
+  const leveled = xrayConfigText([{ ...clients[0], level: 1 }]);
+  assert.equal(planXrayCredentialHotload(leveled, current).reason, "client_shape");
+  // Untagged vless inbound.
+  const untagged = JSON.parse(current);
+  delete untagged.inbounds[1].tag;
+  assert.equal(planXrayCredentialHotload(
+    JSON.stringify(untagged), JSON.stringify(untagged)).reason, "inbound_tag");
+});
+
+test("embedded AlterInbound encoding matches shared-client golden bytes", () => {
+  assert.equal(encodeXrayAlterInboundRequest({
+    tag: "in",
+    operation: { kind: "add", email: "a@b", uuid: "u1", flow: "xtls-rprx-vision" },
+  }).toString("hex"),
+  "0a02696e12690a2a787261792e6170702e70726f78796d616e2e636f6d6d616e642e416464557365724f7065726174696f6e123b0a3912036140621a320a18787261792e70726f78792e766c6573732e4163636f756e7412160a027531121078746c732d727072782d766973696f6e");
+  assert.equal(encodeXrayAlterInboundRequest({
+    tag: "in", operation: { kind: "remove", email: "a@b" },
+  }).toString("hex"),
+  "0a02696e12360a2d787261792e6170702e70726f78796d616e2e636f6d6d616e642e52656d6f7665557365724f7065726174696f6e12050a03614062");
+});
+
+test("embedded gRPC client round-trips and rejects bare HTTP 200", async () => {
+  const seen = [];
+  const server = http2.createServer();
+  server.on("stream", (stream, headers) => {
+    const chunks = [];
+    stream.on("data", (chunk) => chunks.push(chunk));
+    stream.on("end", () => {
+      seen.push(headers[":path"]);
+      stream.respond({ ":status": 200, "content-type": "application/grpc" },
+        { waitForTrailers: true });
+      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+      stream.end();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const result = await applyXrayCredentialHotload({
+      server: `127.0.0.1:${server.address().port}`, tag: "jp-vless",
+      operations: [{ kind: "remove", email: "cred1" }],
+    });
+    assert.deepEqual(result, { ok: true, applied: 1 });
+    assert.deepEqual(seen,
+      ["/xray.app.proxyman.command.HandlerService/AlterInbound"]);
+  } finally { server.close(); }
+  const bare = http2.createServer();
+  bare.on("stream", (stream) => {
+    stream.respond({ ":status": 200, "content-type": "text/plain" });
+    stream.end("ok");
+  });
+  await new Promise((resolve) => bare.listen(0, "127.0.0.1", resolve));
+  try {
+    await assert.rejects(applyXrayCredentialHotload({
+      server: `127.0.0.1:${bare.address().port}`, tag: "jp-vless",
+      operations: [{ kind: "remove", email: "cred1" }],
+    }), /grpc=/);
+    await assert.rejects(applyXrayCredentialHotload({
+      server: "10.0.0.1:10085", tag: "jp-vless",
+      operations: [{ kind: "remove", email: "cred1" }],
+    }), /loopback/);
+  } finally { bare.close(); }
+});
+
+const HOT_KEY = Buffer.alloc(32, 7);
+function protectMaterial(material) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", HOT_KEY, iv);
+  const ciphertext = Buffer.concat([
+    cipher.update(JSON.stringify(material), "utf8"), cipher.final(),
+  ]);
+  return ["v2", "aes-256-gcm", iv.toString("base64url"),
+    cipher.getAuthTag().toString("base64url"),
+    ciphertext.toString("base64url")].join(":");
+}
+
+function hotloadHarness({ startedAt, markerFor = null, hotload, envExtra = {} }) {
+  const dir = mkdtempSync(join(tmpdir(), "credential-sync-hotload-"));
+  const hy2Path = join(dir, "hysteria.yaml");
+  const tuicPath = join(dir, "mihomo.yaml");
+  const xrayPath = join(dir, "xray.json");
+  writeFileSync(hy2Path, "auth:\n  type: userpass\n  userpass:\n");
+  writeFileSync(tuicPath, "listeners:\n  - name: tuic-in\n    users:\n");
+  const current = xrayConfigText([
+    { id: HOT_UUID.a, email: "cred1", flow: "xtls-rprx-vision" },
+  ]);
+  writeFileSync(xrayPath, current);
+  if (markerFor) {
+    writeFileSync(`${xrayPath}.hotload-state.json`, JSON.stringify({
+      configDigest: createHash("sha256").update(current).digest("hex"),
+      processRef: `4321:${startedAt}`,
+      appliedAt: "2027-01-01T00:00:00.000Z", operations: 1,
+    }));
+  }
+  const calls = [];
+  const env = {
+    PLATFORM_METERING_WORKER_ORIGIN: "https://relay.example.com/api/write",
+    PLATFORM_METERING_WORKER_WRITE_TOKEN: "synthetic-token",
+    PLATFORM_METERING_WORKER_INGRESS_KEY: "synthetic-ingress",
+    THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: HOT_KEY.toString("hex"),
+    CREDENTIAL_SYNC_HYSTERIA_CONFIG: hy2Path,
+    CREDENTIAL_SYNC_MIHOMO_CONFIG: tuicPath,
+    CREDENTIAL_SYNC_XRAY_CONFIG: xrayPath,
+    ...envExtra,
+  };
+  const materials = [
+    { ref: "cred1", channel: "channel-vultr-a-vless-reality-tcp",
+      protected: protectMaterial({ uuid: HOT_UUID.a2, password: "p1" }) },
+    { ref: "cred2", channel: "channel-vultr-a-vless-reality-tcp",
+      protected: protectMaterial({ uuid: HOT_UUID.b, password: "p2" }) },
+  ];
+  const run = () => runCredentialSync({
+    env,
+    fetchFn: async () => ({
+      ok: true,
+      json: async () => ({ items: materials, completeness: {}, retro: null }),
+    }),
+    deps: {
+      applyXrayCredentialHotload: hotload,
+      execFileSync: (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (cmd === "systemctl" && args[0] === "show") {
+          return `ActiveState=active\nMainPID=4321\nExecMainStartTimestamp=${startedAt}\n`;
+        }
+        if (cmd === "systemctl" && args[0] === "is-active") return "active\n";
+        if (args[1] === "statsquery") return "user>>>cred1>>>traffic>>>downlink: 123\n";
+        return "";
+      },
+    },
+  });
+  return { dir, xrayPath, calls, run };
+}
+
+const FUTURE_START = "Wed 2099-01-01 00:00:00.000000 UTC";
+const PAST_START = "Wed 2020-01-01 00:00:00.000000 UTC";
+
+test("sync hotloads rotate+add without restart when process proof holds", async () => {
+  const hot = [];
+  const h = hotloadHarness({
+    startedAt: FUTURE_START,
+    hotload: async ({ server, tag, operations }) => {
+      hot.push({ server, tag, operations });
+      return { ok: true, applied: operations.length };
+    },
+  });
+  try {
+    const result = await h.run();
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(result.xrayHotload, {
+      appliedOperations: 3, added: 2, removed: 1, fallbackRestart: false,
+    });
+    assert.equal(hot[0].server, "127.0.0.1:10085");
+    assert.equal(hot[0].tag, "jp-vless");
+    assert.equal(h.calls.some(
+      ([c, a]) => c === "systemctl" && a === "restart"), false);
+    const clients = JSON.parse(readFileSync(h.xrayPath, "utf8"))
+      .inbounds[1].settings.clients;
+    assert.deepEqual(clients.map((c) => c.email), ["cred1", "cred2"]);
+    assert.equal(clients[0].id, HOT_UUID.a2);
+    // Marker binds the persisted config to the running process and
+    // carries no credential material.
+    const marker = readFileSync(`${h.xrayPath}.hotload-state.json`, "utf8");
+    assert.ok(!marker.includes(HOT_UUID.a2));
+    assert.match(marker, /4321:/);
+  } finally { rmSync(h.dir, { recursive: true, force: true }); }
+});
+
+test("sync hotloads on marker proof even when config is newer than process", async () => {
+  const h = hotloadHarness({
+    startedAt: PAST_START, markerFor: true,
+    hotload: async ({ operations }) => ({ ok: true, applied: operations.length }),
+  });
+  try {
+    const result = await h.run();
+    assert.equal(result.xrayHotload.fallbackRestart, false);
+    assert.equal(h.calls.some(
+      ([c, a]) => c === "systemctl" && a === "restart"), false);
+  } finally { rmSync(h.dir, { recursive: true, force: true }); }
+});
+
+test("sync falls back to restart+snapshot without proof, on failure, when disabled", async () => {
+  const cases = [
+    { name: "no proof", startedAt: PAST_START,
+      hotload: async () => { throw new Error("must not be called"); },
+      reason: "no_running_proof" },
+    { name: "rpc failure", startedAt: FUTURE_START,
+      hotload: async () => { const e = new Error("boom"); e.applied = 1; throw e; },
+      reason: undefined },
+    { name: "disabled", startedAt: FUTURE_START,
+      hotload: async () => { throw new Error("must not be called"); },
+      envExtra: { EDGE_XRAY_HOTLOAD_ENABLED: "0" }, reason: "disabled" },
+  ];
+  for (const c of cases) {
+    const h = hotloadHarness(c);
+    try {
+      const result = await h.run();
+      assert.equal(result.ok, true, `${c.name}: ${JSON.stringify(result)}`);
+      assert.equal(result.xrayHotload.fallbackRestart, true, c.name);
+      assert.equal(result.xrayHotload.reason, c.reason, c.name);
+      assert.equal(result.xrayHotload.statsSnapshotOk, true, c.name);
+      const order = h.calls.map((call) => call.join(" "));
+      assert.ok(order.findIndex((line) => line.includes("statsquery"))
+        < order.findIndex((line) => line.includes("restart")), c.name);
+      assert.ok(readdirSync(h.dir)
+        .some((name) => name.includes(".pre-restart-stats.")), c.name);
+      // Desired config persisted before the restart either way.
+      const clients = JSON.parse(readFileSync(h.xrayPath, "utf8"))
+        .inbounds[1].settings.clients;
+      assert.deepEqual(clients.map((x) => x.email), ["cred1", "cred2"], c.name);
+    } finally { rmSync(h.dir, { recursive: true, force: true }); }
+  }
+});
+
+test("planner: StatsService-only keeps snapshot server; api shape enforced", () => {
+  const clients = [{ id: HOT_UUID.a, email: "cred1", flow: "xtls-rprx-vision" }];
+  const statsOnly = JSON.parse(xrayConfigText(clients));
+  statsOnly.api.services = ["StatsService"];
+  const plan = planXrayCredentialHotload(
+    JSON.stringify(statsOnly), JSON.stringify(statsOnly));
+  assert.equal(plan.eligible, false);
+  assert.equal(plan.reason, "handler_service_absent");
+  assert.equal(plan.server, "127.0.0.1:10085");
+  const external = JSON.parse(xrayConfigText(clients));
+  external.inbounds[0].settings.address = "203.0.113.10";
+  assert.equal(planXrayCredentialHotload(
+    JSON.stringify(external), JSON.stringify(external)).reason,
+    "api_inbound_shape");
+  const unrouted = JSON.parse(xrayConfigText(clients));
+  delete unrouted.routing;
+  assert.equal(planXrayCredentialHotload(
+    JSON.stringify(unrouted), JSON.stringify(unrouted)).reason,
+    "api_inbound_shape");
+  const spaced = xrayConfigText([{ ...clients[0], email: " cred1 " }]);
+  assert.equal(planXrayCredentialHotload(spaced, xrayConfigText(clients)).reason,
+    "client_shape");
+});
+
+test("sync: hotload success but is-active exit 3 falls back to restart", async () => {
+  const h = hotloadHarness({
+    startedAt: FUTURE_START,
+    hotload: async ({ operations }) => ({ ok: true, applied: operations.length }),
+  });
+  // Re-run with an exec stub whose first is-active throws (exit 3).
+  try {
+    let isActiveCalls = 0;
+    const dir = h.dir;
+    const result = await runCredentialSync({
+      env: {
+        PLATFORM_METERING_WORKER_ORIGIN: "https://relay.example.com/api/write",
+        PLATFORM_METERING_WORKER_WRITE_TOKEN: "synthetic-token",
+        PLATFORM_METERING_WORKER_INGRESS_KEY: "synthetic-ingress",
+        THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: HOT_KEY.toString("hex"),
+        CREDENTIAL_SYNC_HYSTERIA_CONFIG: join(dir, "hysteria.yaml"),
+        CREDENTIAL_SYNC_MIHOMO_CONFIG: join(dir, "mihomo.yaml"),
+        CREDENTIAL_SYNC_XRAY_CONFIG: h.xrayPath,
+      },
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          items: [
+            { ref: "cred1", channel: "channel-vultr-a-vless-reality-tcp",
+              protected: protectMaterial({ uuid: HOT_UUID.a2, password: "p1" }) },
+          ],
+          completeness: {}, retro: null,
+        }),
+      }),
+      deps: {
+        applyXrayCredentialHotload: async ({ operations }) =>
+          ({ ok: true, applied: operations.length }),
+        execFileSync: (cmd, args) => {
+          h.calls.push([cmd, ...args]);
+          if (cmd === "systemctl" && args[0] === "show") {
+            return `ActiveState=active\nMainPID=4321\nExecMainStartTimestamp=${FUTURE_START}\n`;
+          }
+          if (cmd === "systemctl" && args[0] === "is-active") {
+            isActiveCalls += 1;
+            if (isActiveCalls === 1) {
+              const e = new Error("exit 3"); e.status = 3; throw e;
+            }
+            return "active\n";
+          }
+          if (args[1] === "statsquery") return "user>>>cred1>>>traffic>>>downlink: 1\n";
+          return "";
+        },
+      },
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.xrayHotload.fallbackRestart, true);
+    assert.ok(h.calls.some(([c, a]) => c === "systemctl" && a === "restart"));
+  } finally { rmSync(h.dir, { recursive: true, force: true }); }
+});
+
+test("sync: no-change without running proof reconciles via restart once", async () => {
+  const h = hotloadHarness({
+    startedAt: PAST_START,
+    hotload: async () => { throw new Error("must not be called"); },
+  });
+  try {
+    // Materials already match disk: cred1 with the current uuid.
+    const result = await runCredentialSync({
+      env: {
+        PLATFORM_METERING_WORKER_ORIGIN: "https://relay.example.com/api/write",
+        PLATFORM_METERING_WORKER_WRITE_TOKEN: "synthetic-token",
+        PLATFORM_METERING_WORKER_INGRESS_KEY: "synthetic-ingress",
+        THIRD_PARTY_SUBSCRIPTION_SECRET_KEY: HOT_KEY.toString("hex"),
+        CREDENTIAL_SYNC_HYSTERIA_CONFIG: join(h.dir, "hysteria.yaml"),
+        CREDENTIAL_SYNC_MIHOMO_CONFIG: join(h.dir, "mihomo.yaml"),
+        CREDENTIAL_SYNC_XRAY_CONFIG: h.xrayPath,
+      },
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          items: [
+            { ref: "cred1", channel: "channel-vultr-a-vless-reality-tcp",
+              protected: protectMaterial({ uuid: HOT_UUID.a, password: "p1" }) },
+          ],
+          completeness: {}, retro: null,
+        }),
+      }),
+      deps: {
+        applyXrayCredentialHotload: async () => {
+          throw new Error("must not be called");
+        },
+        execFileSync: (cmd, args) => {
+          h.calls.push([cmd, ...args]);
+          if (cmd === "systemctl" && args[0] === "show") {
+            return `ActiveState=active\nMainPID=4321\nExecMainStartTimestamp=${PAST_START}\n`;
+          }
+          if (cmd === "systemctl" && args[0] === "is-active") return "active\n";
+          if (args[1] === "statsquery") return "user>>>cred1>>>traffic>>>downlink: 1\n";
+          return "";
+        },
+      },
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.xrayHotload.reason, "no_running_proof_reconcile");
+    assert.equal(result.xrayHotload.statsSnapshotOk, true);
+    assert.ok(h.calls.some(([c, a]) => c === "systemctl" && a === "restart"));
+  } finally { rmSync(h.dir, { recursive: true, force: true }); }
+});

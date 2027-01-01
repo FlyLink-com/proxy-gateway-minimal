@@ -290,17 +290,31 @@ test("gap alert keyed by event day across midnight", async (t) => {
      VALUES (?, 'test', ?, 'counter_reset_detected', ?, ?, 60, ?)`,
   ).bind(`gap${seq}`, HY2, "2026-12-30T14:30:00.000Z",
     "2026-12-30T15:30:00.000Z", "2026-12-30T15:30:00.000Z").run();
-  // Evaluated Beijing 2026-12-31 00:30 and again 15:00: same key,
-  // no duplicate under the new day.
-  for (const now of [new Date("2026-12-30T16:30:00.000Z"), NOW]) {
+  // Evaluated Beijing 2026-12-31 00:30 and again 04:30 (inside the
+  // 6h lookback): same key, no duplicate under the new day. By 15:00
+  // the lookback has passed and the alert auto-resolves.
+  for (const now of [new Date("2026-12-30T16:30:00.000Z"),
+    new Date("2026-12-30T20:30:00.000Z")]) {
     const result = await evaluateMeteringHealth({ db, now });
     assert.deepEqual(result.desired.filter(
       (k) => k.startsWith("metering_gap")),
     [`metering_gap:${HY2}:2026-12-30`]);
   }
+  // Before the lookback expires the two cross-midnight evaluations
+  // produced exactly ONE open alert row (same event-day key, no
+  // duplicate under the new day).
   const gapAlerts = (await openAlerts(db))
     .filter((a) => a.kind === "metering_gap");
   assert.equal(gapAlerts.length, 1);
+  // At 15:00 the 6h lookback has passed: the gap is no longer
+  // desired and reconcile auto-resolves the open alert, so the
+  // open count is 0 (not 1) after this evaluation.
+  const later = await evaluateMeteringHealth({ db, now: NOW });
+  assert.deepEqual(later.desired.filter(
+    (k) => k.startsWith("metering_gap")), []);
+  const openAfterLater = (await openAlerts(db))
+    .filter((a) => a.kind === "metering_gap");
+  assert.equal(openAfterLater.length, 0);
 });
 
 test("reconciliation backfills missing days after a stall", async (t) => {

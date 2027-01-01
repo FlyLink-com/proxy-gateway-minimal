@@ -17,6 +17,8 @@ import {
 } from "node:fs";
 import { basename, join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
 const SAFE_REF_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -353,6 +355,69 @@ function buildXrayConfig(payload, clients, listener) {
   return JSON.stringify(config, null, 2);
 }
 
+
+function configDigest(content) {
+  return createHash("sha256").update(String(content)).digest("hex");
+}
+
+function parseClients(configText) {
+  try {
+    const config = JSON.parse(configText);
+    const clients = config?.inbounds?.[0]?.settings?.clients;
+    if (!Array.isArray(clients)) return null;
+    const map = new Map();
+    for (const client of clients) {
+      const email = text(client?.email);
+      if (!email || map.has(email) || !text(client?.id)) return null;
+      // Unknown client fields (e.g. level) are not hotloadable;
+      // force the restart path so they cannot survive convergence.
+      if (Object.keys(client).some((key) => !["id", "email", "flow"].includes(key))) return null;
+      map.set(email, { id: text(client.id), flow: text(client.flow) });
+    }
+    return map;
+  } catch {
+    return null;
+  }
+}
+
+// Hotload is only safe when everything except the client list is
+// byte-equivalent in structure: listener, Reality keys, API services
+// (HandlerService must already be running), routing, policy.
+function sameStructureExceptClients(activeText, candidateText) {
+  try {
+    const active = JSON.parse(activeText);
+    const candidate = JSON.parse(candidateText);
+    if (!Array.isArray(active?.inbounds) || !Array.isArray(candidate?.inbounds)) return false;
+    if (active.inbounds[0]?.settings) active.inbounds[0].settings.clients = [];
+    if (candidate.inbounds[0]?.settings) candidate.inbounds[0].settings.clients = [];
+    return isDeepStrictEqual(active, candidate);
+  } catch {
+    return false;
+  }
+}
+
+function hotloadOperations(current, desiredClients) {
+  const desired = new Map();
+  for (const client of desiredClients) {
+    if (desired.has(client.email)) return null;
+    desired.set(client.email, { id: client.id, flow: text(client.flow) });
+  }
+  const removes = [];
+  const adds = [];
+  for (const [email, client] of current) {
+    const next = desired.get(email);
+    if (!next) removes.push({ kind: "remove", email });
+    else if (next.id !== client.id || next.flow !== client.flow) {
+      removes.push({ kind: "remove", email });
+      adds.push({ kind: "add", email, uuid: next.id, flow: next.flow });
+    }
+  }
+  for (const [email, client] of desired) {
+    if (!current.has(email)) adds.push({ kind: "add", email, uuid: client.id, flow: client.flow });
+  }
+  return [...removes, ...adds];
+}
+
 export function createXrayVlessRealityExplicitRestartAdapter({
   serviceName = "xray-vless-reality.service",
   listener = {},
@@ -366,6 +431,10 @@ export function createXrayVlessRealityExplicitRestartAdapter({
   restartService,
   validateService,
   validateListener,
+  applyHotloadOperations,
+  readHotloadMarker,
+  writeHotloadMarker,
+  snapshotStatsBeforeRestart,
   now = () => new Date()
 } = {}) {
   const safeServiceName = safeRef(serviceName, "xray-vless-reality.service");
@@ -401,16 +470,42 @@ export function createXrayVlessRealityExplicitRestartAdapter({
       }
       // Compare actual disk state on every pass. A remembered generation alone
       // would hide drift, revocations, or a previous failed restart.
+      let activeConfigSnapshot = null;
+      let runningProof = null;
+      const markerProves = (configText, processRef) => {
+        if (typeof readHotloadMarker !== "function" || !configText || !text(processRef)) return false;
+        try {
+          const marker = readHotloadMarker() || {};
+          return marker.configDigest === configDigest(configText)
+            && marker.processRef === processRef;
+        } catch { return false; }
+      };
       try {
         const activeConfig = typeof readActiveConfig === "function" ? readActiveConfig() : null;
-        if (sameConfig(activeConfig, candidateConfig)
-          && typeof validateService === "function"
+        activeConfigSnapshot = activeConfig;
+        if (typeof validateService === "function"
           && typeof validateListener === "function"
-          && typeof validateRunningConfig === "function") {
-          const service = validateService({ readOnly: true }) || {};
-          const listenerState = validateListener({ readOnly: true }) || {};
-          const running = service.active === true && listenerState.tcp === true ? validateRunningConfig() || {} : {};
-          if (service.active === true && listenerState.tcp === true && running.loaded === true && text(running.processRef)) {
+          && typeof validateRunningConfig === "function"
+          && typeof activeConfig === "string"
+          && (sameConfig(activeConfig, candidateConfig)
+            || typeof applyHotloadOperations === "function")) {
+          try {
+            const service = validateService({ readOnly: true }) || {};
+            const listenerState = validateListener({ readOnly: true }) || {};
+            const running = service.active === true && listenerState.tcp === true ? validateRunningConfig() || {} : {};
+            if (service.active === true && listenerState.tcp === true && text(running.processRef)
+              && (running.loaded === true || markerProves(activeConfig, running.processRef))) {
+              runningProof = running;
+            }
+          } catch (error) {
+            // Same config + uncertain proof stays fail-closed. A
+            // differing config can still take the restart path.
+            if (sameConfig(activeConfig, candidateConfig)) throw error;
+            runningProof = null;
+          }
+        }
+        if (sameConfig(activeConfig, candidateConfig) && runningProof) {
+          const running = runningProof;
             // Test the active file without creating/replacing any config. Keep
             // configTest truthful for the existing data-plane receipt contract.
             const configTest = runConfigTest({ active: true }) || {};
@@ -420,7 +515,9 @@ export function createXrayVlessRealityExplicitRestartAdapter({
             const listenerAfter = validateListener({ readOnly: true }) || {};
             const after = validateRunningConfig() || {};
             if (serviceAfter.active === true && listenerAfter.tcp === true
-              && after.loaded === true && after.processRef === running.processRef && readActiveConfig() === activeConfig) {
+              && after.processRef === running.processRef
+              && (after.loaded === true || markerProves(activeConfig, after.processRef))
+              && readActiveConfig() === activeConfig) {
               return {
                 status: "unchanged",
                 mutation: false,
@@ -431,7 +528,6 @@ export function createXrayVlessRealityExplicitRestartAdapter({
               };
             }
             return failedReceipt({ serviceName: safeServiceName });
-          }
         }
       } catch {
         // An uncertain read/probe must not be converted into a write/restart.
@@ -455,6 +551,67 @@ export function createXrayVlessRealityExplicitRestartAdapter({
 
       const backup = backupActiveConfig() || {};
       replaceActiveConfig();
+
+      // Hotload path: only the client list changed and the running
+      // process provably loaded (or hot-applied) the previous disk
+      // config. Persist first (above), then AlterInbound add/remove
+      // so counters and live connections survive. Any failure falls
+      // back to the restart path with the desired config already on
+      // disk.
+      let hotloadReceipt = null;
+      const currentClients = typeof activeConfigSnapshot === "string"
+        ? parseClients(activeConfigSnapshot) : null;
+      const operations = currentClients ? hotloadOperations(currentClients, clients) : null;
+      if (typeof applyHotloadOperations === "function" && runningProof && operations
+        && sameStructureExceptClients(activeConfigSnapshot, candidateConfig)) {
+        let result = { ok: true, applied: 0 };
+        try {
+          result = applyHotloadOperations(operations) || { ok: false, applied: 0 };
+        } catch {
+          result = { ok: false, applied: 0 };
+        }
+        if (result.ok === true && result.applied === operations.length) {
+          const service = validateService() || {};
+          const listenerState = validateListener() || {};
+          if (service.active === true && listenerState.tcp === true) {
+            try {
+              writeHotloadMarker?.({
+                configDigest: configDigest(candidateConfig),
+                processRef: runningProof.processRef,
+                appliedAt: now().toISOString(),
+                operations: operations.length
+              });
+            } catch { /* marker loss only costs a later restart */ }
+            return {
+              status: "applied",
+              mutation: true,
+              ...(safeRef(backup.backupRef) ? { backupRef: safeRef(backup.backupRef) } : {}),
+              configTest: { exitCode, ok: true },
+              service: { name: safeServiceName, active: true, restarted: false },
+              listener: { tcp: true },
+              hotload: {
+                appliedOperations: operations.length,
+                added: operations.filter((op) => op.kind === "add").length,
+                removed: operations.filter((op) => op.kind === "remove").length,
+                fallbackRestart: false
+              },
+              appliedAt: now().toISOString()
+            };
+          }
+        }
+        hotloadReceipt = {
+          appliedOperations: Number.isInteger(result.applied) ? result.applied : 0,
+          fallbackRestart: true
+        };
+      }
+
+      // Restart fallback: snapshot cumulative counters first so the
+      // reset window is auditable (metering samples every minute;
+      // this shrinks the unobserved tail to seconds).
+      let statsSnapshot = null;
+      if (typeof snapshotStatsBeforeRestart === "function") {
+        try { statsSnapshot = snapshotStatsBeforeRestart() || null; } catch { statsSnapshot = { ok: false }; }
+      }
       const restart = restartService() || {};
       const service = validateService() || {};
       const listenerState = validateListener() || {};
@@ -479,6 +636,13 @@ export function createXrayVlessRealityExplicitRestartAdapter({
         listener: {
           tcp
         },
+        ...(hotloadReceipt ? { hotload: hotloadReceipt } : {}),
+        ...(statsSnapshot ? {
+          statsSnapshot: {
+            ok: statsSnapshot.ok === true,
+            ...(safeRef(statsSnapshot.snapshotRef) ? { snapshotRef: safeRef(statsSnapshot.snapshotRef) } : {})
+          }
+        } : {}),
         appliedAt: now().toISOString()
       };
     }
@@ -494,6 +658,8 @@ export function createXrayVlessRealityHostRuntimeAdapter({
   listener = {},
   resolveCredentialMaterial,
   commandRunner = defaultCommandRunner,
+  hotloadEnabled = true,
+  hotloadRunner,
   now = () => new Date()
 } = {}) {
   const safeActiveConfigPath = requiredText(activeConfigPath, "activeConfigPath");
@@ -504,6 +670,10 @@ export function createXrayVlessRealityHostRuntimeAdapter({
   const port = positivePort(listener.port, 443);
   const listenerValidationAttempts = positiveInteger(listener.validationAttempts, 5);
   const listenerValidationRetryDelayMs = nonNegativeInteger(listener.validationRetryDelayMs, 100);
+  const statsServer = text(listener.usageStats?.statsServer || listener.usageStats?.server || listener.usageStats?.listen);
+  const inboundTag = text(listener.name) || "channel-vultr-a-vless-reality-tcp";
+  const hotloadMarkerPath = join(safeBackupDir, "xray-hotload-state.json");
+  const hotloadClientPath = fileURLToPath(new URL("./xray-handler-grpc-client.mjs", import.meta.url));
 
   return createXrayVlessRealityExplicitRestartAdapter({
     serviceName: safeServiceName,
@@ -589,6 +759,44 @@ export function createXrayVlessRealityHostRuntimeAdapter({
         tcp: result.exitCode === 0 && text(result.stdout).includes(`:${port}`)
       };
     },
+    ...(hotloadEnabled && statsServer ? {
+      applyHotloadOperations(operations) {
+        if (typeof hotloadRunner === "function") {
+          return hotloadRunner({ server: statsServer, tag: inboundTag, operations });
+        }
+        // Synchronous adapter contract: run the async gRPC client in a
+        // child process. UUIDs go over stdin, never argv.
+        const result = spawnSync(process.execPath, [hotloadClientPath], {
+          input: JSON.stringify({ server: statsServer, tag: inboundTag, operations }),
+          encoding: "utf8",
+          timeout: 20000,
+          windowsHide: true
+        });
+        try {
+          const parsed = JSON.parse(String(result.stdout || "").trim().split("\n").at(-1));
+          return { ok: parsed.ok === true && result.status === 0, applied: parsed.applied || 0 };
+        } catch {
+          return { ok: false, applied: 0 };
+        }
+      },
+      readHotloadMarker() {
+        try { return JSON.parse(readFileSync(hotloadMarkerPath, "utf8")); } catch { return null; }
+      },
+      writeHotloadMarker(marker) {
+        mkdirSync(safeBackupDir, { recursive: true, mode: 0o700 });
+        writeProtectedFile(hotloadMarkerPath, `${JSON.stringify(marker)}\n`);
+      }
+    } : {}),
+    ...(statsServer ? {
+      snapshotStatsBeforeRestart() {
+        const result = commandRunner(safeXrayBinary, ["api", "statsquery", `--server=${statsServer}`]) || {};
+        if (result.exitCode !== 0 || !text(result.stdout)) return { ok: false };
+        mkdirSync(safeBackupDir, { recursive: true, mode: 0o700 });
+        const snapshotRef = `pre-restart-stats.${now().toISOString().replace(/[^A-Za-z0-9]+/g, "_")}.txt`;
+        writeProtectedFile(join(safeBackupDir, snapshotRef), String(result.stdout));
+        return { ok: true, snapshotRef };
+      }
+    } : {}),
     now
   });
 }
