@@ -1,5 +1,4 @@
 import { createPortalReferralService } from './services/platform/portal-referral-service.mjs';
-import { openAdmittedBwhBandwidth } from "./services/platform/bwh-bandwidth-service.mjs";
 import { validateAdminPublicLogin } from "./middleware/admin-public-login.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -87,8 +86,6 @@ import {
 } from "../shared/domain/security/d1-t2-security-primitives.mjs";
 import { createSqliteThirdPartySubscriptionStore } from "./services/platform/third-party-subscription-store.mjs";
 import { createSqliteSubscriptionDistributionStore } from "./services/platform/subscription-distribution-store.mjs";
-import { createBwhSupplyService } from "./services/platform/bwh-supply-service.mjs";
-import { createBwhSupplyHost } from "./services/platform/bwh-supply-host.mjs";
 import { createUserPortalAuthService } from "./services/platform/user-portal-auth.mjs";
 import { createPortalAccountAdminAuthService } from "./services/platform/admin-auth.mjs";
 import { createHysteria2UsageCollector } from "./services/edge/hysteria2-usage-collector.mjs";
@@ -2229,8 +2226,6 @@ export function createRuntimeState(options = {}) {
   // Bound after the existing imported-source store is constructed. The core
   // invokes this only for an authenticated, non-expired subscription.
   let subscriptionDistribution = null;
-  const bwhSupplyControlEnabled = envFlag(env.BWH_SUPPLY_CONTROL_ENABLED);
-  let bwhSupplyService = null;
   const subscriptionCore = options.subscriptionCore || options.subscriptionService || createSubscriptionCore({
     store: subscriptionStore,
     proxyConfig,
@@ -2248,7 +2243,6 @@ export function createRuntimeState(options = {}) {
       controlStore: platformControlStore
     }),
     resolveTenantProxyConfig: (input) => {
-      if (bwhSupplyControlEnabled && !subscriptionDistribution?.enabled) throw new Error("subscription_distribution_unavailable");
       if (!subscriptionDistribution?.enabled) return null;
       if (!subscriptionDistribution.available || !subscriptionDistribution.store) {
         throw new Error("subscription_distribution_unavailable");
@@ -3401,7 +3395,6 @@ export function createRuntimeState(options = {}) {
           clientHealthCheckEnabled: envFlag(env.SUBSCRIPTION_DISTRIBUTION_CLIENT_HEALTH_ENABLED),
           dailyRotationEnabled: envFlag(env.SUBSCRIPTION_DISTRIBUTION_DAILY_ROTATION_ENABLED)
         },
-        nativeSupplyAllowed: bwhSupplyControlEnabled ? () => bwhSupplyService?.allowsNativeDistribution() === true : undefined
       }) : null
   );
   subscriptionDistribution = options.subscriptionDistribution || {
@@ -3409,29 +3402,6 @@ export function createRuntimeState(options = {}) {
     available: Boolean(distributionEnabled && distributionStore?.available),
     store: distributionStore?.available ? distributionStore : null
   };
-  if (bwhSupplyControlEnabled) {
-    bwhSupplyService = createBwhSupplyService({
-      enabled: true, host: options.bwhSupplyHost || createBwhSupplyHost(),
-      distributionStore: subscriptionDistribution.store, nowFn: subscriptionCoreNowFn
-    });
-    subscriptionDistribution.supply = bwhSupplyService;
-  }
-  let bwhBandwidth = options.bwhBandwidth ?? null;
-  let ownsBwhBandwidth = false;
-  if (!options.bwhBandwidth && envFlag(env.BWH_SHARED_BANDWIDTH_ADMITTED)) {
-    const bwhBandwidthDbPath = optionalEnvText(env.BWH_SHARED_BANDWIDTH_DB_PATH);
-    if (bwhBandwidthDbPath && isAbsolute(bwhBandwidthDbPath)) {
-      // A bad path stays unavailable. Throwing here would skip close() after
-      // the control database is already open.
-      try {
-        bwhBandwidth = openAdmittedBwhBandwidth({ dbPath: bwhBandwidthDbPath, admit: true });
-        ownsBwhBandwidth = true;
-      } catch {
-        bwhBandwidth = null;
-        ownsBwhBandwidth = false;
-      }
-    }
-  }
 
   // Only the store constructed here has a proven file binding. An injected
   // store (or an in-memory store) must not cause a read of the env/default DB.
@@ -3490,7 +3460,6 @@ export function createRuntimeState(options = {}) {
       }
       try { thirdPartyStore?.close?.(); } catch (error) { firstError ||= error; }
       try { distributionStore?.close?.(); } catch (error) { firstError ||= error; }
-      try { if (ownsBwhBandwidth) bwhBandwidth?.close(); } catch (error) { firstError ||= error; }
       for (const [owned, store] of [
         [ownsCoinsWalletStore, coinsWalletStore],
         [ownsControlStore, platformControlStore],
@@ -3589,7 +3558,6 @@ export function createRuntimeState(options = {}) {
       }
       try { thirdPartyStore?.close?.(); } catch (error) { firstError ||= error; }
       try { distributionStore?.close?.(); } catch (error) { firstError ||= error; }
-      try { if (ownsBwhBandwidth) bwhBandwidth?.close(); } catch (error) { firstError ||= error; }
       for (const [owned, store] of [
         [ownsControlStore, platformControlStore],
         [ownsSubscriptionStore, subscriptionStore]
@@ -3624,7 +3592,6 @@ export function createRuntimeState(options = {}) {
     services: { ssLocal, httpProxy },
     thirdPartySubscriptions,
     subscriptionDistribution,
-    bwhBandwidth,
     subscriptions: {
       store: subscriptionStore,
       core: subscriptionCore,
