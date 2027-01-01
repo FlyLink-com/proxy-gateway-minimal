@@ -14,15 +14,15 @@ document_metadata:
 > （`workers/control-plane/`），Admin 前端在分仓 `flylink-admin`。
 > `server/` 是 BWH 时代旧 Node 服务，仓内 `admin/` 是分仓前的历史本体；
 > 两者**冻结新增功能**。本清单列出 `server/` 里仍被生产代码直接/间接
-> 引用的 6 个文件（原 15 个；`email-masking`、
+> 引用的 5 个文件（原 15 个；`email-masking`、
 > `third-party-subscription-tier`、`third-party-subscription-render`、
 > `node-registry`、`clash-subscription`、`order-credential-issuer`
 > 已于清理第 8 批提取到 `shared/domain/` 并销项，
 > `usage-collector-failure`、`xray-recovery-counter-parser`、
-> `hysteria2-usage-collector`
+> `hysteria2-usage-collector`、`xray-vless-usage-collector`
 > 已提取到 `shared/edge-node/` 并销项，
 > 见下）——归档
-> `server/` 前必须先处理这 6 个，否则会打断订阅渲染、凭据签发与
+> `server/` 前必须先处理这 5 个，否则会打断订阅渲染、凭据签发与
 > 节点计量采集。引用关系于 2027-01-01 在 master `454505a` 全仓
 > import 图重跑逐条核实（第 6、7 批及 services 清扫合并后）。
 
@@ -37,7 +37,7 @@ document_metadata:
 | ~~`server/services/platform/third-party-subscription-tier.mjs`~~ | 已提取：实现逐字迁至 `shared/domain/subscription/third-party-subscription-tier.mjs`，Worker 两处（desktop-grant-node-projection / subscription-runtime-routes）改引 shared；旧路径保留转发 shim 供 server 侧 1 个 import 方（subscription-distribution-store；render 已随群 A2 直引 shared tier）与测试，待其退役后删除 | `shared/domain/**` 已覆盖；shim 路径条目保留至 shim 删除 | **已销项**（清理第 8 批群 A1，2027-01-01） |
 | ~~`server/services/subscriptions/node-registry.mjs`~~ | 已提取：实现逐字迁至 `shared/domain/subscription/node-registry.mjs`，Worker 三处（admin-distribution / desktop-grant-node-projection / subscription-runtime-routes）改引 shared；旧路径保留转发 shim 供 server 侧 4 个 import 方（cli/router / subscription-distribution-store / channel-policy / serializer）与测试，待其退役后删除 | `shared/domain/**` 已覆盖；shim 路径条目保留至 shim 删除 | **已销项**（清理第 8 批群 A3，2027-01-01） |
 
-## 二、节点计量 Agent 引用（6 个，5 直接 + 1 间接，另 3 个已提取销项）
+## 二、节点计量 Agent 引用（5 个，4 直接 + 1 间接，另 4 个已提取销项）
 
 | 保护路径 | 依赖关系 | 直接调用模块 | 本期处置 |
 |---|---|---|---|
@@ -45,10 +45,10 @@ document_metadata:
 | `server/services/edge/mihomo-tuic-usage-collector.mjs` | 直接 | `agent/node-metering-agent.mjs` | 保留，核对 Agent 打包与采集回归 |
 | `server/services/edge/mihomo-connection-delta-usage-reader.mjs` | 直接 | `agent/node-metering-agent.mjs` | 保留，核对 Agent 打包与采集回归 |
 | `server/services/edge/xray-stats-cli-usage-reader.mjs` | 直接 | `agent/node-metering-agent.mjs` | 保留，核对 Agent 打包与采集回归 |
-| `server/services/edge/xray-vless-usage-collector.mjs` | 直接 | `agent/node-metering-agent.mjs` | 保留，核对 Agent 打包与采集回归 |
+| ~~`server/services/edge/xray-vless-usage-collector.mjs`~~ | 直接 | 已提取：实现逐字迁至 `shared/edge-node/xray-vless-usage-collector.mjs`；`agent/node-metering-agent.mjs` 已改引 shared；旧路径保留转发 shim 供 `server/state.mjs`、`scripts/vless-xray-stats-usage-proof.mjs` 与测试，待其退役后删除 | **已销项**（清理第 8 批群 C6，2027-01-01） |
 | `server/services/platform/metering-worker-client.mjs` | 直接 | `agent/node-metering-agent.mjs` | 保留，核对 Agent 打包与采集回归 |
 | `server/services/deployment/strict-json-scan.mjs` | 间接 | `server/services/edge/xray-stats-cli-usage-reader.mjs` | 保留，核对 Agent 打包与采集回归 |
-| ~~`server/services/edge/usage-collector-failure.mjs`~~ | 间接 | 已提取：实现逐字迁至 `shared/edge-node/usage-collector-failure.mjs`；旧路径保留转发 shim 供尚未迁移的 2 个 server 侧采集器（mihomo-tuic / xray-vless usage-collector，其相对引用 `./usage-collector-failure.mjs` 经 shim 转发）与测试，待其退役后删除（hysteria2 usage-collector 已随群 C5 迁入 shared/edge-node，其相对引用直接落 shared 实现、不再经 shim） | **已销项**（清理第 8 批群 C1，2027-01-01） |
+| ~~`server/services/edge/usage-collector-failure.mjs`~~ | 间接 | 已提取：实现逐字迁至 `shared/edge-node/usage-collector-failure.mjs`；旧路径保留转发 shim 供尚未迁移的 1 个 server 侧采集器（mihomo-tuic usage-collector，其相对引用 `./usage-collector-failure.mjs` 经 shim 转发）与测试，待其退役后删除（hysteria2 usage-collector 已随群 C5、xray-vless usage-collector 已随群 C6 迁入 shared/edge-node，其相对引用直接落 shared 实现、不再经 shim） | **已销项**（清理第 8 批群 C1，2027-01-01） |
 | ~~`server/services/edge/xray-recovery-counter-parser.mjs`~~ | 间接 | 已提取：实现逐字迁至 `shared/edge-node/xray-recovery-counter-parser.mjs`；旧路径保留转发 shim 供 `xray-stats-cli-usage-reader` 与 `scripts/traffic-vless-recovery.mjs`，待其退役后删除 | **已销项**（清理第 8 批群 C2，2027-01-01） |
 
 ## 三、工作流路径说明
@@ -58,8 +58,9 @@ document_metadata:
 render、node-registry、clash-subscription、order-credential-
 issuer 共 6 个）；新实现路径由 `shared/domain/**` 覆盖，原 server
 路径条目作为 shim 路径条目保留至 shim 删除。计量 Agent 的余下
-6 个依赖（usage-collector-failure、xray-recovery-counter-parser、
-hysteria2-usage-collector 已提取至 shared/edge-node/）
+5 个依赖（usage-collector-failure、xray-recovery-counter-parser、
+hysteria2-usage-collector、xray-vless-usage-collector
+已提取至 shared/edge-node/）
 不套用 Worker 工作流（由 Agent 打包与采集回归覆盖）。
 
 防回归约定：新增跨目录依赖（Worker/Agent import `server/**`）时，必须

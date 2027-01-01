@@ -83,7 +83,7 @@ import { createHysteria2UsageCollector }
 import { createMihomoTuicUsageCollector }
   from "../server/services/edge/mihomo-tuic-usage-collector.mjs";
 import { createXrayVlessUsageCollector }
-  from "../server/services/edge/xray-vless-usage-collector.mjs";
+  from "../shared/edge-node/xray-vless-usage-collector.mjs";
 import {
   createFileMihomoConnectionDeltaStateStore,
   createMihomoConnectionDeltaUsageReader,
