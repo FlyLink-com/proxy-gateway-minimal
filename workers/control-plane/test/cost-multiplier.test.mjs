@@ -21,9 +21,13 @@ globalThis.crypto ??= webcrypto;
 const GB = 1_000_000_000;
 
 test("Yi example: exit 71.89GB user 60.1GB pulls control below anchor", () => {
+  // Law-mechanics scenario at the historical anchor: pin the
+  // target explicitly (production anchor is 1.50 since the
+  // 2027-01-01 raise; the law itself is anchor-relative).
   const r = costMultiplierStep({
     userBytes: 60.1 * GB, exitBytes: 71.89 * GB,
     windowUserBytes: 60.1 * GB, windowExitBytes: 71.89 * GB,
+    target: 1.20, previousControl: 1.20,
   });
   assert.ok(Math.abs(r.costMultiplierObserved - 1.196) < 0.001);
   assert.equal(r.costMultiplierTarget, 1.20);
@@ -41,6 +45,7 @@ test("integral term clears cumulative gap over time", () => {
       userBytes: 10 * GB, exitBytes: 12 * GB,
       windowUserBytes: 70 * GB, windowExitBytes: 84 * GB,
       previousControl: control, previousGapBytes: gap,
+      target: 1.20,
     });
     control = r.costMultiplierControl; gap = r.cumulativeGapBytes;
   }
@@ -52,6 +57,7 @@ test("slope limit, clamp, bands and freeze", () => {
   const red = costMultiplierStep({
     userBytes: 100 * GB, exitBytes: 135 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 135 * GB,
+    target: 1.20, previousControl: 1.20,
   });
   assert.equal(red.multiplierStatus, "red");
   assert.ok(red.costMultiplierControl <= 1.22); // +0.02/day slope
@@ -75,6 +81,7 @@ test("yellow band: correction may converge, never expand (2027-01-01)", () => {
   const base = {
     userBytes: 100 * GB, exitBytes: 126 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 126 * GB,
+    target: 1.20,
   };
   // Expansion blocked: control 1.21 would rise to 1.23 under
   // the plain law; yellow holds it at the previous control.
@@ -98,7 +105,7 @@ test("yellow band: correction may converge, never expand (2027-01-01)", () => {
   const below = costMultiplierStep({
     userBytes: 100 * GB, exitBytes: 114 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 114 * GB,
-    previousControl: 1.15, previousGapBytes: 0,
+    previousControl: 1.15, previousGapBytes: 0, target: 1.20,
   });
   assert.equal(below.multiplierStatus, "yellow");
   assert.ok(below.costMultiplierControl >= 1.15
@@ -111,7 +118,7 @@ test("yellow band: correction may converge, never expand (2027-01-01)", () => {
   const belowExpand = costMultiplierStep({
     userBytes: 100 * GB, exitBytes: 114 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 114 * GB,
-    previousControl: 1.18, previousGapBytes: 0,
+    previousControl: 1.18, previousGapBytes: 0, target: 1.20,
   });
   assert.equal(belowExpand.multiplierStatus, "yellow");
   assert.ok(Math.abs(belowExpand.costMultiplierControl - 1.18) < 0.001,
@@ -124,6 +131,7 @@ test("green band: correction still expands under slope limits", () => {
     userBytes: 100 * GB, exitBytes: 122 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 122 * GB,
     previousControl: 1.21, previousGapBytes: 2 * GB,
+    target: 1.20,
   });
   assert.equal(r.multiplierStatus, "green");
   assert.ok(Math.abs(r.costMultiplierControl - 1.23) < 0.001,
@@ -168,7 +176,7 @@ test("reconciliation persists multiplier and re-tick is idempotent", async (t) =
         interval_started_at, interval_ended_at, observed_at,
         rx_delta_bytes, tx_delta_bytes, source_ref, created_at)
      VALUES ('n1','nd1','node-vultr-jp-01','nic','eth0',?,?,?,?,?, 'test',?)`,
-  ).bind(at, at, at, 78 * GB, 71.89 * GB, at).run();
+  ).bind(at, at, at, 78 * GB, 89.9 * GB, at).run();
   // Full-day NIC coverage (400 zero-byte samples spanning the
   // Beijing day): a lone noon sample is a half-covered day and
   // freezes multiplier judgement as insufficient_sample.
@@ -191,10 +199,14 @@ test("reconciliation persists multiplier and re-tick is idempotent", async (t) =
     `SELECT * FROM platform_metering_daily_reconciliation
       WHERE beijing_day='2026-12-30' AND node_ref='node-vultr-jp-01'`,
   ).first();
+  // Scenario re-based to the 1.50 anchor (2027-01-01 raise):
+  // exit 89.9GB on user 60.1GB is observed 1.4958, a green day
+  // just below the anchor; the gap accrues at the seeded
+  // control (the anchor) and the control eases to ~1.4938.
   assert.equal(row1.multiplier_status, "green");
-  assert.equal(row1.cost_multiplier_target, 1.2);
-  assert.ok(Math.abs(row1.cost_multiplier_control - 1.194) < 0.002);
-  assert.equal(row1.cumulative_gap_bytes, -230_000_000);
+  assert.equal(row1.cost_multiplier_target, 1.5);
+  assert.ok(Math.abs(row1.cost_multiplier_control - 1.4938) < 0.002);
+  assert.equal(row1.cumulative_gap_bytes, -250_000_000);
   await evaluateMeteringHealth({ db, now });
   const row2 = await db.prepare(
     `SELECT * FROM platform_metering_daily_reconciliation
@@ -208,11 +220,13 @@ test("asymmetric slope: up 0.02/day, down 0.01/day", () => {
   const up = costMultiplierStep({
     userBytes: 100 * GB, exitBytes: 135 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 135 * GB,
+    target: 1.20, previousControl: 1.20,
   });
   assert.ok(Math.abs(up.costMultiplierControl - 1.22) < 1e-9);
   const down = costMultiplierStep({
     userBytes: 100 * GB, exitBytes: 110 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 110 * GB,
+    target: 1.20, previousControl: 1.20,
   });
   // Suggestion is far below, but the down slope caps the move.
   assert.ok(down.costMultiplierSuggested < 1.19);
@@ -223,13 +237,13 @@ test("correction term clamped to ±0.05 on its own", () => {
   const high = costMultiplierStep({
     userBytes: 100 * GB, exitBytes: 150 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 150 * GB,
-    previousGapBytes: 50 * GB,
+    previousGapBytes: 50 * GB, target: 1.20,
   });
   assert.ok(Math.abs(high.costMultiplierSuggested - 1.25) < 1e-9);
   const low = costMultiplierStep({
     userBytes: 100 * GB, exitBytes: 95 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 95 * GB,
-    previousGapBytes: -50 * GB,
+    previousGapBytes: -50 * GB, target: 1.20,
   });
   assert.ok(Math.abs(low.costMultiplierSuggested - 1.15) < 1e-9);
 });
@@ -239,6 +253,7 @@ test("deadband: near anchor + negligible gap -> exactly anchor", () => {
     userBytes: 100 * GB, exitBytes: 120.5 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 120.5 * GB,
     previousControl: 1.22, previousGapBytes: 1.4 * GB,
+    target: 1.20,
   });
   assert.equal(r.costMultiplierControl, 1.20);
   assert.equal(r.costMultiplierSuggested, 1.20);
@@ -247,6 +262,7 @@ test("deadband: near anchor + negligible gap -> exactly anchor", () => {
     userBytes: 100 * GB, exitBytes: 120.5 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 120.5 * GB,
     previousControl: 1.22, previousGapBytes: 6 * GB,
+    target: 1.20,
   });
   assert.notEqual(material.costMultiplierControl, 1.20);
 });
@@ -256,16 +272,20 @@ test("saturation anti-windup: D pauses while saturated", () => {
   const slopeSat = costMultiplierStep({
     userBytes: 100 * GB, exitBytes: 135 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 135 * GB,
-    previousGapBytes: 2 * GB,
+    previousGapBytes: 2 * GB, target: 1.20, previousControl: 1.20,
   });
   assert.equal(slopeSat.cumulativeGapBytes, 2 * GB);
   assert.ok(slopeSat.gapDeltaBytes > 0);
-  // Previous control already at the hard clamp, gap still
-  // growing: D frozen even though control eases down the slope.
+  // Previous control already at the hard clamp (1.55 since the
+  // 2027-01-01 raise), gap still growing: D frozen even though
+  // control eases down the slope. Exit 158GB keeps the gap
+  // delta positive against a 1.55 control while the observed
+  // ratio stays inside the 1.60 sanity bound.
   const atClamp = costMultiplierStep({
-    userBytes: 100 * GB, exitBytes: 145 * GB,
-    windowUserBytes: 100 * GB, windowExitBytes: 145 * GB,
-    previousControl: 1.40, previousGapBytes: 5 * GB,
+    userBytes: 100 * GB, exitBytes: 158 * GB,
+    windowUserBytes: 100 * GB, windowExitBytes: 158 * GB,
+    previousControl: 1.55, previousGapBytes: 5 * GB,
+    target: 1.20,
   });
   assert.equal(atClamp.cumulativeGapBytes, 5 * GB);
   // A delta that unwinds D always accumulates, saturated or not.
@@ -273,6 +293,7 @@ test("saturation anti-windup: D pauses while saturated", () => {
     userBytes: 100 * GB, exitBytes: 120 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 135 * GB,
     previousControl: 1.22, previousGapBytes: 6 * GB,
+    target: 1.20,
   });
   assert.ok(unwind.gapDeltaBytes < 0);
   assert.ok(Math.abs(unwind.costMultiplierControl - 1.24) < 1e-9);
@@ -285,6 +306,7 @@ test("window stability: 3-day suggestion median ignores spikes", () => {
     userBytes: 100 * GB, exitBytes: 135 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 135 * GB,
     previousSuggestions: [1.20, 1.20],
+    target: 1.20, previousControl: 1.20,
   });
   assert.ok(spike.costMultiplierSuggested > 1.20);
   assert.equal(spike.costMultiplierControl, 1.20);
@@ -293,6 +315,7 @@ test("window stability: 3-day suggestion median ignores spikes", () => {
     userBytes: 100 * GB, exitBytes: 135 * GB,
     windowUserBytes: 100 * GB, windowExitBytes: 135 * GB,
     previousSuggestions: [1.20, 1.25],
+    target: 1.20, previousControl: 1.20,
   });
   assert.ok(Math.abs(sustained.costMultiplierControl - 1.22) < 1e-9);
 });
@@ -363,7 +386,7 @@ test("route: permission gate, pre-migration not_collected", async (t) => {
     for (const node of body.nodes) {
       assert.equal(node.multiplier_status, "not_collected");
       assert.equal(node.cost_multiplier_observed, null);
-      assert.equal(node.cost_multiplier_target, 1.20);
+      assert.equal(node.cost_multiplier_target, 1.50);
       assert.equal(node.cost_multiplier_control, null);
       assert.equal(node.cumulative_gap_gb, 0);
       assert.equal(node.user_traffic_gb, null);
@@ -500,7 +523,7 @@ test("health ride-along: multiplier failure degrades, lights stay",
     for (const node of health.costMultiplier.nodes) {
       assert.equal(node.multiplier_status, "not_collected");
       assert.equal(node.cost_multiplier_observed, null);
-      assert.equal(node.cost_multiplier_target, 1.20);
+      assert.equal(node.cost_multiplier_target, 1.50);
     }
     // A db handle that throws on every multiplier query (but
     // serves the health sources) still cannot blank the lights.

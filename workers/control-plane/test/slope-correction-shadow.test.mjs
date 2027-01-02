@@ -38,8 +38,9 @@ const cfg = () => resolveSlopeBillingConfig({
 });
 
 // Light fixture: reconciliation control row + slope ledger,
-// no metering write path. Control 1.233 on 2026-12-31, so a
-// 100 MB + 200 MB sample splits base 60 MB / correction 9.9 MB.
+// no metering write path. Control 1.533 on 2026-12-31, so a
+// 100 MB + 200 MB sample splits base 150 MB / correction
+// 9.9 MB.
 async function setup(t, { controlStatus = "frozen",
   verification = true } = {}) {
   resetSlopeLedgerTableCache();
@@ -63,7 +64,7 @@ async function setup(t, { controlStatus = "frozen",
         cost_multiplier_target, cost_multiplier_control,
         cumulative_gap_bytes, gap_delta_bytes, multiplier_status,
         created_at, updated_at)
-     VALUES ('2026-12-31', ?, 1.28, 1.20, 1.233, 0, 0, ?,
+     VALUES ('2026-12-31', ?, 1.58, 1.50, 1.533, 0, 0, ?,
              '2026-12-31T16:00:00.000Z', '2026-12-31T16:00:00.000Z')`,
   ).bind(NODE, controlStatus).run();
   return { db };
@@ -99,12 +100,12 @@ test("red day: base bills, zero correction shadow bytes written",
     const { db } = await setup(t, { controlStatus: "red" });
     const planned = await planAndInsert(db, "usage_red1");
     assert.equal(planned.kind, "enforce");
-    assert.equal(planned.extraBytes, 60_000_000);
-    assert.equal(planned.baseExtraBytes, 60_000_000);
+    assert.equal(planned.extraBytes, 150_000_000);
+    assert.equal(planned.baseExtraBytes, 150_000_000);
     assert.equal(planned.correctionExtraBytes, 0);
     assert.equal(planned.correctionState, "none");
     const row = await ledgerRow(db, "usage_red1");
-    assert.equal(row.extra_bytes, 60_000_000);
+    assert.equal(row.extra_bytes, 150_000_000);
     assert.equal(row.correction_extra_bytes, 0);
     assert.equal(row.correction_state, "none");
     // Nowhere in the ledger is there a shadow byte for the day.
@@ -123,7 +124,7 @@ test("red day: base bills, zero correction shadow bytes written",
         WHERE node_ref = ?`,
     ).bind(NODE).first();
     assert.equal(recon.multiplier_status, "red");
-    assert.equal(recon.cost_multiplier_observed, 1.28);
+    assert.equal(recon.cost_multiplier_observed, 1.58);
     // And the report shows no shadow for the day either.
     const report = await slopeBillingReport(db, {
       config: cfg(), generatedAt: "2027-01-02T00:00:00.000Z",
@@ -138,7 +139,7 @@ test("frozen day: shadow recorded unverified, out of the"
     const { db } = await setup(t, { controlStatus: "frozen" });
     const planned = await planAndInsert(db, "usage_frz1");
     assert.equal(planned.kind, "enforce");
-    assert.equal(planned.extraBytes, 60_000_000);
+    assert.equal(planned.extraBytes, 150_000_000);
     assert.equal(planned.correctionExtraBytes, 9_900_000);
     assert.equal(planned.correctionState, "shadow");
     assert.equal(planned.correctionVerification, "unverified");
@@ -157,7 +158,7 @@ test("frozen day: shadow recorded unverified, out of the"
     assert.ok(Math.abs(
       report.totals.enforce.correction_shadow_unverified_gb
         - 0.0099) < 1e-9);
-    assert.equal(report.totals.enforce.extra_gb, 0.06);
+    assert.equal(report.totals.enforce.extra_gb, 0.15);
   });
 
 test("verify flip: frozen shadow enters the verified aggregate",
@@ -197,7 +198,7 @@ test("void: shadow bytes zeroed, row kept, status event remains",
     assert.equal(row.correction_verification, "void");
     assert.equal(row.correction_extra_bytes, 0);
     // The base-layer billing on the row is untouched.
-    assert.equal(row.extra_bytes, 60_000_000);
+    assert.equal(row.extra_bytes, 150_000_000);
     const report = await slopeBillingReport(db, {
       config: cfg(), generatedAt: "2027-01-02T00:00:00.000Z",
     });
@@ -325,8 +326,8 @@ async function insertUnverifiedRow(db, sampleId, observedAt) {
         correction_verification, cycle_started_at, observed_at,
         created_at)
      VALUES (?, ?, 'acct-a', 'ent-a', ?, ?, 'enforce',
-             100000000, 200000000, 300000000, 1.233, 'control',
-             360000000, 60000000, 60000000, 9900000, 'shadow',
+             100000000, 200000000, 300000000, 1.533, 'control',
+             450000000, 150000000, 150000000, 9900000, 'shadow',
              'unverified', NULL, ?, ?)`,
   ).bind(`slope_${sampleId}`, sampleId, HY2, NODE,
     observedAt, observedAt).run();
@@ -378,7 +379,7 @@ test("evaluator hook: a healed day's unverified shadow flips"
   // frozen. The day's correction shadow sits unverified.
   await nicFullDayCoverage(db, "2026-12-29T16:00:00.000Z", "d30h");
   await nicSample(db, "2026-12-30T04:00:00.000Z",
-    130 * GB, 122 * GB);
+    130 * GB, 152 * GB);
   await userSample(db, "2026-12-30T04:00:00.000Z",
     4 * GB, 6 * GB);
   await insertUnverifiedRow(db, "usage_h1", "2026-12-30T05:00:00.000Z");
@@ -388,8 +389,8 @@ test("evaluator hook: a healed day's unverified shadow flips"
   let ledger = await ledgerRow(db, "usage_h1");
   assert.equal(ledger.correction_verification, "unverified");
 
-  // Late user samples land: the day reconciles to ratio 0.397
-  // (ok) with observed 1.22 (green). The reconciliation itself
+  // Late user samples land: the day reconciles to ratio 0.355
+  // (ok) with observed 1.52 (green). The reconciliation itself
   // verifies the day's shadow -- no operator action.
   await userSample(db, "2026-12-30T08:00:00.000Z",
     36 * GB, 54 * GB);
