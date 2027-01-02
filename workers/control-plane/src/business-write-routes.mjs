@@ -473,7 +473,9 @@ export async function handleCreateRechargeOrder(request, env, options) {
       // the amount rule above so users do not read it as
       // their own amount mistake.
       const { circuitOpenChannels, CIRCUIT_OPEN_ERROR_CODE,
-        CIRCUIT_OPEN_ERROR_MESSAGE } = await import(
+        CIRCUIT_OPEN_ERROR_MESSAGE,
+        CIRCUIT_OPEN_ORDER_PENDING_ERROR_CODE,
+        CIRCUIT_OPEN_ORDER_PENDING_ERROR_MESSAGE } = await import(
         "./payment-circuit.mjs");
       const openCircuits = await circuitOpenChannels(env.CONTROL_DB);
       if (openCircuits.has(
@@ -488,7 +490,16 @@ export async function handleCreateRechargeOrder(request, env, options) {
         // order -- is refused here. A reused key with a
         // different request shape keeps the 409 the isolated
         // create would raise (the probe rejects it the same
-        // way and domainError maps it).
+        // way and domainError maps it). The two refusals carry
+        // distinct codes: "none" (no order under this key)
+        // keeps the plain circuit code, on which the client
+        // clears its create intent; "needs_entry" (an order
+        // already exists under this key) gets the
+        // order-pending code, on which the client preserves
+        // the intent so the created order stays recoverable
+        // with the same key once the channel closes -- sharing
+        // one code would make the client drop the key and let
+        // the next click create a second order.
         const { findRechargeOrderReplay } = await import(
           "./commerce/recharge-referral-refund-isolated.mjs");
         const replay = await findRechargeOrderReplay({
@@ -498,6 +509,10 @@ export async function handleCreateRechargeOrder(request, env, options) {
           paymentConfig: xsdPaymentConfig(env, gate.optionalValue),
           gateMode: gate.gateMode,
         });
+        if (replay.kind === "needs_entry") {
+          return jsonError(503, CIRCUIT_OPEN_ORDER_PENDING_ERROR_CODE,
+            CIRCUIT_OPEN_ORDER_PENDING_ERROR_MESSAGE);
+        }
         if (replay.kind !== "replay") {
           return jsonError(503, CIRCUIT_OPEN_ERROR_CODE,
             CIRCUIT_OPEN_ERROR_MESSAGE);
