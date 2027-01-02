@@ -109,24 +109,17 @@ async function loadBatch(db, redemption) {
   return giftcard;
 }
 
+// Delegates to the shared ensure (WalletRepository
+// .ensureWalletByAccount, plan C): same guard, same account-active
+// + NOT EXISTS conditions, same wallet_unavailable failure. The
+// only change is the created wallet_ref derivation, now the shared
+// per-account deterministic ref instead of the giftcard-local one;
+// refs are internal identifiers and no other path computes them.
 async function ensureWallet(db, gate, accountId, at) {
-  const repo = new WalletRepository(db);
-  let wallet = await repo.findWalletByAccount(accountId);
-  if (wallet) return wallet;
   const { guardSql, guardArgs } = giftcardGuard(gate);
-  const walletRef = digestRef("wallet", "giftcard\0" + accountId);
-  await db.batch([
-    db.prepare(
-      `INSERT INTO platform_coin_wallets(wallet_ref,account_id,status,version,created_at,updated_at)
-        SELECT ?,?,'active',0,?,?
-        WHERE (${guardSql})
-          AND EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')
-          AND NOT EXISTS(SELECT 1 FROM platform_coin_wallets WHERE account_id=?)`,
-    ).bind(walletRef, accountId, at, at, ...guardArgs, accountId, accountId),
-  ]);
-  wallet = await repo.findWalletByAccount(accountId);
-  if (!wallet) reject("wallet_unavailable");
-  return wallet;
+  return new WalletRepository(db).ensureWalletByAccount({
+    accountId, at, guardSql, guardArgs,
+  });
 }
 
 async function fulfillCoins(db, gate, redemption, giftcard, at, env) {

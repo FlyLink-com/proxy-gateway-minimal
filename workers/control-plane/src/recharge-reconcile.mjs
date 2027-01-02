@@ -41,7 +41,7 @@ export async function runRechargeReconcileTick({
         new Date(now.getTime() - RECONCILE_WINDOW_MS).toISOString(),
         new Date(now.getTime() - RECONCILE_MIN_AGE_MS).toISOString(),
         boundedLimit).all()).results ?? [];
-  const summary = { checked: 0, credited: 0, replayed: 0, pending: 0, failed: 0 };
+  const summary = { checked: 0, credited: 0, replayed: 0, pending: 0, failed: 0, walletUnavailable: 0 };
   for (const row of rows) {
     summary.checked += 1;
     try {
@@ -69,6 +69,15 @@ export async function runRechargeReconcileTick({
       else summary.credited += 1;
     } catch (error) {
       summary.failed += 1;
+      if (error?.code === "wallet_unavailable") {
+        // Counted and logged separately (plan C follow-up): since
+        // ensure-on-credit landed, this code means the account is
+        // not active -- a paid order is stuck for a human reason,
+        // and it must never age out of the reconcile window
+        // silently like the pre-fix missing-wallet failures did.
+        summary.walletUnavailable += 1;
+        console.error("recharge_reconcile_wallet_unavailable", row.payment_order_ref);
+      }
       console.error("recharge_reconcile_failed",
         typeof error?.code === "string" ? error.code : "unknown");
     }

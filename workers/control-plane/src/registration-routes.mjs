@@ -5,9 +5,14 @@
 // business account and the cognito-portal identity binding for the
 // verified token subject, plus the referral binding row (attributed
 // when a valid referral touch token arrives via the BFF cookie
-// bridge). Idempotent: a subject that already has an active binding
-// returns the existing account unchanged, so login-time retries and
-// double submits never create a second account.
+// bridge) and the coin wallet, all in the same epoch-fenced batch
+// (plan C, Yi 2027-01-02: an account is born with its wallet; the
+// credit paths also ensure one via
+// WalletRepository.ensureWalletByAccount, so a wallet can never be
+// missing at credit time). Idempotent: a subject that already has
+// an active binding returns the existing account unchanged, so
+// login-time retries and double submits never create a second
+// account.
 //
 // Gate: REGISTRATION_WRITE_PRODUCTION_ENABLED="true" in production
 // mode (default closed), epoch-fenced D1 batch, no BWH fallback.
@@ -18,6 +23,7 @@
 import { verifyCognitoAccessToken } from "./cognito-verifier.mjs";
 import { resolveMoneyWriteGate } from "./business-write-gate.mjs";
 import { createEpochFencedD1Global } from "./epoch-fenced-d1.mjs";
+import { buildEnsureWalletStatement } from "./repositories/wallet-repository.mjs";
 import { sha256Hex } from "./digests.mjs";
 
 const MAX_BODY_BYTES = 4096;
@@ -146,12 +152,19 @@ export async function handleRegistrationProvision(request, env, options) {
       : null;
 
     const fenced = createEpochFencedD1Global(db, gate.epoch);
+    // Wallet in the same batch (plan C): the shared ensure
+    // statement only lands when the account row above exists and
+    // is active, and never twice -- so account and wallet are born
+    // together or not at all, and a raced replay that somehow
+    // reached this batch could not duplicate either.
+    const walletStatement = buildEnsureWalletStatement({ accountId, at: nowIso });
     const statements = [
       fenced.prepare(
         `INSERT INTO platform_accounts
            (id, owner_ref, status, created_at, updated_at, metadata_json)
          VALUES (?, ?, 'active', ?, ?, ?)`,
       ).bind(accountId, accountId, nowIso, nowIso, JSON.stringify(metadata)),
+      fenced.prepare(walletStatement.sql).bind(...walletStatement.args),
       fenced.prepare(
         `INSERT INTO platform_identity_bindings
            (id, account_id, issuer_ref, subject_ref, status,

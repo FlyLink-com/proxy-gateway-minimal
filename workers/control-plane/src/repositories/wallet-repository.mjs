@@ -20,6 +20,8 @@
 // (idempotencyKeyDigest, ...). The Server SQLite adapter maps its own
 // renamed columns (idempotency_key) to the same keys.
 
+import { createHash } from "node:crypto";
+
 const WALLET_PROJECTION =
   "wallet_ref, account_id, status, version, created_at, updated_at";
 const LOT_PROJECTION =
@@ -95,6 +97,56 @@ function requireString(value, name) {
   }
 }
 
+// Shared wallet ensure (plan C, Yi 2027-01-02). The pre-Worker BWH
+// money paths created the wallet on the spot at any credit; the
+// Worker rewrite kept that semantic only inside giftcard
+// fulfillment, so a self-registered account had no wallet until it
+// redeemed a coins giftcard, and its first recharge callback died
+// on wallet_unavailable after the user had paid. Every credit path
+// now ensures through here: registration provisioning embeds the
+// statement in its own batch, and the executing helper below backs
+// giftcard fulfillment, the recharge callback, referral accrual and
+// future Admin grants.
+//
+// The ref is deterministic per account: concurrent ensures derive
+// the same wallet_ref, and the INSERT carries the caller's guard
+// plus account-active and NOT EXISTS conditions, so racing or
+// replayed ensures insert at most one row and never touch an
+// existing wallet (its ref, version and timestamps are preserved).
+export function walletEnsureRef(accountId) {
+  return "wallet_" + createHash("sha256")
+    .update("wallet_ensure\0" + accountId, "utf8").digest("hex").slice(0, 24);
+}
+
+// Pure statement builder (same contract as buildCreditStatements:
+// the caller supplies the complete guard expression and executes
+// the descriptor in its own batch; this repository never evaluates
+// gates or markers itself). Returns { walletRef, sql, args }.
+export function buildEnsureWalletStatement({ accountId, at, guardSql = "1", guardArgs = [] }) {
+  if (typeof accountId !== "string" || accountId.length === 0) {
+    throw new TypeError("buildEnsureWalletStatement requires a non-empty string accountId");
+  }
+  if (typeof at !== "string" || at.length === 0) {
+    throw new TypeError("buildEnsureWalletStatement requires a non-empty string at");
+  }
+  if (typeof guardSql !== "string" || guardSql.length === 0) {
+    throw new TypeError("buildEnsureWalletStatement requires a non-empty string guardSql");
+  }
+  if (!Array.isArray(guardArgs)) {
+    throw new TypeError("buildEnsureWalletStatement requires guardArgs to be an array");
+  }
+  const walletRef = walletEnsureRef(accountId);
+  return {
+    walletRef,
+    sql: `INSERT INTO platform_coin_wallets(wallet_ref,account_id,status,version,created_at,updated_at)
+      SELECT ?,?,'active',0,?,?
+      WHERE (${guardSql})
+        AND EXISTS(SELECT 1 FROM platform_accounts WHERE id=? AND status='active')
+        AND NOT EXISTS(SELECT 1 FROM platform_coin_wallets WHERE account_id=?)`,
+    args: [walletRef, accountId, at, at, ...guardArgs, accountId, accountId],
+  };
+}
+
 export class WalletRepository {
   constructor(db) {
     if (!db || typeof db.prepare !== "function") {
@@ -111,6 +163,32 @@ export class WalletRepository {
       .bind(accountId)
       .first();
     return row ? toWallet(row) : null;
+  }
+
+  // Executing form of the shared ensure: returns the account's
+  // wallet (camelCase contract shape), creating it first when the
+  // account has none. The insert runs as its own batch through
+  // writeDb -- the caller's epoch-fenced handle when the caller
+  // writes fenced, the repository's raw db by default -- ahead of
+  // the caller's credit batch, never inside it: an empty wallet
+  // left behind by a credit batch that later fails is the same
+  // state registration provisioning now creates, and every credit
+  // guard re-checks the wallet row inside its own batch, so no
+  // credit can land on a wallet this call did not verify. Throws
+  // wallet_unavailable when the wallet still does not exist after
+  // the insert (account missing or not active), which is exactly
+  // the failure the pre-ensure credit paths produced.
+  async ensureWalletByAccount({ accountId, at, guardSql = "1", guardArgs = [], writeDb = null }) {
+    let wallet = await this.findWalletByAccount(accountId);
+    if (wallet) return wallet;
+    const statement = buildEnsureWalletStatement({ accountId, at, guardSql, guardArgs });
+    const writer = writeDb ?? this.db;
+    await writer.batch([writer.prepare(statement.sql).bind(...statement.args)]);
+    wallet = await this.findWalletByAccount(accountId);
+    if (!wallet) {
+      throw Object.assign(new Error("wallet_unavailable"), { code: "wallet_unavailable" });
+    }
+    return wallet;
   }
 
   async findLotByRef(lotRef) {
