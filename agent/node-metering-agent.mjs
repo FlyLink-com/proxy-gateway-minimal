@@ -30,6 +30,36 @@
 // fail the run (user quota metering is primary); its absence is
 // what the Worker stall evaluator alerts on.
 //
+// Per-protocol split (2027-01-02, migration 0056): the same
+// node-counters payload also carries one cumulative counter per
+// protocol (kind="protocol", key/channelRef = the channel), so
+// the daily reconciliation can decompose the NIC-vs-user-ledger
+// gap by protocol and direction. Direction convention matches
+// the NIC counter: rx = client -> node (the collectors'
+// uploadBytes), tx = node -> client (downloadBytes). Sources are
+// the collectors' own observations -- no second read of any core
+// (a second hy2 read would steal the read-and-clear delta):
+//   vless: the xray collector's observations ARE cumulative
+//     per-user counters, so the protocol value is their plain sum
+//     (the core is the source of truth; an Xray restart drops the
+//     sum and the Worker cursor treats it as a counter reset,
+//     exactly like the NIC boot_id path).
+//   hy2 / tuic: the cores expose deltas only (hy2 read-and-clear,
+//     mihomo connection deltas), so the agent synthesizes the
+//     cumulative by accumulating each successful collect's
+//     observation sum into a file-backed state (same directory
+//     as the TUIC delta state). The state advances ONLY on a
+//     successful collect; a failed collect leaves it untouched
+//     and the last synthesized value is re-reported (the Worker
+//     records no delta for an unchanged cumulative). A lost or
+//     corrupt state restarts the synthesis from the next delta:
+//     the reported cumulative drops, the Worker sees a counter
+//     reset (epoch+1, gap dropped, never backfilled) -- the same
+//     clean-restart semantics as every other counter here.
+// This section is a diagnostic bypass: any failure inside it is
+// reported in the run summary but never fails the run, never
+// blocks the success marker, and never touches user metering.
+//
 // Env (node-local, 0600 EnvironmentFile; values never logged):
 //   NODE_METERING_CHANNELS          csv hy2,tuic,vless (default JP)
 //   NODE_METERING_SOURCE_PREFIX     default "jp01"
@@ -56,6 +86,15 @@
 //   NODE_METERING_INTERFACE         NIC name (default: default-route
 //                                   interface, else first non-lo)
 //   NODE_METERING_NODE_COUNTERS=0   disable NIC/heartbeat reporting
+//   NODE_METERING_PROTOCOL_COUNTERS=0
+//                                   disable the per-protocol split
+//                                   counters (they ride the
+//                                   node-counters payload; NIC and
+//                                   heartbeats still report)
+//   NODE_METERING_PROTOCOL_STATE_PATH
+//                                   synthesized cumulative state
+//                                   for the delta-sourced protocols
+//                                   (default /var/lib/flylink-node-metering/protocol-cumulative-state.json)
 //   NODE_METERING_BASELINE=1        CLEAN RESTART, one run only:
 //                                   every observation is sent with
 //                                   baseline=true; the Worker moves
@@ -76,6 +115,7 @@
 import {
   mkdirSync, readFileSync, renameSync, writeFileSync,
 } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHysteria2UsageCollector }
@@ -124,16 +164,25 @@ export function resolveNodeMeteringConfig(env = process.env) {
       hy2: `${prefix}_hysteria2_traffic_stats_delta_v1`,
       tuic: `${prefix}_mihomo_connection_delta_v1`,
       vless: `${prefix}_xray_statsquery_user_traffic_cumulative_v1`,
+      protocol: {
+        hy2: `${prefix}_hysteria2_protocol_cumulative_v1`,
+        tuic: `${prefix}_mihomo_protocol_cumulative_v1`,
+        vless: `${prefix}_xray_protocol_cumulative_v1`,
+      },
     },
     nodeRef,
     baseline: env?.NODE_METERING_BASELINE === "1",
     nodeCountersEnabled: env?.NODE_METERING_NODE_COUNTERS !== "0"
       && nodeRef !== null,
+    protocolCountersEnabled: env?.NODE_METERING_PROTOCOL_COUNTERS !== "0",
+    protocolStatePath: String(
+      env?.NODE_METERING_PROTOCOL_STATE_PATH ?? "").trim()
+      || "/var/lib/flylink-node-metering/protocol-cumulative-state.json",
     interfaceName: String(env?.NODE_METERING_INTERFACE ?? "").trim() || null,
   };
 }
 
-export const NODE_METERING_AGENT_VERSION = "node-metering-agent/2";
+export const NODE_METERING_AGENT_VERSION = "node-metering-agent/3";
 
 export const DEFAULT_METERING_OK_FILE =
   "/var/lib/flylink-node/node-metering.ok";
@@ -328,6 +377,230 @@ export function wrapTuicStateStore(store, { dryRun = false, statePath = "" } = {
   };
 }
 
+// ---- per-protocol split counters (0056) -------------------------
+// Sum one collect's observations into direction totals. The
+// collectors already normalized every source into user terms
+// (uploadBytes = client -> node, downloadBytes = node -> client),
+// so the protocol counters inherit exactly the user ledger's
+// direction convention and stay comparable to it.
+export function sumCollectorObservations(observations) {
+  let uploadBytes = 0;
+  let downloadBytes = 0;
+  for (const observation of observations ?? []) {
+    uploadBytes += Number(observation?.uploadBytes ?? 0) || 0;
+    downloadBytes += Number(observation?.downloadBytes ?? 0) || 0;
+  }
+  return { uploadBytes, downloadBytes };
+}
+
+function safeCounterValue(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+// Tolerant normalizer for the synthesized-cumulative state file:
+// anything unreadable or out of range degrades to 0 for that
+// protocol (the Worker then sees a counter reset and drops the
+// gap -- never a fabricated backfill). Never throws.
+export function parseProtocolCumulativeState(value) {
+  const protocols = {};
+  for (const key of ["hy2", "tuic"]) {
+    const entry = value?.protocols?.[key];
+    protocols[key] = {
+      rxBytes: safeCounterValue(entry?.rxBytes),
+      txBytes: safeCounterValue(entry?.txBytes),
+    };
+  }
+  return {
+    version: 1,
+    protocols,
+    updatedAt: typeof value?.updatedAt === "string"
+      ? value.updatedAt : null,
+  };
+}
+
+// File-backed store for the synthesized protocol cumulatives,
+// same atomic tmp+rename discipline as the TUIC delta store.
+export function createFileProtocolCumulativeStateStore({ statePath } = {}) {
+  const safeStatePath = String(statePath ?? "").trim();
+  if (!safeStatePath) throw new Error("statePath is required");
+  return {
+    async read() {
+      try {
+        return JSON.parse(await readFile(safeStatePath, "utf8"));
+      } catch (error) {
+        if (error?.code === "ENOENT") return null;
+        throw error;
+      }
+    },
+    async write(nextState) {
+      mkdirSync(dirname(safeStatePath), { recursive: true });
+      const tempPath = `${safeStatePath}.${process.pid}.tmp`;
+      writeFileSync(tempPath, `${JSON.stringify(nextState, null, 2)}\n`,
+        { mode: 0o600 });
+      renameSync(tempPath, safeStatePath);
+    },
+  };
+}
+
+// Same self-heal contract as wrapTuicStateStore: a corrupt state
+// file is backed aside (never in dry-run) and synthesis restarts
+// from the next delta; dry-run writes are dropped.
+export function wrapProtocolStateStore(store, { dryRun = false, statePath = "" } = {}) {
+  return {
+    async read() {
+      try {
+        return await store.read();
+      } catch (error) {
+        if (error instanceof SyntaxError) {
+          if (!dryRun && statePath) {
+            try {
+              renameSync(statePath,
+                `${statePath}.corrupt-${new Date().toISOString().replace(/[:.]/g, "-")}`);
+            } catch { /* next write overwrites via atomic rename */ }
+          }
+          return null;
+        }
+        throw error;
+      }
+    },
+    async write(nextState) {
+      if (dryRun) return;
+      return store.write(nextState);
+    },
+  };
+}
+
+// Pure protocol-counter builder (unit-tested). collectedByKey:
+// { hy2|tuic|vless: { ok, observations } } from this run's
+// collects. Delta-sourced protocols (hy2/tuic) advance the
+// synthesized cumulative only when their collect succeeded and
+// always report the current synthesis; the cumulative-sourced
+// protocol (vless) reports the plain sum of this run's
+// observations and is omitted entirely when its collect failed
+// (a stale or zero value would fake a counter reset).
+export function buildProtocolCounters({
+  config, collectedByKey = {}, state, observedAt = null,
+} = {}) {
+  const current = parseProtocolCumulativeState(state);
+  const nextProtocols = {
+    hy2: { ...current.protocols.hy2 },
+    tuic: { ...current.protocols.tuic },
+  };
+  const advanced = { hy2: false, tuic: false };
+  const counters = [];
+  for (const key of ["hy2", "tuic"]) {
+    const collected = collectedByKey[key];
+    if (collected?.ok === true) {
+      const sum = sumCollectorObservations(collected.observations);
+      nextProtocols[key] = {
+        rxBytes: nextProtocols[key].rxBytes + sum.uploadBytes,
+        txBytes: nextProtocols[key].txBytes + sum.downloadBytes,
+      };
+      advanced[key] = true;
+    }
+    counters.push({
+      kind: "protocol",
+      key: config.channels[key],
+      channelRef: config.channels[key],
+      trafficClass: "protocol",
+      sourceRef: config.sourceRefs.protocol[key],
+      cumulativeRxBytes: nextProtocols[key].rxBytes,
+      cumulativeTxBytes: nextProtocols[key].txBytes,
+    });
+  }
+  const vless = collectedByKey.vless;
+  if (vless?.ok === true) {
+    const sum = sumCollectorObservations(vless.observations);
+    counters.push({
+      kind: "protocol",
+      key: config.channels.vless,
+      channelRef: config.channels.vless,
+      trafficClass: "protocol",
+      sourceRef: config.sourceRefs.protocol.vless,
+      cumulativeRxBytes: sum.uploadBytes,
+      cumulativeTxBytes: sum.downloadBytes,
+    });
+  }
+  return {
+    counters,
+    advanced,
+    nextState: {
+      version: 1,
+      protocols: nextProtocols,
+      updatedAt: observedAt,
+    },
+  };
+}
+
+// Resolve this run's protocol counters against the state store
+// (unit-tested via an injected store). The synthesized state is
+// persisted BEFORE the counters are reported, and if the write
+// fails the delta-sourced counters fall back to the pre-advance
+// synthesis, so the agent state and the Worker cursor can never
+// diverge by a lost write: at worst one minute of delta is
+// re-derived next run from the older state (the core already
+// cleared it, so it lands in the reset/gap bucket, not in a
+// double count).
+export async function collectProtocolCounters({
+  config, collectedByKey = {}, dryRun = false, observedAt = null,
+  deps = {},
+} = {}) {
+  const store = deps.protocolStateStore ?? wrapProtocolStateStore(
+    createFileProtocolCumulativeStateStore({
+      statePath: config.protocolStatePath,
+    }),
+    {
+      dryRun,
+      statePath: deps.protocolStateStore
+        ? "" : config.protocolStatePath,
+    });
+  let rawState;
+  try {
+    rawState = await store.read();
+  } catch {
+    return {
+      counters: [],
+      summary: { ok: false, status: "protocol_state_unreadable" },
+    };
+  }
+  const built = buildProtocolCounters({
+    config, collectedByKey, state: rawState, observedAt,
+  });
+  let stateWriteFailed = false;
+  try {
+    await store.write(built.nextState);
+  } catch {
+    stateWriteFailed = true;
+  }
+  if (!stateWriteFailed) {
+    return {
+      counters: built.counters,
+      summary: {
+        ok: true,
+        reported: built.counters.map((counter) => counter.key),
+        advanced: built.advanced,
+      },
+    };
+  }
+  const frozen = buildProtocolCounters({
+    config,
+    collectedByKey: {
+      ...collectedByKey,
+      hy2: { ok: false, observations: [] },
+      tuic: { ok: false, observations: [] },
+    },
+    state: rawState, observedAt,
+  });
+  return {
+    counters: frozen.counters,
+    summary: {
+      ok: false, status: "protocol_state_write_failed",
+      reported: frozen.counters.map((counter) => counter.key),
+      advanced: { hy2: false, tuic: false },
+    },
+  };
+}
+
 export function buildCollectors(env, deps = {}) {
   const dryRun = env.NODE_METERING_DRY_RUN === "1";
   const config = resolveNodeMeteringConfig(env);
@@ -414,6 +687,7 @@ export async function runNodeMeteringOnce({ env = process.env, deps = {} } = {})
   const collectors = deps.collectors ?? buildCollectors(env, deps);
   const summary = {};
   const heartbeats = [];
+  const collectedByKey = {};
   let ok = true;
   for (const collector of collectors) {
     let collected;
@@ -424,6 +698,9 @@ export async function runNodeMeteringOnce({ env = process.env, deps = {} } = {})
     }
     const observations = Array.isArray(collected?.observations)
       ? collected.observations : [];
+    collectedByKey[collector.key] = {
+      ok: collected?.ok !== false, observations,
+    };
     let recorded = 0;
     let failed = 0;
     const recordStatuses = [];
@@ -480,19 +757,39 @@ export async function runNodeMeteringOnce({ env = process.env, deps = {} } = {})
         collectorKey: "nic", ok: false, errorCode: "nic_read_failed",
       });
     }
+    // Per-protocol split counters ride the same payload. The
+    // whole section is failure-isolated (see header): a broken
+    // state file or store degrades to "no protocol counters this
+    // run" in the summary, never a failed run.
+    let protocolCounters = [];
+    if (config.protocolCountersEnabled) {
+      try {
+        const section = await collectProtocolCounters({
+          config, collectedByKey, dryRun, observedAt, deps,
+        });
+        protocolCounters = section.counters;
+        summary.protocolCounters = section.summary;
+      } catch {
+        summary.protocolCounters = {
+          ok: false, status: "protocol_counters_failed",
+        };
+      }
+    } else {
+      summary.protocolCounters = { ok: true, enabled: false, reported: [] };
+    }
     const payload = {
       nodeRef: config.nodeRef,
       observedAt,
       bootId: nic?.bootId ?? null,
       agentVersion: NODE_METERING_AGENT_VERSION,
-      counters: nic ? [{
+      counters: [...(nic ? [{
         kind: "nic",
         key: nic.interfaceName,
         trafficClass: "nic",
         sourceRef: "node_nic_cumulative_v1",
         cumulativeRxBytes: nic.rxBytes,
         cumulativeTxBytes: nic.txBytes,
-      }] : [],
+      }] : []), ...protocolCounters],
       heartbeats,
     };
     if (dryRun) {

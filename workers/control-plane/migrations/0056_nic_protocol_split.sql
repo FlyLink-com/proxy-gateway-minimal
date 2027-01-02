@@ -1,0 +1,35 @@
+-- NIC-side per-protocol split for the daily reconciliation
+-- (2027-01-02). The two-day slope review (2026-12-31 / 2027-01-01)
+-- pinned the NIC-vs-user-ledger gap as a systematic accounting-
+-- scope difference (user/NIC ratio 0.345 -> 0.366 across two days
+-- with completely different protocol mixes), but the NIC side had
+-- no per-protocol breakdown, so the gap's composition stayed
+-- unattributed. The node agent now also reports per-protocol
+-- cumulative counters (platform_node_traffic_samples rows with
+-- counter_kind='protocol', schema from 0036 -- no new sample
+-- table), and the metering-health evaluator persists the day's
+-- per-protocol NIC-side sums next to the existing totals:
+--
+--   nic_protocol_json: { "<protocol>": { rx_bytes, tx_bytes,
+--     sample_rows }, ... } for the node's channels (vless / hy2 /
+--     tuic on JP), derived ONLY from counter_kind='protocol'
+--     samples. rx = client -> node direction, tx = node -> client
+--     (same convention as the NIC counter itself).
+--
+-- This column is a read-only diagnostic bypass: verdict, ratio
+-- and every cost-multiplier input keep reading the counter_kind=
+-- 'nic' sums exactly as before, and the evaluator writes the new
+-- column best-effort (self-probed, failure only logs). Nothing in
+-- the user ledger, slope billing or multiplier judgement reads it.
+--
+-- Deploy order: bookmark -> apply 0056 -> deploy Worker. Code
+-- degrades gracefully pre-0056 (the evaluator's column probe
+-- disables only the new persist; the Admin projection falls back
+-- to the pre-0056 field set), so a reversed order cannot break
+-- reconciliation.
+-- Rollback: bookmark restore, or simply leave the column (it has
+-- no ledger semantics; '{}' rows are indistinguishable from
+-- pre-split days).
+
+ALTER TABLE platform_metering_daily_reconciliation
+  ADD COLUMN nic_protocol_json TEXT NOT NULL DEFAULT '{}';

@@ -35,6 +35,13 @@
 // Freshness needs only pre-0043 tables and always runs; gap and
 // reconciliation each skip only when their own 0043 table is
 // absent. Metering writes never depend on these tables.
+// The 0056 NIC-side per-protocol split (nic_protocol_json on the
+// reconciliation row) is a best-effort diagnostic bypass on top
+// of the reconciliation persist: it aggregates only
+// counter_kind='protocol' samples, is self-probed by column, and
+// a failure only logs -- verdict, ratio and every multiplier
+// input keep reading the counter_kind='nic' sums exactly as
+// before and never read the split column.
 
 import { reconcileOpsAlerts } from "./ops-alerts.mjs";
 import { log } from "./structured-log.mjs";
@@ -139,6 +146,27 @@ export function reconciliationCoverage({
 // Insufficient coverage (first/half day) freezes the verdict as
 // insufficient_data; the ratio is still reported as a measured
 // fact when volume exists, it just cannot fire anomaly.
+// Pure NIC-side protocol split shape (unit-tested): per-protocol
+// {rx_bytes, tx_bytes, sample_rows} for the node's channels from
+// counter_kind='protocol' sample sums. Every channel's protocol
+// is present (zeros when the node reported no protocol samples
+// that day), so consumers never guess whether a missing key
+// means zero or unmeasured -- the sample_rows count carries it.
+export function buildNicProtocolSplit(channels, rows) {
+  const byChannel = new Map(
+    (rows ?? []).map((row) => [row.channel_ref, row]));
+  const out = {};
+  for (const channelRef of channels ?? []) {
+    const row = byChannel.get(channelRef);
+    out[protocolForChannel(channelRef)] = {
+      rx_bytes: Number(row?.rx ?? 0),
+      tx_bytes: Number(row?.tx ?? 0),
+      sample_rows: Number(row?.sample_rows ?? 0),
+    };
+  }
+  return out;
+}
+
 export function reconciliationVerdict({
   userBytes, nicBytes, coverageSufficient = true,
 }) {
@@ -185,7 +213,7 @@ async function meteringHealthTables(db) {
     });
     return {
       gap: false, reconciliation: false, multiplier: false,
-      coverage: false, overrides: false,
+      coverage: false, overrides: false, nicProtocol: false,
     };
   }
   // Multiplier column probe is isolated: its failure disables only
@@ -203,6 +231,9 @@ async function meteringHealthTables(db) {
   // (same freeze semantics, older label) instead of violating
   // the 0045 CHECK and failing the whole tick.
   let coverage = false;
+  // 0056 split column: probed with the same column list; absent
+  // (pre-0056 deploy window) only the split persist disables.
+  let nicProtocol = false;
   if (names.has("platform_metering_daily_reconciliation")) {
     try {
       const { results } = await db.prepare(
@@ -211,6 +242,7 @@ async function meteringHealthTables(db) {
       const columns = new Set((results ?? []).map((c) => c.name));
       multiplier = columns.has("cost_multiplier_control");
       coverage = columns.has("coverage_nic_sample_rows");
+      nicProtocol = columns.has("nic_protocol_json");
       if (!multiplier) {
         log("warn", "metering_multiplier_columns_absent", {
           subjectRef: "evaluator:metering_health",
@@ -219,6 +251,7 @@ async function meteringHealthTables(db) {
     } catch (error) {
       multiplier = false;
       coverage = false;
+      nicProtocol = false;
       log("warn", "metering_multiplier_probe_failed", {
         subjectRef: "evaluator:metering_health", errorShape: error,
       });
@@ -229,6 +262,7 @@ async function meteringHealthTables(db) {
     reconciliation: names.has("platform_metering_daily_reconciliation"),
     multiplier,
     coverage,
+    nicProtocol,
     // Operator override (0053): both tables or neither. Absent
     // (pre-0053 deploy window) the evaluator behaves exactly as
     // before -- overrides are an input, never a requirement.
@@ -251,6 +285,11 @@ export async function evaluateMeteringHealth({
     // multiplier outage is visible in the tick result.
     ...(tables.reconciliation && !tables.multiplier
       ? ["multiplier"] : []),
+    // Same surfacing for the 0056 split column (pre-0056 deploy
+    // window or a failed probe): the split being off must be
+    // visible, never a silent gap in the diagnostic series.
+    ...(tables.reconciliation && !tables.nicProtocol
+      ? ["nic_protocol"] : []),
   ];
   const desired = [];
   const windowStart = new Date(at.getTime() - SAMPLE_STALE_MS).toISOString();
@@ -805,12 +844,50 @@ export async function evaluateMeteringHealth({
             });
           }
         }
+        // NIC-side per-protocol split (0056), best-effort: sums
+        // ONLY this day's counter_kind='protocol' samples per
+        // channel and stores them on the row just persisted.
+        // Nothing above reads these samples -- verdict, ratio,
+        // coverage and every multiplier input come from the
+        // 'nic' sums and the user ledger -- and nothing later
+        // reads the column back into a judgement. A failure
+        // only logs; the day's reconciliation stands.
+        let nicProtocol = null;
+        if (tables.nicProtocol) {
+          try {
+            const protoRows = (await db.prepare(
+              `SELECT channel_ref,
+                      COALESCE(SUM(rx_delta_bytes), 0) AS rx,
+                      COALESCE(SUM(tx_delta_bytes), 0) AS tx,
+                      COUNT(*) AS sample_rows
+                 FROM platform_node_traffic_samples
+                WHERE node_ref = ? AND counter_kind = 'protocol'
+                  AND observed_at >= ? AND observed_at < ?
+                GROUP BY channel_ref`,
+            ).bind(nodeRef, win.startIso, win.endIso).all()
+              .then((r) => r.results)) ?? [];
+            nicProtocol = buildNicProtocolSplit(channels, protoRows);
+            await db.prepare(
+              `UPDATE platform_metering_daily_reconciliation
+                  SET nic_protocol_json = ?
+                WHERE beijing_day = ? AND node_ref = ?`,
+            ).bind(JSON.stringify(nicProtocol),
+              win.beijingDay, nodeRef).run();
+          } catch (error) {
+            nicProtocol = null;
+            log("warn", "metering_nic_protocol_persist_failed", {
+              subjectRef: "evaluator:metering_health",
+              errorShape: error,
+            });
+          }
+        }
         reconciliations.push({
           nodeRef, beijingDay: win.beijingDay, verdict, ratio,
           userBytes, nicBytes,
           coverageSufficient: coverage.sufficient,
           coverageNicSampleRows: coverage.sampleRows,
           coverageSpanMinutes: coverage.spanMinutes,
+          ...(nicProtocol ? { nicProtocol } : {}),
           ...(multiplier ?? {}),
         });
         if (multiplier?.multiplierStatus === "red") {

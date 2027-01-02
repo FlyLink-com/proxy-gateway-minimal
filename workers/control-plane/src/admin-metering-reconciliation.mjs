@@ -19,7 +19,22 @@
 //                        verdict: "ok" | "warn" | "bad",
 //                        source_verdict:
 //                          "ok" | "anomaly" | "insufficient_data",
-//                        gap_event_count, updated_at }] }] }
+//                        gap_event_count, updated_at,
+//                        nic_protocol, protocol_client_leg_gb,
+//                        protocol_sample_rows,
+//                        nic_beyond_client_leg_gb }] }] }
+//
+// nic_protocol (0056) is the NIC-side per-protocol split the
+// evaluator persisted from counter_kind='protocol' samples:
+// { vless|hy2|tuic: { rx_gb, tx_gb, sample_rows } } with
+// rx = client -> node, tx = node -> client. It is null when the
+// day predates the split (or 0056 is not applied yet) -- never a
+// fabricated zero map. protocol_client_leg_gb sums the split:
+// the client-facing leg as the protocol cores saw it.
+// nic_beyond_client_leg_gb = nic_total_gb - that sum: the
+// target-facing leg plus encapsulation overhead, retransmits,
+// node self-traffic and anything the cores never attributed.
+// The two derived fields are null exactly when nic_protocol is.
 //
 // Ratio semantics, deliberately distinct from the multiplier
 // observation above it: user_to_nic_ratio = user ledger bytes /
@@ -102,12 +117,39 @@ async function gapCountsByDay(db, nodeRef, days) {
   }
 }
 
+function parseNicProtocol(raw) {
+  if (typeof raw !== "string" || raw === "" || raw === "{}") {
+    return null;
+  }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { return null; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const out = {};
+  let clientLegBytes = 0;
+  let sampleRows = 0;
+  for (const [protocol, entry] of Object.entries(parsed)) {
+    const rx = Number(entry?.rx_bytes ?? 0);
+    const tx = Number(entry?.tx_bytes ?? 0);
+    const rows = Number(entry?.sample_rows ?? 0);
+    out[protocol] = {
+      rx_gb: gb(rx), tx_gb: gb(tx), sample_rows: rows,
+    };
+    clientLegBytes += rx + tx;
+    sampleRows += rows;
+  }
+  if (Object.keys(out).length === 0) return null;
+  return { byProtocol: out, clientLegBytes, sampleRows };
+}
+
 async function reconciliationNode(db, nodeRef) {
   let rows;
   try {
     const { results } = await db.prepare(
       `SELECT beijing_day, user_upload_bytes, user_download_bytes,
               user_sample_rows, nic_rx_bytes, nic_tx_bytes,
+              nic_protocol_json,
               user_to_nic_ratio, verdict, updated_at
          FROM platform_metering_daily_reconciliation
         WHERE node_ref = ?
@@ -115,7 +157,22 @@ async function reconciliationNode(db, nodeRef) {
     ).bind(nodeRef, RECONCILIATION_WINDOW_DAYS).all();
     rows = results ?? [];
   } catch {
-    return notCollectedNode(nodeRef);
+    // Pre-0056 schema: the split column does not exist yet; fall
+    // back to the pre-0056 field set (nic_protocol stays null)
+    // instead of degrading the whole node to not_collected.
+    try {
+      const { results } = await db.prepare(
+        `SELECT beijing_day, user_upload_bytes, user_download_bytes,
+                user_sample_rows, nic_rx_bytes, nic_tx_bytes,
+                user_to_nic_ratio, verdict, updated_at
+           FROM platform_metering_daily_reconciliation
+          WHERE node_ref = ?
+          ORDER BY beijing_day DESC LIMIT ?`,
+      ).bind(nodeRef, RECONCILIATION_WINDOW_DAYS).all();
+      rows = results ?? [];
+    } catch {
+      return notCollectedNode(nodeRef);
+    }
   }
   if (rows.length === 0) return notCollectedNode(nodeRef);
   const gapCounts = await gapCountsByDay(
@@ -125,24 +182,34 @@ async function reconciliationNode(db, nodeRef) {
     nodeRef,
     nodeLabel: label === nodeRef ? null : label,
     status: "collected",
-    days: rows.map((row) => ({
-      beijing_day: row.beijing_day,
-      user_traffic_gb: gb(Number(row.user_upload_bytes ?? 0)
-        + Number(row.user_download_bytes ?? 0)),
-      user_upload_gb: gb(row.user_upload_bytes),
-      user_download_gb: gb(row.user_download_bytes),
-      user_sample_rows: Number(row.user_sample_rows ?? 0),
-      nic_rx_gb: gb(row.nic_rx_bytes),
-      nic_tx_gb: gb(row.nic_tx_bytes),
-      nic_total_gb: gb(Number(row.nic_rx_bytes ?? 0)
-        + Number(row.nic_tx_bytes ?? 0)),
-      user_to_nic_ratio: row.user_to_nic_ratio ?? null,
-      verdict: reconciliationDisplayVerdict(row.verdict),
-      source_verdict: row.verdict ?? null,
-      gap_event_count: gapCounts
-        ? (gapCounts.get(row.beijing_day) ?? 0) : null,
-      updated_at: row.updated_at ?? null,
-    })),
+    days: rows.map((row) => {
+      const nicTotalBytes = Number(row.nic_rx_bytes ?? 0)
+        + Number(row.nic_tx_bytes ?? 0);
+      const split = parseNicProtocol(row.nic_protocol_json);
+      return {
+        beijing_day: row.beijing_day,
+        user_traffic_gb: gb(Number(row.user_upload_bytes ?? 0)
+          + Number(row.user_download_bytes ?? 0)),
+        user_upload_gb: gb(row.user_upload_bytes),
+        user_download_gb: gb(row.user_download_bytes),
+        user_sample_rows: Number(row.user_sample_rows ?? 0),
+        nic_rx_gb: gb(row.nic_rx_bytes),
+        nic_tx_gb: gb(row.nic_tx_bytes),
+        nic_total_gb: gb(nicTotalBytes),
+        nic_protocol: split ? split.byProtocol : null,
+        protocol_client_leg_gb: split
+          ? gb(split.clientLegBytes) : null,
+        protocol_sample_rows: split ? split.sampleRows : null,
+        nic_beyond_client_leg_gb: split
+          ? gb(nicTotalBytes - split.clientLegBytes) : null,
+        user_to_nic_ratio: row.user_to_nic_ratio ?? null,
+        verdict: reconciliationDisplayVerdict(row.verdict),
+        source_verdict: row.verdict ?? null,
+        gap_event_count: gapCounts
+          ? (gapCounts.get(row.beijing_day) ?? 0) : null,
+        updated_at: row.updated_at ?? null,
+      };
+    }),
   };
 }
 

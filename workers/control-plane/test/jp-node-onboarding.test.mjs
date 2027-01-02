@@ -12,8 +12,11 @@ import {
   resolveCredentialSyncChannels, DEFAULT_CREDENTIAL_SYNC_CHANNELS,
 } from "../../../agent/credential-material-sync.mjs";
 import {
-  buildCollectors, resolveNodeMeteringConfig, runNodeMeteringOnce,
-  tuicCredentialMapFromStore, wrapTuicStateStore,
+  buildCollectors, buildProtocolCounters, collectProtocolCounters,
+  parseProtocolCumulativeState, resolveNodeMeteringConfig,
+  runNodeMeteringOnce, sumCollectorObservations,
+  tuicCredentialMapFromStore, wrapProtocolStateStore,
+  wrapTuicStateStore,
 } from "../../../agent/node-metering-agent.mjs";
 import {
   parseInternalNodeTokens, resolveInternalNodeAuth,
@@ -780,4 +783,197 @@ test("baseline write failure: JP package is not written", async () => {
     baseline: dup, servers, baselinePath, outPath,
   }), /duplicate server name in baseline package/);
   await assert.rejects(access(outPath));
+});
+
+// ---- per-protocol split counters (0056) -------------------------
+
+function memoryProtocolStore(initial = null) {
+  let value = initial;
+  return {
+    async read() { return value; },
+    async write(next) { value = next; },
+    get value() { return value; },
+  };
+}
+
+test("protocol counters: sums, synthesis advance/hold, vless direct", () => {
+  assert.deepEqual(sumCollectorObservations([
+    { uploadBytes: 3, downloadBytes: 4 },
+    { uploadBytes: 1, downloadBytes: 2 },
+    null, {},
+  ]), { uploadBytes: 4, downloadBytes: 6 });
+  // Garbage state sanitizes to zeros, never throws.
+  assert.deepEqual(parseProtocolCumulativeState({
+    protocols: { hy2: { rxBytes: -5, txBytes: 1e30 },
+      tuic: { rxBytes: 7, txBytes: 8 } },
+  }).protocols, {
+    hy2: { rxBytes: 0, txBytes: 0 }, tuic: { rxBytes: 7, txBytes: 8 },
+  });
+
+  const config = resolveNodeMeteringConfig({});
+  const state = {
+    protocols: { hy2: { rxBytes: 100, txBytes: 200 },
+      tuic: { rxBytes: 0, txBytes: 0 } },
+  };
+  const built = buildProtocolCounters({
+    config, state, observedAt: "2027-01-02T00:01:00.000Z",
+    collectedByKey: {
+      hy2: { ok: true, observations: [
+        { uploadBytes: 10, downloadBytes: 20 },
+        { uploadBytes: 1, downloadBytes: 2 }] },
+      tuic: { ok: false, observations: [] },
+      vless: { ok: true, observations: [
+        { uploadBytes: 1000, downloadBytes: 2000 }] },
+    },
+  });
+  const byKey = new Map(built.counters.map((c) => [c.key, c]));
+  // hy2 advanced by this run's delta sum on top of the synthesis.
+  assert.equal(byKey.get(JP_HY2).cumulativeRxBytes, 111);
+  assert.equal(byKey.get(JP_HY2).cumulativeTxBytes, 222);
+  assert.equal(byKey.get(JP_HY2).kind, "protocol");
+  assert.equal(byKey.get(JP_HY2).channelRef, JP_HY2);
+  assert.equal(byKey.get(JP_HY2).trafficClass, "protocol");
+  assert.match(byKey.get(JP_HY2).sourceRef, /_protocol_cumulative_v1$/);
+  // tuic collect failed: synthesis held, still reported.
+  assert.equal(byKey.get(JP_TUIC).cumulativeRxBytes, 0);
+  assert.deepEqual(built.advanced, { hy2: true, tuic: false });
+  assert.deepEqual(built.nextState.protocols.hy2,
+    { rxBytes: 111, txBytes: 222 });
+  // vless is the plain sum of the core's cumulative observations.
+  assert.equal(byKey.get(JP_VLESS).cumulativeRxBytes, 1000);
+  assert.equal(byKey.get(JP_VLESS).cumulativeTxBytes, 2000);
+
+  // vless collect failed: counter omitted (never a fake reset).
+  const noVless = buildProtocolCounters({
+    config, state, collectedByKey: {
+      hy2: { ok: true, observations: [] },
+      tuic: { ok: true, observations: [] },
+      vless: { ok: false, observations: [] },
+    },
+  });
+  assert.equal(noVless.counters.some((c) => c.key === JP_VLESS), false);
+  assert.equal(noVless.counters.length, 2);
+});
+
+test("protocol counter store: write failure falls back, read failure skips", async () => {
+  const config = resolveNodeMeteringConfig({});
+  const collectedByKey = {
+    hy2: { ok: true, observations: [{ uploadBytes: 5, downloadBytes: 6 }] },
+    tuic: { ok: true, observations: [] },
+    vless: { ok: true, observations: [{ uploadBytes: 7, downloadBytes: 8 }] },
+  };
+  const failingWrite = {
+    async read() {
+      return { protocols: { hy2: { rxBytes: 100, txBytes: 100 },
+        tuic: { rxBytes: 0, txBytes: 0 } } };
+    },
+    async write() { throw new Error("disk full"); },
+  };
+  const fellBack = await collectProtocolCounters({
+    config, collectedByKey, deps: { protocolStateStore: failingWrite },
+  });
+  assert.equal(fellBack.summary.ok, false);
+  assert.equal(fellBack.summary.status, "protocol_state_write_failed");
+  const hy2 = fellBack.counters.find((c) => c.key === JP_HY2);
+  // Pre-advance value: agent state and Worker cursor stay in sync.
+  assert.equal(hy2.cumulativeRxBytes, 100);
+  // vless is stateless: still reports its true core sum.
+  assert.equal(
+    fellBack.counters.find((c) => c.key === JP_VLESS)
+      .cumulativeRxBytes, 7);
+
+  const failingRead = {
+    async read() { throw new Error("io error"); },
+    async write() {},
+  };
+  const skipped = await collectProtocolCounters({
+    config, collectedByKey, deps: { protocolStateStore: failingRead },
+  });
+  assert.deepEqual(skipped.counters, []);
+  assert.equal(skipped.summary.status, "protocol_state_unreadable");
+});
+
+test("protocol state store wrapper self-heals corrupt state", async () => {
+  const corrupt = {
+    async read() { throw new SyntaxError("bad json"); },
+    async write() { throw new Error("must not write"); },
+  };
+  const dry = wrapProtocolStateStore(corrupt, { dryRun: true });
+  assert.equal(await dry.read(), null);
+  await dry.write({ any: true }); // dropped, no throw
+  const broken = {
+    async read() { throw new Error("disk gone"); },
+    async write() {},
+  };
+  await assert.rejects(
+    wrapProtocolStateStore(broken, {}).read(), /disk gone/);
+});
+
+test("agent run reports protocol counters in the node-counters payload", async () => {
+  const payloads = [];
+  const recorder = async () => ({ status: "recorded" });
+  recorder.recordDelta = async () => ({ status: "recorded" });
+  recorder.recordNodeCounters = async (payload) => {
+    payloads.push(payload);
+    return { counters: payload.counters.map((c) => ({
+      kind: c.kind, key: c.key, status: "calculated" })) };
+  };
+  const store = memoryProtocolStore(null);
+  let hy2Fails = false;
+  const collectors = [
+    { key: "hy2", sourceRef: "jp01_hy2_src", collect: async () => (
+      hy2Fails
+        ? { ok: false, status: "collector_error", accountingMode: "delta",
+            observations: [] }
+        : { ok: true, status: "collected", accountingMode: "delta",
+            observations: [{ channelRef: JP_HY2,
+              edgeCredentialRef: "c1", uploadBytes: 10,
+              downloadBytes: 20 }] }) },
+    { key: "tuic", sourceRef: "jp01_tuic_src", collect: async () => ({
+      ok: true, status: "collected", accountingMode: "delta",
+      observations: [{ channelRef: JP_TUIC, edgeCredentialRef: "c2",
+        uploadBytes: 1, downloadBytes: 2 }] }) },
+    { key: "vless", sourceRef: "jp01_vless_src", collect: async () => ({
+      ok: true, status: "collected", accountingMode: "cumulative",
+      observations: [{ channelRef: JP_VLESS, edgeCredentialRef: "c3",
+        uploadBytes: 100, downloadBytes: 200 }] }) },
+  ];
+  const deps = {
+    recorder, collectors,
+    protocolStateStore: store,
+    readNicCounter: () => ({
+      interfaceName: "eth0", rxBytes: 10_000, txBytes: 20_000,
+      bootId: "boot-1",
+    }),
+  };
+  const first = await runNodeMeteringOnce({ env: {}, deps });
+  assert.equal(first.ok, true);
+  assert.equal(first.summary.protocolCounters.ok, true);
+  const firstByKey = new Map(
+    payloads[0].counters.map((c) => [c.key, c]));
+  assert.equal(firstByKey.get("eth0").kind, "nic");
+  assert.equal(firstByKey.get(JP_HY2).cumulativeRxBytes, 10);
+  assert.equal(firstByKey.get(JP_TUIC).cumulativeRxBytes, 1);
+  assert.equal(firstByKey.get(JP_VLESS).cumulativeRxBytes, 100);
+  // Second run: delta protocols accumulate, vless stays the
+  // core's current cumulative sum.
+  await runNodeMeteringOnce({ env: {}, deps });
+  const secondByKey = new Map(
+    payloads[1].counters.map((c) => [c.key, c]));
+  assert.equal(secondByKey.get(JP_HY2).cumulativeRxBytes, 20);
+  assert.equal(secondByKey.get(JP_TUIC).cumulativeRxBytes, 2);
+  assert.equal(secondByKey.get(JP_VLESS).cumulativeRxBytes, 100);
+  // hy2 collect fails: its synthesis holds at the last value.
+  hy2Fails = true;
+  const third = await runNodeMeteringOnce({ env: {}, deps });
+  const thirdByKey = new Map(
+    payloads[2].counters.map((c) => [c.key, c]));
+  assert.equal(thirdByKey.get(JP_HY2).cumulativeRxBytes, 20);
+  assert.equal(third.summary.protocolCounters.advanced.hy2, false);
+  // Opt-out: no protocol counters, NIC still reported.
+  payloads.length = 0;
+  await runNodeMeteringOnce({
+    env: { NODE_METERING_PROTOCOL_COUNTERS: "0" }, deps });
+  assert.equal(payloads[0].counters.length, 1);
+  assert.equal(payloads[0].counters[0].kind, "nic");
 });

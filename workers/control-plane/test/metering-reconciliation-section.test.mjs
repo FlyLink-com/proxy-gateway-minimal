@@ -229,3 +229,55 @@ test("window caps at latest 14 days per node", async (t) => {
   assert.equal(jp.days[0].beijing_day, "2026-12-20");
   assert.equal(jp.days.at(-1).beijing_day, "2026-12-07");
 });
+
+test("0056 split: projection surfaces per-protocol and residuals", async (t) => {
+  const db = await routeDb(t, {
+    migrations: ["0043_metering_health.sql",
+      "0056_nic_protocol_split.sql"],
+  });
+  // Defaults: user 40 GB, NIC 100 GB (rx 55 + tx 45).
+  await insertDay(db, { day: "2026-12-30" });
+  await db.prepare(
+    `UPDATE platform_metering_daily_reconciliation
+        SET nic_protocol_json = ?
+      WHERE beijing_day = '2026-12-30'`,
+  ).bind(JSON.stringify({
+    vless: { rx_bytes: 12 * GB, tx_bytes: 18 * GB, sample_rows: 1400 },
+    hy2: { rx_bytes: 3 * GB, tx_bytes: 7 * GB, sample_rows: 1400 },
+    tuic: { rx_bytes: 1 * GB, tx_bytes: 2 * GB, sample_rows: 900 },
+  })).run();
+  // A pre-split day stays null, never a fabricated zero map.
+  await insertDay(db, { day: "2026-12-29" });
+  const projection = await meteringReconciliationProjection(
+    db, "2026-12-31T00:00:00.000Z");
+  const jp = projection.nodes
+    .find((n) => n.nodeRef === "node-vultr-jp-01");
+  const day = jp.days.find((d) => d.beijing_day === "2026-12-30");
+  assert.deepEqual(day.nic_protocol, {
+    vless: { rx_gb: 12, tx_gb: 18, sample_rows: 1400 },
+    hy2: { rx_gb: 3, tx_gb: 7, sample_rows: 1400 },
+    tuic: { rx_gb: 1, tx_gb: 2, sample_rows: 900 },
+  });
+  assert.equal(day.protocol_client_leg_gb, 43);
+  assert.equal(day.protocol_sample_rows, 3700);
+  assert.equal(day.nic_beyond_client_leg_gb, 57);
+  const old = jp.days.find((d) => d.beijing_day === "2026-12-29");
+  assert.equal(old.nic_protocol, null);
+  assert.equal(old.protocol_client_leg_gb, null);
+  assert.equal(old.nic_beyond_client_leg_gb, null);
+});
+
+test("pre-0056 schema: projection keeps days, split fields null", async (t) => {
+  const db = await routeDb(t, {
+    migrations: ["0043_metering_health.sql"],
+  });
+  await insertDay(db, { day: "2026-12-30" });
+  const projection = await meteringReconciliationProjection(
+    db, "2026-12-31T00:00:00.000Z");
+  const jp = projection.nodes
+    .find((n) => n.nodeRef === "node-vultr-jp-01");
+  assert.equal(jp.status, "collected");
+  assert.equal(jp.days.length, 1);
+  assert.equal(jp.days[0].nic_protocol, null);
+  assert.equal(jp.days[0].nic_total_gb, 100);
+});

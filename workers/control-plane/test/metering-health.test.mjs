@@ -9,8 +9,9 @@ import { webcrypto } from "node:crypto";
 import { Miniflare } from "miniflare";
 import { splitMigrationStatements } from "./helpers.mjs";
 import {
-  beijingDayWindow, evaluateMeteringHealth, evaluateSampleFreshness,
-  reconciliationCoverage, reconciliationVerdict,
+  beijingDayWindow, buildNicProtocolSplit, evaluateMeteringHealth,
+  evaluateSampleFreshness, reconciliationCoverage,
+  reconciliationVerdict,
 } from "../src/metering-health.mjs";
 import { formatOpsAlertText } from "../src/ops-alerts.mjs";
 
@@ -414,8 +415,10 @@ test("multiplier probe failure skips only multiplier", async (t) => {
      VALUES (?, 'test', ?, 'counter_reset_detected', ?, ?, 60, ?)`,
   ).bind(`gap${seq}`, HY2, iso(NOW.getTime() - 3600_000),
     iso(NOW.getTime() - 1800_000), iso(NOW.getTime() - 1800_000)).run();
-  // Only the multiplier column probe fails; everything else
-  // (gap, reconciliation, alert reconcile) must still run.
+  // Only the reconciliation column probe fails; everything else
+  // (gap, reconciliation, alert reconcile) must still run. The
+  // probe governs both the multiplier columns and the 0056
+  // split column, so both sub-parts surface as skipped.
   const flaky = {
     prepare(sql) {
       if (sql.includes("pragma_table_info")
@@ -427,7 +430,7 @@ test("multiplier probe failure skips only multiplier", async (t) => {
     batch: (statements) => db.batch(statements),
   };
   const result = await evaluateMeteringHealth({ db: flaky, now: NOW });
-  assert.deepEqual(result.skippedParts, ["multiplier"]);
+  assert.deepEqual(result.skippedParts, ["multiplier", "nic_protocol"]);
   assert.ok(result.desired.includes(`metering_gap:${HY2}:2026-12-31`));
   const row = await db.prepare(
     `SELECT * FROM platform_metering_daily_reconciliation
@@ -575,4 +578,93 @@ test("pure coverage thresholds: half day insufficient, full day ok", () => {
   });
   assert.equal(frozen.verdict, "insufficient_data");
   assert.ok(frozen.ratio > 0.38 && frozen.ratio < 0.39);
+});
+
+test("nic protocol split shape: every channel present, zeros honest", () => {
+  const split = buildNicProtocolSplit(
+    [HY2, TUIC, "channel-vultr-jp-01-vless-reality-tcp"],
+    [{ channel_ref: HY2, rx: 5, tx: 6, sample_rows: 3 }]);
+  assert.deepEqual(split, {
+    hy2: { rx_bytes: 5, tx_bytes: 6, sample_rows: 3 },
+    tuic: { rx_bytes: 0, tx_bytes: 0, sample_rows: 0 },
+    vless: { rx_bytes: 0, tx_bytes: 0, sample_rows: 0 },
+  });
+});
+
+test("0056 split persists per-protocol sums; judgement unchanged", async (t) => {
+  const seedDay = async (db, { withProtocol }) => {
+    const yesterdayNoon = "2026-12-30T04:00:00.000Z"; // Beijing 12:00
+    await nicSample(db, yesterdayNoon, 250_000_000, 250_000_000);
+    await nicFullDayCoverage(db, "2026-12-29T16:00:00.000Z",
+      withProtocol ? "sp1" : "sp0");
+    await userSample(db, HY2, yesterdayNoon, 1_000_000, 4_000_000);
+    if (withProtocol) {
+      await protocolSample(db, HY2, yesterdayNoon,
+        100_000_000, 300_000_000);
+      await protocolSample(db, HY2, "2026-12-30T05:00:00.000Z",
+        50_000_000, 150_000_000);
+      await protocolSample(db, TUIC, yesterdayNoon,
+        40_000_000, 60_000_000);
+      await protocolSample(db,
+        "channel-vultr-jp-01-vless-reality-tcp", yesterdayNoon,
+        200_000_000, 500_000_000);
+    }
+  };
+  const readRow = (db) => db.prepare(
+    `SELECT * FROM platform_metering_daily_reconciliation
+      WHERE beijing_day = '2026-12-30' AND node_ref = ?`,
+  ).bind(NODE).first();
+
+  const withSplit = await setup(t);
+  await applyMigration(withSplit.db, "0056_nic_protocol_split.sql");
+  await seedDay(withSplit.db, { withProtocol: true });
+  const result = await evaluateMeteringHealth({
+    db: withSplit.db, now: NOW });
+  assert.equal(result.skippedParts.includes("nic_protocol"), false);
+  const row = await readRow(withSplit.db);
+  assert.deepEqual(JSON.parse(row.nic_protocol_json), {
+    hy2: { rx_bytes: 150_000_000, tx_bytes: 450_000_000,
+      sample_rows: 2 },
+    tuic: { rx_bytes: 40_000_000, tx_bytes: 60_000_000,
+      sample_rows: 1 },
+    vless: { rx_bytes: 200_000_000, tx_bytes: 500_000_000,
+      sample_rows: 1 },
+  });
+  const tickRow = result.reconciliations.find(
+    (r) => r.beijingDay === "2026-12-30" && r.nodeRef === NODE);
+  assert.equal(tickRow.nicProtocol.hy2.rx_bytes, 150_000_000);
+
+  // Control: identical day without protocol samples produces
+  // the same verdict, ratio and NIC totals -- the split is a
+  // bypass, never an input.
+  const control = await setup(t);
+  await applyMigration(control.db, "0056_nic_protocol_split.sql");
+  await seedDay(control.db, { withProtocol: false });
+  await evaluateMeteringHealth({ db: control.db, now: NOW });
+  const controlRow = await readRow(control.db);
+  assert.equal(row.verdict, controlRow.verdict);
+  assert.equal(row.user_to_nic_ratio, controlRow.user_to_nic_ratio);
+  assert.equal(row.nic_rx_bytes, controlRow.nic_rx_bytes);
+  assert.equal(row.nic_tx_bytes, controlRow.nic_tx_bytes);
+  assert.deepEqual(JSON.parse(controlRow.nic_protocol_json), {
+    hy2: { rx_bytes: 0, tx_bytes: 0, sample_rows: 0 },
+    tuic: { rx_bytes: 0, tx_bytes: 0, sample_rows: 0 },
+    vless: { rx_bytes: 0, tx_bytes: 0, sample_rows: 0 },
+  });
+});
+
+test("pre-0056 schema: evaluator skips only the split persist", async (t) => {
+  const { db } = await setup(t);
+  const yesterdayNoon = "2026-12-30T04:00:00.000Z";
+  await nicSample(db, yesterdayNoon, 250_000_000, 250_000_000);
+  await nicFullDayCoverage(db, "2026-12-29T16:00:00.000Z", "spx");
+  await userSample(db, HY2, yesterdayNoon, 1_000_000, 4_000_000);
+  const result = await evaluateMeteringHealth({ db, now: NOW });
+  assert.ok(result.skippedParts.includes("nic_protocol"));
+  const row = await db.prepare(
+    `SELECT * FROM platform_metering_daily_reconciliation
+      WHERE beijing_day = '2026-12-30' AND node_ref = ?`,
+  ).bind(NODE).first();
+  assert.equal(row.verdict, "anomaly");
+  assert.equal("nic_protocol_json" in row, false);
 });
