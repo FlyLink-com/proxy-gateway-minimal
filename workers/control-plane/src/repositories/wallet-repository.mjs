@@ -178,6 +178,13 @@ export class WalletRepository {
   // wallet_unavailable when the wallet still does not exist after
   // the insert (account missing or not active), which is exactly
   // the failure the pre-ensure credit paths produced.
+  //
+  // Convergence assumption: D1 serializes batches, so the
+  // NOT EXISTS guard is evaluated at write time and a racing
+  // ensure inserts nothing. A future caller on a non-serializing
+  // adapter (e.g. the Server SQLite DAL) must catch a UNIQUE
+  // abort from the insert batch and re-read instead of surfacing
+  // the raw constraint error.
   async ensureWalletByAccount({ accountId, at, guardSql = "1", guardArgs = [], writeDb = null }) {
     let wallet = await this.findWalletByAccount(accountId);
     if (wallet) return wallet;
