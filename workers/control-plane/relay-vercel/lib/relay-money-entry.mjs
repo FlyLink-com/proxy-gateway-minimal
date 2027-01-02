@@ -614,16 +614,16 @@ export function resolveRelayCostMultiplierOverrideRoute(
   });
 }
 
-// Admin user soft-disable/enable (2026-12-30): independent kind
-// "user_admin_write". Admin entries rewrite
-// /api/write/v1/admin/platform/user-monitor/accounts/... onto the
-// Worker /api/admin/platform/user-monitor/accounts/... surface.
-// Only Authorization forwards, no query string. The Worker
-// re-checks role (never support_agent), fresh MFA, the ADMIN write
-// gate and the protected-account rules itself; the whitelist alone
-// enables nothing.
+// Admin user soft-disable/enable (2026-12-30) and coin grants
+// (2027-01-02): independent kind "user_admin_write". Admin entries
+// rewrite /api/write/v1/admin/platform/user-monitor/accounts/...
+// onto the Worker /api/admin/platform/user-monitor/accounts/...
+// surface. Only Authorization forwards, no query string. The
+// Worker re-checks role (never support_agent), fresh MFA, the
+// ADMIN write gate and the protected-account rules itself; the
+// whitelist alone enables nothing.
 const USER_ADMIN_WRITE_SINGLE_PATH =
-  /^\/api\/write\/v1\/admin\/platform\/user-monitor\/accounts\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/(disable|enable)$/;
+  /^\/api\/write\/v1\/admin\/platform\/user-monitor\/accounts\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/(disable|enable|grant-coins)$/;
 const USER_ADMIN_WRITE_BATCH_PATH =
   /^\/api\/write\/v1\/admin\/platform\/user-monitor\/accounts\/(batch-disable|batch-enable)$/;
 
