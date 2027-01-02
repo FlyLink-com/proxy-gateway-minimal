@@ -634,12 +634,16 @@ test("production recharge create: circuit open still refuses recovery that needs
   await openAlipayCircuit(db);
   // This replay would re-request the provider entry, so the
   // circuit refusal still applies and no entry call is made.
+  // The refusal carries the order-pending code, NOT the plain
+  // circuit code: an order exists under this key, and the
+  // client keys its intent handling off the code -- the plain
+  // code would make it clear the intent and orphan the order.
   const refused = await handleCreateRechargeOrder(
     userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-circuit-recovery"),
     prod, { ...options, fetchImpl });
   assert.equal(refused.status, 503);
   assert.equal((await refused.json()).error.code,
-    "payment_channel_temporarily_unavailable");
+    "payment_channel_unavailable_order_pending");
   assert.equal(calls, 1);
   // Circuit closes: the same-key recovery proceeds as before.
   const now = new Date().toISOString();
@@ -654,6 +658,76 @@ test("production recharge create: circuit open still refuses recovery that needs
   assert.equal(calls, 2);
   assert.equal((await recovered.json()).recharge.order.status, "entry_ready");
 });
+
+// Parameterized circuit-refusal contract (#1290 P1 residual):
+// the 503 code is the only signal the client has for whether
+// an order exists under its idempotency key, so it must
+// distinguish the replay kinds exactly -- "none" (no order;
+// the client clears its intent and the next click takes a
+// fresh key) vs "needs_entry" (an order committed but its
+// entry is still owed; the client preserves the intent so the
+// created order stays recoverable with the same key). Either
+// refusal happens before any provider entry call and before
+// any new order row.
+for (const scenario of [
+  {
+    kind: "none",
+    expectedCode: "payment_channel_temporarily_unavailable",
+    expectedOrders: 0,
+    expectedCalls: 0,
+  },
+  {
+    kind: "needs_entry",
+    expectedCode: "payment_channel_unavailable_order_pending",
+    expectedOrders: 1,
+    expectedCalls: 1,
+  },
+]) {
+  test(`production recharge create: circuit refusal code distinguishes ${scenario.kind}`, async (t) => {
+    const { env, db } = await setup(t);
+    await db.prepare("DELETE FROM checkout_candidate_marker").run();
+    await db.prepare(CIRCUIT_TABLE_DDL).run();
+    const prod = { ...env,
+      BUSINESS_WRITE_ISOLATION_MODE: "production",
+      BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
+      RECHARGE_OFFER_CATALOG_JSON: JSON.stringify([
+        { offerRef: "coins_10", coinUnits: 10, currency: "CNY", amountMinor: 1000, provider: "xsd" }]),
+      XSD_MERCHANT_ID: "synthetic-merchant-1",
+      XSD_CALLBACK_SECRET: "synthetic-xsd-secret-0001",
+      XSD_PAYMENT_METHOD: "alipay",
+      XSD_NOTIFY_URL: "https://agent-control.example.test/api/callback/v1/recharge/xsd",
+      XSD_RETURN_URL: "https://portal.example.test/wallet",
+    };
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      // The provider entry fails: a create commits its order
+      // row but the order stays 'created' (the needs_entry
+      // precondition).
+      return new Response(JSON.stringify({ code: "500", error: "synthetic provider failure", datas: {} }),
+        { headers: { "content-type": "application/json" } });
+    };
+    const key = `recharge-circuit-code-${scenario.kind}`;
+    if (scenario.kind === "needs_entry") {
+      const first = await handleCreateRechargeOrder(
+        userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, key),
+        prod, { ...options, fetchImpl });
+      assert.notEqual(first.status, 201);
+      assert.equal((await db.prepare(
+        "SELECT status FROM platform_payment_orders").first()).status, "created");
+    }
+    await openAlipayCircuit(db);
+    const refused = await handleCreateRechargeOrder(
+      userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, key),
+      prod, { ...options, fetchImpl });
+    assert.equal(refused.status, 503);
+    assert.equal((await refused.json()).error.code, scenario.expectedCode);
+    assert.equal(calls, scenario.expectedCalls);
+    assert.equal((await db.prepare(
+      "SELECT count(*) AS n FROM platform_payment_orders").first()).n,
+      scenario.expectedOrders);
+  });
+}
 
 // Recovery retry must use a fresh suffixed provider ref (XSD
 // answers a same-mch_order_no retry with 重复订单 and no entry),

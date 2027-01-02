@@ -321,6 +321,46 @@ describe("Portal recharge interaction recovery through the real HTTP client", ()
     expect(ui.model().activeOrder?.status).toBe("entry_ready");
   });
 
+  test("a circuit refusal for an already-created order keeps its key and offers same-order recovery", async () => {
+    const server = fixture(async (order, attempt) => {
+      if (attempt === 1) {
+        return json({
+          error: {
+            code: "payment_channel_unavailable_order_pending",
+            message: "该支付渠道暂时不可用，本次充值订单已创建，请稍后确认本次订单。",
+          },
+        }, 503);
+      }
+      return json({ recharge: { order } }, 201);
+    });
+    const ui = await mount(server.client);
+    await act(async () => { await ui.model().createOrder(OFFER.offerRef); });
+    // The channel is down, but an order already exists under
+    // this key (the fixture committed it before answering the
+    // refusal): the intent survives, the catalog is replaced
+    // by the same-order recovery entry, and the user is still
+    // told the channel is unavailable.
+    expect(ui.model().error).toBe("channel_unavailable");
+    expect(ui.model().unresolvedCreateOfferRef).toBe(OFFER.offerRef);
+    expect(ui.model().activeOrder).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "That payment channel is temporarily unavailable. Please use another payment channel.");
+    expect(screen.queryByRole("list", { name: "Coins recharge denominations" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Check this recharge attempt" })).toBeInTheDocument();
+    // Recovery replays the SAME key: no second order is
+    // created and the committed order completes once the
+    // channel is back.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Check this recharge attempt" }));
+    });
+    expect(server.attempts).toHaveLength(2);
+    expect(server.attempts[1]).toEqual(server.attempts[0]);
+    expect(server.durable.size).toBe(1);
+    expect(ui.model().error).toBeNull();
+    expect(ui.model().unresolvedCreateOfferRef).toBeNull();
+    expect(ui.model().activeOrder?.status).toBe("entry_ready");
+  });
+
   test("closing and reopening an unknown attempt keeps its original key and offers explicit recovery", async () => {
     const server = fixture(async (order, attempt) => {
       if (attempt === 1) throw new TypeError("Synthetic lost response");

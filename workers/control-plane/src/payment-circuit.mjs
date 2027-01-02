@@ -65,6 +65,20 @@ export const CIRCUIT_OPEN_ERROR_CODE =
   "payment_channel_temporarily_unavailable";
 export const CIRCUIT_OPEN_ERROR_MESSAGE =
   "该支付渠道暂时不可用，请使用另一支付渠道。";
+// Distinct refusal for the needs_entry replay kind: an order
+// already exists under the caller's idempotency key (the first
+// create committed, its provider entry failed, then the
+// channel circuit opened). The refusal is just as definite as
+// CIRCUIT_OPEN_ERROR_CODE, but the client must NOT clear its
+// create intent on it -- the created order is recoverable with
+// the same key once the channel closes, and clearing the key
+// would let the next click create a second order. The plain
+// CIRCUIT_OPEN_ERROR_CODE therefore stays reserved for the
+// "none" kind, where no order exists and a fresh key is right.
+export const CIRCUIT_OPEN_ORDER_PENDING_ERROR_CODE =
+  "payment_channel_unavailable_order_pending";
+export const CIRCUIT_OPEN_ORDER_PENDING_ERROR_MESSAGE =
+  "该支付渠道暂时不可用，本次充值订单已创建，请稍后确认本次订单。";
 
 // Pure per-channel transition decision. Inputs are the
 // already-computed signals; this function is the whole state

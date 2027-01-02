@@ -661,6 +661,21 @@ export function usePortalRecharge({
         createIntentRef.current = null;
         setUnresolvedCreateOfferRef(null);
         setError("channel_unavailable");
+      } else if (caught instanceof PortalRechargeClientError
+        && caught.code === "payment_recharge_channel_unavailable_order_pending") {
+        // The Worker refused to re-request the provider entry
+        // because the channel circuit is open, but an order
+        // already exists under this intent key (the first
+        // create committed and its entry failed). The refusal
+        // is definite, yet the order is recoverable: keep the
+        // intent and set the unresolved recovery entry so the
+        // user resumes the SAME order with the SAME key once
+        // the channel recovers. Clearing the intent here (the
+        // plain channel-unavailable handling above) would
+        // orphan the created order and let the next click
+        // create a second one under a fresh key.
+        setUnresolvedCreateOfferRef(intent.offerRef);
+        setError("channel_unavailable");
       } else {
         setUnresolvedCreateOfferRef(intent.offerRef);
         setError("create_unknown");

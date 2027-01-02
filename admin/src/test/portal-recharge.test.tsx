@@ -529,6 +529,30 @@ describe("Portal recharge client", () => {
     });
   });
 
+  // Parameterized: the two Worker circuit codes must stay
+  // distinct at the client boundary. The plain code means no
+  // order exists under the key (intent cleared by the hook);
+  // the order-pending code means an order already exists
+  // (intent preserved for same-key recovery). Collapsing them
+  // into one client code is what orphaned created orders.
+  test.each([
+    ["payment_channel_temporarily_unavailable", "payment_recharge_channel_unavailable"],
+    ["payment_channel_unavailable_order_pending", "payment_recharge_channel_unavailable_order_pending"],
+  ])("promotes circuit refusal code %s to client code %s", async (workerCode, clientCode) => {
+    const fetchFn = vi.fn(async () => new Response(
+      JSON.stringify({
+        error: { code: workerCode, message: "synthetic circuit refusal" },
+      }),
+      { status: 503, headers: { "Content-Type": "application/json" } },
+    ));
+
+    await expect(createPortalRechargeClient({ fetchFn }).createOrder({
+      sessionRef: "session_recharge_1",
+      offerRef: "coins_30",
+      idempotencyKey: "create_circuit_open_1",
+    })).rejects.toMatchObject({ code: clientCode, retryable: false });
+  });
+
   test("keeps other 503 create failures generic and retryable", async () => {
     const fetchFn = vi.fn(async () => new Response(
       JSON.stringify({
