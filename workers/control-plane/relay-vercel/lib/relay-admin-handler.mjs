@@ -38,6 +38,12 @@ const ROUTES = [
   [/^\/api\/admin\/user-commerce\/ledger$/, ["GET"]],
   [/^\/api\/admin\/user-commerce\/share-users$/, ["GET"]],
   [/^\/api\/admin\/user-commerce\/settlement$/, ["GET"]],
+  // Recharge bonus policy (0055, #1291/#88): the Admin policy page
+  // reads the ladder through this handler; the Worker route lives
+  // under /v1 (admin-recharge-bonus-routes.mjs), so rewrite like
+  // the giftcard reads below. GET only; the PUT rides the money
+  // dispatch (/api/write/v1/admin/user-commerce/recharge-bonus-policy).
+  [/^\/api\/admin\/user-commerce\/recharge-bonus-policy$/, ["GET"], "/v1/admin/user-commerce/recharge-bonus-policy"],
   // Recharge ledger (2026-12-29, #1186/#53): site-wide recharge
   // orders read-only list + CSV export, forwarded verbatim; Worker
   // verifies Admin session/capability, masks email for all actors,

@@ -118,6 +118,7 @@ const ROUTES = [
   [/^\/api\/write\/v1\/admin\/platform\/nodes$/, "money", []], // api/write/v1/admin/platform/nodes.mjs
   [/^\/api\/write\/v1\/admin\/user\-commerce\/reward\-clawbacks$/, "money", []], // api/write/v1/admin/user-commerce/reward-clawbacks.mjs
   [/^\/api\/write\/v1\/admin\/user\-commerce\/settlement\-rate$/, "money", []], // api/write/v1/admin/user-commerce/settlement-rate.mjs
+  [/^\/api\/write\/v1\/admin\/user\-commerce\/recharge\-bonus\-policy$/, "money", []], // api/write/v1/admin/user-commerce/recharge-bonus-policy.mjs
   [/^\/api\/write\/v1\/desktop\-login\/confirm$/, "money", []], // api/write/v1/desktop-login/confirm.mjs
   [/^\/api\/write\/v1\/desktop\-login\/redeem$/, "money", []], // api/write/v1/desktop-login/redeem.mjs
   [/^\/api\/write\/v1\/desktop\-login\/refresh$/, "money", []], // api/write/v1/desktop-login/refresh.mjs
