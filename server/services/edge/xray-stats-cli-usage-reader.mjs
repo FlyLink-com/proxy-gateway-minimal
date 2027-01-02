@@ -5,7 +5,7 @@
 // strict-json-scan relative import, which still points at the server
 // path until group C3 moves it). This shim only forwards for the
 // referencers that have not moved yet
-// (server/state.mjs, scripts/lib/full-metering-local-source.mjs,
+// (scripts/lib/traffic-collector-runtime.mjs, scripts/lib/full-metering-local-source.mjs,
 // scripts/traffic-full-metering-proof-readonly.mjs and
 // scripts/vless-xray-stats-usage-proof.mjs import the server path,
 // as do the server tests) and can be deleted once they import

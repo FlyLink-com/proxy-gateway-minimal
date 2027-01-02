@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createRuntimeState } from "../state.mjs";
+import { createTrafficCollectorRuntimeState } from "../../scripts/lib/traffic-collector-runtime.mjs";
 import { buildSourceValidationTestEnvironment } from "../../scripts/source-validation-test-runner.mjs";
 import { runTrafficUsageCollectOnce } from "../../scripts/traffic-usage-collect-once.mjs";
 
@@ -24,19 +24,6 @@ function syntheticEnvironment(directory, overrides = {}) {
     ...overrides
   });
 }
-
-test("unadapted runtime reproduces the collector commerce prerequisite failure", () => {
-  const directory = mkdtempSync(join(tmpdir(), "traffic-startup-red-"));
-  try {
-    assert.throws(() => createRuntimeState({
-      rootDir: ROOT,
-      env: syntheticEnvironment(directory),
-      autoStartHttpProxy: false
-    }), { code: "coin_commerce_prerequisite_missing" });
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
 
 for (const [label, flags] of [
   ["commerce", {}],
@@ -70,9 +57,8 @@ for (const [label, flags] of [
         stderr: { write(value) { errors += value; } },
         runtimeStateFactory(options) {
           runtimeEnv = options.env;
-          state = createRuntimeState({
+          state = createTrafficCollectorRuntimeState({
             ...options,
-            autoStartHttpProxy: false,
             hysteria2TrafficReader() {
               readerCalls += 1;
               throw new Error("check must not read or clear counters");
@@ -91,14 +77,15 @@ for (const [label, flags] of [
       assert.equal(typeof state.platform.edgeUsageAccounting.collectAndRecord, "function");
       assert.equal(typeof state.platform.orderUsageQuotaLifecycleGate.handleUsageDecision, "function");
       assert.equal(typeof state.platform.orderUsageQuotaLifecycleGate.sweepQuotaCycleRollovers, "function");
+      // The collector runtime exposes no commerce surface at all: the
+      // retired full runtime reported these flags/stores as disabled;
+      // the collector slice never composes them (batch 10-4b).
       for (const key of [
         "coinsWalletEnabled", "coinsCommerceEnabled", "coinsCommerceAuthorityEnabled",
-        "registrationWelcomeCoinsEnabled", "coinRechargeEnabled"
-      ]) assert.equal(state.platform[key], false, key);
-      for (const key of [
+        "registrationWelcomeCoinsEnabled", "coinRechargeEnabled",
         "coinsWalletStore", "coinCommerceStore", "coinCommerceCoordinator",
         "portalRegistrationWelcomeBonusCoordinator", "paymentStore", "paymentRechargeCoordinator"
-      ]) assert.equal(state.platform[key], null, key);
+      ]) assert.equal(key in state.platform, false, key);
       assert.doesNotMatch(output + errors, /synthetic-stats-secret|synthetic-collector-console/);
     } finally {
       await state?.close();

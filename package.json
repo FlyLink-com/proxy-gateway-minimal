@@ -17,8 +17,6 @@
   },
   "files": [
     ".env.example",
-    "server/state.mjs",
-    "server/middleware",
     "server/services",
     "shared/third-party-country-codes.json",
     "shared/domain",

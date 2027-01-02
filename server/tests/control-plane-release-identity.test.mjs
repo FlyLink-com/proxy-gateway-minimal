@@ -17,7 +17,6 @@ import {
   loadControlPlaneReleaseIdentity,
   serializeControlPlaneReleaseIdentity
 } from "../services/platform/control-plane-release-identity.mjs";
-import { createRuntimeState } from "../state.mjs";
 
 const invalidIdentity = (error) =>
   error?.code === "control_plane_release_identity_invalid"
@@ -238,10 +237,3 @@ test("configured release identity rejects empty, oversized and non-file inputs",
   assert.throws(() => loadControlPlaneReleaseIdentity({ path }), invalidIdentity);
   assert.throws(() => loadControlPlaneReleaseIdentity({ path: directory }), invalidIdentity);
 }));
-
-test("runtime state fails closed on an invalid configured identity before listeners exist", () => {
-  assert.throws(() => createRuntimeState({
-    rootDir: new URL("../../", import.meta.url),
-    env: { CONTROL_PLANE_RELEASE_IDENTITY_PATH: "relative/identity.json" }
-  }), invalidIdentity);
-});

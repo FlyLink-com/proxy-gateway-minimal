@@ -7,7 +7,6 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { buildSourceValidationTestEnvironment } from "../../scripts/source-validation-test-runner.mjs";
-import { createRuntimeState } from "../state.mjs";
 import {
   assertDistinctKeyRings,
   createD1TotpSecretProtector,
@@ -202,104 +201,6 @@ test("rings built from the same key material fail the separation check", () => {
   }
 });
 
-// (b) Fail-fast startup.
-function runtimeEnv(overrides = {}) {
-  return {
-    ...buildSourceValidationTestEnvironment({}, { repositoryRoot: REPOSITORY_ROOT }),
-    ...overrides
-  };
-}
-
-function createStateForStartupTest(env) {
-  const dir = mkdtempSync(join(tmpdir(), "m3-a-startup-"));
-  let state;
-  try {
-    state = createRuntimeState({
-      rootDir: new URL("../../", import.meta.url),
-      env,
-      subscriptionDbPath: join(dir, "subscriptions.sqlite"),
-      controlDbPath: join(dir, "control.sqlite"),
-      autoStartHttpProxy: false
-    });
-    return { dir, state };
-  } catch (error) {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-    throw error;
-  }
-}
-
-async function closeState(result) {
-  if (result?.state) await result.state.close();
-  if (result?.dir) rmSync(result.dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-}
-
-test("startup fails closed when the portal ring is unconfigured", () => {
-  const { PORTAL_TOTP_AES_KEYRING_JSON: _omit, ...env } = runtimeEnv({
-    USER_PORTAL_ROUTES_ENABLED: "true",
-    ADMIN_AUTH_ROUTES_ENABLED: "true",
-    ADMIN_AUTH_PORTAL_ACCOUNT_ID: "synthetic-admin",
-    ADMIN_AUTH_SESSION_SECRET: "synthetic-session-secret"
-  });
-  assert.throws(
-    () => createStateForStartupTest(env),
-    (error) => error.code === "validation_error"
-      && /PORTAL_TOTP_AES_KEYRING_JSON is required/.test(error.message)
-  );
-});
-
-test("startup fails closed when the admin ring is unconfigured", () => {
-  const { ADMIN_TOTP_AES_KEYRING_JSON: _omit, ...env } = runtimeEnv({
-    USER_PORTAL_ROUTES_ENABLED: "true",
-    ADMIN_AUTH_ROUTES_ENABLED: "true",
-    ADMIN_AUTH_PORTAL_ACCOUNT_ID: "synthetic-admin",
-    ADMIN_AUTH_SESSION_SECRET: "synthetic-session-secret"
-  });
-  assert.throws(
-    () => createStateForStartupTest(env),
-    (error) => error.code === "validation_error"
-      && /ADMIN_TOTP_AES_KEYRING_JSON is required/.test(error.message)
-  );
-});
-
-test("startup fails closed when a ring is malformed", () => {
-  const env = runtimeEnv({
-    USER_PORTAL_ROUTES_ENABLED: "true",
-    PORTAL_TOTP_AES_KEYRING_JSON: "not-json"
-  });
-  assert.throws(
-    () => createStateForStartupTest(env),
-    (error) => error.code === "validation_error"
-      && /PORTAL_TOTP_AES_KEYRING_JSON/.test(error.message)
-  );
-});
-
-test("startup fails closed when the two rings share key material", () => {
-  const env = runtimeEnv({
-    USER_PORTAL_ROUTES_ENABLED: "true",
-    ADMIN_AUTH_ROUTES_ENABLED: "true",
-    ADMIN_AUTH_PORTAL_ACCOUNT_ID: "synthetic-admin",
-    ADMIN_AUTH_SESSION_SECRET: "synthetic-session-secret",
-    ADMIN_TOTP_AES_KEYRING_JSON: PORTAL_RING_JSON
-  });
-  assert.throws(
-    () => createStateForStartupTest(env),
-    (error) => error.code === "validation_error"
-      && /must not share key material/.test(error.message)
-  );
-});
-
-test("startup succeeds with both rings configured and routes disabled needs neither", async () => {
-  const enabled = createStateForStartupTest(runtimeEnv({
-    USER_PORTAL_ROUTES_ENABLED: "true",
-    ADMIN_AUTH_ROUTES_ENABLED: "true",
-    ADMIN_AUTH_PORTAL_ACCOUNT_ID: "synthetic-admin",
-    ADMIN_AUTH_SESSION_SECRET: "synthetic-session-secret"
-  }));
-  await closeState(enabled);
-  const { PORTAL_TOTP_AES_KEYRING_JSON: _omitPortal, ADMIN_TOTP_AES_KEYRING_JSON: _omitAdmin, ...disabledEnv } = runtimeEnv();
-  const disabled = createStateForStartupTest(disabledEnv);
-  await closeState(disabled);
-});
 
 // (c) v3 distribution + scheme A (mint the row id at initiation).
 test("portal enrollment writes a v3 envelope bound to the minted credential row id", async () => {

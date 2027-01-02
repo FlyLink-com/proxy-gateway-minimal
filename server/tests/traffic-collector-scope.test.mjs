@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createRuntimeState } from "../state.mjs";
+import { createTrafficCollectorRuntimeState } from "../../scripts/lib/traffic-collector-runtime.mjs";
 import { createRuntimeUsageAccountingService } from "../services/platform/runtime-usage-accounting.mjs";
 
 const VLESS = ["channel-japan-vless", "channel-sgp-vless"];
@@ -39,7 +39,7 @@ function fixture(t, overrides = {}) {
     ...overrides
   });
   return { env, directory, create(options = {}) {
-    state = createRuntimeState({ rootDir: new URL("../../", import.meta.url), env, autoStartHttpProxy: false, ...options });
+    state = createTrafficCollectorRuntimeState({ rootDir: new URL("../../", import.meta.url), env, ...options });
     return state;
   } };
 }
