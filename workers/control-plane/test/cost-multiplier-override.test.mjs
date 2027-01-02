@@ -158,8 +158,10 @@ test("migration 0053: yellow-only and 72h cap enforced by CHECK", async (t) => {
 test("group 1+3: gap day unfreezes to capped yellow under override;"
   + " correction layer bills, base untouched", async (t) => {
   const { db } = await setup(t);
-  // Seed before the window: control 1.25, green, so the yellow
-  // cap segment [anchor, prev] is non-degenerate.
+  // Seed before the window: control 1.55, green, so the yellow
+  // cap segment [anchor, prev] is non-degenerate. (Scenario
+  // geometry shifted +0.30 with the 1.50 anchor, 2027-01-01
+  // raise; the day shapes relative to the anchor are unchanged.)
   await db.prepare(
     `INSERT INTO platform_metering_daily_reconciliation
        (beijing_day, node_ref, user_upload_bytes,
@@ -170,21 +172,24 @@ test("group 1+3: gap day unfreezes to capped yellow under override;"
         cumulative_gap_bytes, gap_delta_bytes, multiplier_status)
      VALUES ('2026-12-23', ?, 0, 0, 0, 0, 0, '{}', 0.4, 'ok',
              '2026-12-23T16:00:00.000Z', '2026-12-23T16:00:00.000Z',
-             1.25, 1.20, 1.25, 0, 0, 'green')`,
+             1.55, 1.50, 1.55, 0, 0, 'green')`,
   ).bind(NODE).run();
-  // 2026-12-29: natural yellow day (observed 1.24).
+  // 2026-12-29: natural yellow day (observed 1.54). Kept small
+  // on purpose: the smoothing window is cumulative, so a big
+  // yellow day would dilute the next day out of the red band.
   await fullDay(db, {
     dayStartIso: "2026-12-28T16:00:00.000Z",
     atIso: "2026-12-29T04:00:00.000Z", tag: "d29",
-    up: 40 * GB, down: 60 * GB, rx: 130 * GB, tx: 124 * GB,
+    up: 8 * GB, down: 12 * GB, rx: 60 * GB, tx: 30_800_000_000,
   });
-  // 2026-12-30: observed 1.35 (red territory) + a gap event --
-  // frozen by the gap input alone (verdict itself is ok).
+  // 2026-12-30: observed 1.59 (inside the 1.60 sanity bound)
+  // with the window-smoothed ratio at 1.5817 -- deviation
+  // 0.0817, red territory -- plus a gap event: frozen by the
+  // gap input alone (verdict itself is ok).
   await fullDay(db, {
     dayStartIso: "2026-12-29T16:00:00.000Z",
     atIso: "2026-12-30T04:00:00.000Z", tag: "d30",
-    up: 20_100_000_000, down: 40 * GB, rx: 85 * GB,
-    tx: 81_135_000_000,
+    up: 40 * GB, down: 60 * GB, rx: 85 * GB, tx: 159 * GB,
   });
   await gapEvent(db, "2026-12-30T04:00:00.000Z");
 
@@ -192,7 +197,7 @@ test("group 1+3: gap day unfreezes to capped yellow under override;"
   await evaluateMeteringHealth({ db, now: NOW });
   let row = await reconRow(db, "2026-12-30");
   assert.equal(row.multiplier_status, "frozen");
-  assert.ok(Math.abs(row.cost_multiplier_control - 1.24) < 1e-9);
+  assert.ok(Math.abs(row.cost_multiplier_control - 1.54) < 1e-9);
   assert.equal(row.cumulative_gap_bytes, 0);
   assert.equal(row.cost_multiplier_override_id, null);
   // Frozen gate: correction layer paused for slope billing.
@@ -214,18 +219,18 @@ test("group 1+3: gap day unfreezes to capped yellow under override;"
     await evaluateMeteringHealth({ db, now: NOW });
     row = await reconRow(db, "2026-12-30");
     assert.equal(row.multiplier_status, "yellow");
-    // Raw law wanted 1.25 (red); the cap holds it at yesterday's
-    // control 1.24 -- inside [anchor, prev], never expanded,
+    // Raw law wanted 1.55 (red); the cap holds it at yesterday's
+    // control 1.54 -- inside [anchor, prev], never expanded,
     // never washed to a free green.
-    assert.ok(Math.abs(row.cost_multiplier_control - 1.24) < 1e-9);
+    assert.ok(Math.abs(row.cost_multiplier_control - 1.54) < 1e-9);
     assert.equal(row.cost_multiplier_override_id, created.row.id);
-    assert.equal(row.cumulative_gap_bytes, 6_611_000_000);
+    assert.equal(row.cumulative_gap_bytes, 5_000_000_000);
   }
   // The natural yellow day before it is untouched by the cap
   // and carries no override id (its input needed no exemption).
   const prev = await reconRow(db, "2026-12-29");
   assert.equal(prev.multiplier_status, "yellow");
-  assert.ok(Math.abs(prev.cost_multiplier_control - 1.24) < 1e-9);
+  assert.ok(Math.abs(prev.cost_multiplier_control - 1.54) < 1e-9);
   assert.equal(prev.cost_multiplier_override_id, null);
 
   // Group 3: slope-billing gate on the override-yellow day --
@@ -233,7 +238,7 @@ test("group 1+3: gap day unfreezes to capped yellow under override;"
   // layer is exactly the anchor, extra = base + correction.
   control = await latestControlMultiplier(db, NODE, NOW.toISOString());
   assert.equal(control.status, "yellow");
-  assert.ok(Math.abs(control.multiplier - 1.24) < 1e-9);
+  assert.ok(Math.abs(control.multiplier - 1.54) < 1e-9);
   assert.equal(control.enforceable, true);
   assert.equal(slopeControlCorrectionPaused(control), false);
   const split = computeSlopeBillingSplit({
@@ -242,11 +247,11 @@ test("group 1+3: gap day unfreezes to capped yellow under override;"
   });
   assert.equal(split.full.extraBytes,
     split.baseExtraBytes + split.correctionExtraBytes);
-  assert.equal(split.baseExtraBytes, 6_000_000);
+  assert.equal(split.baseExtraBytes, 15_000_000);
   assert.ok(split.correctionExtraBytes > 0);
   const baseOnly = computeSlopeBillingSplit({
     rawUploadBytes: 10_000_000, rawDownloadBytes: 20_000_000,
-    multiplier: 1.20,
+    multiplier: 1.50,
   });
   assert.equal(baseOnly.correctionExtraBytes, 0);
   assert.equal(baseOnly.baseExtraBytes, split.baseExtraBytes);
@@ -356,12 +361,11 @@ test("group 4: audit trail complete; projection matches tables",
 test("group 6: exempted day that computes green is capped at"
   + " yellow with the convergence clamp", async (t) => {
   const { db } = await setup(t);
-  // Seed: control 1.22, green, cumulative gap 2 GB, so the
-  // convergence segment [anchor, prev] = [1.20, 1.22] can bite
-  // an expanding value. (Observed is kept at 1.225, safely
-  // inside the green band: exactly 1.23 would land a hair
-  // OUTSIDE it -- |1.23 - 1.20| is 0.030000000000000027 in
-  // floating point, above the 0.03 band edge.)
+  // Seed: control 1.52, green, cumulative gap 2 GB, so the
+  // convergence segment [anchor, prev] = [1.50, 1.52] can bite
+  // an expanding value. (Observed is kept at 1.525, safely
+  // inside the green band; the geometry is the pre-raise
+  // scenario shifted +0.30 with the 1.50 anchor.)
   await db.prepare(
     `INSERT INTO platform_metering_daily_reconciliation
        (beijing_day, node_ref, user_upload_bytes,
@@ -372,18 +376,18 @@ test("group 6: exempted day that computes green is capped at"
         cumulative_gap_bytes, gap_delta_bytes, multiplier_status)
      VALUES ('2026-12-23', ?, 0, 0, 0, 0, 0, '{}', 0.4, 'ok',
              '2026-12-23T16:00:00.000Z', '2026-12-23T16:00:00.000Z',
-             1.22, 1.20, 1.22, 2000000000, 0, 'green')`,
+             1.525, 1.50, 1.52, 2000000000, 0, 'green')`,
   ).bind(NODE).run();
-  // 2026-12-30: observed 1.225 (deviation 0.025, green band)
+  // 2026-12-30: observed 1.525 (deviation 0.025, green band)
   // plus a gap event -- the gap input alone freezes it. The
-  // raw law, unfrozen, computes green with control 1.22875
-  // (an expansion above yesterday's 1.22, driven by the
+  // raw law, unfrozen, computes green with control 1.52875
+  // (an expansion above yesterday's 1.52, driven by the
   // seeded cumulative gap).
   await fullDay(db, {
     dayStartIso: "2026-12-29T16:00:00.000Z",
     atIso: "2026-12-30T04:00:00.000Z", tag: "d30g",
     up: 40 * GB, down: 60 * GB, rx: 130 * GB,
-    tx: 122_500_000_000,
+    tx: 152_500_000_000,
   });
   await gapEvent(db, "2026-12-30T04:00:00.000Z");
 
@@ -392,14 +396,14 @@ test("group 6: exempted day that computes green is capped at"
   await evaluateMeteringHealth({ db, now: NOW });
   let row = await reconRow(db, "2026-12-30");
   assert.equal(row.multiplier_status, "frozen");
-  assert.ok(Math.abs(row.cost_multiplier_control - 1.22) < 1e-9);
+  assert.ok(Math.abs(row.cost_multiplier_control - 1.52) < 1e-9);
   assert.equal(row.cumulative_gap_bytes, 2_000_000_000);
   assert.equal(row.cost_multiplier_override_id, null);
 
   // Active override: the exemption feeds the step, the raw
   // verdict is green -- the strict cap lands it yellow, and
   // the convergence clamp holds the control at yesterday's
-  // 1.22 instead of the raw expanding 1.22875.
+  // 1.52 instead of the raw expanding 1.52875.
   const created = await createOverride(db, {
     nodeRef: NODE, reason: "空窗误冻，观测本身落在绿带",
     durationHours: 24, actor: "cognito-admin:test-op",
@@ -409,7 +413,7 @@ test("group 6: exempted day that computes green is capped at"
   await evaluateMeteringHealth({ db, now: NOW });
   row = await reconRow(db, "2026-12-30");
   assert.equal(row.multiplier_status, "yellow");
-  assert.ok(Math.abs(row.cost_multiplier_control - 1.22) < 1e-9);
+  assert.ok(Math.abs(row.cost_multiplier_control - 1.52) < 1e-9);
   assert.equal(row.cost_multiplier_override_id, created.row.id);
   // The day really fed the step (its 0.5 GB gap delta
   // accumulated onto the seeded 2 GB); only the band and
@@ -430,7 +434,7 @@ test("group 6: clean green day under an active override keeps"
         cumulative_gap_bytes, gap_delta_bytes, multiplier_status)
      VALUES ('2026-12-23', ?, 0, 0, 0, 0, 0, '{}', 0.4, 'ok',
              '2026-12-23T16:00:00.000Z', '2026-12-23T16:00:00.000Z',
-             1.22, 1.20, 1.22, 2000000000, 0, 'green')`,
+             1.525, 1.50, 1.52, 2000000000, 0, 'green')`,
   ).bind(NODE).run();
   // Same green-band day but NO gap event and an ok verdict:
   // nothing to exempt, so the override never feeds this day.
@@ -438,7 +442,7 @@ test("group 6: clean green day under an active override keeps"
     dayStartIso: "2026-12-29T16:00:00.000Z",
     atIso: "2026-12-30T04:00:00.000Z", tag: "d30c",
     up: 40 * GB, down: 60 * GB, rx: 130 * GB,
-    tx: 122_500_000_000,
+    tx: 152_500_000_000,
   });
   const created = await createOverride(db, {
     nodeRef: NODE, reason: "同节点另有误冻日，本日干净",
@@ -449,9 +453,9 @@ test("group 6: clean green day under an active override keeps"
   await evaluateMeteringHealth({ db, now: NOW });
   const row = await reconRow(db, "2026-12-30");
   // Untouched by the cap: green stands, the raw expanding
-  // control 1.22875 stands, and no override id is claimed.
+  // control 1.52875 stands, and no override id is claimed.
   assert.equal(row.multiplier_status, "green");
-  assert.ok(Math.abs(row.cost_multiplier_control - 1.22875) < 1e-9);
+  assert.ok(Math.abs(row.cost_multiplier_control - 1.52875) < 1e-9);
   assert.equal(row.cost_multiplier_override_id, null);
 });
 

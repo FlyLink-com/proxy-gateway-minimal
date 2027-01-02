@@ -5,7 +5,7 @@
 // deduction. Three distinct values, never conflated:
 //   observed  m_obs = actual billed exit (NIC tx) / user ledger,
 //             a measured fact;
-//   target    m* = 1.20, a CONSTANT anchor. It does not drift
+//   target    m* = 1.50, a CONSTANT anchor. It does not drift
 //             with observations; changing it is a manual review
 //             decision (quarterly / protocol-structure change);
 //   control   m_ctl, the multiplier internal cost accrual uses,
@@ -20,13 +20,13 @@
 //   m_applied= median(m_sugg of last 3 days) (window stability:
 //              a one-day spike never moves the control value;
 //              only a sustained shift passes the median)
-//   m_ctl    = clamp(m_applied, slope-limited, [1.05, 1.40])
+//   m_ctl    = clamp(m_applied, slope-limited, [1.05, 1.55])
 //
 // Kp = 0.5 reacts to trend; the integral term D/U amortizes the
 // cumulative gap over the expected user volume U of the next
 // amortization window, so D → 0 over time. The correction term
 // is clamped on its own to ±0.05 so no single day's suggestion
-// can leave [1.15, 1.25]; the hard clamp [1.05, 1.40] remains
+// can leave [1.45, 1.55]; the hard clamp [1.05, 1.55] remains
 // the outer safety bound -- hitting it persistently means the
 // anchor or metering is wrong and a human must look, not that
 // the clamp should move.
@@ -55,7 +55,21 @@
 // (slope-billing.mjs): the base layer at the anchor always
 // bills under enforce, only the correction layer pauses.
 
-export const COST_MULTIPLIER_TARGET = 1.20;
+// Amendment (Yi ruling 2027-01-01 23:23 PST, plan a): the
+// anchor is raised 1.20 -> 1.50 and the hard clamp ceiling
+// 1.40 -> 1.55 in the SAME change. They must move together:
+// with the anchor above the old ceiling, the base layer of
+// computeSlopeBillingSplit computes null and slope billing
+// stops entirely (no safe intermediate state). No pinning
+// mechanism is added and the control law is unchanged: at
+// the observed ~1.39 the law suggests ~1.45 and the control
+// value converges there (+0.02/day slope), NOT to 1.500.
+// What bills at 1.50 from deploy day is the BASE layer (the
+// anchor), which always bills under enforce; the correction
+// layer keeps following the band rules (red pauses it). A
+// control value of ~1.45 after this change is the accepted
+// plan-a semantics, not a bug.
+export const COST_MULTIPLIER_TARGET = 1.50;
 export const COST_MULTIPLIER_KP = 0.5;
 export const COST_MULTIPLIER_SLOPE_UP_PER_DAY = 0.02;
 export const COST_MULTIPLIER_SLOPE_DOWN_PER_DAY = 0.01;
@@ -67,7 +81,7 @@ export const COST_MULTIPLIER_DEADBAND_OBSERVED = 0.01;
 export const COST_MULTIPLIER_DEADBAND_GAP_RATIO = 0.002;
 export const COST_MULTIPLIER_SUGGESTION_WINDOW_DAYS = 3;
 export const COST_MULTIPLIER_MIN = 1.05;
-export const COST_MULTIPLIER_MAX = 1.40;
+export const COST_MULTIPLIER_MAX = 1.55;
 export const COST_MULTIPLIER_GREEN_BAND = 0.03;
 export const COST_MULTIPLIER_YELLOW_BAND = 0.08;
 export const COST_MULTIPLIER_OBSERVED_MIN = 0.90;

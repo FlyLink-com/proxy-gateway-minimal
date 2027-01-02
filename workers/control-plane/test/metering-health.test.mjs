@@ -378,10 +378,12 @@ test("fenced db: multiplier probe survives epoch fence, lands",
       `UPDATE platform_writer_authority_global
           SET phase = 'D1_ACTIVE', authority = 'D1', epoch = 21
         WHERE singleton = 1`).run();
-    // Yesterday (Beijing 2026-12-30): user 60.1GB, NIC tx 71.89GB.
+    // Yesterday (Beijing 2026-12-30): user 60.1GB, NIC tx
+    // 89.9GB (observed 1.4958, a green day at the 1.50 anchor;
+    // scenario re-based with the 2027-01-01 anchor raise).
     const at = "2026-12-30T04:00:00.000Z";
     await userSample(db, HY2, at, 20_100_000_000, 40_000_000_000);
-    await nicSample(db, at, 78_000_000_000, 71_890_000_000);
+    await nicSample(db, at, 78_000_000_000, 89_900_000_000);
     await nicFullDayCoverage(db, "2026-12-29T16:00:00.000Z", "fenced");
     const { createEpochFencedD1Global } = await import(
       "../src/epoch-fenced-d1.mjs");
@@ -394,10 +396,10 @@ test("fenced db: multiplier probe survives epoch fence, lands",
         WHERE beijing_day = '2026-12-30' AND node_ref = ?`,
     ).bind(NODE).first();
     assert.equal(row.multiplier_status, "green");
-    assert.equal(row.cost_multiplier_target, 1.2);
-    assert.ok(Math.abs(row.cost_multiplier_observed - 1.196) < 0.001);
+    assert.equal(row.cost_multiplier_target, 1.5);
+    assert.ok(Math.abs(row.cost_multiplier_observed - 1.4958) < 0.001);
     assert.ok(row.cost_multiplier_control != null);
-    assert.equal(row.cumulative_gap_bytes, -230_000_000);
+    assert.equal(row.cumulative_gap_bytes, -250_000_000);
   });
 
 test("multiplier probe failure skips only multiplier", async (t) => {
@@ -519,10 +521,11 @@ test("first half day freezes insufficient_sample, full day judges",
       13_000_000_000, 13_290_000_000);
     await userSample(db, HY2, "2026-12-28T04:00:00.000Z",
       4_000_000_000, 6_000_000_000);
-    // Beijing 2026-12-29, first full day: observed 1.240.
+    // Beijing 2026-12-29, first full day: observed 1.540
+    // (yellow at the 1.50 anchor; re-based with the raise).
     await nicFullDayCoverage(db, "2026-12-28T16:00:00.000Z", "d29");
     await nicSample(db, "2026-12-29T04:00:00.000Z",
-      55_000_000_000, 49_600_000_000);
+      55_000_000_000, 61_600_000_000);
     await userSample(db, HY2, "2026-12-29T04:00:00.000Z",
       16_000_000_000, 24_000_000_000);
     const result = await evaluateMeteringHealth({ db, now: NOW });
@@ -534,9 +537,9 @@ test("first half day freezes insufficient_sample, full day judges",
     assert.equal(first.multiplier_status, "insufficient_sample");
     assert.equal(first.coverage_nic_sample_rows, 201);
     assert.ok(first.coverage_span_minutes < 18 * 60);
-    // Control untouched by the partial day; observed still kept
-    // as a measured fact.
-    assert.equal(first.cost_multiplier_control, 1.2);
+    // Control untouched by the partial day (still the seeded
+    // anchor); observed still kept as a measured fact.
+    assert.equal(first.cost_multiplier_control, 1.5);
     assert.ok(Math.abs(first.cost_multiplier_observed - 1.329) < 0.001);
     assert.equal(result.desired.some(
       (k) => k.includes("2026-12-28")), false);
@@ -546,7 +549,7 @@ test("first half day freezes insufficient_sample, full day judges",
     ).bind(NODE).first();
     assert.equal(full.verdict, "ok");
     // Smoothed window excludes the partial first day, so the
-    // full day judges on its own 1.240 (yellow), not red.
+    // full day judges on its own 1.540 (yellow), not red.
     assert.equal(full.multiplier_status, "yellow");
     assert.ok(full.coverage_span_minutes >= 18 * 60);
   });

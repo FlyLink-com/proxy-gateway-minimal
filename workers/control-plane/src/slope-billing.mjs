@@ -17,7 +17,8 @@
 //      frozen, red-band or stale multiplier. Layer split
 //      (2027-01-01, Yi ruling "基础倍率是不能停的"; migration
 //      0051): the multiplier decomposes into the base layer
-//      (anchor 1.20, constant) and the correction layer
+//      (anchor, constant; 1.50 since the 2027-01-01 raise) and
+//      the correction layer
 //      (control - anchor). The base layer ALWAYS truly bills
 //      under enforce, in every state. The correction layer
 //      follows the judgement band: fresh green/yellow bills it
@@ -716,7 +717,7 @@ export function slopeBillingDisclosure({
   // that instead of the old blanket "not in effect / x1.00".
   // Only when the control sits above the anchor is there a
   // correction layer to freeze; at/below the anchor a paused
-  // row bills at the control itself, and claiming "base x1.20
+  // row bills at the control itself, and claiming "base x1.50
   // in effect" would overstate the actual deduction.
   const baseApplies = !applies
     && slopeEnforceApplies(config, accountId) && hasMultiplier
