@@ -75,6 +75,7 @@ export type PortalRechargeClientErrorCode =
   | "payment_recharge_request_invalid"
   | "payment_recharge_unavailable"
   | "payment_recharge_channel_unavailable"
+  | "payment_recharge_channel_unavailable_order_pending"
   | "payment_recharge_request_failed";
 
 export class PortalRechargeClientError extends Error {
@@ -410,15 +411,23 @@ function endpoint(baseUrl: string, path: string) {
   return `${baseUrl.replace(/\/+$/u, "")}${path}`;
 }
 
-// Worker circuit-breaker refusal (payment-circuit
-// CIRCUIT_OPEN_ERROR_CODE): the create was rejected BEFORE any
-// order existed, so the failure is definite -- unlike a lost
-// response, whose result is unknown and must be recovered with
-// the same idempotency key. The BFF passes Worker write
-// responses through unnormalized on this path, so the code
-// arrives intact; only this exact code is promoted, every other
-// error body keeps the generic mapping below.
+// Worker circuit-breaker refusals (payment-circuit): both
+// are definite failures -- the create was rejected BEFORE any
+// provider entry call -- unlike a lost response, whose result
+// is unknown and must be recovered with the same idempotency
+// key. The BFF passes Worker write responses through
+// unnormalized on this path, so the codes arrive intact; only
+// these exact codes are promoted, every other error body
+// keeps the generic mapping below. The two codes differ in
+// what the Worker found under the caller's key:
+//   CIRCUIT_OPEN_ERROR_CODE -- no order exists; the intent is
+//     dead and the next create takes a fresh key.
+//   CIRCUIT_OPEN_ORDER_PENDING_ERROR_CODE -- an order already
+//     exists ('created', entry still owed); the intent MUST be
+//     preserved so that order stays recoverable with the same
+//     key once the channel closes.
 const CHANNEL_UNAVAILABLE_ERROR_CODE = "payment_channel_temporarily_unavailable";
+const CHANNEL_UNAVAILABLE_ORDER_PENDING_ERROR_CODE = "payment_channel_unavailable_order_pending";
 
 async function request<T>(
   fetchFn: typeof fetch,
@@ -447,6 +456,9 @@ async function request<T>(
       : null;
     if (errorCode === CHANNEL_UNAVAILABLE_ERROR_CODE) {
       throw new PortalRechargeClientError("payment_recharge_channel_unavailable", false);
+    }
+    if (errorCode === CHANNEL_UNAVAILABLE_ORDER_PENDING_ERROR_CODE) {
+      throw new PortalRechargeClientError("payment_recharge_channel_unavailable_order_pending", false);
     }
     throw new PortalRechargeClientError(
       "payment_recharge_request_failed",
