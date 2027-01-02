@@ -22,8 +22,80 @@ BWH 是否还部署这个 agent 待 Yi 按到期日定，本包只保留参数�
 
 每分钟一轮做三件事：① per-user 三协议计量（xray 累计 / hy2
 read-and-clear delta / mihomo 连接 delta，口径与旧采集器一致）；
-② 网卡 rx/tx 累计计数上报（节点→服务商账，与用户账分开）；
-③ 每采集器心跳上报（零流量也报，停摆可检出）。
+② 网卡 rx/tx 累计计数上报（节点→服务商账，与用户账分开），
+同一 payload 附带按协议拆分计数（见下节）；③ 每采集器心跳
+上报（零流量也报，停摆可检出）。
+
+## 按协议拆分计数（2027-01-02，migration 0056，定因用）
+
+目的：日对账里「网卡 − 用户账」毛差（日本节点约 27 GB/天）
+已定性为系统性口径差，但网卡侧没有按协议拆分、构成未定因。
+本节计数把毛差拆成三层同日对照：
+
+| 层 | 来源 | 口径 |
+|---|---|---|
+| 用户账 | `platform_usage_samples`（既有） | 已归属到凭据的 per-user 流量 |
+| 协议核心账（新） | `platform_node_traffic_samples` 中 `counter_kind='protocol'` 行，按 channel 求和 | 三个代理核心实际承载的客户侧流量（上行+下行） |
+| 网卡账 | 同表 `counter_kind='nic'` 行（既有） | 网卡 rx+tx：客户侧腿 + 目标侧腿 + 封装开销 + 重传 + 节点自身流量 |
+
+计数来源（全部复用本轮采集器已取到的 observations，不二次读
+核心——hy2 二次读会偷 read-and-clear 的量）：
+
+- **vless**：xray 采集器的 observations 本身就是核心累计
+  per-user 计数，协议值 = 其总和（核心即真相源）。已知边界：
+  只含已归属用户的流量；认证失败等未归属流量不在内（预期
+  很小）。inbound 级 stats（`inbound>>>` 计数）能覆盖未归属
+  部分，但依赖节点 xray policy 的 statsInbound 开关状态
+  （未核实，开启属节点运行时配置变更、另行过门），本轮不用。
+- **hy2 / tuic**：核心只给 delta（hy2 read-and-clear、mihomo
+  连接 delta），累计由 agent 在状态文件
+  `protocol-cumulative-state.json` 里合成：仅当本轮 collect
+  成功才把该协议 observations 之和累加进去；失败则保持旧值
+  重报（Worker 侧无 delta）。TUIC 的未映射连接与用户账同源
+  同边界（reader 丢弃无凭据连接，两边都不计，差落残差）。
+
+方向与 NIC 同一约定：`rx` = 客户→节点（observations 的
+uploadBytes），`tx` = 节点→客户（downloadBytes）。采样频率
+与主计量相同（每分钟一轮）；Worker 游标差分、摘要幂等、
+reset 语义全部复用 0036 既有机制，不新增表。
+
+计数器清零/重启的兜底口径：
+
+- Xray 进程重启 → vless 累计回落 → Worker 检出 decrease，
+  epoch+1、该窗口差分丢弃不补记（与网卡 boot_id 同语义）；
+  #1254 热加载后 Xray 不再因加凭据重启，此路径只剩真重启。
+- hy2/tuic 核心进程重启：核心侧未读 delta 随进程丢失（用户
+  账同丢，两边同口径），agent 合成累计不倒退，只是少增一
+  段；缺口在毛差里表现为残差变大，可与 gap events 对照。
+- agent 进程重启：状态在文件里，不受影响。状态文件丢失/
+  损坏：损坏文件改名留置（`.corrupt-*`），合成从下一份 delta
+  重新起算，上报值回落 → Worker 按 counter reset 处理。
+- 状态文件写失败：本轮 delta 协议计数回退到推进前的值上报，
+  保证 agent 状态与 Worker 游标不因一次写失败分叉。
+
+隔离性：这组计数是只读旁路。日对账的 verdict / ratio / 倍率
+全部输入仍只读 `counter_kind='nic'` 求和与用户账；评估器把
+拆分结果 best-effort 写进对账行新列 `nic_protocol_json`
+（0056），写失败只记日志。Admin 对账投影展示每协议 rx/tx、
+协议客户腿合计与「网卡 − 客户腿」残差。唯一的行为联动是
+既有设计：`platform_node_traffic_samples` 出现 protocol 行
+后，样本新鲜度评估从节点级切到逐 channel 级（metering-health
+里 `hasProtocol` 分支，本来就是为这组计数写的）。
+
+上线后第一天能回答的问题（须满覆盖日，口径同对账覆盖门）：
+
+1. 毛差里各协议占多少：三协议核心账各自的量与占比；
+2. 方向构成：每协议上行/下行各多少，网卡残差在 rx 侧还是
+   tx 侧更大（倍率出口只看 tx，tx 侧残差直接解释观测倍率）；
+3. 差在哪一层：协议核心账 − 用户账 ≈ 记账路径损耗（采集到
+   了但没入账的部分）；网卡 − 2×协议核心账 ≈ 目标侧腿与
+   开销层。哪一层占大头，下一步定因就往哪层查。
+
+启用/回滚：agent 侧 `NODE_METERING_PROTOCOL_COUNTERS=0` 即停
+报协议计数（网卡与心跳不受影响）；Worker 侧 0056 未应用时
+评估器自动跳过拆分落列。agent 版本升至
+`node-metering-agent/3`，Admin node-traffic 数据层可见每台
+节点当前版本。
 
 ## 启用前置（缺一不可）
 
