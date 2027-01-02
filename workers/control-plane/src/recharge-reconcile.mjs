@@ -71,10 +71,12 @@ export async function runRechargeReconcileTick({
       summary.failed += 1;
       if (error?.code === "wallet_unavailable") {
         // Counted and logged separately (plan C follow-up): since
-        // ensure-on-credit landed, this code means the account is
-        // not active -- a paid order is stuck for a human reason,
-        // and it must never age out of the reconcile window
-        // silently like the pre-fix missing-wallet failures did.
+        // ensure-on-credit landed, a missing wallet no longer
+        // produces this code -- what remains is a non-active
+        // account or a frozen/closed wallet, i.e. a paid order
+        // stuck for a human reason, and it must never age out of
+        // the reconcile window silently like the pre-fix
+        // missing-wallet failures did.
         summary.walletUnavailable += 1;
         console.error("recharge_reconcile_wallet_unavailable", row.payment_order_ref);
       }

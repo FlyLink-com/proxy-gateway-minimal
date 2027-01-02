@@ -306,6 +306,29 @@ test("no-wallet referrer: accrual ensures the wallet and lands the pending rewar
   assert.equal((await walletsOf(db, "newfan")).length, 1);
 });
 
+test("frozen existing wallet: callback still fails wallet_unavailable, no credit, no new wallet", async (t) => {
+  const { db, now } = await setup(t);
+  await db.prepare("DELETE FROM checkout_candidate_marker").run();
+  await db.prepare(
+    "INSERT INTO platform_accounts(id,status) VALUES('frozenfan','active')").run();
+  await db.prepare(
+    "INSERT INTO platform_coin_wallets VALUES('wallet_frozenfan','frozenfan','frozen',0,?,?)")
+    .bind(now, now).run();
+  const created = await createOrder(db, { accountId: "frozenfan", key: "ensure-frozen-1" });
+  await assert.rejects(
+    credit(db, created, "evt-frozen-1"),
+    (error) => error?.code === "wallet_unavailable",
+  );
+  const wallets = await walletsOf(db, "frozenfan");
+  assert.equal(wallets.length, 1);
+  assert.equal(wallets[0].wallet_ref, "wallet_frozenfan");
+  assert.equal(wallets[0].version, 0);
+  const order = await db.prepare(
+    "SELECT status FROM platform_payment_orders WHERE payment_order_ref=?",
+  ).bind(created.paymentOrderRef).first();
+  assert.notEqual(order.status, "credited");
+});
+
 test("reconcile tick counts wallet_unavailable separately and never credits a non-active account", async (t) => {
   const { db, now } = await setup(t);
   await db.prepare(`INSERT INTO platform_payment_orders(
