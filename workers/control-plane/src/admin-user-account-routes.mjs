@@ -112,7 +112,9 @@ function protectionReason(account, actor) {
   return null;
 }
 
-function requireWriteAuth(options, actor) {
+// Exported for admin-user-grant-routes.mjs: the coin grant write
+// shares this exact authorization and gate, by import not by copy.
+export function requireWriteAuth(options, actor) {
   if (actor?.supportRole === "support_agent"
       || !(actor?.supportRole === "admin"
         || actor?.supportRole === "super_admin"
@@ -129,7 +131,7 @@ function requireWriteAuth(options, actor) {
   }
 }
 
-async function writeGate(env) {
+export async function writeGate(env) {
   let gate;
   try {
     gate = await resolveMoneyWriteGate(env, {

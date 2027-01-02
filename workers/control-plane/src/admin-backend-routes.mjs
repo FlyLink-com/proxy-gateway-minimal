@@ -62,6 +62,7 @@ import { handleAdminCostMultiplierOverrides }
 import { handleAdminSlopeBilling }
   from "./admin-slope-billing-routes.mjs";
 import { handleAdminUserAccounts } from "./admin-user-account-routes.mjs";
+import { handleAdminUserGrants } from "./admin-user-grant-routes.mjs";
 import {
   EMAIL_DISPLAY_FALLBACK, maskEmail,
 } from "../../../shared/domain/security/email-masking.mjs";
@@ -2308,6 +2309,14 @@ export async function handleAdminBackend(request, env, options) {
       request, env, options, session.actor,
     );
     if (userAccounts) return userAccounts;
+    // User coin grant (single account). Same fresh-MFA + write
+    // gate discipline as disable/enable, plus the coin-ledger
+    // credit guard inside the handler; mounting enables nothing
+    // by itself.
+    const userGrants = await handleAdminUserGrants(
+      request, env, options, session.actor,
+    );
+    if (userGrants) return userGrants;
     const accountMatch = /^\/api\/admin\/platform\/user-monitor\/accounts\/([^/]+)\/(coins|traffic|detail)$/
       .exec(pathname);
     if (accountMatch) {
