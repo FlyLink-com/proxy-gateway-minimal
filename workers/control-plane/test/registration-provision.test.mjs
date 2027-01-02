@@ -80,6 +80,35 @@ test("provision creates account, binding and unattributed referral row once", as
   assert.equal(count.n, 1);
 });
 
+test("provision creates the coin wallet in the same batch, exactly once", async (t) => {
+  const { env, db } = await setup(t);
+  const first = await handleRegistrationProvision(
+    provisionRequest("wallet@example.com"), env, { verifier });
+  assert.equal(first.status, 201);
+  const binding = await db.prepare(
+    `SELECT account_id FROM platform_identity_bindings
+      WHERE issuer_ref='cognito-portal' AND subject_ref='sub-new-user' AND status='active'`,
+  ).first();
+  const wallets = (await db.prepare(
+    "SELECT wallet_ref, status, version FROM platform_coin_wallets WHERE account_id=?",
+  ).bind(binding.account_id).all()).results;
+  assert.equal(wallets.length, 1);
+  assert.equal(wallets[0].status, "active");
+  assert.equal(wallets[0].version, 0);
+  assert.match(wallets[0].wallet_ref, /^wallet_[a-f0-9]{24}$/);
+
+  // Replay returns the existing account and must not duplicate
+  // or replace the wallet.
+  const replay = await handleRegistrationProvision(
+    provisionRequest("wallet@example.com"), env, { verifier });
+  assert.equal(replay.status, 200);
+  const after = (await db.prepare(
+    "SELECT wallet_ref FROM platform_coin_wallets WHERE account_id=?",
+  ).bind(binding.account_id).all()).results;
+  assert.equal(after.length, 1);
+  assert.equal(after[0].wallet_ref, wallets[0].wallet_ref);
+});
+
 test("provision attributes a valid referral touch", async (t) => {
   const { env, db } = await setup(t);
   const token = "B".repeat(32);

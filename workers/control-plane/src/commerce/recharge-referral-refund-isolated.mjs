@@ -153,6 +153,33 @@ async function walletOf(db, accountId) {
   };
 }
 
+// Plan C (Yi 2027-01-02): credit entry points ensure the wallet
+// first, restoring the BWH "a credit creates the wallet on the
+// spot" semantic the Worker rewrite kept only in giftcard
+// fulfillment. The ensure runs as its own epoch-fenced batch ahead
+// of the credit batch (never inside it); every guard in the credit
+// batch still re-checks the wallet row, and a wallet that is not
+// active -- or an account that is not active, which the shared
+// ensure refuses to create for -- keeps failing with exactly the
+// wallet_unavailable walletOf produced. Settle/reversal below keep
+// walletOf: their accrual could only have landed in an existing
+// wallet, so there is nothing to ensure.
+async function ensureWalletOf(db, fencedDb, accountId, gateMode, at) {
+  const wallet = await new WalletRepository(db).ensureWalletByAccount({
+    accountId, at,
+    guardSql: markerGuard(gateMode), guardArgs: [], writeDb: fencedDb,
+  });
+  if (wallet.status !== "active") reject("wallet_unavailable");
+  return {
+    wallet_ref: wallet.walletRef,
+    account_id: wallet.accountId,
+    status: wallet.status,
+    version: wallet.version,
+    created_at: wallet.createdAt,
+    updated_at: wallet.updatedAt,
+  };
+}
+
 // Wallet credits now come from WalletRepository.buildCreditStatements
 // (same six statements; the caller supplies the complete guard,
 // isolation marker included, and maps the descriptors through its
@@ -581,10 +608,10 @@ export async function acceptRechargeCallbackIsolated({
   if (order.amount_minor !== amountMinor || order.currency !== currency) {
     reject("payment_amount_mismatch");
   }
-  const wallet = await walletOf(db, order.account_id);
   const at = new Date().toISOString();
-  const settlementRef = "payment_settlement_" + digest("settlement", dedupeRaw).slice(0, 32);
   const f = createEpochFencedD1Global(db, epoch);
+  const wallet = await ensureWalletOf(db, f, order.account_id, gateMode, at);
+  const settlementRef = "payment_settlement_" + digest("settlement", dedupeRaw).slice(0, 32);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   const credit = new WalletRepository(db).buildCreditStatements({
     wallet, coinType: "paid_coins", amountUnits: order.expected_paid_coin_units,
@@ -777,10 +804,10 @@ export async function accrueReferralIsolated({ db, epoch, accountId, gateMode = 
   const rewardUnits = Number(
     (BigInt(first.expectedPaidCoinUnits) * BigInt(parsed.rateBps)) / 10000n);
   if (rewardUnits <= 0) return { status: "excluded", rewardUnits: 0, replayed: false };
-  const referrerWallet = await walletOf(db, binding.referrerId);
+  const f = createEpochFencedD1Global(db, epoch);
+  const referrerWallet = await ensureWalletOf(db, f, binding.referrerId, gateMode, at);
   const confirmationAt = new Date(
     Date.parse(first.updatedAt) + (parsed.confirmationDays ?? 0) * 86_400_000).toISOString();
-  const f = createEpochFencedD1Global(db, epoch);
   const s = (sql, ...args) => f.prepare(sql).bind(...args);
   const credit = new WalletRepository(db).buildCreditStatements({
     wallet: referrerWallet, coinType: "reward_coins", amountUnits: rewardUnits,
