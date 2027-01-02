@@ -411,18 +411,18 @@ test("xsd query reconcile credits once; repeat tick and late callback replay", a
   const pending = await reconcile(queryFetch("00"));
   assert.equal(pending.status, 200);
   assert.deepEqual((await pending.json()).reconcile,
-    { checked: 1, credited: 0, replayed: 0, pending: 1, failed: 0 });
+    { checked: 1, credited: 0, replayed: 0, pending: 1, failed: 0, walletUnavailable: 0 });
   assert.equal(await paidUnits(f.db), before);
   // Succeeded query state credits exactly once.
   const ok = await reconcile(queryFetch("3"));
   assert.equal(ok.status, 200);
   assert.deepEqual((await ok.json()).reconcile,
-    { checked: 1, credited: 1, replayed: 0, pending: 0, failed: 0 });
+    { checked: 1, credited: 1, replayed: 0, pending: 0, failed: 0, walletUnavailable: 0 });
   assert.equal(await paidUnits(f.db), before + 100);
   // Repeat tick: order already credited, not selected, zero extra.
   const again = await reconcile(queryFetch("3"));
   assert.deepEqual((await again.json()).reconcile,
-    { checked: 0, credited: 0, replayed: 0, pending: 0, failed: 0 });
+    { checked: 0, credited: 0, replayed: 0, pending: 0, failed: 0, walletUnavailable: 0 });
   assert.equal(await paidUnits(f.db), before + 100);
   // Late provider callback for the same capture replay-hits.
   const late = await handleXsdRechargeCallback(xsdRequest(xsdBody()), xsdEnv(f.db));
