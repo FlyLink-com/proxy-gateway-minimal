@@ -521,6 +521,7 @@ export async function handleCreateRechargeOrder(request, env, options) {
     }
     const { createRechargeOrderIsolated } = await import(
       "./commerce/recharge-referral-refund-isolated.mjs");
+    const { rechargeBonusEnabled } = await import("./recharge-bonus-policy.mjs");
     const result = await createRechargeOrderIsolated({
       db: env.CONTROL_DB, epoch: gate.epoch, gateMode: gate.gateMode, accountId: gate.accountId,
       offerRef: gate.value, idempotencyKey: gate.idempotencyKey,
@@ -528,6 +529,10 @@ export async function handleCreateRechargeOrder(request, env, options) {
       receiptCodec: moneyReceiptCodecFromEnv(env),
       paymentConfig: xsdPaymentConfig(env, gate.optionalValue),
       catalogOffer, createEntry,
+      // The bonus snapshot key rides the order projection only
+      // while the master switch is on; off must stay the exact
+      // pre-0055 17-field shape (strict client key sets).
+      bonusEnabled: rechargeBonusEnabled(env),
     });
     // BWH portal route answers 201 for create and idempotent replay
     // alike; the Portal client only accepts 201, so a 200 replay

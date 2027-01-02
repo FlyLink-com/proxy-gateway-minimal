@@ -158,7 +158,7 @@ async function walletOf(db, accountId) {
 // isolation marker included, and maps the descriptors through its
 // local s() helper into the epoch-fenced batch).
 
-function orderProjection(row, nextAction = null) {
+function orderProjection(row, nextAction = null, bonusEnabled = false) {
   // BWH coordinator publicOrder: an unpaid order past expires_at
   // reads as expired. A replayed historical order must not come back
   // as entry_ready/pending forever and block a fresh recharge.
@@ -168,10 +168,18 @@ function orderProjection(row, nextAction = null) {
     orderRef: row.payment_order_ref, offerRef: row.offer_ref,
     quoteVersion: Number(row.quote_version),
     expectedPaidCoinUnits: Number(row.expected_paid_coin_units),
-    // 0055: the pinned bonus snapshot rides the order projection
-    // (17 -> 18 fields; the Portal client accepts both shapes,
-    // historical rows without the column read as 0).
-    expectedBonusCoinUnits: Number(row.expected_bonus_coin_units ?? 0),
+    // 0055: the pinned bonus snapshot rides the projection ONLY
+    // while RECHARGE_BONUS_ENABLED is on (the route passes the
+    // flag in). With the switch off the order must stay
+    // byte-equivalent to the pre-0055 17-field contract: the
+    // mobile/Android clients parse orders with an exact key set,
+    // so a present-but-zero 18th key fails the create response
+    // on those clients (v234 regression). The snapshot itself
+    // stays pinned in the stored row either way, and crediting
+    // only ever reads the row.
+    ...(bonusEnabled
+      ? { expectedBonusCoinUnits: Number(row.expected_bonus_coin_units ?? 0) }
+      : {}),
     amountMinor: Number(row.amount_minor), currency: row.currency,
     currencyExponent: Number(row.currency_exponent),
     adapterKey: row.adapter_key, paymentMethod: row.payment_method,
@@ -201,7 +209,7 @@ function orderProjection(row, nextAction = null) {
 // full suffixed ref is stored as provider_order_ref and must
 // match exactly before crediting.
 async function obtainEntryAndMarkReady({
-  db, epoch, gateMode, createEntry, row, recovery = false,
+  db, epoch, gateMode, createEntry, row, recovery = false, bonusEnabled = false,
 }) {
   const paymentOrderRef = row.payment_order_ref;
   const providerOrderRef = recovery
@@ -285,7 +293,8 @@ async function obtainEntryAndMarkReady({
     reject("recharge_order_not_created");
   }
   return orderProjection(readyRow,
-    { type: "redirect", url: entryUrl, expiresAt: row.expires_at });
+    { type: "redirect", url: entryUrl, expiresAt: row.expires_at },
+    bonusEnabled);
 }
 
 // POST-equivalent: create a recharge payment order. Synthetic mode
@@ -351,7 +360,7 @@ export async function findRechargeOrderReplay({
 export async function createRechargeOrderIsolated({
   db, epoch, accountId, offerRef, idempotencyKey, identity = null, gateMode = "synthetic",
   receiptCodec = null, paymentConfig: config = null,
-  catalogOffer = null, createEntry = null,
+  catalogOffer = null, createEntry = null, bonusEnabled = false,
 }) {
   await assertIsolated(db, epoch, gateMode);
   if (typeof idempotencyKey !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey)) {
@@ -400,11 +409,12 @@ export async function createRechargeOrderIsolated({
         && typeof createEntry === "function") {
       const order = await obtainEntryAndMarkReady({
         db, epoch, gateMode, createEntry, row: existing, recovery: true,
+        bonusEnabled,
       });
       return { paymentOrderRef: existing.payment_order_ref,
         status: order.status, order, replayed: true };
     }
-    const order = orderProjection(existing);
+    const order = orderProjection(existing, null, bonusEnabled);
     return { paymentOrderRef: existing.payment_order_ref, status: order.status,
       order, replayed: true };
   }
@@ -446,7 +456,7 @@ export async function createRechargeOrderIsolated({
          AND create_idempotency_key_digest IN (SELECT value FROM json_each(?))`)
       .bind(accountId, keys.readJson).first();
     if (replay && digestMatches(replay.create_request_digest)) {
-      const order = orderProjection(replay);
+      const order = orderProjection(replay, null, bonusEnabled);
       return { paymentOrderRef: replay.payment_order_ref, status: order.status,
         order, replayed: true };
     }
@@ -457,13 +467,13 @@ export async function createRechargeOrderIsolated({
     .bind(paymentOrderRef).first();
   if (gateMode !== "production") {
     return { paymentOrderRef, status: "created",
-      order: orderProjection(createdRow), replayed: false };
+      order: orderProjection(createdRow, null, bonusEnabled), replayed: false };
   }
   // Production: obtain the XSD entry now (BWH create semantics).
   // Failure leaves the order 'created' with no receipt; a same-key
   // replay recovers it via obtainEntryAndMarkReady above.
   const order = await obtainEntryAndMarkReady({
-    db, epoch, gateMode, createEntry, row: createdRow,
+    db, epoch, gateMode, createEntry, row: createdRow, bonusEnabled,
   });
   return { paymentOrderRef, status: "entry_ready", order, replayed: false };
 }

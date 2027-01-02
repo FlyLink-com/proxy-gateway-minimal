@@ -192,6 +192,10 @@ async function createAndCredit(db, { offerRef, coinUnits, bonusCoinUnits, key, e
   const created = await createRechargeOrderIsolated({
     db, epoch: 21, gateMode: "production", accountId: "acct",
     offerRef, idempotencyKey: key, catalogOffer,
+    // Mirror the route: it passes rechargeBonusEnabled(env), and
+    // the resolved catalog offer carries a bonusCoinUnits key
+    // exactly when that switch is on.
+    bonusEnabled: bonusCoinUnits !== undefined,
     paymentConfig: { adapterKey: "xsd_v1", paymentMethod: "alipay",
       merchantBindingRef: "xsd_production_primary" },
     createEntry: async () => ({ url: "https://www.xsd8866.com/pay/synthetic-bonus" }),
@@ -218,6 +222,7 @@ test("snapshot + split credit: paid and bonus lots, 90-day expiry, version +2, r
     key: "bonus-order-1", eventRef: "evt-bonus-1",
   });
   assert.equal(created.order.expectedBonusCoinUnits, 15);
+  assert.equal(Object.keys(created.order).length, 18);
   assert.equal(result.status, "credited");
   const order = await db.prepare(
     "SELECT * FROM platform_payment_orders WHERE payment_order_ref=?")
@@ -283,7 +288,10 @@ test("bonus = 0: credit batch stays the pre-ladder shape (one lot, version +1, b
   const { created, result } = await createAndCredit(db, {
     offerRef: "coins_10", coinUnits: 10, key: "bonus-order-0", eventRef: "evt-bonus-0",
   });
-  assert.equal(created.order.expectedBonusCoinUnits, 0);
+  // Switch off: the projection omits the bonus key entirely
+  // (exact pre-0055 17-field shape); the 0 lives only in the row.
+  assert.equal("expectedBonusCoinUnits" in created.order, false);
+  assert.equal(Object.keys(created.order).length, 17);
   assert.equal(result.status, "credited");
   assert.equal("bonusLotRef" in result, false);
   const order = await db.prepare(
