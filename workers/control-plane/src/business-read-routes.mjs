@@ -29,6 +29,7 @@ import {
   resolveSlopeBillingConfig, slopeBillingDisclosure,
 } from "./slope-billing.mjs";
 import { currentReferralPolicy } from "./referral-policy.mjs";
+import { rechargeBonusEnabled } from "./recharge-bonus-policy.mjs";
 import { findCreditedAggregateSibling } from "./aggregate-pay.mjs";
 
 function jsonResponse(status, body) {
@@ -546,17 +547,24 @@ const RECHARGE_COLUMNS = `payment_order_ref, offer_ref, quote_version,
 // coordinator publicOrder semantics); without this a loaded
 // entry_ready/pending row stays non-terminal forever and blocks a
 // fresh recharge in the Portal dialog.
-function projectRechargeRow(r) {
+function projectRechargeRow(r, bonusEnabled = false) {
   const expired = ["created", "entry_ready", "pending"].includes(r.status)
     && Date.parse(r.expires_at) <= Date.now();
   return {
     orderRef: r.payment_order_ref, offerRef: r.offer_ref,
     quoteVersion: num(r.quote_version),
     expectedPaidCoinUnits: num(r.expected_paid_coin_units),
-    // 0055: pinned bonus snapshot (17 -> 18 fields; the Portal
-    // client accepts both shapes, pre-0055 rows read as 0).
-    expectedBonusCoinUnits: r.expected_bonus_coin_units == null
-      ? 0 : num(r.expected_bonus_coin_units),
+    // 0055: the pinned bonus snapshot rides the projection ONLY
+    // while RECHARGE_BONUS_ENABLED is on. With the switch off the
+    // order must stay byte-equivalent to the pre-0055 17-field
+    // contract: the mobile/Android clients parse orders with an
+    // exact key set, so a present-but-zero 18th key fails every
+    // recharge read on those clients (v234 regression). The
+    // snapshot itself stays pinned in the stored row either way.
+    ...(bonusEnabled ? {
+      expectedBonusCoinUnits: r.expected_bonus_coin_units == null
+        ? 0 : num(r.expected_bonus_coin_units),
+    } : {}),
     amountMinor: num(r.amount_minor), currency: r.currency,
     currencyExponent: num(r.currency_exponent),
     adapterKey: r.adapter_key, paymentMethod: r.payment_method,
@@ -580,7 +588,10 @@ export async function handleMyRechargeOrders(request, env, options) {
         `SELECT ${RECHARGE_COLUMNS} FROM platform_payment_orders
           WHERE account_id = ? ORDER BY created_at DESC, payment_order_ref DESC LIMIT ?`,
       ).bind(auth.account.id, limit).all();
-    return jsonResponse(200, { recharges: results.map(projectRechargeRow) });
+    const bonusEnabled = rechargeBonusEnabled(env);
+    return jsonResponse(200, {
+      recharges: results.map((row) => projectRechargeRow(row, bonusEnabled)),
+    });
   });
 }
 
@@ -606,10 +617,12 @@ export async function handleMyRechargeOrder(request, env, options, orderRef) {
         env, auth.account.id, orderRef);
       if (sibling) {
         return jsonResponse(200, { recharge: { order: projectRechargeRow(
-          { ...sibling, payment_order_ref: orderRef }) } });
+          { ...sibling, payment_order_ref: orderRef },
+          rechargeBonusEnabled(env)) } });
       }
     }
-    return jsonResponse(200, { recharge: { order: projectRechargeRow(row) } });
+    return jsonResponse(200, { recharge: { order: projectRechargeRow(
+      row, rechargeBonusEnabled(env)) } });
   });
 }
 

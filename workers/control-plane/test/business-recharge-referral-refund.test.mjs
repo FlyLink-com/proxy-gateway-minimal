@@ -440,10 +440,13 @@ test("production recharge create: injected catalog + XSD entry, replay no re-cal
   assert.equal(order.status, "entry_ready");
   assert.equal(order.adapterKey, "xsd_v1");
   assert.equal(order.nextAction.url, "https://www.xsd8866.com/pay/synthetic-1");
-  // 0055: 18 fields -- the 17-field contract plus the pinned
-  // bonus snapshot expectedBonusCoinUnits (0 with the switch off).
-  assert.equal(Object.keys(order).length, 18);
-  assert.equal(order.expectedBonusCoinUnits, 0);
+  // 0055 + bonus-key gate: with RECHARGE_BONUS_ENABLED off (this
+  // env) the create response stays the exact pre-0055 17-field
+  // contract -- the pinned bonus snapshot lives only in the
+  // stored row, never as an 18th key the exact-key-set
+  // mobile/Android parsers would reject.
+  assert.equal(Object.keys(order).length, 17);
+  assert.equal("expectedBonusCoinUnits" in order, false);
   assert.match(seenBody, /channel=1917/);
   assert.match(seenBody, /amount=10\.00/);
   const receipt = await db.prepare(
@@ -466,6 +469,51 @@ test("production recharge create: injected catalog + XSD entry, replay no re-cal
   assert.equal(unconfigured.status, 503);
   assert.equal((await db.prepare(
     "SELECT count(*) AS n FROM platform_payment_orders").first()).n, before);
+});
+
+test("production recharge create with bonus switch on: order carries expectedBonusCoinUnits (18 fields)", async (t) => {
+  const { env, db } = await setup(t);
+  await db.prepare("DELETE FROM checkout_candidate_marker").run();
+  const prod = { ...env,
+    BUSINESS_WRITE_ISOLATION_MODE: "production",
+    BUSINESS_WRITE_PRODUCTION_ENABLED: "true", MONEY_PAYMENT_PROVIDER: "xsd",
+    RECHARGE_BONUS_ENABLED: "true",
+    RECHARGE_OFFER_CATALOG_JSON: JSON.stringify([
+      { offerRef: "coins_10", coinUnits: 100, currency: "CNY", amountMinor: 1000, provider: "xsd", bonusCoinUnits: 15 }]),
+    XSD_MERCHANT_ID: "synthetic-merchant-1",
+    XSD_CALLBACK_SECRET: "synthetic-xsd-secret-0001",
+    XSD_PAYMENT_METHOD: "alipay",
+    XSD_NOTIFY_URL: "https://agent-control.example.test/api/callback/v1/recharge/xsd",
+    XSD_RETURN_URL: "https://portal.example.test/wallet",
+  };
+  const fetchImpl = async (url, init) => {
+    assert.equal(init.redirect, "manual");
+    assert.equal(url, "https://www.xsd8866.com/api/gaia/unifiedorder");
+    return new Response(JSON.stringify({ code: "200", error: "ok",
+      datas: { code_url: "https://www.xsd8866.com/pay/synthetic-bonus-on" } }),
+      { headers: { "content-type": "application/json" } });
+  };
+  const created = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-bonus-on-001"),
+    prod, { ...options, fetchImpl });
+  assert.equal(created.status, 201);
+  const order = (await created.json()).recharge.order;
+  assert.equal(order.status, "entry_ready");
+  assert.equal(Object.keys(order).length, 18);
+  assert.equal(order.expectedBonusCoinUnits, 15);
+  // The projection value is the snapshot pinned in the stored row.
+  const stored = await db.prepare(
+    "SELECT expected_bonus_coin_units FROM platform_payment_orders WHERE payment_order_ref=?")
+    .bind(order.orderRef).first();
+  assert.equal(stored.expected_bonus_coin_units, 15);
+  // Same-key replay projects the same 18-field shape.
+  const replay = await handleCreateRechargeOrder(
+    userRequest("/v1/me/recharge/orders", { offerRef: "coins_10" }, "recharge-bonus-on-001"),
+    prod, { ...options, fetchImpl });
+  assert.equal(replay.status, 201);
+  const replayOrder = (await replay.json()).recharge.order;
+  assert.equal(Object.keys(replayOrder).length, 18);
+  assert.equal(replayOrder.expectedBonusCoinUnits, 15);
 });
 
 test("production recharge recovery: failed XSD entry leaves created, same-key replay obtains entry", async (t) => {

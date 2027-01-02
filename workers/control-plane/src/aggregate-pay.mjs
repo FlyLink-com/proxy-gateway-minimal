@@ -193,6 +193,7 @@ export async function handleAggregatePay(request, env, orderRef, options) {
     if (!catalogOffer) return fail(503, "支付暂不可用，请稍后重试。");
     const { createRechargeOrderIsolated } = await import(
       "./commerce/recharge-referral-refund-isolated.mjs");
+    const { rechargeBonusEnabled } = await import("./recharge-bonus-policy.mjs");
     let entryUrl = null;
     let siblingKey = await siblingKeyFor(key, orderRef, method);
     // First scan creates the sibling and returns its entry. A
@@ -215,6 +216,7 @@ export async function handleAggregatePay(request, env, orderRef, options) {
         paymentConfig: { adapterKey: "xsd_v1", paymentMethod: method,
           merchantBindingRef: "xsd_production_primary" },
         catalogOffer, createEntry,
+        bonusEnabled: rechargeBonusEnabled(env),
       });
       if (sibling.order?.status === "credited") {
         return fail(200, "已支付到账，请返回钱包查看。");

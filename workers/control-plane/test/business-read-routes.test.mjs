@@ -385,9 +385,12 @@ test("identity-sync reads return bound-account projections, no subject leak", as
   });
   // Recharge reads carry the full Portal order contract (strict client
   // parser shares the create/capture projection); detail nests order.
+  // With RECHARGE_BONUS_ENABLED off (this env) the order is exactly
+  // the pre-0055 17-field shape: no expectedBonusCoinUnits key at
+  // all, or the exact-key-set mobile/Android parsers reject it.
   const expectedOrder = {
     orderRef: "pay-1", offerRef: "recharge-1", quoteVersion: 1,
-    expectedPaidCoinUnits: 100, expectedBonusCoinUnits: 0,
+    expectedPaidCoinUnits: 100,
     amountMinor: 1000, currency: "CNY",
     currencyExponent: 2, adapterKey: "xsd_v1", paymentMethod: "alipay",
     status: "credited", providerOrderRef: "prov-1", nextAction: null,
@@ -398,8 +401,11 @@ test("identity-sync reads return bound-account projections, no subject leak", as
   };
   const recharges = await (await handleMyRechargeOrders(request(jwt()), env, options)).json();
   assert.deepEqual(recharges, { recharges: [expectedOrder] });
+  assert.equal(Object.keys(recharges.recharges[0]).length, 17);
+  assert.equal("expectedBonusCoinUnits" in recharges.recharges[0], false);
   const detail = await (await handleMyRechargeOrder(request(jwt()), env, options, "pay-1")).json();
   assert.deepEqual(detail, { recharge: { order: expectedOrder } });
+  assert.equal(Object.keys(detail.recharge.order).length, 17);
   // Historical unpaid order past expires_at reads as expired, not
   // entry_ready forever (which wedged the Portal recharge dialog).
   const staleEnv = envWith(syncDb({
@@ -412,6 +418,36 @@ test("identity-sync reads return bound-account projections, no subject leak", as
   const stale = await (await handleMyRechargeOrders(request(jwt()), staleEnv, options)).json();
   assert.equal(stale.recharges[0].status, "expired");
   assert.equal(stale.recharges[0].nextAction, null);
+});
+
+test("recharge reads: expectedBonusCoinUnits rides only with RECHARGE_BONUS_ENABLED on", async () => {
+  resetCognitoJwksCacheForTests();
+  // Stored row carries a pinned bonus snapshot of 3 (0055 column).
+  const rows = {
+    ...syncRows,
+    platform_payment_orders: [{
+      ...syncRows.platform_payment_orders[0], expected_bonus_coin_units: 3,
+    }],
+  };
+  // Switch on: list and detail both carry the key (18 fields),
+  // value read from the pinned snapshot.
+  const onEnv = { ...envWith(syncDb(rows)), RECHARGE_BONUS_ENABLED: "true" };
+  const onList = await (await handleMyRechargeOrders(request(jwt()), onEnv, options)).json();
+  assert.equal(Object.keys(onList.recharges[0]).length, 18);
+  assert.equal(onList.recharges[0].expectedBonusCoinUnits, 3);
+  const onDetail = await (await handleMyRechargeOrder(request(jwt()), onEnv, options, "pay-1")).json();
+  assert.equal(Object.keys(onDetail.recharge.order).length, 18);
+  assert.equal(onDetail.recharge.order.expectedBonusCoinUnits, 3);
+  // Switch off (any value other than "true"): the same stored row
+  // projects the exact pre-0055 17-field shape, key absent -- the
+  // shape the exact-key-set mobile/Android parsers accept.
+  const offEnv = { ...envWith(syncDb(rows)), RECHARGE_BONUS_ENABLED: "false" };
+  const offList = await (await handleMyRechargeOrders(request(jwt()), offEnv, options)).json();
+  assert.equal(Object.keys(offList.recharges[0]).length, 17);
+  assert.equal("expectedBonusCoinUnits" in offList.recharges[0], false);
+  const offDetail = await (await handleMyRechargeOrder(request(jwt()), offEnv, options, "pay-1")).json();
+  assert.equal(Object.keys(offDetail.recharge.order).length, 17);
+  assert.equal("expectedBonusCoinUnits" in offDetail.recharge.order, false);
 });
 
 test("identity-sync reads fail closed: unbound/revoked/disabled/anon/write-method", async () => {
